@@ -1,0 +1,190 @@
+From 5dcf700ddf01c6e65cab1e0388dcc9910d94f8e5 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 15:11:50 +0700
+Subject: [PATCH] PC5: avoid redundant file-view backing and separate resident
+ from virtual memory (Wine 1099)
+
+---
+ .../1099-ntdll-ps5-reserve-file-views.patch   | 148 ++++++++++++++++++
+ wine/ps5/pw_wine_dmem_ps5.c                   |  10 ++
+ 2 files changed, 158 insertions(+)
+ create mode 100644 wine/patches/1099-ntdll-ps5-reserve-file-views.patch
+
+diff --git a/wine/patches/1099-ntdll-ps5-reserve-file-views.patch b/wine/patches/1099-ntdll-ps5-reserve-file-views.patch
+new file mode 100644
+index 0000000..15151e1
+--- /dev/null
++++ b/wine/patches/1099-ntdll-ps5-reserve-file-views.patch
+@@ -0,0 +1,148 @@
++From af0c17d40712a196bd99e3669a9c173f55743974 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sat, 12 Dec 2026 15:11:50 +0700
++Subject: [PATCH] ntdll: reserve file views without temporary backing and
++ report resident pages on PS5
++
++---
++ dlls/ntdll/unix/virtual.c | 51 ++++++++++++++++++++++++++++++---------
++ 1 file changed, 39 insertions(+), 12 deletions(-)
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++index 5d9f628..cdabed8 100644
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -190,6 +190,7 @@ extern void *__wine_ps5_mmap( void *addr, size_t len, int prot, int flags, int f
++ extern int __wine_ps5_munmap( void *addr, size_t len );
++ extern int __wine_ps5_mprotect( void *addr, size_t len, int prot );
++ extern void __wine_ps5_dmem_region( void *base, size_t size );
+++extern size_t __wine_ps5_resident_bytes(void);
++ #define host_mmap __wine_ps5_mmap
++ #define host_munmap __wine_ps5_munmap
++ #define host_mprotect __wine_ps5_mprotect
++@@ -863,6 +864,7 @@ extern int sceKernelVirtualQuery( const void *addr, int flags, void *info, size_
++ #define PS5_HIGH_KEEP        ((size_t)64 << 30)
++ /* Where the high areas end: map_view reserves more from here. */
++ static char *ps5_high_top = (char *)PS5_HIGH_BASE;
+++static BOOL ps5_copy_data_views;
++ /* Where an allocation free to go anywhere starts in the high areas. WINE_PS5_HIGH_FREE_GIB=n
++  * leaves their first n GiB to a program that maps there at addresses of its own: a static
++  * recompilation of an Xbox 360 game (gtav-recomp, ReXGlue, Xenia's memory) maps its guest
++@@ -1093,9 +1095,11 @@ static void mmap_init( const struct preload_info *preload_info )
++      * heap wherever the kernel has space above 4 GiB. */
++     {
++         void *heap = NULL;
+++        const char *copy = getenv( "WINE_PS5_POE2_READ_VIEWS" );
++         void *high = PS5_HIGH_BASE;
++         if (!sceKernelReserveVirtualRange( &heap, PS5_HEAP_RESERVE, 0, granularity_mask + 1 ))
++             mmap_add_reserved_area( heap, PS5_HEAP_RESERVE );
+++        ps5_copy_data_views = copy && !strcmp( copy, "1" );
++         if (!sceKernelReserveVirtualRange( &high, PS5_HIGH_RESERVE, PS5_MAP_FIXED | PS5_MAP_NO_OVERWRITE,
++                                            granularity_mask + 1 ))
++         {
++@@ -1861,10 +1865,10 @@ static void VIRTUAL_Dump(void)
++  *           virtual_fill_vm_counters
++  *
++  * This process's memory counters (GetProcessMemoryInfo, ProcessVmCounters)
++- * from the views, since the console has no /proc to read them from: the
++- * address space is their total, the working set everything committed (the
++- * console does not page, so all of it is resident) and the page file usage
++- * the committed memory no file backs. A peak is the highest value a query saw.
+++ * from the views and the allocator, since the console has no /proc.
+++ * VirtualSize counts virtual mappings, even giant reserved database views.
+++ * Their extent is not the working set. The PS5 allocator already tracks
+++ * the backing of anonymous pages and copied file views in direct memory.
++  */
++ void virtual_fill_vm_counters( VM_COUNTERS_EX *pvmi )
++ {
++@@ -1899,16 +1903,20 @@ void virtual_fill_vm_counters( VM_COUNTERS_EX *pvmi )
++     }
++     WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
++     {
+++        virtual_size += view->size;
+++        /* File sections are not private commit. Scanning their protection
+++         * tables under virtual_mutex can visit millions of irrelevant pages. */
+++        if (view->protect & (SEC_FILE | VPROT_SYSTEM)) continue;
++         committed = 0;
++         for (base = view->base; base != (char *)view->base + view->size; base += size)
++         {
++             size = get_vprot_range_size( base, (char *)view->base + view->size - base, VPROT_COMMITTED, &vprot );
++             if (vprot & VPROT_COMMITTED) committed += size;
++         }
++-        virtual_size += view->size;
++-        working_set += committed;
++-        if (!(view->protect & SEC_FILE)) pagefile += committed;
+++        pagefile += committed;
++     }
+++    working_set = __wine_ps5_resident_bytes();
+++    if (!working_set) working_set = pagefile;
++     if (virtual_size > peak_virtual) peak_virtual = virtual_size;
++     if (working_set > peak_working_set) peak_working_set = working_set;
++     if (pagefile > peak_pagefile) peak_pagefile = pagefile;
++@@ -2702,7 +2710,15 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size,
++             if (ptr) break;
++         }
++     }
++-    if (ptr && anon_mmap_fixed( ptr, size, unix_prot, 0 ) != ptr) ptr = NULL;
+++    if (ptr && anon_mmap_fixed( ptr, size, unix_prot, 0 ) != ptr)
+++    {
+++#ifdef __PROSPERO__
+++        /* There was a suitable address. Growing the virtual arena by
+++         * another 16 GiB on every physical allocation failure cannot help. */
+++        if (unix_prot && errno == ENOMEM) return MAP_FAILED;
+++#endif
+++        ptr = NULL;
+++    }
++     return ptr;
++ }
++ 
++@@ -2961,6 +2977,14 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
++         unix_prot = get_unix_prot( vprot & ~VPROT_WRITEWATCH );
++ 
++     unix_prot &= ~PROT_EXEC;
+++#ifdef __PROSPERO__
+++    /* The next operation maps the actual file at this address. Reserve
+++     * address space only: allocating and zeroing a full anonymous copy
+++     * first can exhaust direct memory before the file is even tried.
+++     * The pread path commits its own writable pages via mprotect below. */
+++    if ((vprot & (SEC_FILE | SEC_IMAGE)) == SEC_FILE && !(alloc_type & MEM_REPLACE_PLACEHOLDER))
+++        unix_prot = PROT_NONE;
+++#endif
++ 
++     if (base)
++     {
++@@ -3030,6 +3054,9 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
++         ptr = unmap_extra_space( ptr, view_size, host_size, align_mask );
++     }
++ done:
+++#ifdef __PROSPERO__
+++    if (ptr == MAP_FAILED) return STATUS_NO_MEMORY;
+++#endif
++     status = create_view( view_ret, ptr, size, vprot );
++     if (status != STATUS_SUCCESS) unmap_area( ptr, size );
++     return status;
++@@ -3091,9 +3118,8 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
++         if (pread( fd, &dmem_magic, sizeof(dmem_magic), 0 ) == sizeof(dmem_magic) &&
++             dmem_magic == 0x505335444D454D31ULL)
++             use_dmem_direct = FALSE;
++-        else if ((view->protect & (SEC_FILE | SEC_IMAGE)) == SEC_FILE && view->size <= ((size_t)128 << 20) &&
++-                 getenv( "WINE_PS5_POE2_READ_VIEWS" ) &&
++-                 !strcmp( getenv( "WINE_PS5_POE2_READ_VIEWS" ), "1" ))
+++        else if (ps5_copy_data_views && (view->protect & (SEC_FILE | SEC_IMAGE)) == SEC_FILE &&
+++                 view->size <= ((size_t)128 << 20))
++         {
++             /* mmap() of a game's data file stalled for up to 139 s on the console with
++              * virtual_mutex held, so every thread that needed memory waited behind it
++@@ -3197,7 +3223,8 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
++         {
++             ssize_t got = pread( fd, map_addr + done, size - done, offset + (off_t)done );
++             if (got == -1 && errno == EINTR) continue;
++-            if (got <= 0) break;
+++            if (got < 0) return STATUS_IN_PAGE_ERROR;
+++            if (!got) break;  /* the last partial page is zero-filled */
++             done += (size_t)got;
++         }
++     }
++-- 
++2.43.0
++
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index a362f43..bcbe6a2 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -612,6 +612,16 @@ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
+     return status ? -1 : 0;
+ }
+ 
++/* Called under Wine's virtual_mutex. Only take the allocator lock, never
++ * the libc heap lock. An alias of a file or shared segment is not another
++ * set of anonymous physical pages. */
++size_t __wine_ps5_resident_bytes(void)
++{
++    PwWineDmemStats stats = { 0 };
++    if (state > 0) pw_wine_dmem_stats(&dmem, &stats);
++    return stats.backed_bytes;
++}
++
+ /* For the title's log, as __wine_virtual_stats: direct memory backed now and
+  * at most, its runs and refused calls, the heap's mapped and peak mapped
+  * bytes, then the direct memory backed below 4 GiB now and at most, then
+-- 
+2.43.0
+

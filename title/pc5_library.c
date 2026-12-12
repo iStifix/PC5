@@ -122,8 +122,9 @@ int pc5_info_read(const char *root, const char *id, Pc5Info *info)
 
 /* ---- games played from a USB drive --------------------------------------------------- */
 
+/* Game processes resolve their paths before any UI has registered the drives. */
 static const char *const default_usb_roots[] = { "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3", "/mnt/usb4",
-                                                 "/mnt/usb5", "/mnt/usb6", "/mnt/usb7", NULL };
+                                                 "/mnt/usb5", "/mnt/usb6", "/mnt/usb7", "/mnt/ext0", "/mnt/ext1", NULL };
 static const char *const *usb_roots = default_usb_roots;
 
 /* The link table Wine on the console reads in a directory (wine/ps5/pw_wine_cwd.h,

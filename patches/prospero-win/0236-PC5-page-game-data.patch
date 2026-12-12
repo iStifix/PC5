@@ -1,0 +1,618 @@
+From 0e2bdbfa193a72ba6e5ab6e2ac08261f56b5fa21 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 16:10:53 +0700
+Subject: [PATCH] PC5: bound physical backing of read-only game data and
+ measure refaults (Wine 1100)
+
+---
+ native/wine64_main.c                          |   9 +-
+ .../1100-ntdll-ps5-page-game-data.patch       | 242 +++++++++++++++
+ wine/ps5/pw_wine_dmem_ps5.c                   |  16 +-
+ wine/ps5/pw_wine_file_cache.h                 | 278 ++++++++++++++++++
+ 4 files changed, 539 insertions(+), 6 deletions(-)
+ create mode 100644 wine/patches/1100-ntdll-ps5-page-game-data.patch
+ create mode 100644 wine/ps5/pw_wine_file_cache.h
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 2735ae6..6900714 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -2654,10 +2654,15 @@ int main(int argc, char **argv)
+                            free_bytes >> 20, total >> 20, largest >> 20);
+             }
+             if (tick % 300 == 0) {
+-                uint64_t m[13] = { 0 };
++                uint64_t m[19] = { 0 };
+                 size_t flexible = 0;
+ 
+-                if (start.memory_stats) start.memory_stats(m, 13);
++                if (start.memory_stats) start.memory_stats(m, 19);
++                if (m[18] || m[17])
++                    PS5LOG_LOG("PC5 file cache views=%llu resident_kib=%llu reads=%llu refaults=%llu evictions=%llu errors=%llu",
++                               (unsigned long long)m[18], (unsigned long long)(m[13] >> 10),
++                               (unsigned long long)m[14], (unsigned long long)m[15],
++                               (unsigned long long)m[16], (unsigned long long)m[17]);
+                 (void)sceKernelAvailableFlexibleMemorySize(&flexible);
+                 /* dmem_low: the part below 4 GiB, where an i386 guest's own
+                  * memory lives (2 GiB, or 4 GiB when large-address-aware). */
+diff --git a/wine/patches/1100-ntdll-ps5-page-game-data.patch b/wine/patches/1100-ntdll-ps5-page-game-data.patch
+new file mode 100644
+index 0000000..2672401
+--- /dev/null
++++ b/wine/patches/1100-ntdll-ps5-page-game-data.patch
+@@ -0,0 +1,242 @@
++From d6dbcc597b26e21e757887d162a110f3d4a27a1a Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sat, 12 Dec 2026 16:10:53 +0700
++Subject: [PATCH] ntdll: page read-only PS5 game bundles under the view lock
++
++---
++ dlls/ntdll/unix/virtual.c | 86 +++++++++++++++++++++++++++++++++++----
++ server/mapping.c          | 14 +++++++
++ 2 files changed, 92 insertions(+), 8 deletions(-)
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++index cdabed8..283eb27 100644
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -191,6 +191,9 @@ extern int __wine_ps5_munmap( void *addr, size_t len );
++ extern int __wine_ps5_mprotect( void *addr, size_t len, int prot );
++ extern void __wine_ps5_dmem_region( void *base, size_t size );
++ extern size_t __wine_ps5_resident_bytes(void);
+++extern void *__wine_ps5_file_begin( void *base, size_t size, off_t offset, int fd, const char *path );
+++extern int __wine_ps5_file_fault( void *view, const void *address );
+++extern void __wine_ps5_file_end( void *view );
++ #define host_mmap __wine_ps5_mmap
++ #define host_munmap __wine_ps5_munmap
++ #define host_mprotect __wine_ps5_mprotect
++@@ -369,6 +372,9 @@ struct file_view
++     void         *base;          /* base address */
++     size_t        size;          /* size in bytes */
++     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
+++#ifdef __PROSPERO__
+++    void *file_cache;            /* only immutable, read-only data mappings */
+++#endif
++ };
++ 
++ /* per-page protection flags */
++@@ -2299,6 +2305,9 @@ static void unregister_view( struct file_view *view )
++  */
++ static void delete_view( struct file_view *view ) /* [in] View */
++ {
+++#ifdef __PROSPERO__
+++    if (view->file_cache) __wine_ps5_file_end( view->file_cache );
+++#endif
++     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
++     set_page_vprot( view->base, view->size, 0 );
++     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
++@@ -2357,6 +2366,9 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
++     view->base    = base;
++     view->size    = size;
++     view->protect = vprot;
+++#ifdef __PROSPERO__
+++    view->file_cache = NULL;
+++#endif
++     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
++     set_page_vprot( base, size, vprot );
++ 
++@@ -3419,6 +3431,9 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
++         new_view->base    = base + size;
++         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
++         new_view->protect = view->protect;
+++#ifdef __PROSPERO__
+++        new_view->file_cache = NULL;
+++#endif
++ 
++         unregister_view( view );
++         view->size = base - (char *)view->base;
++@@ -4243,7 +4258,7 @@ static void free_pe_mapping_info( struct pe_mapping_info *info )
++  *             get_mapping_info
++  */
++ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigned int *sec_flags,
++-                                      mem_size_t *full_size, struct pe_mapping_info **info_ret )
+++                                      mem_size_t *full_size, struct pe_mapping_info **info_ret, char *data_path )
++ {
++     struct pe_mapping_info *info;
++     SIZE_T total, size = 2048;
++@@ -4263,6 +4278,16 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
++             *sec_flags   = reply->flags;
++             *full_size   = reply->size;
++             total        = reply->total;
+++#ifdef __PROSPERO__
+++            if (!status && data_path && !total && *sec_flags == SEC_FILE)
+++            {
+++                size_t len = wine_server_reply_size( req );
+++                if (len && len <= 1024 && ((char *)&info->image)[len-1] == 0)
+++                    memcpy( data_path, &info->image, len );
+++            }
+++#else
+++            (void)data_path;
+++#endif
++             info->shared_file = wine_server_ptr_handle( reply->shared_file );
++             info->version_len = reply->ver_len;
++             info->nt_name.Length = info->nt_name.MaximumLength = reply->name_len;
++@@ -4460,6 +4485,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
++     struct pe_mapping_info *pe_mapping;
++     void *base;
++     int unix_handle = -1, needs_close;
+++#ifdef __PROSPERO__
+++    char path[1024] = {0};
+++    char *data_path = ps5_copy_data_views && protect == PAGE_READONLY ? path : NULL;
+++#else
+++    char *data_path = NULL;
+++#endif
++     unsigned int vprot, sec_flags;
++     struct file_view *view;
++     LARGE_INTEGER offset;
++@@ -4487,7 +4518,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
++         return STATUS_INVALID_PAGE_PROTECTION;
++     }
++ 
++-    res = get_mapping_info( handle, access, &sec_flags, &full_size, &pe_mapping );
+++    res = get_mapping_info( handle, access, &sec_flags, &full_size, &pe_mapping, data_path );
++     if (res) return res;
++ 
++     offset.QuadPart = offset_ptr ? offset_ptr->QuadPart : 0;
++@@ -4546,11 +4577,18 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
++     if (res) goto done;
++ 
++     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
++-    res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
+++#ifdef __PROSPERO__
+++    if (data_path && *data_path && !(alloc_type & MEM_REPLACE_PLACEHOLDER) && !force_exec_prot &&
+++        mmap_is_in_reserved_area( view->base, size ) == 1)
+++        view->file_cache = __wine_ps5_file_begin( view->base, size, offset.QuadPart, unix_handle, data_path );
+++    if (!view->file_cache)
+++#endif
+++    {
+++        res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
+++        if (res == STATUS_SUCCESS) mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
+++    }
++     if (res == STATUS_SUCCESS)
++     {
++-        /* file mappings must always be accessible */
++-        mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
++ 
++         SERVER_START_REQ( map_view )
++         {
++@@ -4784,7 +4822,7 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
++     struct pe_mapping_info *pe_mapping;
++     NTSTATUS status;
++ 
++-    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping )))
+++    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping, NULL )))
++         return status;
++ 
++     if (!pe_mapping) return STATUS_INVALID_PARAMETER;
++@@ -4828,7 +4866,7 @@ NTSTATUS virtual_map_module( HANDLE mapping, void **module, SIZE_T *size, SECTIO
++     unsigned int sec_flags;
++     struct pe_mapping_info *pe_mapping;
++ 
++-    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping )))
+++    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping, NULL )))
++         return status;
++ 
++     if (!pe_mapping) return STATUS_INVALID_PARAMETER;
++@@ -5934,6 +5972,26 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
++     vprot = get_host_page_vprot( page );
++     vm_stat_add( VM_STAT_FAULTS, 1 );
++ 
+++#ifdef __PROSPERO__
+++    if (err == EXCEPTION_READ_FAULT && (vprot & VPROT_READ))
+++    {
+++        struct file_view *view = find_view( addr, 1 );
+++        if (view && view->file_cache)
+++        {
+++            /* virtual_mutex serializes faults, eviction and unmapping. A
+++             * second fault queued before publication finds the block ready. */
+++            ret = __wine_ps5_file_fault( view->file_cache, addr ) ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
+++            mutex_unlock( &virtual_mutex );
+++            rec->ExceptionCode = ret;
+++            if (ret == STATUS_IN_PAGE_ERROR)
+++            {
+++                rec->NumberParameters = 3;
+++                rec->ExceptionInformation[2] = STATUS_IO_DEVICE_ERROR;
+++            }
+++            return ret;
+++        }
+++    }
+++#endif
++ #ifdef __APPLE__
++     /* Rosetta on Apple Silicon misreports certain write faults as read faults. */
++     if (err == EXCEPTION_READ_FAULT && (get_unix_prot( vprot ) & PROT_READ))
++@@ -6367,6 +6425,9 @@ SIZE_T virtual_uninterrupted_read_memory( const void *addr, void *buffer, SIZE_T
++             while (bytes_read < size && (get_unix_prot( get_page_vprot( addr )) & PROT_READ))
++             {
++                 SIZE_T block_size = min( size - bytes_read, page_size - ((UINT_PTR)addr & page_mask) );
+++#ifdef __PROSPERO__
+++                if (view->file_cache && __wine_ps5_file_fault( view->file_cache, addr )) break;
+++#endif
++                 if (host_page_size != page_size && !(get_host_page_unix_prot( addr, NULL, NULL, 0, 0 ) & PROT_READ))
++                 {
++                     char *host_page = ROUND_ADDR( addr, host_page_mask );
++@@ -6436,6 +6497,9 @@ void virtual_set_force_exec( BOOL enable )
++             /* file mappings are always accessible */
++             BYTE commit = is_view_valloc( view ) ? 0 : VPROT_COMMITTED;
++ 
+++#ifdef __PROSPERO__
+++            if (view->file_cache) continue;
+++#endif
++             mprotect_range( view->base, view->size, commit, 0 );
++         }
++     }
++@@ -7165,7 +7229,13 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
++                 old = get_win32_prot( (vprot & ~VPROT_WRITECOPY) | VPROT_WRITE, view->protect );
++             else
++                 old = get_win32_prot( vprot, view->protect );
++-            status = set_protection( view, base, size, new_prot );
+++#ifdef __PROSPERO__
+++            /* Immutable views must never acquire writable aliases that
+++             * would lose modifications when the cache evicts a block. */
+++            if (view->file_cache) status = new_prot == PAGE_READONLY ? STATUS_SUCCESS : STATUS_INVALID_PAGE_PROTECTION;
+++            else
+++#endif
+++                status = set_protection( view, base, size, new_prot );
++         }
++         else status = STATUS_NOT_COMMITTED;
++     }
++diff --git a/server/mapping.c b/server/mapping.c
++index afb3865..0bc123b 100644
++--- a/server/mapping.c
+++++ b/server/mapping.c
++@@ -1793,6 +1793,20 @@ DECL_HANDLER(get_mapping_info)
++ 
++     reply->size    = mapping->size;
++     reply->flags   = mapping->flags;
+++#ifdef __PROSPERO__
+++    /* A read-only data section has no PE data. Return its resolved name
+++     * in that unused reply area so ntdll can park the backing descriptor.
+++     * Keep total == 0, which identifies a data section to older clients. */
+++    if (req->access == SECTION_MAP_READ && mapping->flags == SEC_FILE && mapping->fd)
+++    {
+++        const char *path = get_fd_unix_name( mapping->fd );
+++        if (path && path[0] == '/' && strstr( path, "/Bundles2/" ))
+++        {
+++            size_t len = strlen( path ) + 1;
+++            if (len <= get_reply_max_size()) set_reply_data( path, len );
+++        }
+++    }
+++#endif
++ 
++     if (mapping->flags & SEC_IMAGE)
++     {
++-- 
++2.43.0
++
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index bcbe6a2..8775e25 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -612,6 +612,8 @@ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
+     return status ? -1 : 0;
+ }
+ 
++#include "pw_wine_file_cache.h"
++
+ /* Called under Wine's virtual_mutex. Only take the allocator lock, never
+  * the libc heap lock. An alias of a file or shared segment is not another
+  * set of anonymous physical pages. */
+@@ -619,7 +621,7 @@ size_t __wine_ps5_resident_bytes(void)
+ {
+     PwWineDmemStats stats = { 0 };
+     if (state > 0) pw_wine_dmem_stats(&dmem, &stats);
+-    return stats.backed_bytes;
++    return stats.backed_bytes + CACHE_GET(cache_bytes);
+ }
+ 
+ /* For the title's log, as __wine_virtual_stats: direct memory backed now and
+@@ -632,7 +634,7 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count)
+ {
+     PwWineDmemStats dmem_stats = { 0 };
+     PwWineHeapStats heap_stats;
+-    uint64_t values[13];
++    uint64_t values[19];
+ 
+     if (state > 0) pw_wine_dmem_stats(&dmem, &dmem_stats);
+     pw_wine_heap_stats(&heap_stats);
+@@ -649,6 +651,12 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count)
+     values[10] = dmem_stats.table_full;
+     values[11] = heap_direct_bytes;
+     values[12] = heap_spilled_bytes;
+-    for (unsigned int i = 0; i < count && i < 13; i++) out[i] = values[i];
+-    return 13;
++    values[13] = CACHE_GET(cache_bytes);
++    values[14] = CACHE_GET(cache_misses);
++    values[15] = CACHE_GET(cache_refaults);
++    values[16] = CACHE_GET(cache_evictions);
++    values[17] = CACHE_GET(cache_errors);
++    values[18] = CACHE_GET(cache_views);
++    for (unsigned int i = 0; i < count && i < 19; i++) out[i] = values[i];
++    return 19;
+ }
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+new file mode 100644
+index 0000000..85dbf12
+--- /dev/null
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -0,0 +1,278 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Demand reads of immutable game bundles. Included by pw_wine_dmem_ps5.c.
++ * The owner is virtual.c, under virtual_mutex. Only the diagnostic counters
++ * are also sampled from outside it. The fault path must never use Wine IPC,
++ * the heap, the path resolver or stdio. */
++#ifndef PW_WINE_FILE_CACHE_H
++#define PW_WINE_FILE_CACHE_H
++
++#include <fcntl.h>
++#include <stdint.h>
++
++enum {
++    FILE_BLOCK = 256 * 1024,         /* sixteen 16 KiB PS5 pages */
++    FILE_MAX_VIEW = 128 * 1024 * 1024,
++    FILE_MAX_BLOCKS = FILE_MAX_VIEW / FILE_BLOCK,
++    FILE_HANDLES = 32,
++    FILE_SLOTS = 1536,               /* 384 MiB ceiling, shared across views */
++    FILE_WARM = 2,
++    FILE_MIN_SLOTS = 128
++};
++
++struct file_cache_view {
++    uintptr_t base;
++    size_t size, span;
++    off_t offset, length;
++    dev_t device;
++    ino_t inode;
++    time_t modified;
++    int fd;
++    /* Entry i is the slot number plus one. A zero is not resident. */
++    uint16_t slots[FILE_MAX_BLOCKS];
++    uint64_t seen[FILE_MAX_BLOCKS / 64];
++    char path[];
++};
++
++struct file_cache_slot {
++    struct file_cache_view *view;
++    unsigned short index;
++    unsigned char credit;
++    int64_t offset;
++    size_t bytes;
++};
++
++static struct file_cache_slot file_slots[FILE_SLOTS];
++static struct file_cache_view *file_handles[FILE_HANDLES];
++static unsigned file_hand, handle_hand, file_used, file_limit = FILE_SLOTS;
++static uint64_t cache_bytes, cache_misses, cache_refaults, cache_evictions, cache_errors, cache_views;
++#define CACHE_GET(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
++#define CACHE_ADD(x,n) ((void)__atomic_fetch_add(&(x), (uint64_t)(n), __ATOMIC_RELAXED))
++
++/* Files have already been resolved by wineserver. Bypass the per-module
++ * current directory wrappers (they lock, allocate and track open files). */
++extern int __real_open(const char *, int, ...);
++extern int __real_close(int);
++
++static int file_open(struct file_cache_view *view)
++{
++    struct stat st;
++    if (view->fd >= 0) return 0;
++    unsigned idx = handle_hand++ % FILE_HANDLES;
++    struct file_cache_view *old = file_handles[idx];
++    if (old) {
++        __real_close(old->fd);
++        old->fd = -1;
++        file_handles[idx] = NULL;
++    }
++    int fd = __real_open(view->path, O_RDONLY);
++    if (fd < 0) return -1;
++    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_dev != view->device ||
++        st.st_ino != view->inode || st.st_size != view->length || st.st_mtime != view->modified) {
++        __real_close(fd);
++        return -1;
++    }
++    view->fd = fd;
++    file_handles[idx] = view;
++    return 0;
++}
++
++static void file_close(struct file_cache_view *view)
++{
++    if (view->fd < 0) return;
++    for (unsigned i = 0; i < FILE_HANDLES; i++)
++        if (file_handles[i] == view) file_handles[i] = NULL;
++    __real_close(view->fd);
++    view->fd = -1;
++}
++
++static uintptr_t file_address(struct file_cache_view *view, unsigned i)
++{
++    return view->base + (size_t)i * FILE_BLOCK;
++}
++
++/* Revoke the old address before allowing another block to use its pages.
++ * Nobody can observe a refill through the evicted address. A failed unmap
++ * leaves the mapping and its owner intact. */
++static int file_drop(struct file_cache_slot *slot, int evict)
++{
++    struct file_cache_view *view = slot->view;
++    void *address = (void *)file_address(view, slot->index);
++    if (sceKernelMunmap(address, slot->bytes)) return -1;
++    if (evict) {
++        void *at = address;
++        sceKernelReserveVirtualRange(&at, slot->bytes, KERNEL_FIXED | KERNEL_NO_OVERWRITE, PAGE);
++        CACHE_ADD(cache_evictions, 1);
++    }
++    view->slots[slot->index] = 0;
++    slot->view = NULL;
++    file_used--;
++    if (sceKernelReleaseDirectMemory(slot->offset, slot->bytes)) CACHE_ADD(cache_errors, 1);
++    CACHE_ADD(cache_bytes, -slot->bytes);
++    return 0;
++}
++
++/* A bounded clock with one ghost bit per block. Streaming data gets no
++ * second chance until its first refault. Repeated reads of resident pages
++ * cost no software bookkeeping. */
++static struct file_cache_slot *file_victim(void)
++{
++    for (unsigned n = 0; n < (FILE_WARM + 1) * FILE_SLOTS; n++) {
++        struct file_cache_slot *s = &file_slots[file_hand++ % FILE_SLOTS];
++        if (!s->view) continue;
++        if (s->credit) { s->credit--; continue; }
++        if (!file_drop(s, 1)) return s;
++    }
++    return NULL;
++}
++
++static struct file_cache_slot *file_get_slot(void)
++{
++    if (file_used >= file_limit) return file_victim();
++    for (unsigned n = 0; n < FILE_SLOTS; n++) {
++        struct file_cache_slot *s = &file_slots[file_hand++ % FILE_SLOTS];
++        if (!s->view) return s;
++    }
++    return NULL;
++}
++
++static void file_pressure(void)
++{
++    /* Sample only once per 8 MiB of misses. Keep the pool elastic for the
++     * graphics driver without chasing small changes on each fault. */
++    if ((CACHE_GET(cache_misses) & 31) != 1) return;
++    size_t avail = total_free_bytes(sceKernelGetDirectMemorySize());
++    if (avail < (512u << 20) && file_limit > FILE_MIN_SLOTS) {
++        file_limit = file_limit > FILE_MIN_SLOTS + 128 ? file_limit - 128 : FILE_MIN_SLOTS;
++        while (file_used > file_limit && file_victim()) {}
++    } else if (avail > (1024u << 20) && file_limit < FILE_SLOTS) {
++        file_limit += 32;
++        if (file_limit > FILE_SLOTS) file_limit = FILE_SLOTS;
++    }
++}
++
++/* Fill a private alias first. The game sees only a fully initialized,
++ * read-only mapping, even when several threads fault on the same page.
++ * No intermediate copy of the decompressed bytes and no page-by-page
++ * permission changes. All offsets and lengths are native-page aligned. */
++static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
++{
++    struct file_cache_slot *slot;
++    size_t pos = (size_t)index * FILE_BLOCK;
++    size_t bytes = v->span - pos < FILE_BLOCK ? v->span - pos : FILE_BLOCK;
++    size_t wanted = v->size - pos < bytes ? v->size - pos : bytes;
++    off_t start = v->offset + (off_t)pos;
++    void *dst = (void *)file_address(v, index), *alias = NULL, *at = dst;
++    int64_t phys;
++    int fd = supplied_fd;
++    if (v->slots[index]) return 0;
++    if (fd < 0) {
++        if (file_open(v)) return -1;
++        fd = v->fd;
++    }
++    CACHE_ADD(cache_misses, 1);
++    file_pressure();
++    if (!(slot = file_get_slot())) return -1;
++    /* A short last block may release less than a full block. Reclaim
++     * enough neighbours to coalesce a run without draining the whole cache. */
++    for (unsigned tries = 0; sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, &phys); ++tries) {
++        if (tries == FILE_BLOCK / PAGE || !file_victim()) return -1;
++    }
++    if (sceKernelMapDirectMemory(&alias, bytes, map_protection, 0, phys, PAGE) || !alias) goto release_block;
++    if ((off_t)wanted > v->length - start) wanted = (size_t)(v->length - start);
++    for (size_t done = 0; done < wanted;) {
++        ssize_t n = pread(fd, (char *)alias + done, wanted - done, start + (off_t)done);
++        if (n == -1 && errno == EINTR) continue;
++        if (n <= 0) goto release_alias;
++        done += (size_t)n;
++    }
++    if (wanted < bytes) memset((char *)alias + wanted, 0, bytes - wanted);
++    if (sceKernelMunmap(alias, bytes)) return -1;
++    if (sceKernelMapDirectMemory(&at, bytes, PROT_READ, KERNEL_FIXED, phys, PAGE)) goto release_block;
++    if (at != dst) {
++        if (sceKernelMunmap(at, bytes)) return -1;
++        goto release_block;
++    }
++    uint64_t bit = (uint64_t)1 << (index % 64);
++    uint64_t *seen = &v->seen[index / 64];
++    slot->view = v;
++    slot->index = (unsigned short)index;
++    slot->bytes = bytes;
++    slot->offset = phys;
++    slot->credit = (*seen & bit) ? FILE_WARM : 0;
++    if (*seen & bit) CACHE_ADD(cache_refaults, 1);
++    *seen |= bit;
++    v->slots[index] = (uint16_t)(slot - file_slots + 1);
++    file_used++;
++    CACHE_ADD(cache_bytes, bytes);
++    return 0;
++
++release_alias:
++    if (sceKernelMunmap(alias, bytes)) return -1;
++release_block:
++    sceKernelReleaseDirectMemory(phys, bytes);
++    return -1;
++}
++
++void *__wine_ps5_file_begin(void *address, size_t bytes, off_t offset, int fd, const char *path)
++{
++    struct stat st;
++    size_t span = page_span(address, bytes);
++    if (!path || path[0] != '/' || !strstr(path, "/Bundles2/") ||
++        bytes < FILE_BLOCK || bytes > FILE_MAX_VIEW || offset < 0 ||
++        state <= 0 || !pw_wine_dmem_owns(&dmem, (uintptr_t)address, span)) return NULL;
++    size_t n = strlen(path);
++    if (n < 11 || strcmp(path + n - 11, ".bundle.bin") || fstat(fd, &st) ||
++        !S_ISREG(st.st_mode) || offset >= st.st_size) return NULL;
++    struct file_cache_view *v = calloc(1, sizeof(*v) + n + 1);
++    if (!v) return NULL;
++    v->base = (uintptr_t)address;
++    v->span = span;
++    v->size = bytes;
++    v->offset = offset;
++    v->length = st.st_size;
++    v->device = st.st_dev;
++    v->inode = st.st_ino;
++    v->modified = st.st_mtime;
++    v->fd = -1;
++    memcpy(v->path, path, n + 1);
++    /* Probe the path, the physical map permissions and the first read at
++     * map time. If any part is unsupported the normal Wine read takes over. */
++    if (file_open(v) || file_fill(v, 0, fd)) {
++        file_close(v);
++        free(v);
++        CACHE_ADD(cache_errors, 1);
++        return NULL;
++    }
++    CACHE_ADD(cache_views, 1);
++    return v;
++}
++
++int __wine_ps5_file_fault(void *opaque, const void *address)
++{
++    struct file_cache_view *v = opaque;
++    size_t delta = (uintptr_t)address - v->base;
++    int saved = errno;
++    int ret = delta < v->size ? file_fill(v, (unsigned)(delta / FILE_BLOCK), -1) : -1;
++    if (ret) CACHE_ADD(cache_errors, 1);
++    errno = saved;
++    return ret;
++}
++
++void __wine_ps5_file_end(void *opaque)
++{
++    struct file_cache_view *v = opaque;
++    file_close(v);
++    for (unsigned i = 0; (size_t)i * FILE_BLOCK < v->size; ++i) {
++        if (!v->slots[i]) continue;
++        struct file_cache_slot *s = &file_slots[v->slots[i] - 1];
++        if (file_drop(s, 0)) {
++            /* Never retain a pointer into a destroyed view. */
++            s->view = NULL;
++            file_used--;
++            CACHE_ADD(cache_errors, 1);
++        }
++    }
++    free(v);
++}
++
++#endif
+-- 
+2.43.0
+

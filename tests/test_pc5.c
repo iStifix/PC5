@@ -7224,6 +7224,35 @@ static void test_game(const char *fonts_path)
     CHECK(game.cover_tint == 0x203040u && game.settings.triggers == PC5_TRIGGERS_RUMBLE, "settings and colour: %06x",
           (unsigned)game.cover_tint);
     CHECK(!game.frame_generation && !getenv("PW_PC5_FRAMEGEN"), "no frame generation by default");
+    {
+        /* Both Path of Exile games can have the same program name. Use the Steam app,
+         * and forget the override on the very next start, including a non-Steam game. */
+        Pc5Info info = { .title = "Path of Exile 2", .folder = "Exile", .exe = "PathOfExileSteam.exe",
+                         .bits = 64, .api = PC5_API_D3D12 };
+        char notes[4096];
+        CHECK(!pc5_info_text(&info, notes, sizeof(notes)), "PoE 2 notes");
+        path(file, sizeof(file), "%s/prefixes/exile/pc5/info.txt", game_root);
+        write_text(file, notes);
+        path(file, sizeof(file), "%s/prefixes/exile/drive_c/Games/Exile/steam_appid.txt", game_root);
+        write_text(file, "2694490\n");
+        pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile 2");
+        const char *read_views = getenv("WINE_PS5_POE2_READ_VIEWS");
+        CHECK(read_views && !strcmp(read_views, "1"), "PoE 2 reads small data views");
+        path(file, sizeof(file), "%s/prefixes/exile/drive_c/Games/Exile/.pc5-steam/record.txt", game_root);
+        write_text(file, "app\t238960\n");
+        pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile");
+        CHECK(!getenv("WINE_PS5_POE2_READ_VIEWS"), "original PoE still maps data views");
+        write_text(file, "app\t2694490\n");
+        pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile 2");
+        CHECK(getenv("WINE_PS5_POE2_READ_VIEWS"), "PoE 2 from the Steam library");
+        path(file, sizeof(file), "%s/prefixes/exile-cached/pc5/identity.txt", game_root);
+        write_text(file, "steam_appid=2694490\n");
+        unsetenv("WINE_PS5_POE2_READ_VIEWS");
+        pc5_game_begin(&game, &ops, game_root, app, "exile-cached", "Path of Exile 2");
+        CHECK(getenv("WINE_PS5_POE2_READ_VIEWS"), "PoE 2 early launch reads app ID before Steam Online starts");
+        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
+        CHECK(!getenv("WINE_PS5_POE2_READ_VIEWS"), "no carryover to another game");
+    }
     CHECK(getenv("WINE_PS5_CURSOR_IDLE_MS") && !strcmp(getenv("WINE_PS5_CURSOR_IDLE_MS"), "0") &&
           getenv("WINE_PS5_KEYBOARD") && !strcmp(getenv("WINE_PS5_KEYBOARD"), "us"),
           "the pointer never hides by default, and the keyboard is the US one with no console language");
@@ -11106,6 +11135,14 @@ static void test_language(const char *fonts_path)
                                  "\xe3\x83\xbc\xe3\x83\xab\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x99\xe3\x80\x82\xe3\x82\xb2\xe3\x83\xbc"
                                  "\xe3\x83\xa0\xe3\x82\x92\xe3\x82\xa4\xe3\x83\xb3\xe3\x82\xb9\xe3\x83\x88\xe3\x83\xbc\xe3\x83\xab";
         CHECK(!pc5_fonts_load(&fonts, fonts_path), "fonts.bin read");
+        pc5_upper("Запуск игры", out, sizeof(out));
+        CHECK(!strcmp(out, "ЗАПУСК ИГРЫ"), "Russian launch caption");
+        for (uint32_t cp = 0x410; cp <= 0x42f; ++cp) {
+            int present = 0;
+            for (uint32_t i = 0; i < fonts.count[PC5_FACE_SMALL]; ++i)
+                if (fonts.glyphs[PC5_FACE_SMALL][i].codepoint == cp) present = 1;
+            CHECK(present, "launch screen Cyrillic capital U+%04x", cp);
+        }
         int before = pc5_text_width(&fonts, PC5_FACE_BODY, "\xe3\x82\xb2");   /* ゲ: "?" in fonts.bin */
         CHECK(pc5_text_lines(&fonts, PC5_FACE_BODY, 200, jp) > 1 && pc5_text_lines(&fonts, PC5_FACE_BODY, 200, "Settings") == 1,
               "Japanese wraps without spaces: %d lines", pc5_text_lines(&fonts, PC5_FACE_BODY, 200, jp));

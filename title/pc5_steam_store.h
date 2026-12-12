@@ -15,6 +15,8 @@
 #define PC5_STEAM_STORE_H
 #include "pc5.h"
 
+enum { PC5_STEAM_POE2 = 2694490 };
+
 /* The network: pc5_net.h's on the console, the tests' own. */
 typedef struct Pc5SteamNet {
     void *context;

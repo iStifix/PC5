@@ -328,7 +328,7 @@ Cm *cm_open(volatile int *cancel, char *error, size_t size)
     cm->cancel = cancel;
     for (int i = 0; i < count && !cm->ws; i++) {
         char url[300], why[160];
-        snprintf(url, sizeof(url), "wss://%s/cmsocket/", endpoints[i]);
+        if (pc5_format(url, sizeof(url), "wss://%s/cmsocket/", endpoints[i])) continue;
         cm->ws = steam_net.ws_open(url, why, sizeof(why));
         if (!cm->ws) steam_say("PC5 Steam CM %s: %s", endpoints[i], why);
     }
