@@ -12,85 +12,85 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 
 #: title/pc5_compat.c:11
-#, fuzzy
 msgid "Unknown"
-msgstr "неизвестно"
+msgstr "Неизвестно"
 
 #: title/pc5_compat.c:11
 msgid "Works perfectly"
-msgstr ""
+msgstr "Работает отлично"
 
 #: title/pc5_compat.c:11
 msgid "Playable with issues"
-msgstr ""
+msgstr "Можно играть, есть недочёты"
 
 #: title/pc5_compat.c:11
 msgid "Fix out, needs testing"
-msgstr ""
+msgstr "Исправлено, нужна проверка"
 
 #: title/pc5_compat.c:12
 msgid "Being looked at"
-msgstr ""
+msgstr "Проблему изучают"
 
 #: title/pc5_compat.c:12
 msgid "Needs testing"
-msgstr ""
+msgstr "Нужна проверка"
 
 #: title/pc5_compat.c:12
 msgid "Copy needs its store's app"
-msgstr ""
+msgstr "Нужен клиент магазина"
 
 #: title/pc5_compat.c:12
 msgid "Unresolved: doesn't run"
-msgstr ""
+msgstr "Не запускается"
 
 #: title/pc5_compat.c:248
 msgid "Couldn't refresh. Showing the last saved list."
-msgstr ""
+msgstr "Обновить список не удалось. Показана сохранённая копия."
 
 #: title/pc5_compat.c:260
 msgid "Updated, but the offline copy couldn't be saved."
-msgstr ""
+msgstr "Список обновлён. Сохранить копию для работы без сети не удалось."
 
 #: title/pc5_compat.c:261
 msgid "The source format changed. Your saved list was kept."
 msgstr ""
+"Формат источника изменился. Сохранённый список остался без изменений."
 
 #: title/pc5_controls.c:13
 msgid "Left click"
-msgstr "Левый щелчок"
+msgstr "ЛКМ"
 
 #: title/pc5_controls.c:13
 msgid "Right click"
-msgstr "Правый щелчок"
+msgstr "ПКМ"
 
 #: title/pc5_controls.c:13
 msgid "Middle click"
-msgstr "Средний щелчок"
+msgstr "СКМ"
 
 #: title/pc5_controls.c:14
 msgid "Wheel up"
-msgstr "Колесо вверх"
+msgstr "Прокр. вверх"
 
 #: title/pc5_controls.c:14
 msgid "Wheel down"
-msgstr "Колесо вниз"
+msgstr "Прокр. вниз"
 
 #: title/pc5_controls.c:25
 msgid "Up arrow"
-msgstr "Стрелка вверх"
+msgstr "Вверх"
 
 #: title/pc5_controls.c:25
 msgid "Down arrow"
-msgstr "Стрелка вниз"
+msgstr "Вниз"
 
 #: title/pc5_controls.c:25
 msgid "Left arrow"
-msgstr "Стрелка влево"
+msgstr "Влево"
 
 #: title/pc5_controls.c:25
 msgid "Right arrow"
-msgstr "Стрелка вправо"
+msgstr "Вправо"
 
 #: title/pc5_controls.c:30 title/pc5_controls.c:65 title/pc5_ui.c:8138
 msgid "Nothing"
@@ -114,11 +114,11 @@ msgstr "Треугольник"
 
 #: title/pc5_controls.c:43
 msgid "L3 (left stick press)"
-msgstr "L3 (нажатие левого джойстика)"
+msgstr "L3 (левый стик)"
 
 #: title/pc5_controls.c:43
 msgid "R3 (right stick press)"
-msgstr "R3 (нажатие правого джойстика)"
+msgstr "R3 (правый стик)"
 
 #: title/pc5_controls.c:44
 msgid "D-pad up"
@@ -142,47 +142,47 @@ msgstr "Create"
 
 #: title/pc5_controls.c:44 title/pc5_ui.c:8113
 msgid "Touchpad"
-msgstr "Сенсорная панель"
+msgstr "Тачпад"
 
 #: title/pc5_controls.c:45
 msgid "Left stick up"
-msgstr "Левый джойстик вверх"
+msgstr "Левый стик вверх"
 
 #: title/pc5_controls.c:45
 msgid "Left stick down"
-msgstr "Левый джойстик вниз"
+msgstr "Левый стик вниз"
 
 #: title/pc5_controls.c:45
 msgid "Left stick left"
-msgstr "Левый джойстик влево"
+msgstr "Левый стик влево"
 
 #: title/pc5_controls.c:45
 msgid "Left stick right"
-msgstr "Левый джойстик вправо"
+msgstr "Левый стик вправо"
 
 #: title/pc5_controls.c:46
 msgid "Right stick up"
-msgstr "Правый джойстик вверх"
+msgstr "Правый стик вверх"
 
 #: title/pc5_controls.c:46
 msgid "Right stick down"
-msgstr "Правый джойстик вниз"
+msgstr "Правый стик вниз"
 
 #: title/pc5_controls.c:46
 msgid "Right stick left"
-msgstr "Правый джойстик влево"
+msgstr "Правый стик влево"
 
 #: title/pc5_controls.c:46
 msgid "Right stick right"
-msgstr "Правый джойстик вправо"
+msgstr "Правый стик вправо"
 
 #: title/pc5_controls.c:47
 msgid "Touchpad left half"
-msgstr "Левая половина панели"
+msgstr "Тачпад слева"
 
 #: title/pc5_controls.c:47
 msgid "Touchpad right half"
-msgstr "Правая половина панели"
+msgstr "Тачпад справа"
 
 #: title/pc5_controls.c:47
 msgid "Swipe up"
@@ -202,7 +202,7 @@ msgstr "Свайп вправо"
 
 #: title/pc5_controls.c:48
 msgid "Two-finger click"
-msgstr "Нажатие двумя пальцами"
+msgstr "Два пальца"
 
 #: title/pc5_controls.c:52
 msgid "One button"
@@ -218,11 +218,11 @@ msgstr "Мышь"
 
 #: title/pc5_controls.c:62
 msgid "Xbox controller"
-msgstr "Контроллер Xbox"
+msgstr "Геймпад Xbox"
 
 #: title/pc5_controls.c:62
 msgid "Xbox + DualSense"
-msgstr ""
+msgstr "Xbox + DualSense"
 
 #: title/pc5_controls.c:63
 msgid "Keyboard & mouse"
@@ -235,7 +235,7 @@ msgstr "Клавиши"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_controls.c:65 title/pc5_ui.c:7570
 msgid "Mouse pointer"
-msgstr "Указатель мыши"
+msgstr "Курсор"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_controls.c:101 title/pc5_ui.c:2734 title/pc5_ui.c:3252
@@ -246,11 +246,11 @@ msgstr "Авто"
 
 #: title/pc5_controls.c:102
 msgid "Windows only"
-msgstr ""
+msgstr "Только Windows"
 
 #: title/pc5_controls.c:103 title/pc5_controls.c:105
 msgid "Alternative"
-msgstr "Альтернативный"
+msgstr "Другой"
 
 #: title/pc5_controls.c:104
 msgid "2D only"
@@ -258,7 +258,7 @@ msgstr "Только 2D"
 
 #: title/pc5_controls.c:105
 msgid "Compatibility (slow)"
-msgstr "Совместимый (медленный)"
+msgstr "Совместимость"
 
 #: title/pc5_files.c:100
 msgid "The name is empty."
@@ -271,12 +271,12 @@ msgstr "«%s» не может быть именем."
 
 #: title/pc5_files.c:102
 msgid "The name is too long: 255 bytes at most."
-msgstr "Имя слишком длинное: не больше 255 байт."
+msgstr "Имя не должно превышать 255 байт."
 
 #: title/pc5_files.c:105
 #, c-format
 msgid "A name can't have %s in it."
-msgstr "В имени не может быть %s."
+msgstr "Недопустимые символы в имени — %s."
 
 #: title/pc5_files.c:108
 msgid "A name can't end in a space or a dot."
@@ -285,7 +285,7 @@ msgstr "Имя не может заканчиваться пробелом ил�
 #: title/pc5_files.c:240
 #, c-format
 msgid "%s has folders too deep to copy."
-msgstr "В %s слишком глубоко вложенные папки, их не скопировать."
+msgstr "В %s слишком много уровней вложенности для копирования."
 
 #: title/pc5_files.c:241 title/pc5_files.c:251 title/pc5_files.c:381
 #: title/pc5_files.c:398
@@ -300,7 +300,7 @@ msgstr "Один из путей в %s слишком длинный."
 
 #: title/pc5_files.c:267
 msgid "PC5 ran out of memory planning the copy."
-msgstr "PC5 не хватило памяти, чтобы подготовить копирование."
+msgstr "Не хватает памяти для подготовки копирования."
 
 #: title/pc5_files.c:281
 msgid "Nothing is chosen."
@@ -323,7 +323,7 @@ msgstr "%s больше нет."
 #: title/pc5_files.c:300
 #, c-format
 msgid "%s can't go into itself or a folder inside it."
-msgstr "%s нельзя поместить в саму себя или во вложенную папку."
+msgstr "Нельзя поместить %s внутрь себя или во вложенную папку."
 
 #: title/pc5_files.c:304
 #, c-format
@@ -342,7 +342,7 @@ msgstr "Не хватает места: нужно %s, а на накопите�
 
 #: title/pc5_files.c:357
 msgid "PC5 ran out of memory planning the work."
-msgstr "PC5 не хватило памяти, чтобы подготовить работу."
+msgstr "Не хватает памяти для подготовки операции."
 
 #: title/pc5_files.c:385 title/pc5_files.c:406 title/pc5_files.c:419
 #: title/pc5_library.c:3153 title/pc5_library.c:3407 title/pc5_library.c:3417
@@ -455,51 +455,51 @@ msgstr "Не хватает памяти"
 
 #: title/pc5_inno.c:1570 title/pc5_inno.c:1638
 msgid "This installer is protected with a password, so PC5 can't unpack it."
-msgstr ""
+msgstr "Установщик защищён паролем. PC5 не может его распаковать."
 
 #: title/pc5_inno.c:1598
-#, fuzzy
 msgid "PC5 can't open the installer."
-msgstr "PC5 не может открыть эту папку"
+msgstr "Не удалось открыть установщик."
 
 #: title/pc5_inno.c:1603
 msgid ""
 "This installer was made with a version of Inno Setup PC5 can't read yet."
-msgstr ""
+msgstr "PC5 пока не поддерживает эту версию Inno Setup."
 
 #: title/pc5_inno.c:1607 title/pc5_inno.c:1617
 msgid "This isn't an Inno Setup installer."
-msgstr ""
+msgstr "Этот установщик создан без Inno Setup."
 
 #: title/pc5_inno.c:1611
 msgid "The installer ends early: is it all there?"
-msgstr ""
+msgstr "Установщик обрывается. Проверьте, полностью ли он скачан."
 
 #: title/pc5_inno.c:1621
 msgid ""
 "This installer was made with Inno Setup 4 or older, which PC5 doesn't "
 "unpack."
-msgstr ""
+msgstr "PC5 не распаковывает установщики Inno Setup 4 и более ранних версий."
 
 #: title/pc5_inno.c:1625
 msgid ""
 "This installer was made with a version of Inno Setup PC5 can't read yet "
 "(newer than 7.1)."
-msgstr ""
+msgstr "PC5 пока не поддерживает установщики Inno Setup новее 7.1."
 
 #: title/pc5_inno.c:1634 title/pc5_inno.c:1644
 msgid "The installer's setup data is damaged: is it all there?"
 msgstr ""
+"Данные установки повреждены. Проверьте, полностью ли скачан установщик."
 
 #: title/pc5_inno.c:1655 title/pc5_inno.c:1664
 msgid "PC5 couldn't read the installer's list of files."
-msgstr ""
+msgstr "Не удалось прочитать список файлов установщика."
 
 #: title/pc5_inno.c:1756 title/pc5_inno.c:1806 title/pc5_inno.c:2396
 #: title/pc5_inno.c:2451 title/pc5_inno.c:2470 title/pc5_inno.c:2484
 #: title/pc5_inno.c:2490
 msgid "The installer's data is damaged."
-msgstr ""
+msgstr "Данные установщика повреждены."
 
 #: title/pc5_inno.c:1780
 #, c-format
@@ -507,6 +507,8 @@ msgid ""
 "A part of the installer (%s-%d.bin) is missing: put it beside the "
 "installer."
 msgstr ""
+"Не хватает части установщика (%s-%d.bin). Поместите её в папку с "
+"установщиком."
 
 #: title/pc5_inno.c:1781
 #, c-format
@@ -514,55 +516,56 @@ msgid ""
 "A part of the installer (%s-%u%c.bin) is missing: put it beside the "
 "installer."
 msgstr ""
+"Не хватает части установщика (%s-%u%c.bin). Поместите её в папку с "
+"установщиком."
 
 #: title/pc5_inno.c:1792
 msgid "A part of the installer (.bin) is damaged."
-msgstr ""
+msgstr "Одна из частей установщика (.bin) повреждена."
 
 #: title/pc5_inno.c:1827
 msgid "PC5 couldn't read the installer: is the drive still plugged in?"
-msgstr ""
+msgstr "Не удалось прочитать установщик. Проверьте, подключён ли накопитель."
 
 #: title/pc5_inno.c:2284 title/pc5_inno.c:2300 title/pc5_inno.c:2346
 #: title/pc5_inno.c:2356 title/pc5_inno.c:2358 title/pc5_inno.c:2369
 #: title/pc5_inno.c:2584
 msgid "PC5 couldn't write the game's files: is there room on the console?"
 msgstr ""
+"Не удалось записать файлы игры. Проверьте, хватает ли места на консоли."
 
 #: title/pc5_inno.c:2330 title/pc5_inno.c:2360
 msgid "A file in the installer is damaged (its checksum is wrong)."
-msgstr ""
+msgstr "Файл в установщике повреждён. Контрольная сумма не совпадает."
 
 #: title/pc5_inno.c:2334 title/pc5_inno.c:2340
 msgid "A file in the installer is damaged."
-msgstr ""
+msgstr "Файл в установщике повреждён."
 
 #: title/pc5_inno.c:2365
-#, fuzzy
 msgid "PC5 couldn't write the game's files."
-msgstr "PC5 не может записать профиль игры: %s."
+msgstr "Не удалось записать файлы игры."
 
 #: title/pc5_inno.c:2435
 msgid "The installer's data is damaged: is every part of it there?"
-msgstr ""
+msgstr "Данные установщика повреждены. Проверьте, все ли части на месте."
 
 #: title/pc5_inno.c:2455
 msgid "The installer's data is damaged, or needs more memory than PC5 has."
-msgstr ""
+msgstr "Данные установщика повреждены или для распаковки не хватает памяти."
 
 #: title/pc5_inno.c:2495
 msgid ""
 "This installer's files are compressed with bzip2, which PC5 doesn't unpack."
-msgstr ""
+msgstr "PC5 не распаковывает файлы этого установщика, сжатые методом bzip2."
 
 #: title/pc5_inno.c:2511
 msgid "The installer's data ends early: is every part of it there?"
-msgstr ""
+msgstr "Данные установщика обрываются. Проверьте, все ли части на месте."
 
 #: title/pc5_inno.c:2547
-#, fuzzy
 msgid "PC5 couldn't make the game's folder."
-msgstr "PC5 не может создать папку игры: %s."
+msgstr "Не удалось создать папку игры."
 
 #: title/pc5_library.c:169
 #, c-format
@@ -652,7 +655,7 @@ msgstr "Папка Windows пропала."
 
 #: title/pc5_library.c:1450
 msgid "Resetting its Windows isn't finished: close PC5 and open it again."
-msgstr ""
+msgstr "Сброс Windows ещё не завершён. Закройте PC5 и откройте снова."
 
 #: title/pc5_library.c:1592
 #, c-format
@@ -700,9 +703,9 @@ msgid "Out of memory."
 msgstr "Не хватает памяти."
 
 #: title/pc5_library.c:1990 title/pc5_library.c:2000
-#, c-format, fuzzy
+#, c-format
 msgid "PC5 can't keep the saves apart: %s."
-msgstr "PC5 не может переместить сохранения: %s."
+msgstr "Не удалось перенести сохранения отдельно (%s)."
 
 #: title/pc5_library.c:2060
 #, c-format
@@ -740,12 +743,12 @@ msgstr "PC5 не может записать список файлов игры:
 #: title/pc5_library.c:2412 title/pc5_library.c:2449
 #, c-format
 msgid "PC5 can't move %.150s into the new Windows: %s."
-msgstr ""
+msgstr "Не удалось перенести %.150s в новую Windows (%s)."
 
 #: title/pc5_library.c:2529 title/pc5_library.c:2535 title/pc5_library.c:2541
 #, c-format
 msgid "PC5 can't keep the old registry: %s."
-msgstr ""
+msgstr "Не удалось сохранить старый реестр (%s)."
 
 #: title/pc5_library.c:2567 title/pc5_library.c:3617
 #, c-format
@@ -783,9 +786,9 @@ msgid ""
 "Plug it into a port on the back or the front USB-C port. Installing to the "
 "console still works."
 msgstr ""
-"Здесь накопитель читает со скоростью %.0f МБ/с — слишком медленно для "
-"запуска с него (нужно %.0f). Подключите его к порту сзади или к переднему "
-"порту USB-C. Установка на консоль всё равно работает."
+"Скорость чтения %.0f МБ/с, для запуска нужно %.0f МБ/с. Подключите "
+"накопитель к заднему порту или переднему USB-C. Игру всё ещё можно "
+"установить на консоль."
 
 #: title/pc5_library.c:3052
 #, c-format
@@ -843,7 +846,7 @@ msgstr "Путь в шаблоне Windows слишком длинный."
 #: title/pc5_library.c:3127
 #, c-format
 msgid "PC5 can't put back the game's registry: %s."
-msgstr ""
+msgstr "Не удалось восстановить реестр игры (%s)."
 
 #: title/pc5_library.c:3142 title/pc5_library.c:3147 title/pc5_library.c:3351
 #: title/pc5_tile.c:522
@@ -949,34 +952,30 @@ msgstr "PC5 не может начать обновление: %s."
 msgid ""
 "PC5 didn't install this game in a Windows of its own, so its Windows can't "
 "be reset."
-msgstr ""
+msgstr "У игры нет отдельной Windows, поэтому сброс недоступен."
 
 #: title/pc5_library.c:3798
-#, fuzzy
 msgid ""
 "An update or a reset of this game isn't finished: close PC5 and open it "
 "again to finish it."
 msgstr ""
-"Предыдущее обновление этой игры не завершено: закройте PC5 и откройте "
-"снова, чтобы его завершить."
+"Чтобы завершить обновление игры или сброс Windows, перезапустите PC5."
 
 #: title/pc5_library.c:3804
-#, c-format, fuzzy
+#, c-format
 msgid ""
 "Not enough space: a new Windows needs %s and the console has %s free."
-msgstr "Не хватает места: обновлению нужно %s, а на консоли свободно %s."
+msgstr "Мало места. Для новой Windows нужно %s, на консоли свободно %s."
 
 #: title/pc5_library.c:3808
 #, c-format
 msgid "PC5 can't start resetting its Windows: %s."
-msgstr ""
+msgstr "Не удалось начать сброс Windows (%s)."
 
 #: title/pc5_library.c:3951
 msgid ""
 "Kept saves can't be put back for a game that plays from its USB drive."
-msgstr ""
-"Оставленные сохранения нельзя вернуть игре, которая запускается с "
-"USB-накопителя."
+msgstr "Нельзя вернуть сохранения, пока игра запускается с USB."
 
 #: title/pc5_library.c:3958
 msgid "The install has begun already."
@@ -984,7 +983,7 @@ msgstr "Установка уже началась."
 
 #: title/pc5_library.c:3988
 msgid "PC5 can't read the kept saves."
-msgstr "PC5 не может прочитать оставленные сохранения."
+msgstr "Не удалось прочитать сохранения."
 
 #: title/pc5_library.c:4060
 #, c-format
@@ -1061,15 +1060,15 @@ msgstr "Сопротивление"
 
 #: title/pc5_settings.c:19
 msgid "Rumble + resistance"
-msgstr "Вибрация + сопротивление"
+msgstr "Оба эффекта"
 
 #: title/pc5_settings.c:21
 msgid "Big games only"
-msgstr ""
+msgstr "Только крупные"
 
 #: title/pc5_settings.c:21
 msgid "Always"
-msgstr ""
+msgstr "Всегда"
 
 #: title/pc5_source.c:386 title/pc5_source.c:399
 msgid "A path in the folder is too long."
@@ -1261,13 +1260,12 @@ msgid ""
 "Steam running, and Steam doesn't run on the console. A copy of the game "
 "without it can start."
 msgstr ""
-"Её программа обёрнута в DRM Steam (SteamStub), которая запускается только "
-"при работающем Steam, а Steam на консоли не работает. Копия игры без него "
-"запустится."
+"Защита SteamStub требует работающий клиент Steam. Он недоступен на "
+"консоли. Может подойти копия игры без SteamStub."
 
 #: title/pc5_tile.c:721
 msgid "PC5 lost its place readying the game."
-msgstr "PC5 сбился, готовя игру."
+msgstr "Сбой при подготовке игры."
 
 #. One of the tabs along the top of the screen: one short word.
 #: title/pc5_ui.c:70
@@ -1346,12 +1344,12 @@ msgstr "Оверлей"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:143 title/pc5_ui.c:2712
 msgid "Picture sources"
-msgstr "Источники картинок"
+msgstr "Источники обложек"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:144 title/pc5_ui.c:2689
 msgid "Game maintenance"
-msgstr "Обслуживание игр"
+msgstr "Управление играми"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:144 title/pc5_ui.c:2781
@@ -1385,7 +1383,7 @@ msgstr "Фон"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:226 title/pc5_ui.c:7732 title/pc5_ui.c:8808
 msgid "Library music"
-msgstr "Музыка в библиотеке"
+msgstr "Музыка библиотеки"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:226 title/pc5_ui.c:7717 title/pc5_ui.c:8808
@@ -1413,20 +1411,19 @@ msgstr "%d %%"
 #, c-format
 msgid ""
 "You have %s, the version before: PC5 downloads only what changed (%s)"
-msgstr "У вас %s, предыдущая версия: PC5 скачает только изменения (%s)"
+msgstr "У вас предыдущая версия %s. PC5 скачает изменения (%s)"
 
 #: title/pc5_ui.c:1137
 #, c-format
 msgid ""
 "You have %s, more than one version behind: PC5 downloads the whole app (%s)"
 msgstr ""
-"У вас %s, отставание больше чем на одну версию: PC5 скачает приложение "
-"целиком (%s)"
+"У вас %s, пропущено несколько версий. PC5 скачает всё приложение (%s)"
 
 #: title/pc5_ui.c:1140
 #, c-format
 msgid "You have %s: PC5 downloads the whole app (%s)"
-msgstr "У вас %s: PC5 скачает приложение целиком (%s)"
+msgstr "У вас %s. PC5 скачает всё приложение (%s)"
 
 #: title/pc5_ui.c:1812 title/pc5_ui.c:4282 title/pc5_ui.c:5991
 #: title/pc5_ui.c:6000
@@ -1438,20 +1435,18 @@ msgid ""
 "Its cover can only be changed as in Covers on the wiki: a picture of your "
 "own."
 msgstr ""
-"Её обложку можно сменить только так, как описано в разделе Covers на вики: "
-"своей картинкой."
+"Обложку можно заменить только своей картинкой. См. раздел Covers на вики."
 
 #: title/pc5_ui.c:1814
 msgid "Only a game PC5 installed has a tile picture."
-msgstr "Картинка плитки есть только у игр, установленных PC5."
+msgstr "Значок плитки есть только у игр, установленных через PC5."
 
 #: title/pc5_ui.c:1815
 msgid ""
 "Its background can only be changed as in Covers on the wiki: a picture of "
 "your own."
 msgstr ""
-"Её фон можно сменить только так, как описано в разделе Covers на вики: "
-"своей картинкой."
+"Фон можно заменить только своей картинкой. См. раздел Covers на вики."
 
 #: title/pc5_ui.c:1821
 msgid "PC5 ran out of memory"
@@ -1467,7 +1462,7 @@ msgstr "Обложка не изменена"
 
 #: title/pc5_ui.c:1996
 msgid "The tile picture wasn't changed"
-msgstr "Картинка плитки не изменена"
+msgstr "Значок плитки не изменён"
 
 #: title/pc5_ui.c:1996
 msgid "The background wasn't changed"
@@ -1513,7 +1508,7 @@ msgstr "Игра"
 #: title/pc5_ui.c:2179 title/pc5_ui.c:2376
 #, c-format
 msgid "The Windows of %s wasn't reset"
-msgstr ""
+msgstr "%s — сбросить Windows не удалось"
 
 #: title/pc5_ui.c:2180 title/pc5_ui.c:2377 title/pc5_ui.c:6288
 #, c-format
@@ -1523,7 +1518,7 @@ msgstr "%s Ничего не изменено."
 #: title/pc5_ui.c:2250
 #, c-format
 msgid "Its Windows needs %s and the console has %s free."
-msgstr "Её Windows нужно %s, а на консоли свободно %s."
+msgstr "Для Windows нужно %s, на консоли свободно %s."
 
 #: title/pc5_ui.c:2250
 #, c-format
@@ -1536,12 +1531,12 @@ msgstr "Недостаточно места"
 
 #: title/pc5_ui.c:2272
 msgid "It has no program to start."
-msgstr "В ней нет программы для запуска."
+msgstr "Не найдена программа для запуска."
 
 #: title/pc5_ui.c:2367
 #, c-format
 msgid "The Windows of %s is reset"
-msgstr ""
+msgstr "%s — Windows сброшена"
 
 #: title/pc5_ui.c:2368
 msgid ""
@@ -1549,14 +1544,16 @@ msgid ""
 "and PC5's settings for it are as they were; its old registry is kept in "
 "its pc5/reset-backup folder."
 msgstr ""
+"Windows теперь как после установки. Файлы игры, сохранения и настройки PC5 "
+"не изменились. Старый реестр хранится в папке игры pc5/reset-backup."
 
 #: title/pc5_ui.c:2372
 msgid "Reset stopped"
-msgstr ""
+msgstr "Сброс остановлен"
 
 #: title/pc5_ui.c:2373
 msgid "The new Windows made so far was deleted: the game is as it was."
-msgstr ""
+msgstr "Незавершённая копия Windows удалена. Игра осталась без изменений."
 
 #: title/pc5_ui.c:2377 title/pc5_ui.c:6363
 #, c-format
@@ -1623,7 +1620,7 @@ msgstr "Она в вашей библиотеке, с прежними сохр�
 
 #: title/pc5_ui.c:2430
 msgid "It's in your library. Press the button to play it from there."
-msgstr "Она в вашей библиотеке. Нажмите кнопку, чтобы запустить её оттуда."
+msgstr "Игра в библиотеке. Нажмите кнопку для запуска."
 
 #: title/pc5_ui.c:2434
 msgid "Install stopped"
@@ -1689,7 +1686,7 @@ msgstr "Установить игры с USB"
 
 #: title/pc5_ui.c:2645
 msgid "Copies one game, or several in a row, to the console"
-msgstr "Копирует на консоль одну игру или несколько подряд"
+msgstr "Скопировать одну или несколько игр на консоль"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2648 title/pc5_ui.c:9570 title/pc5_ui.c:9577
@@ -1698,9 +1695,7 @@ msgstr "Удалить игру"
 
 #: title/pc5_ui.c:2649
 msgid "Deletes a game (its saves can be kept), or saves kept from before"
-msgstr ""
-"Удаляет игру (её сохранения можно оставить) или оставленные ранее "
-"сохранения"
+msgstr "Удалить игру или оставшиеся от неё сохранения"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2652 title/pc5_ui.c:8809 title/pc5_ui.c:8816
@@ -1712,8 +1707,7 @@ msgid ""
 "One QR code to choose any installed game and send its pictures, music or "
 "video"
 msgstr ""
-"Один QR-код: выберите любую установленную игру и отправьте её картинки, "
-"музыку или видео"
+"Отправьте картинки, музыку или видео для любой игры по одному QR-коду"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
@@ -1724,76 +1718,76 @@ msgstr "Открыть"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2658 title/pc5_ui_gog.h:410 title/pc5_ui_gog.h:434
 msgid "GOG games"
-msgstr ""
+msgstr "Игры GOG"
 
 #: title/pc5_ui.c:2659 title/pc5_ui.c:2667
 #, c-format
 msgid "Signed in as %s: install and update the games you own"
-msgstr ""
+msgstr "Аккаунт %s. Устанавливайте и обновляйте игры из библиотеки"
 
 #: title/pc5_ui.c:2660
 msgid "Sign in with your GOG account, then install the games you own"
-msgstr ""
+msgstr "Войдите в GOG, чтобы устанавливать игры из библиотеки"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2666 title/pc5_ui_steam.h:399 title/pc5_ui_steam.h:426
 msgid "Steam games"
-msgstr ""
+msgstr "Игры Steam"
 
 #: title/pc5_ui.c:2668
 msgid "Sign in with your Steam account, then install the games you own"
-msgstr ""
+msgstr "Войдите в Steam, чтобы устанавливать игры из библиотеки"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2674
 msgid "Epic Games"
-msgstr ""
+msgstr "Epic Games"
 
 #: title/pc5_ui.c:2675
 #, c-format
 msgid "Signed in as %s: install the Windows games you own"
-msgstr ""
+msgstr "Аккаунт %s. Устанавливайте игры для Windows из библиотеки"
 
 #: title/pc5_ui.c:2676
 msgid "Sign in with your Epic Games account, then install the games you own"
-msgstr ""
+msgstr "Войдите в Epic Games, чтобы устанавливать игры из библиотеки"
 
 #. A menu row's name (about 30 characters fit).
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:2681 title/pc5_ui.c:9643
 msgid "Clean up"
-msgstr ""
+msgstr "Очистка"
 
 #: title/pc5_ui.c:2682
 msgid ""
 "Empties the games' Temp folders and deletes your own pictures of games no "
 "longer installed"
-msgstr ""
+msgstr "Очистить папки Temp и убрать ваши картинки удалённых игр"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2685
 msgid "Game compatibility list"
-msgstr "Список совместимости игр"
+msgstr "Совместимость игр"
 
 #: title/pc5_ui.c:2686
 msgid "Browse community reports, settings and saved offline results"
-msgstr "Отчёты сообщества, настройки и сохранённые офлайн-результаты"
+msgstr "Отчёты игроков и настройки, доступные и без сети"
 
 #: title/pc5_ui.c:2690
 msgid "Installing, uninstalling and the compatibility list"
-msgstr "Установка, удаление и список совместимости"
+msgstr "Установка, удаление и совместимость"
 
 #: title/pc5_ui.c:2695
 msgid "Vibration, light bar, triggers and 120 Hz output"
-msgstr "Вибрация, световая панель, триггеры и вывод 120 Гц"
+msgstr "Вибрация, подсветка, триггеры и 120 Гц"
 
 #: title/pc5_ui.c:2700
 msgid "FPS, frame time, CPU and GPU use, temperatures and memory"
-msgstr "FPS, время кадра, загрузка CPU и GPU, температура и память"
+msgstr "FPS, время кадра, загрузка ЦП и ГП, нагрев и память"
 
 #: title/pc5_ui.c:2706
 msgid "Startup sound, logs, picture sources, updates and language"
-msgstr "Звук запуска, журналы, источники картинок, обновления и язык"
+msgstr "Звук запуска, журналы, обложки, обновления и язык"
 
 #: title/pc5_ui.c:2713
 msgid "Where covers and backgrounds are looked for"
@@ -1815,12 +1809,11 @@ msgid ""
 "Up to 120 fps on a TV that takes it; turn on the PS5's 120 Hz output and "
 "turn VRR off"
 msgstr ""
-"До 120 кадров/с на телевизоре, который это поддерживает; включите вывод "
-"120 Гц на PS5 и выключите VRR"
+"До 120 кадр/с на совместимом ТВ. На PS5 включите 120 Гц и отключите VRR"
 
 #: title/pc5_ui.c:2720
 msgid "Off: games show up to 60 fps"
-msgstr "Выкл.: игры показывают до 60 кадров/с"
+msgstr "До 60 кадр/с"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:2721 title/pc5_ui.c:2751 title/pc5_ui.c:2764
@@ -1836,35 +1829,36 @@ msgstr "Вкл."
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2724
 msgid "Programs a game starts"
-msgstr ""
+msgstr "Программы игры"
 
 #: title/pc5_ui.c:2726
 msgid ""
 "New: a game's setups and built-in browser run hidden. If a game waits for "
 "one forever, turn it off"
 msgstr ""
+"Установщики и браузер игры работают в фоне. Если игра зависает, отключите"
 
 #: title/pc5_ui.c:2727
 msgid "Off: a game can't start its setups or other programs, as before"
-msgstr ""
+msgstr "Как раньше, игра не запускает установщики и другие программы"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:2728
 msgid "On (new)"
-msgstr ""
+msgstr "Вкл. (новое)"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2731
 msgid "Keyboard layout"
-msgstr "Раскладка клавиатуры"
+msgstr "Раскладка"
 
 #: title/pc5_ui.c:2732
 msgid "A USB keyboard types as a US one in games"
-msgstr "USB-клавиатура в играх печатает как американская"
+msgstr "В играх USB-клавиатура использует раскладку США"
 
 #: title/pc5_ui.c:2733
 msgid "A USB keyboard types as your language's in games"
-msgstr "USB-клавиатура в играх печатает по вашему языку"
+msgstr "В играх USB-клавиатура использует вашу раскладку"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:2734
@@ -1874,13 +1868,14 @@ msgstr "США"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2737
 msgid "Check copied games"
-msgstr ""
+msgstr "Сверка с USB"
 
 #: title/pc5_ui.c:2739
 msgid ""
 "Every install is read back and compared with the USB drive: it takes about "
 "twice as long"
 msgstr ""
+"Сверять все игры с копией на USB. Установка займёт вдвое больше времени"
 
 #: title/pc5_ui.c:2741
 #, c-format
@@ -1888,27 +1883,29 @@ msgid ""
 "Installs over %d GB are read back and compared with the USB drive, "
 "catching a bad drive or cable"
 msgstr ""
+"Игры свыше %d ГБ сверяются с копией на USB. Так видны сбои накопителя или "
+"кабеля"
 
 #: title/pc5_ui.c:2744
 msgid ""
 "Installs aren't read back: fastest. Turn on for a drive or cable you don't "
 "trust"
 msgstr ""
+"Без проверки установка быстрее. Включите при сомнениях в накопителе или "
+"кабеле"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2748
 msgid "Keep all logs"
-msgstr "Хранить все журналы"
+msgstr "Все журналы"
 
 #: title/pc5_ui.c:2749
 msgid "Every session's log is kept for 7 days"
-msgstr "Журнал каждого сеанса хранится 7 дней"
+msgstr "Журналы всех сеансов хранятся 7 дней"
 
 #: title/pc5_ui.c:2750
 msgid "Problem sessions and each game's newest; turn on when testing a game"
-msgstr ""
-"Сеансы с проблемами и последний у каждой игры; включите, когда тестируете "
-"игру"
+msgstr "Только сбои и последний запуск каждой игры. Включите для тестов"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2756
@@ -1919,7 +1916,7 @@ msgstr "FTP-сервер"
 #, c-format
 msgid ""
 "ftp://%s from a PC (FileZilla): the INSTALL folder, while PC5 is open"
-msgstr "ftp://%s с ПК (FileZilla): папка INSTALL, пока PC5 открыт"
+msgstr "Папка INSTALL доступна с ПК по ftp://%s (FileZilla), пока открыт PC5"
 
 #: title/pc5_ui.c:2761 title/pc5_ui.c:2774
 #, c-format
@@ -1928,9 +1925,7 @@ msgstr "Не запущен: %.150s"
 
 #: title/pc5_ui.c:2763
 msgid "Send games from a PC to PC5's INSTALL folder, then install them here"
-msgstr ""
-"Отправляйте игры с ПК в папку INSTALL для PC5, а потом устанавливайте их "
-"здесь"
+msgstr "Передавайте игры с ПК в папку INSTALL для установки"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2770
@@ -1941,30 +1936,29 @@ msgstr "Веб-страница"
 #, c-format
 msgid ""
 "http://%s in a browser on a phone or a PC; Triangle: a QR code for it"
-msgstr "http://%s в браузере на телефоне или ПК; Треугольник: QR-код для неё"
+msgstr "Откройте http://%s на телефоне или ПК. «Треугольник» — QR-код"
 
 #: title/pc5_ui.c:2776
 msgid "PC5 from a browser: send games, launch options, logs"
-msgstr "PC5 из браузера: отправка игр, параметры запуска, журналы"
+msgstr "Загрузка игр, параметры запуска и журналы в браузере"
 
 #: title/pc5_ui.c:2782
 msgid ""
 "From a PC or a phone: the FTP server, the web page, a username and password"
-msgstr ""
-"С ПК или телефона: FTP-сервер, веб-страница, имя пользователя и пароль"
+msgstr "Доступ с ПК и телефона, FTP, веб-страница, логин и пароль"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2786
 msgid "Username"
-msgstr "Имя пользователя"
+msgstr "Логин"
 
 #: title/pc5_ui.c:2787
 msgid "The username the FTP server and the web page ask for"
-msgstr "Имя пользователя, которое спрашивают FTP-сервер и веб-страница"
+msgstr "Логин для FTP и веб-страницы"
 
 #: title/pc5_ui.c:2788
 msgid "None set: any username will do"
-msgstr "Не задано: подойдёт любое имя"
+msgstr "Не задан. Подойдёт любой"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:2789
@@ -1978,11 +1972,11 @@ msgstr "Пароль"
 
 #: title/pc5_ui.c:2793
 msgid "The password the FTP server and the web page ask for"
-msgstr "Пароль, который спрашивают FTP-сервер и веб-страница"
+msgstr "Пароль для FTP и веб-страницы"
 
 #: title/pc5_ui.c:2794
 msgid "Optional: none set, no password is asked for"
-msgstr "Необязательно: не задан, пароль не спрашивается"
+msgstr "Пароль не задан и не требуется"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:2795 title/pc5_ui.c:8096
@@ -1996,9 +1990,7 @@ msgstr "Файловый менеджер"
 
 #: title/pc5_ui.c:2799
 msgid "Copy, move, rename and delete files on the console and its drives"
-msgstr ""
-"Копирование, перемещение, переименование и удаление файлов на консоли и "
-"накопителях"
+msgstr "Операции с файлами на консоли и накопителях"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2803
@@ -2007,7 +1999,7 @@ msgstr "О PC5"
 
 #: title/pc5_ui.c:2804
 msgid "Version, free space and credits"
-msgstr "Версия, свободное место и авторы"
+msgstr "Версия, место на диске и авторы"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2807
@@ -2016,7 +2008,7 @@ msgstr "Показывать FPS"
 
 #: title/pc5_ui.c:2808
 msgid "Frames shown each second"
-msgstr "Кадров в секунду на экране"
+msgstr "Частота кадров на экране"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2812
@@ -2025,30 +2017,30 @@ msgstr "Время кадра"
 
 #: title/pc5_ui.c:2813
 msgid "How long a frame takes, on average, in milliseconds"
-msgstr "Сколько в среднем длится кадр, в миллисекундах"
+msgstr "Среднее время кадра в мс"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2817
 msgid "CPU usage"
-msgstr "Загрузка CPU"
+msgstr "Загрузка ЦП"
 
 #: title/pc5_ui.c:2818
 msgid "How busy the console's CPU is, with everything it runs"
-msgstr "Насколько занят CPU консоли всем, что на нём работает"
+msgstr "Общая загрузка процессора консоли"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2822
 msgid "GPU usage"
-msgstr "Загрузка GPU"
+msgstr "Загрузка ГП"
 
 #: title/pc5_ui.c:2823
 msgid "How busy the console's GPU is"
-msgstr "Насколько занят GPU консоли"
+msgstr "Загрузка графического процессора"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2827
 msgid "CPU temperature"
-msgstr "Температура CPU"
+msgstr "Температура ЦП"
 
 #: title/pc5_ui.c:2828
 msgid "In degrees Celsius"
@@ -2061,7 +2053,7 @@ msgstr "Температура чипа"
 
 #: title/pc5_ui.c:2833
 msgid "The console chip's, in degrees Celsius"
-msgstr "Чипа консоли, в градусах Цельсия"
+msgstr "Температура чипа консоли в °C"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2837
@@ -2070,7 +2062,7 @@ msgstr "Память"
 
 #: title/pc5_ui.c:2838
 msgid "What the game uses, of what it has, in GB"
-msgstr "Сколько использует игра из доступного ей, в ГБ"
+msgstr "Использовано и доступно игре в ГБ"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2842
@@ -2079,7 +2071,7 @@ msgstr "Угол"
 
 #: title/pc5_ui.c:2843
 msgid "Where the overlay sits on the screen"
-msgstr "Где на экране находится оверлей"
+msgstr "Где показывать оверлей"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2847 title/pc5_ui.c:8468
@@ -2088,15 +2080,15 @@ msgstr "Размер"
 
 #: title/pc5_ui.c:2849
 msgid "Every line at once, twice the size, by the console"
-msgstr "Все строки сразу, вдвое крупнее, выводит консоль"
+msgstr "Все строки крупным шрифтом (×2) средствами консоли"
 
 #: title/pc5_ui.c:2850
 msgid "Twice the size, two lines at a time, taking turns"
-msgstr "Вдвое крупнее, по две строки, по очереди"
+msgstr "По две строки по очереди, шрифт ×2"
 
 #: title/pc5_ui.c:2851
 msgid "Every line at once, in small text"
-msgstr "Все строки сразу, мелким текстом"
+msgstr "Все строки мелким шрифтом"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2855
@@ -2105,28 +2097,28 @@ msgstr "Вибрация"
 
 #: title/pc5_ui.c:2856
 msgid "How strongly the controller rumbles with the game"
-msgstr "Насколько сильно контроллер вибрирует в игре"
+msgstr "Сила вибрации геймпада в игре"
 
 #: title/pc5_ui.c:2857
 msgid "The game's rumble on the controller"
-msgstr "Вибрация игры на контроллере"
+msgstr "Вибрация геймпада в игре"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2861
 msgid "Light bar"
-msgstr "Световая полоса"
+msgstr "Подсветка"
 
 #: title/pc5_ui.c:2862
 msgid "The colour of what is on screen"
-msgstr "Цвет того, что на экране"
+msgstr "В цвет изображения на экране"
 
 #: title/pc5_ui.c:2863
 msgid "The main colour of the game's cover"
-msgstr "Основной цвет обложки игры"
+msgstr "В цвет обложки игры"
 
 #: title/pc5_ui.c:2864
 msgid "PC5 leaves the console's colour"
-msgstr "PC5 оставляет цвет консоли"
+msgstr "Цвет задаёт консоль"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2868
@@ -2135,7 +2127,7 @@ msgstr "Адаптивные триггеры"
 
 #: title/pc5_ui.c:2869
 msgid "L2 and R2 vibrate with the game's rumble"
-msgstr "L2 и R2 вибрируют вместе с игрой"
+msgstr "L2 и R2 вибрируют вместе с геймпадом"
 
 #: title/pc5_ui.c:2870
 msgid "L2 and R2 push back as you press them"
@@ -2143,11 +2135,11 @@ msgstr "L2 и R2 сопротивляются нажатию"
 
 #: title/pc5_ui.c:2871
 msgid "L2 and R2 push back, and buzz with the rumble"
-msgstr "L2 и R2 сопротивляются и дрожат с вибрацией"
+msgstr "L2 и R2 сопротивляются нажатию и вибрируют"
 
 #: title/pc5_ui.c:2872
 msgid "Rumble, resistance or both on L2 and R2"
-msgstr "Вибрация, сопротивление или и то и другое на L2 и R2"
+msgstr "Вибрация и сопротивление L2 и R2 по отдельности или вместе"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2876
@@ -2156,7 +2148,7 @@ msgstr "Вибрация триггеров"
 
 #: title/pc5_ui.c:2877
 msgid "How strongly L2 and R2 vibrate"
-msgstr "Насколько сильно вибрируют L2 и R2"
+msgstr "Сила вибрации L2 и R2"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2881
@@ -2165,27 +2157,28 @@ msgstr "Сопротивление триггеров"
 
 #: title/pc5_ui.c:2882
 msgid "How firmly L2 and R2 push back"
-msgstr "Насколько туго сопротивляются L2 и R2"
+msgstr "Сила сопротивления L2 и R2"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2886
 msgid "Check when PC5 opens"
-msgstr "Проверять при запуске PC5"
+msgstr "При запуске PC5"
 
 #: title/pc5_ui.c:2888
 msgid ""
 "Test versions too: fixes to try before everyone gets them, which may have "
 "new problems"
 msgstr ""
+"Получайте исправления раньше в тестовых версиях. Возможны новые ошибки"
 
 #: title/pc5_ui.c:2889
 msgid "Asks GitHub for a newer PC5 each time you open PC5, and offers it"
-msgstr "При каждом запуске PC5 ищет новую версию на GitHub и предлагает её"
+msgstr "Искать и предлагать обновления с GitHub при запуске"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:2890
 msgid "Test versions too"
-msgstr ""
+msgstr "Включая тестовые"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2893
@@ -2197,7 +2190,7 @@ msgstr "Проверить сейчас"
 msgid ""
 "PC5 %s is out: copy it over this one from github.com/bornaradusin/PC5"
 msgstr ""
-"Вышел PC5 %s: скопируйте его поверх этого с github.com/bornaradusin/PC5"
+"Вышел PC5 %s. Замените старую версию новой с github.com/bornaradusin/PC5"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2901
@@ -2206,16 +2199,16 @@ msgstr "Звук запуска"
 
 #: title/pc5_ui.c:2902
 msgid "On the controller's speaker when PC5 opens"
-msgstr "Из динамика контроллера при запуске PC5"
+msgstr "Через динамик геймпада при запуске PC5"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2906
 msgid "Startup sound volume"
-msgstr "Громкость звука запуска"
+msgstr "Громкость запуска"
 
 #: title/pc5_ui.c:2907
 msgid "How loud the startup sound plays"
-msgstr "Насколько громко звучит звук запуска"
+msgstr "Громкость звука при запуске PC5"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:2913
@@ -2224,12 +2217,12 @@ msgstr "Язык"
 
 #: title/pc5_ui.c:2915
 msgid "PC5's screens and web page; System default follows the console"
-msgstr "Экраны и веб-страница PC5; «Как в системе» — язык консоли"
+msgstr "Язык PC5 и веб-страницы. «Как в системе» — язык консоли"
 
 #: title/pc5_ui.c:2918
 #, c-format
 msgid "As the console: %s"
-msgstr "Как в консоли: %s"
+msgstr "Язык консоли — %s"
 
 #. the Language setting's value when PC5 follows the console's language.
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
@@ -2250,23 +2243,23 @@ msgstr "%.160s, устанавливает и перезапускает PC5"
 
 #: title/pc5_ui.c:2935
 msgid "Its store's covers and backgrounds"
-msgstr "Обложки и фоны из его магазина"
+msgstr "Обложки и фоны из магазина"
 
 #: title/pc5_ui.c:2935
 msgid "Covers and backgrounds its members made, with your key"
-msgstr "Обложки и фоны от его участников, с вашим ключом"
+msgstr "Обложки и фоны сообщества. Нужен ваш ключ"
 
 #: title/pc5_ui.c:2936
 msgid "Its catalogue's covers and backgrounds"
-msgstr "Обложки и фоны из его каталога"
+msgstr "Обложки и фоны из каталога"
 
 #: title/pc5_ui.c:2936
 msgid "The cover on the game's page, and its Steam background"
-msgstr "Обложка со страницы игры и её фон из Steam"
+msgstr "Обложка со страницы игры и фон из Steam"
 
 #: title/pc5_ui.c:2937
 msgid "Steam's pictures for a game Steam's search misses"
-msgstr "Картинки Steam для игры, которую не находит поиск Steam"
+msgstr "Картинки для игр, которых нет в поиске Steam"
 
 #: title/pc5_ui.c:2945
 #, c-format
@@ -2281,7 +2274,7 @@ msgstr "Нет ключа"
 #: title/pc5_ui.c:2948
 #, c-format
 msgid "It refused the key in %s: check it there"
-msgstr "Ключ в %s отклонён: проверьте его там"
+msgstr "Проверьте ключ в %s. Он отклонён"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:3248 title/pc5_ui.c:7600 title/pc5_ui.c:8206
@@ -2291,7 +2284,7 @@ msgstr "Режим графики"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:3249 title/pc5_ui.c:7550 title/pc5_ui_enhancements_draw.h:110
 msgid "Controller"
-msgstr "Контроллер"
+msgstr "Геймпад"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:3251 title/pc5_ui.c:7606
@@ -2301,7 +2294,7 @@ msgstr "Генерация кадров"
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:3251 title/pc5_ui.c:7611
 msgid "40 → 120 fps"
-msgstr "40 → 120 fps"
+msgstr "40 → 120 кадр/с"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:3252 title/pc5_ui.c:7652
@@ -2316,7 +2309,7 @@ msgstr "4 ГБ"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:3253 title/pc5_ui.c:7690
 msgid "Stutter fix"
-msgstr "Устранение рывков"
+msgstr "Убрать рывки"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:3254 title/pc5_ui.c:7798
@@ -2335,7 +2328,7 @@ msgstr "Стерео"
 
 #: title/pc5_ui.c:3256
 msgid "Launch options"
-msgstr ""
+msgstr "Параметры запуска"
 
 #: title/pc5_ui.c:3290
 msgid "Home screen tiles aren't available"
@@ -2399,17 +2392,17 @@ msgstr ""
 
 #: title/pc5_ui.c:3360
 msgid "Nothing was cleaned up"
-msgstr ""
+msgstr "Ничего не удалено"
 
 #: title/pc5_ui.c:3367
 msgid "Nothing to clean up"
-msgstr ""
+msgstr "Очистка не требуется"
 
 #: title/pc5_ui.c:3368
 msgid ""
 "The games' Temp folders are empty, and each of your own pictures belongs "
 "to a game that is installed."
-msgstr ""
+msgstr "Папки Temp пусты. Все ваши картинки относятся к установленным играм."
 
 #: title/pc5_ui.c:3462
 #, c-format
@@ -2419,7 +2412,7 @@ msgstr "На GitHub доступен PC5 %s (у вас %s)."
 #: title/pc5_ui.c:3498
 #, c-format
 msgid "It tried to start %s, an installer, which can't run on the console."
-msgstr ""
+msgstr "Игра попыталась запустить установщик %s. Он не работает на консоли."
 
 #: title/pc5_ui.c:3501
 #, c-format
@@ -2427,15 +2420,16 @@ msgid ""
 "Its copy has %s, which isn't one of the game's files as its store ships "
 "it: it is likely what closed it."
 msgstr ""
+"Файла %s нет в оригинале из магазина. Вероятно, из-за него игра закрылась."
 
 #: title/pc5_ui.c:3505
 msgid "Its OpenGL drawing never started."
-msgstr ""
+msgstr "Не удалось запустить отрисовку через OpenGL."
 
 #: title/pc5_ui.c:3508
 #, c-format
 msgid "Its own crash report says: %.200s"
-msgstr ""
+msgstr "Отчёт игры о сбое — %.200s"
 
 #: title/pc5_ui.c:3520
 #, c-format
@@ -2444,6 +2438,8 @@ msgid ""
 "on a Windows PC that has it installed into the game's folder, beside its "
 "program."
 msgstr ""
+"Игре нужен файл %s из пакета %s, которого нет на консоли. На ПК с этим "
+"пакетом скопируйте файл из %s в папку с программой игры."
 
 #: title/pc5_ui.c:3524
 #, c-format
@@ -2452,6 +2448,9 @@ msgid ""
 "game came with it, copy it beside its program; on a Windows PC that runs "
 "the game it is in %s."
 msgstr ""
+"Файл %s не найден в папке игры и в Windows на консоли. Если он есть в "
+"комплекте игры, скопируйте его в папку с программой. На ПК, где игра "
+"работает, этот файл находится в %s."
 
 #: title/pc5_ui.c:3530
 #, c-format
@@ -2460,6 +2459,9 @@ msgid ""
 "DLL (from C:\\Windows\\System32 on a PC), a 32-bit game the 32-bit one "
 "(from C:\\Windows\\SysWOW64)."
 msgstr ""
+"Файл %s в папке игры не той разрядности. Для 64-битной игры нужна "
+"64-битная DLL из C:\\Windows\\System32 на ПК, а для 32-битной — 32-битная "
+"из C:\\Windows\\SysWOW64."
 
 #. %s is the anti-cheat's name (Easy Anti-Cheat, BattlEye).
 #: title/pc5_ui.c:3536
@@ -2468,6 +2470,8 @@ msgid ""
 "It runs %s, an anti-cheat that needs Windows' own kernel, which the "
 "console doesn't have: no copy of this game can run on PC5."
 msgstr ""
+"Античиту %s нужно ядро Windows, которого нет на консоли. Ни одна версия "
+"этой игры не запустится в PC5."
 
 #. %s is the store's app (Ubisoft Connect, the EA app).
 #: title/pc5_ui.c:3541
@@ -2476,12 +2480,16 @@ msgid ""
 "It needs %s running beside it, which can't run on the console. A copy of "
 "the game from a store that doesn't need its app may run."
 msgstr ""
+"Игре нужен клиент %s, который не работает на консоли. Возможно, подойдёт "
+"версия из магазина, где клиент не нужен."
 
 #: title/pc5_ui.c:3545
 msgid ""
 "The console ran out of memory. Close other games and apps first, and try "
 "lower graphics settings in the game (textures, resolution, shadows)."
 msgstr ""
+"На консоли закончилась память. Закройте другие игры и приложения. Снизьте "
+"качество текстур и теней, уменьшите разрешение."
 
 #: title/pc5_ui.c:3553
 #, c-format
@@ -2524,7 +2532,7 @@ msgstr ""
 #: title/pc5_ui.c:3567
 #, c-format
 msgid "%s closed soon after starting"
-msgstr ""
+msgstr "%s — игра закрылась вскоре после запуска"
 
 #: title/pc5_ui.c:3568 title/pc5_ui.c:3573
 #, c-format
@@ -2951,12 +2959,12 @@ msgstr ""
 
 #: title/pc5_ui.c:5605
 msgid "Installers are unpacked one at a time"
-msgstr ""
+msgstr "Установщики распаковываются по одному"
 
 #: title/pc5_ui.c:5606
 msgid ""
 "Choose it on its own: PC5 unpacks the installer, then installs the game."
-msgstr ""
+msgstr "Выберите только этот установщик. PC5 распакует его и установит игру."
 
 #: title/pc5_ui.c:5619 title/pc5_ui.c:5750
 msgid "PC5 couldn't make room to read the folders."
@@ -3077,26 +3085,27 @@ msgid "%s wasn't uninstalled"
 msgstr "%s: не удалено"
 
 #: title/pc5_ui.c:6342
-#, fuzzy
 msgid "Not everything was cleaned up"
 msgstr "Удалено не всё"
 
 #: title/pc5_ui.c:6342
 msgid "Cleaned up"
-msgstr ""
+msgstr "Очистка завершена"
 
 #: title/pc5_ui.c:6343
 #, c-format
 msgid ""
 "About %s is free now. Some files couldn't be deleted: try again later."
 msgstr ""
+"Освобождено около %s. Некоторые файлы удалить не удалось. Повторите "
+"попытку позже."
 
 #: title/pc5_ui.c:6344
 #, c-format
 msgid ""
 "About %s is free now. Your games, their saves and settings are as they "
 "were."
-msgstr ""
+msgstr "Освобождено около %s. Игры, сохранения и настройки не изменились."
 
 #. added after the sentence before it, hence the space at its start.
 #. Keep the space at the start or end: the text is joined to another.
@@ -3125,7 +3134,7 @@ msgstr "%s PC5 закончит их удаление при следующем 
 
 #: title/pc5_ui.c:6360
 msgid "Its saves and settings, kept when it was uninstalled, are gone."
-msgstr "Её сохранения и настройки, оставленные при удалении, удалены."
+msgstr "Сохранения и настройки этой игры удалены."
 
 #: title/pc5_ui.c:6362
 #, c-format
@@ -3143,8 +3152,8 @@ msgid ""
 "Its saves and settings are kept: installing it again puts them back. "
 "Settings › Game maintenance › Uninstall game deletes them.%s"
 msgstr ""
-"Её сохранения и настройки оставлены: при повторной установке они вернутся. "
-"Удалить их можно в «Настройки › Обслуживание игр › Удалить игру».%s"
+"При переустановке сохранения и настройки вернутся. Удалить их можно в меню "
+"«Настройки › Управление играми › Удалить игру».%s"
 
 #: title/pc5_ui.c:6367
 #, c-format
@@ -3156,20 +3165,20 @@ msgid ""
 "Choose a readable MP3 or 16-bit PCM WAV file. Protected or damaged files "
 "may not work."
 msgstr ""
-"Выберите читаемый файл MP3 или 16-битный PCM WAV. Защищённые или "
-"повреждённые файлы могут не работать."
+"Выберите MP3 или WAV (PCM16). Защищённые и повреждённые файлы могут не "
+"открыться."
 
 #: title/pc5_ui.c:6410
 msgid "The prepared music exceeds the 2 GB limit. Choose a shorter track."
-msgstr "Подготовленная музыка превышает лимит 2 GB. Выберите трек покороче."
+msgstr "Музыка после обработки занимает больше 2 ГБ. Выберите трек покороче."
 
 #: title/pc5_ui.c:6411
 msgid ""
 "Check free space and keep the source drive connected until importing "
 "finishes. Your previous music was kept."
 msgstr ""
-"Проверьте свободное место и не отключайте исходный накопитель до конца "
-"импорта. Прежняя музыка осталась."
+"Проверьте свободное место. Не отключайте накопитель до конца импорта. "
+"Прежняя музыка сохранена."
 
 #: title/pc5_ui.c:6416 title/pc5_ui_enhancements_input.h:21
 msgid "PC5 couldn't save the music selection. Try again."
@@ -3180,16 +3189,15 @@ msgid ""
 "Choose an H.264 video up to 1920x1080, 60 fps and 1 GB. MP4 is "
 "recommended. Audio is ignored."
 msgstr ""
-"Выберите видео H.264 до 1920x1080, 60 fps и 1 GB. Рекомендуется MP4. Звук "
-"не используется."
+"Выберите H.264 до 1920×1080, 60 кадр/с и 1 ГБ. Лучше MP4. Звук отключён."
 
 #: title/pc5_ui.c:6437
 msgid ""
 "Check free space and keep the source drive connected until importing "
 "finishes. Your previous video was kept."
 msgstr ""
-"Проверьте свободное место и не отключайте исходный накопитель до конца "
-"импорта. Прежнее видео осталось."
+"Проверьте свободное место. Не отключайте накопитель до конца импорта. "
+"Прежнее видео сохранено."
 
 #: title/pc5_ui.c:6443
 msgid "PC5 couldn't save the video selection. Try again."
@@ -3217,7 +3225,7 @@ msgstr "Генерация кадров"
 #: title/pc5_ui.c:7295
 #, c-format
 msgid "Controller: %s"
-msgstr "Контроллер: %s"
+msgstr "Геймпад — %s"
 
 #: title/pc5_ui.c:7384
 msgid "No games yet."
@@ -3225,16 +3233,15 @@ msgstr "Игр пока нет."
 
 #: title/pc5_ui.c:7384
 msgid "Nothing played yet: games show here once you play them."
-msgstr ""
-"Вы пока ни во что не играли: игры появятся здесь, когда вы в них сыграете."
+msgstr "Здесь появятся игры, в которые вы играли."
 
 #: title/pc5_ui.c:7385
 msgid "No favourites yet: press Square on a game to add it."
-msgstr "Избранного пока нет: нажмите Квадрат на игре, чтобы добавить её."
+msgstr "Чтобы добавить игру в избранное, выберите её и нажмите «Квадрат»."
 
 #: title/pc5_ui.c:7386
 msgid "No game is played from a USB drive."
-msgstr "Ни одна игра не запускается с USB-накопителя."
+msgstr "Нет игр для запуска с USB."
 
 #: title/pc5_ui.c:7386
 msgid "Every game can start."
@@ -3274,15 +3281,15 @@ msgid ""
 "Put a game's folder in PC5/INSTALL on a USB drive, then open Install › "
 "Install games from USB."
 msgstr ""
-"Положите папку игры в PC5/INSTALL на USB-накопителе, затем откройте "
-"«Установка › Установить игры с USB»."
+"Скопируйте папку игры в PC5/INSTALL на USB и выберите «Установка › "
+"Установить игры с USB»."
 
 #: title/pc5_ui.c:7425
 msgid ""
 "Or send it from a phone or PC: Settings › Network › Web page or FTP server."
 msgstr ""
-"Или отправьте её с телефона или ПК: «Настройки › Сеть › Веб-страница» или "
-"«FTP-сервер»."
+"Или отправьте её с телефона или ПК через «Настройки › Сеть › Веб-страница» "
+"или «FTP-сервер»."
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui.c:7426
@@ -3327,23 +3334,23 @@ msgstr "QR-код"
 
 #: title/pc5_ui.c:7546
 msgid "To leave it, hold the touchpad and OPTIONS for 2 s"
-msgstr "Чтобы выйти, удерживайте сенсорную панель и OPTIONS 2 с"
+msgstr "Для выхода зажмите тачпад и OPTIONS на 2 с"
 
 #: title/pc5_ui.c:7551
 msgid "The game sees a DualSense, as one plugged into a PC"
-msgstr "Игра видит DualSense, как подключённый к ПК"
+msgstr "Игра видит DualSense, подключённый к ПК"
 
 #: title/pc5_ui.c:7552
 msgid "The game sees an Xbox controller, and a mod can use the DualSense"
-msgstr ""
+msgstr "Игра видит геймпад Xbox, а моды могут использовать DualSense"
 
 #: title/pc5_ui.c:7553
 msgid "The buttons press keys, the sticks move the mouse"
-msgstr "Кнопки нажимают клавиши, джойстики двигают мышь"
+msgstr "Кнопки заменяют клавиши, стики управляют мышью"
 
 #: title/pc5_ui.c:7554
 msgid "Games with controller support see an Xbox controller"
-msgstr "Игры с поддержкой контроллера видят контроллер Xbox"
+msgstr "Игры с поддержкой геймпада видят геймпад Xbox"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7558 title/pc5_ui.c:8058
@@ -3352,42 +3359,42 @@ msgstr "Назначение кнопок"
 
 #: title/pc5_ui.c:7559
 msgid "The key or mouse button each one sends"
-msgstr "Клавиша или кнопка мыши, которую отправляет каждая"
+msgstr "Клавиши и кнопки мыши для каждой кнопки геймпада"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7563
 msgid "Create button"
-msgstr ""
+msgstr "Кнопка Create"
 
 #: title/pc5_ui.c:7564
 msgid "Kept from the game: safe for the PS5's screenshots"
-msgstr ""
+msgstr "Игра не реагирует на кнопку снимка экрана PS5"
 
 #: title/pc5_ui.c:7565
 msgid "The game sees it, as a DualSense's Create"
-msgstr ""
+msgstr "В игре работает как Create на DualSense"
 
 #: title/pc5_ui.c:7566
 msgid "The game sees it as Back (Select)"
-msgstr ""
+msgstr "В игре работает как Back (Select)"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7567
 msgid "Not sent"
-msgstr ""
+msgstr "Не передавать"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7567
 msgid "Sent"
-msgstr ""
+msgstr "Передавать"
 
 #: title/pc5_ui.c:7571
 msgid "Hides when not moved or clicked for 5 s"
-msgstr "Скрывается, если 5 с не двигать и не нажимать"
+msgstr "Скрывать после 5 с бездействия"
 
 #: title/pc5_ui.c:7571
 msgid "Stays as the game shows it"
-msgstr "Остаётся, как его показывает игра"
+msgstr "Видимость задаёт игра"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7572
@@ -3396,23 +3403,23 @@ msgstr "Автоскрытие"
 
 #: title/pc5_ui.c:7576
 msgid "Frames, resolution, aspect ratio, memory and CPU"
-msgstr "Кадры, разрешение, соотношение сторон, память и CPU"
+msgstr "Кадры, разрешение, формат экрана, память и ЦП"
 
 #: title/pc5_ui.c:7576
 msgid "Frame generation, resolution, aspect ratio and CPU"
-msgstr "Генерация кадров, разрешение, соотношение сторон и CPU"
+msgstr "Генерация кадров, разрешение, формат экрана и ЦП"
 
 #: title/pc5_ui.c:7576
 msgid "Frame generation, aspect ratio, memory and CPU"
-msgstr "Генерация кадров, соотношение сторон, память и CPU"
+msgstr "Генерация кадров, формат экрана, память и ЦП"
 
 #: title/pc5_ui.c:7576
 msgid "Frame generation, aspect ratio and CPU"
-msgstr "Генерация кадров, соотношение сторон и CPU"
+msgstr "Генерация кадров, формат экрана и ЦП"
 
 #: title/pc5_ui.c:7581
 msgid "Its cover, its background and a home screen tile"
-msgstr "Обложка, фон и плитка на главном экране"
+msgstr "Обложка, фон и плитка PS5"
 
 #: title/pc5_ui.c:7586
 msgid "Its program, updating it and uninstalling it"
@@ -3426,122 +3433,115 @@ msgstr "Программа и удаление"
 msgid ""
 "The usual way for older games like this; change it only if the picture is "
 "wrong"
-msgstr ""
-"Обычный способ для старых игр вроде этой; меняйте, только если картинка "
-"неправильная"
+msgstr "Для старых игр. Меняйте при проблемах с изображением"
 
 #: title/pc5_ui.c:7594
 msgid ""
 "Best for most games; change it only if the picture is wrong or it won't "
 "start"
 msgstr ""
-"Лучший вариант для большинства игр; меняйте, только если картинка "
-"неправильная или игра не запускается"
+"Подходит большинству игр. Меняйте при проблемах с запуском или графикой"
 
 #: title/pc5_ui.c:7595
 msgid "Without OpenGL; set it back to Auto if it doesn't help"
-msgstr ""
+msgstr "Без OpenGL. Если не поможет, верните «Авто»"
 
 #: title/pc5_ui.c:7596
 msgid "A slower way to draw it; set it back to Auto if it doesn't help"
-msgstr "Более медленный способ отрисовки; если не поможет, верните «Авто»"
+msgstr "Работает медленнее. Если не поможет, верните «Авто»"
 
 #: title/pc5_ui.c:7597
 msgid "Drawn in 2D only; set it back to Auto if it doesn't help"
-msgstr "Отрисовка только в 2D; если не поможет, верните «Авто»"
+msgstr "Только 2D. Если не поможет, верните «Авто»"
 
 #: title/pc5_ui.c:7598
 msgid "Another way to draw it; set it back to Auto if it doesn't help"
-msgstr "Другой способ отрисовки; если не поможет, верните «Авто»"
+msgstr "Другой режим. Если не поможет, верните «Авто»"
 
 #: title/pc5_ui.c:7599
 msgid ""
 "The slowest way, but it starts the most games; Auto if it doesn't help"
 msgstr ""
-"Самый медленный способ, зато запускает больше всего игр; «Авто», если не "
-"поможет"
+"Лучшая совместимость, самая низкая скорость. Если не поможет, верните "
+"«Авто»"
 
 #: title/pc5_ui.c:7610
 msgid ""
 "Held at 40 fps, two frames made between each two: for a game that can't "
 "hold 60"
 msgstr ""
-"Удерживается на 40 кадрах/с, между каждыми двумя создаются два: для игры, "
-"которая не держит 60"
+"Между кадрами игры создаются два новых (40 → 120). Если игра не держит 60 "
+"кадр/с"
 
 #: title/pc5_ui.c:7613
 msgid ""
 "Held at 60 fps, a frame made between each two: smoother on a 120 Hz TV"
-msgstr ""
-"Удерживается на 60 кадрах/с, между каждыми двумя создаётся один: плавнее "
-"на телевизоре 120 Гц"
+msgstr "Между кадрами игры создаётся один новый (60 → 120). Для ТВ 120 Гц"
 
 #: title/pc5_ui.c:7614
 msgid "Held at 30 fps and shown at 60: smoother where it runs below 60"
-msgstr ""
-"Держит 30 кадров/с и показывает 60: плавнее там, где игра идёт ниже 60"
+msgstr "30 → 60 кадр/с для игр, которые не держат 60"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7615
 msgid "60 → 120 fps"
-msgstr "60 → 120 fps"
+msgstr "60 → 120 кадр/с"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7615
 msgid "30 → 60 fps"
-msgstr "30 → 60 fps"
+msgstr "30 → 60 кадр/с"
 
 #: title/pc5_ui.c:7617
 msgid "Off. Left and right: 60 → 120 or 40 → 120 fps"
-msgstr "Выкл. Влево и вправо: 60 → 120 или 40 → 120 fps"
+msgstr "Выкл. Влево и вправо — 60 → 120 или 40 → 120 кадр/с"
 
 #: title/pc5_ui.c:7618
 msgid ""
 "Off. Left and right: 30 → 60 fps (with 120 Hz output on, 60 → 120 or 40 → "
 "120)"
 msgstr ""
-"Выкл. Влево и вправо: 30 → 60 fps (с включённым выводом 120 Гц 60 → 120 "
-"или 40 → 120)"
+"Выкл. Влево и вправо — 30 → 60, при 120 Гц ещё 60 → 120 и 40 → 120 кадр/с"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7627
 msgid "Frame rate cap"
-msgstr ""
+msgstr "Лимит кадров"
 
 #: title/pc5_ui.c:7629
 msgid "Off while Frame generation is on, which sets the rate itself"
-msgstr ""
+msgstr "При генерации кадров частота задаётся автоматически"
 
 #: title/pc5_ui.c:7632
 msgid ""
 "Shown at most at this rate, evenly: steadier for a game that can't hold "
 "its full speed"
-msgstr ""
+msgstr "Ограничивает частоту кадров, чтобы сгладить перепады"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7633
 msgid "30 fps"
-msgstr ""
+msgstr "30 кадр/с"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7633
 msgid "40 fps"
-msgstr ""
+msgstr "40 кадр/с"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7633
 msgid "60 fps"
-msgstr ""
+msgstr "60 кадр/с"
 
 #: title/pc5_ui.c:7635
 msgid "Off: as fast as the game draws. Left and right: 30, 40 or 60 fps"
-msgstr ""
+msgstr "Без лимита. Влево и вправо — 30, 40 или 60 кадр/с"
 
 #: title/pc5_ui.c:7636
 msgid ""
 "Off: as fast as the game draws. Left and right: 30 fps (with 120 Hz output "
 "on, 40 or 60 too)"
-msgstr ""
+msgstr "Без лимита. Влево и вправо — 30 кадр/с, при 120 Гц также 40 или 60"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7642
@@ -3550,16 +3550,15 @@ msgstr "Разрешение"
 
 #: title/pc5_ui.c:7643
 msgid "Drawn at 4K, as the console shows it; four times the work of 1080p"
-msgstr ""
-"Рисуется в 4K, как показывает консоль; вчетверо больше работы, чем 1080p"
+msgstr "Исходное 4K. Нагрузка вчетверо выше, чем при 1080p"
 
 #: title/pc5_ui.c:7643
 msgid "Drawn at 1440p and shown at 4K; sharper than 1080p, slower"
-msgstr "Рисуется в 1440p, показывается в 4K; чётче, чем 1080p, но медленнее"
+msgstr "1440p с выводом в 4K. Чётче 1080p, но медленнее"
 
 #: title/pc5_ui.c:7643
 msgid "Drawn at 1080p and shown at 4K by the console"
-msgstr "Рисуется в 1080p, консоль показывает в 4K"
+msgstr "1080p с выводом в 4K"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7644
@@ -3569,15 +3568,15 @@ msgstr "4K"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7647
 msgid "Aspect ratio"
-msgstr "Соотношение сторон"
+msgstr "Формат экрана"
 
 #: title/pc5_ui.c:7648
 msgid "Stretched to fill the screen: a 4:3 picture gets wider"
-msgstr "Растянуто на весь экран: картинка 4:3 становится шире"
+msgstr "На весь экран. Изображение 4:3 станет шире"
 
 #: title/pc5_ui.c:7648
 msgid "The picture's own shape, with bars beside a 4:3 one"
-msgstr "Исходная форма картинки, с полосами по бокам у 4:3"
+msgstr "Исходные пропорции. При 4:3 по бокам будут полосы"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7649 title/pc5_ui_enhancements_draw.h:145
@@ -3592,13 +3591,11 @@ msgstr "Сохранить"
 #: title/pc5_ui.c:7653
 msgid ""
 "4 GB even for a game not made for it: room for mods; Auto if it misbehaves"
-msgstr ""
-"4 ГБ даже для игры, не рассчитанной на это: место для модов; «Авто», если "
-"игра сбоит"
+msgstr "Принудительно 4 ГБ для модов. При сбоях верните «Авто»"
 
 #: title/pc5_ui.c:7654
 msgid "2 GB, or 4 GB for a game made for it, as on Windows"
-msgstr "2 ГБ или 4 ГБ для игры, рассчитанной на это, как в Windows"
+msgstr "Как в Windows — 2 ГБ или 4 ГБ при поддержке игрой"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7662
@@ -3607,37 +3604,35 @@ msgstr "Видеопамять"
 
 #: title/pc5_ui.c:7664
 msgid "All the console's; Auto if the game says there is too little"
-msgstr "Вся память консоли; «Авто», если игра пишет, что её мало"
+msgstr "Вся память консоли. При нехватке памяти верните «Авто»"
 
 #: title/pc5_ui.c:7665
 msgid "All 8 GB: the game may take memory the rest of it needs"
-msgstr "Все 8 ГБ: игра может занять память, нужную остальному"
+msgstr "Все 8 ГБ. Остальным процессам может не хватить памяти"
 
 #: title/pc5_ui.c:7667
 msgid "2 GB at most, so older games don't get confused"
-msgstr "Не больше 2 ГБ, чтобы старые игры не запутались"
+msgstr "До 2 ГБ для совместимости со старыми играми"
 
 #: title/pc5_ui.c:7668
 msgid ""
 "4 GB, so the game leaves room for the rest: the console's memory is shared"
-msgstr "4 ГБ, чтобы игра оставляла место остальному: память консоли общая"
+msgstr "4 ГБ из общей памяти консоли. Остальное доступно игре"
 
 #: title/pc5_ui.c:7670
 msgid ""
 "Less for textures, more for the game: for one that runs out of memory"
-msgstr "Меньше на текстуры, больше игре: если ей не хватает памяти"
+msgstr "Меньше памяти для текстур, больше для игры"
 
 #: title/pc5_ui.c:7672
 msgid "More for a game that says there is too little; Auto if it misbehaves"
-msgstr "Больше для игры, которая видит слишком мало; Авто, если сбоит"
+msgstr "Больше видеопамяти для игры. При сбоях верните «Авто»"
 
 #: title/pc5_ui.c:7673
 msgid ""
 "More for the game's textures, less for the rest; Auto if it runs out of "
 "memory"
-msgstr ""
-"Больше для текстур игры, меньше для остального; Авто, если не хватает "
-"памяти"
+msgstr "Больше памяти для текстур. При нехватке памяти верните «Авто»"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7674
@@ -3679,36 +3674,35 @@ msgstr "6 ГБ"
 #: title/pc5_ui.c:7685
 msgid ""
 "Each sound on its own speaker of a surround system; Stereo if it is silent"
-msgstr ""
-"Каждый звук из своей колонки системы объёмного звука; Стерео, если тихо"
+msgstr "Объёмный звук. Если звука нет, верните «Стерео»"
 
 #: title/pc5_ui.c:7686
 msgid ""
 "Two speakers, for a TV or headphones; 5.1 or 7.1 for a surround system"
-msgstr "Две колонки, для ТВ или наушников; 5.1 или 7.1 для объёмного звука"
+msgstr ""
+"Два канала для ТВ или наушников. Для объёмного звука выберите 5.1 или 7.1"
 
 #: title/pc5_ui.c:7691
 msgid "The game's work takes turns, as on a PC: steadier for some games"
-msgstr "Работа игры идёт по очереди, как на ПК: стабильнее в некоторых играх"
+msgstr "Последовательная обработка, как на ПК. Может повысить стабильность"
 
 #: title/pc5_ui.c:7691
 msgid "Fastest for most games; turn on if it freezes or stutters"
-msgstr ""
-"Быстрее всего для большинства игр; включите, если игра зависает или "
-"подтормаживает"
+msgstr "Обычно самый быстрый режим. Включите при зависаниях и рывках"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7695
 msgid "CPU cores"
-msgstr ""
+msgstr "Ядра ЦП"
 
 #: title/pc5_ui.c:7696
 msgid "Limits how many processor cores the game sees; All for most games"
-msgstr ""
+msgstr "Сколько ядер видит игра. Обычно подходят все"
 
 #: title/pc5_ui.c:7697
 msgid "All of the console's cores; try 4 if a game hangs or won't start"
 msgstr ""
+"Доступны все ядра. Если игра зависает или не запускается, попробуйте 4"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7701 title/pc5_ui.c:8808
@@ -3717,15 +3711,15 @@ msgstr "Обложка"
 
 #: title/pc5_ui.c:7702
 msgid "Another of those found, or search by another name"
-msgstr "Другая из найденных или поиск по другому названию"
+msgstr "Другая обложка или поиск по названию"
 
 #: title/pc5_ui.c:7707
 msgid "Choose a background image or a silent video"
-msgstr "Выберите фоновую картинку или беззвучное видео"
+msgstr "Картинка или видео без звука"
 
 #: title/pc5_ui.c:7708
 msgid "Another of those found, search by another name, or none"
-msgstr "Другой из найденных, поиск по другому названию или без фона"
+msgstr "Другой фон, поиск по названию или без фона"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7712 title/pc5_ui.c:8808
@@ -3735,79 +3729,71 @@ msgstr "Фоновая картинка"
 #: title/pc5_ui.c:7713
 msgid ""
 "Choose a still image; it also appears when video playback is unavailable"
-msgstr ""
-"Выберите картинку; она показывается и тогда, когда видео не воспроизводится"
+msgstr "Картинка на случай, если видео не воспроизводится"
 
 #: title/pc5_ui.c:7718
 msgid "Choose or remove this game's silent background video"
-msgstr "Выберите или удалите беззвучное фоновое видео этой игры"
+msgstr "Выбрать или удалить фоновое видео без звука"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7722
 msgid "Choose video file"
-msgstr "Выбрать видеофайл"
+msgstr "Выбрать видео"
 
 #: title/pc5_ui.c:7723
 msgid ""
 "Import H.264 video to console storage; experimental 1080p/60, without audio"
-msgstr ""
-"Импорт видео H.264 в хранилище консоли; экспериментально 1080p/60, без "
-"звука"
+msgstr "Импорт H.264 без звука на консоль. 1080p/60 в тестовом режиме"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7727
 msgid "Remove background video"
-msgstr "Удалить фоновое видео"
+msgstr "Удалить видео"
 
 #: title/pc5_ui.c:7728
 msgid ""
 "Delete the imported video and return to the background image; keep the "
 "source file"
-msgstr ""
-"Удалить импортированное видео и вернуть фоновую картинку; исходный файл "
-"останется"
+msgstr "Вернуть картинку и удалить копию видео. Оригинал останется"
 
 #: title/pc5_ui.c:7733
 msgid "Choose or remove the music that plays on this game's cover"
-msgstr "Выберите или удалите музыку, которая играет на обложке этой игры"
+msgstr "Выбрать или удалить музыку для обложки"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7737
 msgid "Choose music file"
-msgstr "Выбрать музыкальный файл"
+msgstr "Выбрать музыку"
 
 #: title/pc5_ui.c:7738
 msgid ""
 "Import MP3 or WAV to console storage: plays on this cover, even without USB"
-msgstr ""
-"Импорт MP3 или WAV в хранилище консоли: играет на этой обложке даже без USB"
+msgstr "Импорт MP3 или WAV на консоль. Музыка играет и без USB"
 
 #: title/pc5_ui.c:7743
 msgid ""
 "Its cover, background and loading screen, and its music and video settings"
-msgstr "Обложка, фон и экран загрузки, а также настройки музыки и видео"
+msgstr "Обложка, фон, экран загрузки, музыка и видео"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7747
 msgid "Music, video and backup"
-msgstr "Музыка, видео и копия"
+msgstr "Медиа и копия"
 
 #: title/pc5_ui.c:7748
 msgid ""
 "Music volume and start, video loop, framing, darkness and appearance backup"
 msgstr ""
-"Громкость и начало музыки, повтор видео, кадрирование, затемнение и копия "
-"оформления"
+"Громкость, начало трека, повтор, обрезка, затемнение и копия оформления"
 
 #: title/pc5_ui.c:7754
 msgid "The picture shown while it starts: PC5's own, or one of yours"
-msgstr "Картинка при запуске: PC5 или ваша"
+msgstr "Ваша картинка или заставка PC5"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7755
-#, fuzzy
 msgid "Own"
-msgstr "Вкл."
+msgstr "Свой"
 
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:7755
@@ -3816,29 +3802,27 @@ msgstr "PC5"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7759
-#, fuzzy
 msgid "Choose image file"
-msgstr "Выбрать видеофайл"
+msgstr "Выбрать картинку"
 
 #: title/pc5_ui.c:7760
 msgid ""
 "A JPEG or PNG from a USB drive or the console; Square: from your phone"
-msgstr "JPEG или PNG с USB или консоли; Квадрат: с телефона"
+msgstr "JPEG или PNG с USB или консоли. «Квадрат» — загрузка с телефона"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7764
-#, fuzzy
 msgid "Use its background"
-msgstr "Её фон"
+msgstr "Взять фон игры"
 
 #: title/pc5_ui.c:7765
 msgid "Its background picture, as its loading screen"
-msgstr "Её фон как экран загрузки"
+msgstr "Использовать фон игры при загрузке"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7769
 msgid "Use PC5's"
-msgstr "Взять PC5"
+msgstr "Заставка PC5"
 
 #: title/pc5_ui.c:7770
 msgid "Back to PC5's own loading screen for it"
@@ -3847,29 +3831,27 @@ msgstr "Вернуть экран загрузки PC5"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7774
 msgid "Remove library music"
-msgstr "Удалить музыку библиотеки"
+msgstr "Удалить музыку"
 
 #: title/pc5_ui.c:7775
 msgid "Delete this game's imported music; the original source file is kept"
-msgstr "Удалить импортированную музыку этой игры; исходный файл останется"
+msgstr "Удалить копию трека для этой игры. Оригинал останется"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7779 title/pc5_ui.c:8808
 msgid "Tile picture"
-msgstr "Картинка плитки"
+msgstr "Значок плитки"
 
 #: title/pc5_ui.c:7780
 msgid ""
 "Its home screen tile's picture: a square one found online, or one made "
 "from its cover"
-msgstr ""
-"Картинка её плитки на главном экране: квадратная, найденная в сети, или "
-"сделанная из обложки"
+msgstr "Квадратный значок из сети или из обложки игры"
 
 #: title/pc5_ui.c:7784
 #, c-format
 msgid "Its tile, %.40s, starts the game"
-msgstr "Её плитка, %.40s, запускает игру"
+msgstr "Игра запускается с плитки %.40s"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7785
@@ -3878,12 +3860,12 @@ msgstr "Плитка на главном экране"
 
 #: title/pc5_ui.c:7786
 msgid "A tile on the PS5's home screen that starts it"
-msgstr "Плитка на главном экране PS5, которая запускает игру"
+msgstr "Ярлык игры на главном экране PS5"
 
 #: title/pc5_ui.c:7791
 #, c-format
 msgid "Now: %.150s"
-msgstr "Сейчас: %.150s"
+msgstr "Сейчас — %.150s"
 
 #. A menu row's name (about 30 characters fit).
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
@@ -3893,37 +3875,37 @@ msgstr "Сменить программу"
 
 #: title/pc5_ui.c:7799
 msgid "Steam's own library: the game won't find Steam on the console"
-msgstr "Собственная библиотека Steam: игра не найдёт Steam на консоли"
+msgstr "Файлы Steam самой игры. На консоли нет клиента Steam"
 
 #: title/pc5_ui.c:7800
 msgid "Stands in for Steam, which the game asks for; Off if it misbehaves"
-msgstr "Заменяет Steam, который требует игра; «Выкл.», если игра сбоит"
+msgstr "Заменяет клиент Steam. При сбоях выберите «Выкл.»"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7804
 msgid "Steam Online"
-msgstr ""
+msgstr "Steam онлайн"
 
 #: title/pc5_ui.c:7805
 msgid "Uses your signed-in Steam account for real Valve multiplayer tickets"
-msgstr ""
+msgstr "Для сетевой игры используется ваш аккаунт Steam и авторизация Valve"
 
 #: title/pc5_ui.c:7806
 msgid "Offline Steam emulator only; turn On for online Steam multiplayer"
-msgstr ""
+msgstr "Только эмулятор Steam. Для игры по сети включите Steam онлайн"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7810
 msgid "Direct system calls"
-msgstr ""
+msgstr "Прямые системные вызовы"
 
 #: title/pc5_ui.c:7811
 msgid "Calls the game makes to the system reach Wine; the rest go slower"
-msgstr ""
+msgstr "Прямые вызовы игры передаются Wine. Остальные работают медленнее"
 
 #: title/pc5_ui.c:7812
 msgid "Off for most games; On for one that calls the system directly"
-msgstr ""
+msgstr "Включайте только для игр с прямыми системными вызовами"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7816 title/pc5_ui.c:9024
@@ -3932,7 +3914,7 @@ msgstr "Файлы игры"
 
 #: title/pc5_ui.c:7817
 msgid "Its folder: copy, move, rename and delete its files"
-msgstr "Её папка: копирование, перемещение, переименование и удаление файлов"
+msgstr "Копировать, перемещать, переименовывать и удалять файлы игры"
 
 #. A menu row's name (about 30 characters fit).
 #. In a question window: the title, its text, or a button's label (keep buttons short).
@@ -3944,7 +3926,7 @@ msgstr "Обновить"
 
 #: title/pc5_ui.c:7822
 msgid "A newer copy from USB; its saves and settings stay"
-msgstr "Более новая копия с USB; сохранения и настройки останутся"
+msgstr "Новая версия с USB. Сохранения и настройки останутся"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7826
@@ -3953,39 +3935,39 @@ msgstr "Сообщить о проблеме"
 
 #: title/pc5_ui.c:7827
 msgid "A QR code for GitHub's form, filled in from the game's newest log"
-msgstr "QR-код формы GitHub, заполненной по последнему журналу игры"
+msgstr "QR-код формы GitHub с данными из последнего журнала игры"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7831
 msgid "Report it works"
-msgstr ""
+msgstr "Сообщить об успехе"
 
 #: title/pc5_ui.c:7832
 msgid ""
 "A QR code for the game compatibility form, filled in: adds the game to the "
 "list"
-msgstr ""
+msgstr "QR-код с готовой формой для добавления игры в список совместимости"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7836
-#, fuzzy
 msgid "Settings that worked"
-msgstr "Настройки, которые помогли"
+msgstr "Проверенные настройки"
 
 #: title/pc5_ui.c:7837
 msgid "A player's settings for it, from the game compatibility list"
-msgstr ""
+msgstr "Настройки другого игрока из списка совместимости"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:7841
 msgid "Reset Windows"
-msgstr ""
+msgstr "Сбросить Windows"
 
 #: title/pc5_ui.c:7842
 msgid ""
 "Makes its Windows new, as a fresh install's; its files, saves and settings "
 "stay"
 msgstr ""
+"Установить Windows заново. Файлы игры, сохранения и настройки PC5 останутся"
 
 #. A menu row's name (about 30 characters fit).
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
@@ -3995,25 +3977,23 @@ msgstr "Удалить"
 
 #: title/pc5_ui.c:7847
 msgid "Deletes the game, or keeps its saves for later"
-msgstr "Удаляет игру или оставляет её сохранения на потом"
+msgstr "Удаление игры с возможностью оставить сохранения"
 
 #: title/pc5_ui.c:7860
 msgid "What the game sees when you play with the controller."
-msgstr "Что видит игра, когда вы играете на контроллере."
+msgstr "Как игра распознаёт ваш геймпад."
 
 #: title/pc5_ui.c:7861
 msgid "Xbox controller: what most PC games expect. Try this first."
-msgstr ""
-"Контроллер Xbox: то, чего ждёт большинство игр для PC. Попробуйте сначала "
-"его."
+msgstr "«Геймпад Xbox» подходит большинству игр для ПК. Начните с него."
 
 #: title/pc5_ui.c:7862
 msgid ""
 "DualSense: a PS5 controller plugged into a PC, with PlayStation buttons in "
 "games that support it."
 msgstr ""
-"DualSense: контроллер PS5, подключённый к ПК, с кнопками PlayStation в "
-"играх, которые их поддерживают."
+"DualSense работает как на ПК. В совместимых играх видны значки кнопок "
+"PlayStation."
 
 #: title/pc5_ui.c:7863
 msgid ""
@@ -4021,17 +4001,14 @@ msgid ""
 "keys and the sticks move the mouse; Button mapping changes which key each "
 "one sends."
 msgstr ""
-"Клавиатура и мышь: для игр без поддержки контроллера. Кнопки нажимают "
-"клавиши, а джойстики двигают мышь; в разделе «Назначение кнопок» можно "
-"выбрать, какую клавишу отправляет каждая."
+"«Клавиатура и мышь» подходит играм без поддержки геймпада. Стики двигают "
+"курсор. Клавиши можно сменить в «Назначении кнопок»."
 
 #: title/pc5_ui.c:7866
 msgid ""
 "What each button, stick and the touchpad sends to the game with Keyboard & "
 "mouse."
-msgstr ""
-"Что каждая кнопка, каждый джойстик и сенсорная панель отправляют игре в "
-"режиме «Клавиатура и мышь»."
+msgstr "Действия кнопок, стиков и тачпада в режиме «Клавиатура и мышь»."
 
 #: title/pc5_ui.c:7867
 msgid ""
@@ -4039,53 +4016,53 @@ msgid ""
 "each half's click and each quick swipe up, down, left or right), or Mouse "
 "(a finger moves the pointer, like a laptop's)."
 msgstr ""
-"Сенсорная панель: «Одна кнопка» (нажатие отправляет одну клавишу), "
-"«Половины и свайпы» (по клавише на нажатие каждой половины и на каждый "
-"быстрый свайп вверх, вниз, влево или вправо) или «Мышь» (палец двигает "
-"указатель, как на ноутбуке)."
+"Тачпад может работать как одна кнопка или мышь. В режиме «Половины и "
+"свайпы» каждой половине и свайпам в четырёх направлениях назначаются "
+"отдельные клавиши."
 
 #: title/pc5_ui.c:7868
 msgid "Two-finger click: PC5's on-screen keyboard, or a key of its own."
 msgstr ""
-"Нажатие двумя пальцами: экранная клавиатура PC5 или отдельная клавиша."
+"Нажатие двумя пальцами открывает экранную клавиатуру PC5 или заменяет одну "
+"клавишу."
 
 #: title/pc5_ui.c:7869
 msgid "Save as my mapping keeps your layout for every game set up after it."
-msgstr ""
-"«Сохранить как мою раскладку» применяет вашу раскладку ко всем играм, "
-"настроенным после этого."
+msgstr "Нажмите «Сохранить раскладку», чтобы использовать её для новых игр."
 
 #: title/pc5_ui.c:7872
 msgid "Whether the game sees the Create button."
-msgstr ""
+msgstr "Передавать ли игре нажатия кнопки Create."
 
 #: title/pc5_ui.c:7873
 msgid ""
 "Sent: the game sees it, as Back (Select) on an Xbox controller or as "
 "Create on a DualSense."
 msgstr ""
+"Если передавать, игра распознаёт кнопку как Back (Select) на Xbox или "
+"Create на DualSense."
 
 #: title/pc5_ui.c:7874
 msgid ""
 "Not sent: the game never sees it, so taking a screenshot with the PS5's "
 "Create button doesn't press anything in the game."
 msgstr ""
+"Если не передавать, снимок экрана кнопкой Create на PS5 не вызовет "
+"действий в игре."
 
 #: title/pc5_ui.c:7877
 msgid "Whether the mouse pointer shows over the game."
-msgstr "Показывается ли указатель мыши поверх игры."
+msgstr "Показывать ли курсор поверх игры."
 
 #: title/pc5_ui.c:7878
 msgid "Normal: the game decides, as on a PC."
-msgstr "Обычный: решает игра, как на ПК."
+msgstr "В обычном режиме видимость задаёт игра, как на ПК."
 
 #: title/pc5_ui.c:7879
 msgid ""
 "Auto-hide: hidden after 5 seconds without moving or clicking, for a game "
 "that leaves it on the screen."
-msgstr ""
-"Автоскрытие: скрывается через 5 секунд без движения и нажатий, для игры, "
-"которая оставляет его на экране."
+msgstr "«Автоскрытие» убирает курсор после 5 секунд без движения и щелчков."
 
 #: title/pc5_ui.c:7882
 msgid ""
@@ -4093,166 +4070,172 @@ msgid ""
 "every game; the others are for a game that won't start or shows a wrong "
 "picture."
 msgstr ""
-"Как на консоли создаётся картинка игры. «Авто» подходит почти для любой "
-"игры; остальные — для игры, которая не запускается или показывает "
-"неправильную картинку."
+"«Авто» подходит большинству игр. Меняйте режим графики при проблемах с "
+"запуском или изображением."
 
 #: title/pc5_ui.c:7884
 msgid ""
 "Alternative: another way to draw the game. Try it if the picture is wrong "
 "with Auto."
-msgstr ""
-"Альтернативный: другой способ отрисовки игры. Попробуйте его, если с "
-"«Авто» картинка неправильная."
+msgstr "Выберите «Другой», если в режиме «Авто» изображение искажено."
 
 #: title/pc5_ui.c:7885
 msgid ""
 "2D only: for a 2D game that flickers or shows only part of its screen."
 msgstr ""
-"Только 2D: для 2D-игры, которая мерцает или показывает только часть своего "
-"экрана."
+"«Только 2D» подходит, если в 2D-игре изображение мерцает или видно лишь "
+"его часть."
 
 #: title/pc5_ui.c:7887
 msgid ""
 "Alternative: slower than Auto. Try it if the game won't start or its "
 "picture is wrong."
 msgstr ""
-"Альтернативный: медленнее, чем «Авто». Попробуйте его, если игра не "
-"запускается или её картинка неправильная."
+"«Другой» медленнее режима «Авто». Попробуйте при проблемах с запуском или "
+"изображением."
 
 #: title/pc5_ui.c:7889
 msgid ""
 "Auto: OpenGL is ready for the game in case it asks for it while it runs."
-msgstr ""
+msgstr "В режиме «Авто» игра может использовать OpenGL в любой момент."
 
 #: title/pc5_ui.c:7890
 msgid ""
 "Windows only: without OpenGL. Try it if the game starts or draws worse "
 "with Auto."
 msgstr ""
+"«Только Windows» отключает OpenGL. Попробуйте, если в режиме «Авто» есть "
+"проблемы с запуском или изображением."
 
 #: title/pc5_ui.c:7892
 msgid ""
 "Alternative: another way to draw the game. Try it if the picture is wrong "
 "with Auto. Some mods need it."
 msgstr ""
-"Альтернативный: другой способ отрисовки игры. Попробуйте его, если с "
-"«Авто» картинка неправильная. Он нужен некоторым модам."
+"Выберите «Другой» при искажениях в режиме «Авто». Он также нужен некоторым "
+"модам."
 
 #: title/pc5_ui.c:7893
 msgid "Compatibility (slow): the slowest, but it starts the most games."
 msgstr ""
-"Совместимый (медленный): самый медленный, зато запускает больше всего игр."
+"«Совместимость» запускает больше всего игр, но работает медленнее других "
+"режимов."
 
 #: title/pc5_ui.c:7895
 msgid "Choose the row to see each one with what it does."
-msgstr "Выберите строку, чтобы увидеть каждый вариант и что он делает."
+msgstr "Выберите строку для просмотра вариантов и описаний."
 
 #: title/pc5_ui.c:7898
 msgid ""
 "Makes extra frames between the game's own, so movement looks smoother. It "
 "can add a little delay to the controls."
 msgstr ""
-"Создаёт дополнительные кадры между кадрами игры, чтобы движение выглядело "
-"плавнее. Может немного добавить задержку управления."
+"Дополнительные кадры делают движение плавнее. Возможна небольшая задержка "
+"управления."
 
 #: title/pc5_ui.c:7899
 msgid "30 → 60 fps: the game is held at 30 fps and shown at 60."
-msgstr "30 → 60 fps: игра удерживается на 30 кадрах/с и показывается с 60."
+msgstr "В режиме 30 → 60 игра выдаёт 30 кадр/с, на экране видно 60."
 
 #: title/pc5_ui.c:7900
 msgid ""
 "60 → 120 fps: held at 60 and shown at 120, on a 120 Hz TV with 120 Hz "
 "output on in Settings."
 msgstr ""
-"60 → 120 fps: удерживается на 60 и показывается со 120, на телевизоре 120 "
-"Гц, если в «Настройках» включён «Вывод 120 Гц»."
+"В режиме 60 → 120 игра выдаёт 60 кадр/с, на экране видно 120. Нужен ТВ 120 "
+"Гц и «Вывод 120 Гц» в настройках."
 
 #: title/pc5_ui.c:7901
 msgid ""
 "40 → 120 fps: held at 40, two frames made between each two, for a game "
 "that can't hold 60."
 msgstr ""
-"40 → 120 fps: удерживается на 40, между каждыми двумя создаются два кадра, "
-"для игры, которая не держит 60."
+"В режиме 40 → 120 между кадрами игры создаются два дополнительных. Для "
+"игр, которые не держат 60 кадр/с."
 
 #: title/pc5_ui.c:7904
 msgid ""
 "Holds the game to a steady frame rate. A game that jumps between fast and "
 "slow feels smoother kept at a rate it can always reach."
 msgstr ""
+"Ограничение частоты кадров сглаживает рывки. Выберите частоту, которую "
+"игра держит стабильно."
 
 #: title/pc5_ui.c:7905
 msgid "30 fps: for a demanding game that can't hold 60."
-msgstr ""
+msgstr "30 кадр/с подойдут требовательным играм, которые не держат 60."
 
 #: title/pc5_ui.c:7906
 msgid ""
 "40 or 60 fps: with 120 Hz output on in Settings and a TV that takes it, "
 "where 40 is shown evenly."
 msgstr ""
+"Для 40 или 60 кадр/с включите вывод 120 Гц в настройках. Нужен телевизор с "
+"поддержкой 120 Гц. Тогда и 40 кадр/с будут плавными."
 
 #: title/pc5_ui.c:7907
 msgid ""
 "It works on games drawn with DirectX, OpenGL or Vulkan. It is off while "
 "Frame generation is on."
 msgstr ""
+"Работает с DirectX, OpenGL и Vulkan. При генерации кадров лимит отключён."
 
 #: title/pc5_ui.c:7910
 msgid ""
 "The size the game is drawn at. The console always shows 4K, so a smaller "
 "picture is scaled up."
 msgstr ""
-"Размер, в котором отрисовывается игра. Консоль всегда показывает 4K, "
-"поэтому картинка меньшего размера увеличивается."
+"Разрешение игры. Консоль всегда выводит 4K, поэтому изображение меньшего "
+"размера увеличивается."
 
 #: title/pc5_ui.c:7911
 msgid "1080p: the fastest, and right for most games."
-msgstr "1080p: самое быстрое и подходит большинству игр."
+msgstr "1080p — самый быстрый режим. Подходит большинству игр."
 
 #: title/pc5_ui.c:7912
 msgid "1440p: sharper, but slower."
-msgstr "1440p: чётче, но медленнее."
+msgstr "1440p — чётче, но медленнее."
 
 #: title/pc5_ui.c:7913
 msgid ""
 "4K: the sharpest, four times the work of 1080p: only for light games."
 msgstr ""
-"4K: самое чёткое, вчетверо больше работы, чем 1080p: только для "
-"нетребовательных игр."
+"4K — самая чёткая картинка и вчетверо больше нагрузка, чем при 1080p. "
+"Только для нетребовательных игр."
 
 #: title/pc5_ui.c:7916
 msgid "The shape of the picture on the TV."
-msgstr "Форма картинки на телевизоре."
+msgstr "Пропорции изображения на экране."
 
 #: title/pc5_ui.c:7917
 msgid ""
 "Keep: the picture's own shape. An older 4:3 game gets black bars at the "
 "sides."
 msgstr ""
-"Сохранить: исходная форма картинки. У старой игры 4:3 будут чёрные полосы "
-"по бокам."
+"«Сохранить» оставляет исходные пропорции. При 4:3 по бокам видны чёрные "
+"полосы."
 
 #: title/pc5_ui.c:7918
 msgid "Stretch: fills the whole screen, so a 4:3 picture gets wider."
-msgstr ""
-"Растянуть: заполняет весь экран, поэтому картинка 4:3 становится шире."
+msgstr "«Растянуть» заполняет весь экран. Изображение 4:3 станет шире."
 
 #: title/pc5_ui.c:7921
 msgid "How much memory an older 32-bit game may use."
-msgstr "Сколько памяти может использовать старая 32-битная игра."
+msgstr "Лимит памяти для старых 32-битных игр."
 
 #: title/pc5_ui.c:7922
 msgid "Auto: as on Windows, 4 GB for a game made for it, otherwise 2 GB."
-msgstr "Авто: как в Windows, 4 ГБ для игры, рассчитанной на это, иначе 2 ГБ."
+msgstr ""
+"В режиме «Авто», как в Windows, доступно 4 ГБ, если игра их поддерживает. "
+"Иначе 2 ГБ."
 
 #: title/pc5_ui.c:7923
 msgid ""
 "4 GB: for a game that runs out of memory, often with big mods. Set it back "
 "to Auto if the game misbehaves."
 msgstr ""
-"4 ГБ: для игры, которой не хватает памяти, часто с большими модами. Если "
-"игра сбоит, верните «Авто»."
+"Выберите 4 ГБ, если игре не хватает памяти, например с крупными модами. "
+"При сбоях верните «Авто»."
 
 #: title/pc5_ui.c:7926
 msgid ""
@@ -4260,48 +4243,45 @@ msgid ""
 "memory is shared by the game and its graphics, so more for graphics leaves "
 "less for the game."
 msgstr ""
-"Сколько видеопамяти консоль сообщает игре. Память PS5 делят игра и её "
-"графика, поэтому чем больше графике, тем меньше игре."
+"Сколько видеопамяти видит игра. Память PS5 общая. Чем больше выделено на "
+"графику, тем меньше остаётся игре."
 
 #: title/pc5_ui.c:7928
 msgid ""
 "512 MB or 1 GB: less for textures, more for the game, for one that runs "
 "out of memory."
-msgstr ""
-"512 МБ или 1 ГБ: меньше на текстуры, больше игре, если ей не хватает "
-"памяти."
+msgstr "Выберите 512 МБ или 1 ГБ, чтобы отдать часть памяти текстур игре."
 
 #: title/pc5_ui.c:7929
 msgid ""
 "Auto: 2 GB at most, so older games don't get confused by a large number."
 msgstr ""
-"Авто: не больше 2 ГБ, чтобы старые игры не запутались из-за большого числа."
+"«Авто» ограничивает объём до 2 ГБ для совместимости со старыми играми."
 
 #: title/pc5_ui.c:7930
 msgid ""
 "3 GB or Maximum: for a game that says there is too little. Set it back to "
 "Auto if it misbehaves."
 msgstr ""
-"3 ГБ или Максимум: для игры, которая видит слишком мало. Если сбоит, "
-"верните Авто."
+"Если игра видит слишком мало памяти, выберите 3 ГБ или «Максимум». При "
+"сбоях верните «Авто»."
 
 #: title/pc5_ui.c:7932
 msgid ""
 "2 GB or 3 GB: less for textures, more for the game, for one that runs out "
 "of memory."
-msgstr ""
-"2 ГБ или 3 ГБ: меньше на текстуры, больше игре, если ей не хватает памяти."
+msgstr "Выберите 2 или 3 ГБ, чтобы отдать часть памяти текстур игре."
 
 #: title/pc5_ui.c:7933
 msgid "Auto: 4 GB, room for both."
-msgstr "Авто: 4 ГБ, места хватает обоим."
+msgstr "В режиме «Авто» выделяется 4 ГБ. Памяти хватает и игре, и графике."
 
 #: title/pc5_ui.c:7934
 msgid ""
 "5 GB or 6 GB: more for textures. Set it back to Auto if the game runs out "
 "of memory."
 msgstr ""
-"5 ГБ или 6 ГБ: больше для текстур. Если игре не хватает памяти, верните "
+"Выберите 5 или 6 ГБ для текстур. Если игре не хватает памяти, верните "
 "«Авто»."
 
 #: title/pc5_ui.c:7935
@@ -4309,141 +4289,161 @@ msgid ""
 "Maximum: all of it, only for a game that won't start because it sees too "
 "little."
 msgstr ""
-"Максимум: вся, только для игры, которая не запускается, потому что видит "
-"слишком мало."
+"«Максимум» даёт всю память. Только для игр, которые не запускаются из-за "
+"нехватки видеопамяти."
 
 #: title/pc5_ui.c:7939
 msgid "How many speakers the game is told the console has."
-msgstr "Сколько колонок, по словам консоли, видит игра."
+msgstr "Сколько звуковых каналов видит игра."
 
 #: title/pc5_ui.c:7940
 msgid "Stereo: two, right for a TV or headphones."
-msgstr "Стерео: две, для ТВ или наушников."
+msgstr "«Стерео» — два канала для ТВ или наушников."
 
 #: title/pc5_ui.c:7941
 msgid ""
 "5.1 or 7.1: the game plays each sound on its own speaker of a surround "
 "system, and the PS5 sends it on as it does its own games' sound."
 msgstr ""
-"5.1 или 7.1: игра выводит каждый звук в свою колонку системы объёмного "
-"звука, а PS5 передаёт его так же, как звук своих игр."
+"Для объёмного звука выберите 5.1 или 7.1. PS5 передаст звук каждого канала "
+"на нужную колонку."
 
 #: title/pc5_ui.c:7942
 msgid ""
 "If the game is silent or plays only from the front, set it back to Stereo."
-msgstr "Если в игре нет звука или он только спереди, верните Стерео."
+msgstr "Если звука нет или он идёт только спереди, верните «Стерео»."
 
 #: title/pc5_ui.c:7945
 msgid ""
 "Changes how the game's work is shared out on the console's processor."
-msgstr "Меняет, как работа игры распределяется по процессору консоли."
+msgstr "Меняет распределение нагрузки на процессор консоли."
 
 #: title/pc5_ui.c:7946
 msgid "Off: the fastest for most games."
-msgstr "Выкл.: быстрее всего для большинства игр."
+msgstr "Без этой функции большинство игр работают быстрее."
 
 #: title/pc5_ui.c:7947
 msgid ""
 "On: the game's work takes turns, as on a PC. Try it if the game freezes, "
 "stutters or hangs while loading; it can be a little slower."
 msgstr ""
-"Вкл.: работа игры идёт по очереди, как на ПК. Попробуйте, если игра "
-"зависает, подтормаживает или застревает при загрузке; может быть чуть "
-"медленнее."
+"Включите при рывках или зависаниях, в том числе при загрузке. Задачи "
+"выполняются по очереди, как на ПК. Возможны замедления."
 
 #: title/pc5_ui.c:7950
 msgid "Limits how many processor cores the game is told the console has."
-msgstr ""
+msgstr "Ограничивает число ядер процессора, доступных игре."
 
 #: title/pc5_ui.c:7951
 msgid "All: every core, right for most games."
-msgstr ""
+msgstr "Большинству игр подходят все ядра."
 
 #: title/pc5_ui.c:7952
 msgid ""
 "4, 6 or 8: try 4 for a game that hangs on a black screen or runs badly "
 "with all cores, such as SP Football Life 2027."
 msgstr ""
+"Можно выбрать 4, 6 или 8 ядер. Если игра зависает на чёрном экране или "
+"тормозит на всех ядрах, как SP Football Life 2027, попробуйте 4."
 
 #: title/pc5_ui.c:7955
 msgid ""
 "A few games skip Windows' usual functions and call the system directly, as "
 "SP Football Life 2027 does. The console refuses those calls."
 msgstr ""
+"Некоторые игры, включая SP Football Life 2027, обращаются к системе в "
+"обход обычных функций Windows. Консоль отклоняет такие вызовы."
 
 #: title/pc5_ui.c:7956
 msgid ""
 "On: PC5 passes them on, so such a game can start. It needs kstuff-ng with "
 "SUD; with other kstuff it changes nothing."
 msgstr ""
+"Включите параметр, чтобы PC5 передавал вызовы и игра могла запуститься. "
+"Работает только с kstuff-ng с поддержкой SUD."
 
 #: title/pc5_ui.c:7957
 msgid ""
 "It also sends the game's other calls a longer way, so leave it Off for a "
 "game that doesn't need it."
 msgstr ""
+"Остальные вызовы при этом замедляются. Оставьте параметр выключенным, если "
+"игре он не нужен."
 
 #: title/pc5_ui.c:7960
 msgid ""
 "Many PC games need Steam running to start. The console has no Steam, so "
 "PC5 stands in for it."
 msgstr ""
-"Многим играм для PC для запуска нужен работающий Steam. На консоли Steam "
-"нет, поэтому PC5 заменяет его."
+"Многим играм для ПК нужен запущенный Steam. На консоли его заменяет PC5."
 
 #: title/pc5_ui.c:7961
 msgid "Auto: the game starts as if Steam were running, offline."
-msgstr "Авто: игра запускается так, будто Steam работает, в офлайн-режиме."
+msgstr "В режиме «Авто» игра видит Steam в автономном режиме."
 
 #: title/pc5_ui.c:7962
 msgid ""
 "Off: the game's own Steam files are used. It won't find Steam and may not "
 "start; only for a game that misbehaves with Auto."
 msgstr ""
-"Выкл.: используются собственные файлы Steam самой игры. Она не найдёт "
-"Steam и может не запуститься; только для игры, которая сбоит с «Авто»."
+"«Выкл.» оставляет файлы Steam самой игры. Без клиента Steam игра может не "
+"запуститься. Используйте при сбоях в режиме «Авто»."
 
 #: title/pc5_ui.c:7965
 msgid ""
 "Lets supported Steam multiplayer games sign in online using your Steam "
 "account in PC5, without running steam.exe."
 msgstr ""
+"В сетевых играх с поддержкой Steam можно войти через аккаунт Steam в PC5 "
+"без запуска steam.exe."
 
 #: title/pc5_ui.c:7966
 msgid ""
 "Off: stays offline with the Steam emulator (fastest startup, keeps offline "
 "saves untouched)."
 msgstr ""
+"Если выключено, используется автономный эмулятор Steam. Игра запускается "
+"быстрее, локальные сохранения остаются на месте."
 
 #: title/pc5_ui.c:7967
 msgid ""
 "On: connects to Steam while the game runs and issues real Valve Auth "
 "Session Tickets. Requires Steam sign-in in PC5."
 msgstr ""
+"Если включено, во время игры PC5 подключается к Steam и получает билеты "
+"авторизации Valve. Сначала войдите в Steam через PC5."
 
 #: title/pc5_ui.c:7970
 msgid ""
 "A player who got this game running put their settings in the game "
 "compatibility list (Report it works)."
 msgstr ""
+"Игрок, запустивший эту игру, добавил настройки в список совместимости "
+"через «Сообщить об успехе»."
 
 #: title/pc5_ui.c:7971
 msgid ""
 "Choose it to see what they changed, and use the same settings. The game's "
 "other settings stay as they are."
 msgstr ""
+"Откройте список изменений и примените те же настройки. Остальные параметры "
+"игры останутся прежними."
 
 #: title/pc5_ui.c:7974
 msgid ""
 "Makes the game's Windows new, as a fresh install has it. Use it when a "
 "game that used to work stops starting."
 msgstr ""
+"Возвращает Windows игры в исходное состояние. Помогает, если игра "
+"перестала запускаться."
 
 #: title/pc5_ui.c:7975
 msgid ""
 "What stays: the game's files, its saves in its Windows user folders "
 "(AppData, Documents, Saved Games) and PC5's settings for it."
 msgstr ""
+"Файлы игры, настройки PC5 и сохранения в папках пользователя Windows "
+"(AppData, Documents, Saved Games) останутся."
 
 #: title/pc5_ui.c:7976
 msgid ""
@@ -4451,6 +4451,8 @@ msgid ""
 "registry. Some games keep options or saves there; the old registry is kept "
 "in the game's pc5/reset-backup folder."
 msgstr ""
+"Параметры в реестре Windows сбросятся. Некоторые игры хранят там настройки "
+"и сохранения. Копия реестра останется в папке игры pc5/reset-backup."
 
 #: title/pc5_ui.c:8038
 msgid "About"
@@ -4458,39 +4460,39 @@ msgstr "Подробнее"
 
 #: title/pc5_ui.c:8038 title/pc5_ui.c:8813
 msgid "Receive from phone"
-msgstr "Получить с телефона"
+msgstr "С телефона"
 
 #: title/pc5_ui.c:8066
 msgid "Touchpad + OPTIONS for 2 s still leaves the game"
-msgstr "Сенсорная панель + OPTIONS 2 с по-прежнему выходят из игры"
+msgstr "Для выхода зажмите тачпад и OPTIONS на 2 с"
 
 #: title/pc5_ui.c:8068
 msgid "Two fingers: PC5's on-screen keyboard, or a key of its own"
-msgstr "Два пальца: экранная клавиатура PC5 или отдельная клавиша"
+msgstr "Два пальца — клавиатура PC5 или отдельная клавиша"
 
 #: title/pc5_ui.c:8071
 msgid "A key for each half's click and each quick swipe"
-msgstr "По клавише на нажатие каждой половины и на каждый быстрый свайп"
+msgstr "Отдельные клавиши для обеих половин и свайпов"
 
 #: title/pc5_ui.c:8072
 msgid "A finger moves the pointer; a click sends its key"
-msgstr "Палец двигает указатель; нажатие отправляет свою клавишу"
+msgstr "Палец двигает курсор. Нажатие заменяет клавишу"
 
 #: title/pc5_ui.c:8073
 msgid "The whole touchpad is one button"
-msgstr "Вся сенсорная панель — одна кнопка"
+msgstr "Весь тачпад работает как одна кнопка"
 
 #: title/pc5_ui.c:8083
 msgid "Right stick"
-msgstr "Правый джойстик"
+msgstr "Правый стик"
 
 #: title/pc5_ui.c:8083
 msgid "Left stick"
-msgstr "Левый джойстик"
+msgstr "Левый стик"
 
 #: title/pc5_ui.c:8091
 msgid "Pointer speed"
-msgstr "Скорость указателя"
+msgstr "Скорость курсора"
 
 #. which picture is shown: 3 of 12.
 #: title/pc5_ui.c:8092 title/pc5_ui.c:8286 title/pc5_ui.c:8951
@@ -4500,12 +4502,12 @@ msgstr "%d из %d"
 
 #: title/pc5_ui.c:8095
 msgid "Slow pointer button"
-msgstr "Кнопка замедления указателя"
+msgstr "Замедление"
 
 #. Keep the space at the start or end: the text is joined to another.
 #: title/pc5_ui.c:8099
 msgid "    Slower by"
-msgstr "    Замедлить в"
+msgstr "    Замедлить на"
 
 #: title/pc5_ui.c:8104
 msgid "Click"
@@ -4514,7 +4516,7 @@ msgstr "Нажатие"
 #. A menu row's value, shown at its right: keep it short (about 15 characters).
 #: title/pc5_ui.c:8107
 msgid "Slows the pointer"
-msgstr "Замедляет указатель"
+msgstr "Медленный курсор"
 
 #: title/pc5_ui.c:8109
 msgid "On-screen keyboard"
@@ -4522,15 +4524,15 @@ msgstr "Экранная клавиатура"
 
 #: title/pc5_ui.c:8117
 msgid "Reset to default"
-msgstr "Сбросить по умолчанию"
+msgstr "Сбросить раскладку"
 
 #: title/pc5_ui.c:8120
 msgid "Save as my mapping"
-msgstr "Сохранить как мою раскладку"
+msgstr "Сохранить раскладку"
 
 #: title/pc5_ui.c:8123
 msgid "Use my mapping"
-msgstr "Применить мою раскладку"
+msgstr "Применить раскладку"
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui.c:8135
@@ -4555,39 +4557,43 @@ msgstr "Применить"
 #: title/pc5_ui.c:8157
 #, c-format
 msgid "What %s sends"
-msgstr "Что отправляет %s"
+msgstr "Назначение %s"
 
 #: title/pc5_ui.c:8175
 msgid "The usual way for older games like this one, with their 2D and 3D."
-msgstr "Обычный способ для старых игр вроде этой, с их 2D и 3D."
+msgstr "Обычный режим 2D и 3D для старых игр."
 
 #: title/pc5_ui.c:8176
 msgid ""
 "Draws as Windows programs do, with OpenGL ready in case the game asks for "
 "it. Leave it here unless the game won't start or its picture is wrong."
 msgstr ""
+"Обычный режим Windows с поддержкой OpenGL. Меняйте его только при "
+"проблемах с запуском или изображением."
 
 #: title/pc5_ui.c:8177
 msgid ""
 "The fastest, and what most games want. Leave it here unless the game won't "
 "start or its picture is wrong."
 msgstr ""
-"Самый быстрый, и именно его хочет большинство игр. Оставьте его, если игра "
-"запускается и картинка в порядке."
+"Самый быстрый режим для большинства игр. Оставьте его, если игра "
+"запускается и графика в порядке."
 
 #: title/pc5_ui.c:8179
 msgid ""
 "Draws as Windows programs do, without OpenGL. For a game that starts or "
 "draws worse with Auto."
 msgstr ""
+"Обычный режим Windows без OpenGL. Попробуйте при проблемах с запуском или "
+"изображением в режиме «Авто»."
 
 #: title/pc5_ui.c:8181
 msgid ""
 "Another way to draw the game, slower than Auto. Try it if the game won't "
 "start or its picture is wrong."
 msgstr ""
-"Другой способ отрисовки игры, медленнее, чем «Авто». Попробуйте его, если "
-"игра не запускается или её картинка неправильная."
+"Работает медленнее «Авто». Попробуйте при проблемах с запуском или "
+"изображением."
 
 #: title/pc5_ui.c:8183
 msgid ""
@@ -4595,25 +4601,24 @@ msgid ""
 "2D game that flickers or shows only part of its screen; a game with 3D "
 "scenes won't start with it."
 msgstr ""
-"Рисует всё в 2D, так же как рисуются обычные программы Windows. Для "
-"2D-игры, которая мерцает или показывает только часть своего экрана; игра с "
-"3D-сценами с ним не запустится."
+"Отрисовка в 2D, как в обычных программах Windows. Помогает при мерцании "
+"или обрезанном изображении. Игры с 3D-сценами не запустятся."
 
 #: title/pc5_ui.c:8185
 msgid ""
 "Another way to draw the game. Try it if the picture is wrong with Auto; "
 "faster than Compatibility. Some mods need it."
 msgstr ""
-"Другой способ отрисовки игры. Попробуйте его, если с «Авто» картинка "
-"неправильная; быстрее, чем «Совместимый». Он нужен некоторым модам."
+"Попробуйте при искажениях в режиме «Авто». Быстрее режима «Совместимость». "
+"Нужен некоторым модам."
 
 #: title/pc5_ui.c:8186
 msgid ""
 "The slowest, but it starts the most games. Try it if the game won't start "
 "with the others."
 msgstr ""
-"Самый медленный, зато запускает больше всего игр. Попробуйте его, если "
-"игра не запускается с остальными."
+"Самый медленный режим с лучшей совместимостью. Попробуйте, если остальные "
+"не помогли."
 
 #: title/pc5_ui.c:8207
 #, c-format
@@ -4629,21 +4634,20 @@ msgid ""
 "PC5 runs your PC games with prospero-win: Wine, DXVK for Direct3D 8 to 11, "
 "VKD3D-Proton for Direct3D 12, and Mesa (RADV for Vulkan, Zink for OpenGL)."
 msgstr ""
-"PC5 запускает ваши игры для ПК с помощью prospero-win: Wine, DXVK для "
-"Direct3D 8–11, VKD3D-Proton для Direct3D 12 и Mesa (RADV для Vulkan, Zink "
-"для OpenGL)."
+"PC5 запускает игры для ПК через prospero-win с Wine, DXVK (Direct3D 8–11), "
+"VKD3D-Proton (Direct3D 12) и Mesa (RADV для Vulkan, Zink для OpenGL)."
 
 #: title/pc5_ui.c:8241
 msgid ""
 "Covers come from Steam, GOG, PCGamingWiki and Wikidata, and SteamGridDB "
 "with your key. No game is part of PC5."
 msgstr ""
-"Обложки берутся из Steam, GOG, PCGamingWiki и Wikidata, а также из "
-"SteamGridDB с вашим ключом. Игры не входят в PC5."
+"Обложки из Steam, GOG, PCGamingWiki, Wikidata и SteamGridDB (с вашим "
+"ключом). Игры в комплект не входят."
 
 #: title/pc5_ui.c:8242
 msgid "Free software under the GNU GPL 3.0 or later."
-msgstr "Свободное ПО под лицензией GNU GPL 3.0 или новее."
+msgstr "Свободное ПО под GNU GPL 3.0 или новее."
 
 #. About PC5: the version (2.0.7 · PPSA11018).
 #: title/pc5_ui.c:8251
@@ -4657,12 +4661,12 @@ msgstr "Нравится PC5?"
 
 #: title/pc5_ui.c:8260
 msgid "Buy me a coffee"
-msgstr "Угостите меня кофе"
+msgstr "Угостить кофе"
 
 #: title/pc5_ui.c:8264
 #, c-format
 msgid "Games are kept in %.150s"
-msgstr "Игры хранятся в %.150s"
+msgstr "Игры в %.150s"
 
 #: title/pc5_ui.c:8268
 #, c-format
@@ -4672,7 +4676,7 @@ msgstr "На консоли свободно %s"
 #. · separates parts of a line; keep it.
 #: title/pc5_ui.c:8334
 msgid "Installer · INSTALL folder"
-msgstr ""
+msgstr "Установщик · папка INSTALL"
 
 #: title/pc5_ui.c:8334
 msgid "INSTALL folder"
@@ -4682,7 +4686,7 @@ msgstr "Папка INSTALL"
 #: title/pc5_ui.c:8336
 #, c-format
 msgid "Installer · INSTALL folder, %.20s"
-msgstr ""
+msgstr "Установщик · папка INSTALL, %.20s"
 
 #: title/pc5_ui.c:8336
 #, c-format
@@ -4693,7 +4697,7 @@ msgstr "Папка INSTALL, %.20s"
 #: title/pc5_ui.c:8337
 #, c-format
 msgid "Installer · USB drive %d"
-msgstr ""
+msgstr "Установщик · USB-накопитель %d"
 
 #: title/pc5_ui.c:8352
 msgid "No program found: it will be skipped"
@@ -4798,11 +4802,11 @@ msgstr "Сохранения %s"
 #: title/pc5_ui.c:8414
 #, c-format
 msgid "Kept %d %s %d; installing it again puts them back"
-msgstr "Оставлены %d %s %d; при повторной установке они вернутся"
+msgstr "Оставлены %d %s %d. Вернутся при переустановке"
 
 #: title/pc5_ui.c:8417
 msgid "Kept when it was uninstalled; installing it again puts them back"
-msgstr "Оставлены при удалении; при повторной установке они вернутся"
+msgstr "Сохранены при удалении. Вернутся при переустановке"
 
 #: title/pc5_ui.c:8453
 #, c-format
@@ -4863,13 +4867,14 @@ msgid ""
 "This copy has %s, which its store doesn't ship. Games with it often close "
 "before starting: try a copy as its store ships it."
 msgstr ""
+"Файла %s нет в версии из магазина. С ним игры часто закрываются при "
+"запуске. Попробуйте оригинальную копию из магазина."
 
 #: title/pc5_ui.c:8495
 msgid ""
 "A .NET program: PC5 sets up what it needs the first time a .NET game "
 "starts."
-msgstr ""
-"Программа .NET: PC5 подготовит всё нужное при первом запуске игры .NET."
+msgstr "PC5 настроит .NET при первом запуске игры на этой платформе."
 
 #: title/pc5_ui.c:8499
 msgid ""
@@ -4877,9 +4882,8 @@ msgid ""
 "plugged in, to its PC5 folder. Whether a game runs is only known by trying "
 "it."
 msgstr ""
-"Игра копируется один раз и проверяется — на консоль или, если подключён "
-"USB-накопитель, в его папку PC5. Запустится ли игра, можно узнать, только "
-"попробовав."
+"Игра копируется на консоль или в папку PC5 на USB и проверяется. Узнать, "
+"работает ли игра, можно только при запуске."
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui.c:8503 title/pc5_ui.c:8799
@@ -4917,9 +4921,8 @@ msgid ""
 "top of a USB drive formatted as exFAT, plug the drive into the PS5, then "
 "look again."
 msgstr ""
-"Положите папку новой копии (ту, где лежит .exe игры) в корень "
-"USB-накопителя в формате exFAT, подключите накопитель к PS5 и поищите "
-"снова."
+"Поместите папку новой версии игры с файлом .exe в корень USB-накопителя "
+"exFAT. Подключите его к PS5 и повторите поиск."
 
 #: title/pc5_ui.c:8525
 #, c-format
@@ -4941,27 +4944,26 @@ msgid "Install games from the INSTALL folder"
 msgstr "Установка игр из папки INSTALL"
 
 #: title/pc5_ui.c:8535
-#, fuzzy
 msgid ""
 "Put each game's folder (the one with its .exe in it), or its installer "
 "(setup_….exe with its .bin files), at the top of a USB drive formatted as "
 "exFAT, plug the drive into the PS5, then look again."
 msgstr ""
-"Положите папку каждой игры (ту, где лежит её .exe) в корень USB-накопителя "
-"в формате exFAT, подключите накопитель к PS5 и поищите снова."
+"В корень USB-накопителя exFAT поместите папку игры с .exe или установщик "
+"(setup_….exe и все его .bin). Подключите накопитель к PS5 и повторите "
+"поиск."
 
 #: title/pc5_ui.c:8550
 msgid "Making a new Windows from PC5's template"
-msgstr ""
+msgstr "Создаём Windows по шаблону PC5"
 
 #: title/pc5_ui.c:8551
-#, fuzzy
 msgid "Deleting the old Windows"
-msgstr "Удаляем старые файлы"
+msgstr "Удаляем прежнюю Windows"
 
 #: title/pc5_ui.c:8551
 msgid "Moving the game's files, saves and settings into it"
-msgstr ""
+msgstr "Переносим файлы игры, сохранения и настройки"
 
 #: title/pc5_ui.c:8554
 msgid "Putting back its saves and settings"
@@ -5009,7 +5011,7 @@ msgstr "Игра %d из %d"
 #: title/pc5_ui.c:8570
 #, c-format
 msgid "Resetting the Windows of %s"
-msgstr ""
+msgstr "Сбрасываем Windows для %s"
 
 #: title/pc5_ui.c:8570
 #, c-format
@@ -5023,9 +5025,9 @@ msgstr "Установка: %s"
 
 #. · separates parts of a line; keep it.
 #: title/pc5_ui.c:8573
-#, c-format, fuzzy
+#, c-format
 msgid "Step %d of 2 · %s"
-msgstr "Шаг %d из 3 · %s"
+msgstr "Шаг %d из 2 · %s"
 
 #. · separates parts of a line; keep it.
 #: title/pc5_ui.c:8574 title/pc5_ui.c:8869
@@ -5087,6 +5089,8 @@ msgid ""
 "1. Scan the code with your phone. GitHub's game compatibility form opens, "
 "filled in with %s, PC5's version and the game's settings."
 msgstr ""
+"1. Отсканируйте код телефоном. На GitHub откроется форма совместимости. В "
+"ней уже указаны %s, версия PC5 и настройки игры."
 
 #: title/pc5_ui.c:8754
 #, c-format
@@ -5094,17 +5098,23 @@ msgid ""
 "1. On your phone or computer, open %s and start a new Game compatibility "
 "discussion."
 msgstr ""
+"1. Откройте %s на телефоне или ПК и создайте обсуждение в разделе Game "
+"compatibility."
 
 #: title/pc5_ui.c:8759
 msgid ""
 "2. Say how well it runs and anything that helped, then post it. You need a "
 "GitHub account."
 msgstr ""
+"2. Опишите, как идёт игра и что помогло. Опубликуйте отчёт. Нужен аккаунт "
+"GitHub."
 
 #: title/pc5_ui.c:8761
 msgid ""
 "3. The game compatibility list adds it, so other players know it runs."
 msgstr ""
+"3. Игра появится в списке совместимости. Другие игроки узнают, что она "
+"работает."
 
 #: title/pc5_ui.c:8767
 #, c-format
@@ -5112,8 +5122,8 @@ msgid ""
 "1. Scan the code with your phone. GitHub's form for a new issue opens, "
 "filled in with %s, PC5's version and what PC5 saw."
 msgstr ""
-"1. Отсканируйте код телефоном. Откроется форма GitHub для нового "
-"обращения, заполненная данными о %s, версией PC5 и тем, что увидел PC5."
+"1. Отсканируйте код телефоном. В форме GitHub уже будут данные о %s, "
+"версия PC5 и сведения о сбое."
 
 #: title/pc5_ui.c:8770
 #, c-format
@@ -5202,8 +5212,7 @@ msgid ""
 "PC5 restarts now with the new version. Your games, saves and settings are "
 "as they were."
 msgstr ""
-"PC5 сейчас перезапустится с новой версией. Ваши игры, сохранения и "
-"настройки останутся как были."
+"PC5 перезапустится с новой версией. Игры, сохранения и настройки останутся."
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui.c:8853
@@ -5260,11 +5269,11 @@ msgstr "Пропустить"
 
 #: title/pc5_ui.c:8956
 msgid "Its cover"
-msgstr "Её обложка"
+msgstr "Обложка игры"
 
 #: title/pc5_ui.c:8956
 msgid "Its tile picture"
-msgstr "Её картинка плитки"
+msgstr "Значок плитки"
 
 #: title/pc5_ui.c:8956
 msgid "Its background"
@@ -5276,7 +5285,7 @@ msgstr "Текущая обложка"
 
 #: title/pc5_ui.c:8960
 msgid "The tile picture it has now"
-msgstr "Текущая картинка плитки"
+msgstr "Текущий значок"
 
 #: title/pc5_ui.c:8960
 msgid "The background it has now"
@@ -5316,8 +5325,8 @@ msgid ""
 "Square pictures come from SteamGridDB: put your key in api_keys.txt "
 "(Covers on the wiki)."
 msgstr ""
-"Квадратные картинки берутся из SteamGridDB: впишите свой ключ в "
-"api_keys.txt (Covers на вики)."
+"Для квадратных значков нужен ключ SteamGridDB в api_keys.txt. См. Covers "
+"на вики."
 
 #: title/pc5_ui.c:8976
 msgid "Nothing found for its name."
@@ -5494,8 +5503,7 @@ msgstr "Изменить"
 #: title/pc5_ui.c:9099
 msgid ""
 "A text file (.ini, .cfg, .txt and the like), changed a line at a time"
-msgstr ""
-"Текстовый файл (.ini, .cfg, .txt и подобные), изменяется по одной строке"
+msgstr "Правка текста (.ini, .cfg, .txt и др.) по строкам"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:9101
@@ -5504,7 +5512,7 @@ msgstr "Просмотр"
 
 #: title/pc5_ui.c:9102
 msgid "A text file, shown: nothing here can be changed"
-msgstr "Текстовый файл, только показ: здесь ничего нельзя изменить"
+msgstr "Просмотр текста без редактирования"
 
 #: title/pc5_ui.c:9115
 #, c-format
@@ -5555,7 +5563,7 @@ msgstr "Добавить строку ниже"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:9177
 msgid "Typed with the keyboard, under the line chosen"
-msgstr "Вводится с клавиатуры, под выбранной строкой"
+msgstr "Ввести текст под выбранной строкой"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:9178
@@ -5565,7 +5573,7 @@ msgstr "Добавить строку выше"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:9178
 msgid "Typed with the keyboard, over the line chosen"
-msgstr "Вводится с клавиатуры, над выбранной строкой"
+msgstr "Ввести текст над выбранной строкой"
 
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:9179
@@ -5575,7 +5583,7 @@ msgstr "Удалить строку"
 #. A menu row's name (about 30 characters fit).
 #: title/pc5_ui.c:9179
 msgid "The line chosen goes; nothing is saved until Save"
-msgstr "Выбранная строка исчезнет; ничего не сохраняется до «Сохранить»"
+msgstr "Удалить строку. Изменения вступят в силу после сохранения"
 
 #: title/pc5_ui.c:9182
 msgid "Written back as it was: UTF-16, with its line ends"
@@ -5812,13 +5820,11 @@ msgstr "Удалить музыку библиотеки?"
 msgid ""
 "Delete this game's imported video and return to the background image? The "
 "original source file is kept."
-msgstr ""
-"Удалить импортированное видео этой игры и вернуть фоновую картинку? "
-"Исходный файл останется."
+msgstr "Удалить копию видео и вернуть фоновую картинку? Оригинал останется."
 
 #: title/pc5_ui.c:9427
 msgid "Delete this game's imported music? The original source file is kept."
-msgstr "Удалить импортированную музыку этой игры? Исходный файл останется."
+msgstr "Удалить копию музыки для этой игры? Оригинал останется."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:9431
@@ -5831,8 +5837,8 @@ msgid ""
 "This replaces this game's pictures, music, video and media settings. Game "
 "files and saves are kept."
 msgstr ""
-"Картинки, музыка, видео и настройки медиа этой игры будут заменены. Файлы "
-"игры и сохранения останутся."
+"Картинки, музыка, видео и настройки медиа будут заменены. Файлы игры и "
+"сохранения останутся."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:9431
@@ -5871,9 +5877,8 @@ msgid ""
 "has replace the game's, the others stay. Its saves, settings and options "
 "stay too."
 msgstr ""
-"PC5 скопирует %s (%s) с USB-накопителя поверх папки игры: его файлы "
-"заменят файлы игры, остальные останутся. Её сохранения, настройки и "
-"параметры тоже останутся."
+"PC5 скопирует %s (%s) с USB в папку игры и заменит совпадающие файлы. "
+"Остальные файлы, сохранения и настройки останутся."
 
 #: title/pc5_ui.c:9479
 #, c-format
@@ -5932,8 +5937,8 @@ msgid ""
 "They were kept when it was uninstalled: its saves, settings and options "
 "come back with it. Start fresh: they stay kept, for later."
 msgstr ""
-"Они были оставлены при удалении: её сохранения, настройки и параметры "
-"вернутся вместе с ней. «Начать заново»: они останутся на потом."
+"Сохранения и настройки вернутся вместе с игрой. Выберите «Начать заново», "
+"чтобы оставить их на потом."
 
 #: title/pc5_ui.c:9512
 msgid "Start fresh"
@@ -5992,16 +5997,17 @@ msgstr "Какую программу?"
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:9554
 msgid "Stop resetting?"
-msgstr ""
+msgstr "Остановить сброс?"
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:9554
 msgid "The new Windows made so far is deleted and the game stays as it was."
 msgstr ""
+"Незавершённая копия Windows будет удалена. Игра останется без изменений."
 
 #: title/pc5_ui.c:9555
 msgid "Keep resetting"
-msgstr ""
+msgstr "Продолжить сброс"
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:9557
@@ -6031,9 +6037,8 @@ msgid ""
 "What this game copied so far is deleted; games already installed stay. The "
 "USB drive isn't changed. Press the back button to keep installing."
 msgstr ""
-"Скопированное для этой игры удаляется; уже установленные игры остаются. "
-"USB-накопитель не меняется. Нажмите кнопку «Назад», чтобы продолжить "
-"установку."
+"Скопированные файлы этой игры удалятся. Установленные игры и данные на USB "
+"останутся. Нажмите «Назад», чтобы продолжить установку."
 
 #: title/pc5_ui.c:9563
 msgid "Stop this game"
@@ -6046,7 +6051,7 @@ msgstr "Остановить все"
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:9565
 msgid "Everything copied so far is deleted. The USB drive isn't changed."
-msgstr "Всё скопированное удаляется. USB-накопитель не меняется."
+msgstr "Скопированные файлы удалятся. Данные на USB останутся."
 
 #: title/pc5_ui.c:9566
 msgid "Keep installing"
@@ -6067,8 +6072,7 @@ msgid ""
 "Its saves and settings, kept when it was uninstalled, are deleted. There "
 "is no backup and no undo."
 msgstr ""
-"Её сохранения и настройки, оставленные при удалении, будут удалены. "
-"Резервной копии нет, отменить нельзя."
+"Сохранения и настройки игры будут удалены навсегда. Резервной копии нет."
 
 #: title/pc5_ui.c:9588
 #, c-format
@@ -6081,9 +6085,9 @@ msgid ""
 "again puts them back. Delete all: the game, its saves and settings go, "
 "with no backup and no undo."
 msgstr ""
-"«Оставить сохранения»: игра удаляется, её сохранения и настройки остаются "
-"и вернутся при повторной установке. «Удалить всё»: удаляются игра, её "
-"сохранения и настройки, без резервной копии и без отмены."
+"«Оставить сохранения» удалит только игру. При переустановке сохранения и "
+"настройки вернутся. «Удалить всё» навсегда удалит игру, настройки и "
+"сохранения без резервной копии."
 
 #: title/pc5_ui.c:9593
 msgid "Keep saves"
@@ -6098,13 +6102,12 @@ msgid ""
 "This deletes the game and all its saves and settings. There is no backup "
 "and no undo."
 msgstr ""
-"Будут удалены игра и все её сохранения и настройки. Резервной копии нет, "
-"отменить нельзя."
+"Игра, сохранения и настройки будут удалены навсегда. Резервной копии нет."
 
 #: title/pc5_ui.c:9613
 #, c-format
 msgid "Settings that worked for %s"
-msgstr ""
+msgstr "Проверенные настройки для %s"
 
 #: title/pc5_ui.c:9615
 #, c-format
@@ -6112,6 +6115,8 @@ msgid ""
 "A player got it running with PC5 %s with these settings: %s. Its other "
 "settings stay as they are."
 msgstr ""
+"Другой игрок запустил игру в PC5 %s с такими настройками — %s. Остальные "
+"параметры не изменятся."
 
 #: title/pc5_ui.c:9618
 #, c-format
@@ -6119,54 +6124,56 @@ msgid ""
 "A player got it running with these settings: %s. Its other settings stay "
 "as they are."
 msgstr ""
+"Другой игрок запустил игру с такими настройками — %s. Остальные параметры "
+"не изменятся."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:9619
 msgid "Not now"
-msgstr ""
+msgstr "Не сейчас"
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:9619
 msgid "Use them"
-msgstr ""
+msgstr "Применить"
 
 #: title/pc5_ui.c:9629
 #, c-format
 msgid "Frees about %s."
-msgstr ""
+msgstr "Освободится около %s."
 
 #: title/pc5_ui.c:9631
 #, c-format
 msgid "The games' Temp folders: %s."
-msgstr ""
+msgstr "Папки Temp в играх занимают %s."
 
 #. the first %s is a list of file names ("Neon Drift.jpg, Old Game.png"), the second a size.
 #: title/pc5_ui.c:9637
 #, c-format
 msgid "Your own pictures of games no longer installed: %s (%s)."
-msgstr ""
+msgstr "Ваши картинки удалённых игр — %s (%s)."
 
 #: title/pc5_ui.c:9642
 msgid "Your games, their saves and settings stay."
-msgstr ""
+msgstr "Игры, сохранения и настройки останутся."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui.c:9643
 msgid "Clean up?"
-msgstr ""
+msgstr "Выполнить очистку?"
 
 #: title/pc5_ui.c:9648
 msgid "Cleaning up"
-msgstr ""
+msgstr "Очистка"
 
 #: title/pc5_ui.c:9648
 msgid "Deleting temporary files and pictures no game uses"
-msgstr ""
+msgstr "Удаляем временные файлы и ненужные картинки"
 
 #: title/pc5_ui.c:9654
 #, c-format
 msgid "Reset the Windows of %s?"
-msgstr ""
+msgstr "Сбросить Windows для %s?"
 
 #: title/pc5_ui.c:9656
 msgid ""
@@ -6176,6 +6183,10 @@ msgid ""
 "games keep options or saves there. Use it when a game that used to work "
 "stops starting."
 msgstr ""
+"Windows вернётся в исходное состояние. Файлы игры, сохранения в папках "
+"пользователя и настройки PC5 останутся. Реестр Windows сбросится. "
+"Некоторые игры хранят там настройки и сохранения. Сброс может помочь, если "
+"игра перестала запускаться."
 
 #: title/pc5_ui.c:9664
 #, c-format
@@ -6566,7 +6577,7 @@ msgstr "Нет подходящих игр. Обновите список или
 
 #: title/pc5_ui_enhancements_draw.h:78 title/pc5_ui_enhancements_draw.h:111
 msgid "Settings that helped"
-msgstr "Настройки, которые помогли"
+msgstr "Проверенные настройки"
 
 #: title/pc5_ui_enhancements_draw.h:80
 msgid "No settings reported"
@@ -6747,103 +6758,105 @@ msgstr "Проверьте свободное место и попробуйте
 
 #: title/pc5_ui_gog.h:103 title/pc5_ui_steam.h:54
 msgid "PC5 couldn't start loading the games."
-msgstr ""
+msgstr "Не удалось начать загрузку списка игр."
 
 #: title/pc5_ui_gog.h:194
 msgid "A GOG download is under way"
-msgstr ""
+msgstr "Идёт загрузка из GOG"
 
 #: title/pc5_ui_gog.h:194 title/pc5_ui_steam.h:184
 msgid "Wait for it to finish, or stop it, before starting another."
 msgstr ""
+"Дождитесь завершения загрузки или остановите её, чтобы начать другую."
 
 #: title/pc5_ui_gog.h:211 title/pc5_ui_steam.h:201
 msgid "The update can't start"
-msgstr ""
+msgstr "Не удалось начать обновление"
 
 #: title/pc5_ui_gog.h:211 title/pc5_ui_steam.h:201
 msgid "The download can't start"
-msgstr ""
+msgstr "Не удалось начать загрузку"
 
 #: title/pc5_ui_gog.h:315
 msgid "The sign-in page has expired"
-msgstr ""
+msgstr "Срок действия страницы входа истёк"
 
 #: title/pc5_ui_gog.h:315
 msgid "Open GOG games again for a new QR code."
-msgstr ""
+msgstr "Откройте «Игры GOG» снова, чтобы получить новый QR-код."
 
 #: title/pc5_ui_gog.h:353 title/pc5_ui_steam.h:341
-#, c-format, fuzzy
+#, c-format
 msgid "%s is up to date"
-msgstr "%s: обновлено"
+msgstr "%s — последняя версия"
 
 #: title/pc5_ui_gog.h:356 title/pc5_ui_steam.h:344
 msgid ""
 "The new build's files are in place. Its saves and settings were kept."
-msgstr ""
+msgstr "Игра обновлена. Сохранения и настройки остались на месте."
 
 #: title/pc5_ui_gog.h:396 title/pc5_ui_steam.h:385
 #, c-format
 msgid "Downloading %u%%"
-msgstr ""
+msgstr "Загрузка %u%%"
 
 #: title/pc5_ui_gog.h:398 title/pc5_ui_steam.h:387
-#, fuzzy
 msgid "Installed"
-msgstr "Установка"
+msgstr "Установлено"
 
 #: title/pc5_ui_gog.h:412
 msgid ""
 "Sign in with your GOG account to see the games you own and install them. "
 "You sign in on your phone: GOG's sign-in needs a browser."
 msgstr ""
+"Войдите в GOG, чтобы увидеть и установить свои игры. Для входа нужен "
+"браузер на телефоне."
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui_gog.h:415 title/pc5_ui_steam.h:411
 msgid "Sign in"
-msgstr ""
+msgstr "Войти"
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui_gog.h:423 title/pc5_ui_steam.h:419
 msgid "Download"
-msgstr ""
+msgstr "Скачать"
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui_gog.h:424 title/pc5_ui_gog.h:551 title/pc5_ui_steam.h:420
 #: title/pc5_ui_steam.h:570
 msgid "Sign out"
-msgstr ""
+msgstr "Выйти"
 
 #: title/pc5_ui_gog.h:426
 #, c-format
 msgid "GOG games of %s"
-msgstr ""
+msgstr "Игры GOG · %s"
 
 #: title/pc5_ui_gog.h:432
 #, c-format
 msgid "Asking GOG about your games: %d of %d"
-msgstr ""
+msgstr "Получаем сведения об играх GOG · %d из %d"
 
 #: title/pc5_ui_gog.h:433
 msgid "Asking GOG for your games"
-msgstr ""
+msgstr "Загружаем список игр GOG"
 
 #: title/pc5_ui_gog.h:437
 msgid "GOG's games couldn't be loaded"
-msgstr ""
+msgstr "Не удалось загрузить список игр GOG"
 
 #: title/pc5_ui_gog.h:437
 msgid "No Windows games yet"
-msgstr ""
+msgstr "Пока нет игр для Windows"
 
 #: title/pc5_ui_gog.h:438
 msgid "The games this account owns on GOG show here."
-msgstr ""
+msgstr "Здесь появятся игры из вашей библиотеки GOG."
 
 #: title/pc5_ui_gog.h:451
 msgid "Sign in to GOG"
-msgstr ""
+msgstr "Вход в GOG"
 
 #: title/pc5_ui_gog.h:453
 msgid ""
@@ -6851,10 +6864,13 @@ msgid ""
 "2. On the page that opens, open GOG's sign-in and sign in. 3. Copy the "
 "address of the page GOG shows next and paste it into PC5's page."
 msgstr ""
+"1. Подключите телефон к сети PS5 и отсканируйте код. 2. На открывшейся "
+"странице перейдите в GOG и войдите в аккаунт. 3. Скопируйте адрес "
+"следующей страницы GOG и вставьте его на странице PC5."
 
 #: title/pc5_ui_gog.h:461 title/pc5_ui_steam.h:458
 msgid "Waiting for the sign-in"
-msgstr ""
+msgstr "Ожидание входа"
 
 #: title/pc5_ui_gog.h:478
 msgid ""
@@ -6862,91 +6878,98 @@ msgid ""
 "then installs it as any other game. A download that stops goes on where it "
 "was next time."
 msgstr ""
+"PC5 скачает игру и ваши дополнения из GOG в папку INSTALL, затем установит "
+"игру. Если загрузка прервётся, её можно будет продолжить с того же места."
 
 #: title/pc5_ui_gog.h:481
 msgid ""
 "GOG has a newer build. Update downloads the files that changed and puts "
 "them over the game's; its saves and settings stay."
 msgstr ""
+"В GOG доступна новая версия. PC5 скачает и заменит только изменённые "
+"файлы. Сохранения и настройки останутся."
 
 #: title/pc5_ui_gog.h:484
 msgid "This is GOG's newest build."
-msgstr ""
+msgstr "Установлена последняя версия из GOG."
 
 #: title/pc5_ui_gog.h:488 title/pc5_ui_steam.h:506
 msgid "Installed. Check for a newer build with Triangle, or update it now."
 msgstr ""
+"Игра установлена. Нажмите «Треугольник» для проверки обновлений или сразу "
+"обновите игру."
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui_gog.h:492 title/pc5_ui_steam.h:510
 msgid "Download and install"
-msgstr ""
+msgstr "Скачать и установить"
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui_gog.h:493 title/pc5_ui_steam.h:511
 msgid "Check for an update"
-msgstr ""
+msgstr "Проверить обновления"
 
 #: title/pc5_ui_gog.h:506
 #, c-format
 msgid "Updating %s from GOG"
-msgstr ""
+msgstr "Обновляем %s из GOG"
 
 #: title/pc5_ui_gog.h:506
 #, c-format
 msgid "Downloading %s from GOG"
-msgstr ""
+msgstr "Скачиваем %s из GOG"
 
 #: title/pc5_ui_gog.h:511 title/pc5_ui_steam.h:529
 msgid ""
 "Stopped. What was downloaded is kept: it goes on from there next time."
 msgstr ""
+"Загрузка остановлена. В следующий раз она продолжится с того же места."
 
 #: title/pc5_ui_gog.h:518
 msgid "Asking GOG what the game is made of"
-msgstr ""
+msgstr "Получаем список файлов игры из GOG"
 
 #: title/pc5_ui_gog.h:519 title/pc5_ui_steam.h:537
 msgid "Downloading and checking each part"
-msgstr ""
+msgstr "Скачиваем и проверяем каждую часть"
 
 #: title/pc5_ui_gog.h:530 title/pc5_ui_steam.h:548
 #, c-format
 msgid "Installed it takes %s"
-msgstr ""
+msgstr "После установки займёт %s"
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui_gog.h:533 title/pc5_ui_steam.h:551
 msgid "Leave it running"
-msgstr ""
+msgstr "В фоне"
 
 #: title/pc5_ui_gog.h:548
 msgid "Sign out of GOG?"
-msgstr ""
+msgstr "Выйти из GOG?"
 
 #: title/pc5_ui_gog.h:550 title/pc5_ui_steam.h:569
 msgid "PC5 forgets the account. The games you installed stay."
-msgstr ""
+msgstr "PC5 удалит данные входа. Установленные игры останутся."
 
 #: title/pc5_ui_steam.h:113
 msgid "Steam account name"
-msgstr ""
+msgstr "Логин Steam"
 
 #: title/pc5_ui_steam.h:113
 msgid "Steam password"
-msgstr ""
+msgstr "Пароль Steam"
 
 #: title/pc5_ui_steam.h:113
 msgid "Steam Guard code"
-msgstr ""
+msgstr "Код Steam Guard"
 
 #: title/pc5_ui_steam.h:132 title/pc5_ui_steam.h:164
 msgid "Steam's sign-in can't start"
-msgstr ""
+msgstr "Не удалось начать вход в Steam"
 
 #: title/pc5_ui_steam.h:184
 msgid "A Steam download is under way"
-msgstr ""
+msgstr "Идёт загрузка из Steam"
 
 #: title/pc5_ui_steam.h:401
 msgid ""
@@ -6955,73 +6978,80 @@ msgid ""
 "name and password. Games with copy protection that needs Steam running may "
 "not start."
 msgstr ""
+"Войдите в Steam, чтобы увидеть и установить свои игры. Отсканируйте QR-код "
+"в приложении Steam или введите логин и пароль. Игры с защитой от "
+"копирования могут не работать без запущенного клиента Steam."
 
 #: title/pc5_ui_steam.h:405
 msgid "Steam app (QR code)"
-msgstr ""
+msgstr "Steam на телефоне (QR-код)"
 
 #: title/pc5_ui_steam.h:405
 msgid "Name and password"
-msgstr ""
+msgstr "Логин и пароль"
 
 #: title/pc5_ui_steam.h:422
 #, c-format
 msgid "Steam games of %s"
-msgstr ""
+msgstr "Игры Steam · %s"
 
 #: title/pc5_ui_steam.h:426
 msgid "Asking Steam for your games"
-msgstr ""
+msgstr "Загружаем список игр Steam"
 
 #: title/pc5_ui_steam.h:429
 msgid "Steam's games couldn't be loaded"
-msgstr ""
+msgstr "Не удалось загрузить список игр Steam"
 
 #: title/pc5_ui_steam.h:430
 msgid "The games this account owns on Steam show here."
-msgstr ""
+msgstr "Здесь появятся игры из вашей библиотеки Steam."
 
 #: title/pc5_ui_steam.h:447 title/pc5_ui_steam.h:560
 msgid "Sign in to Steam"
-msgstr ""
+msgstr "Вход в Steam"
 
 #: title/pc5_ui_steam.h:455
 msgid ""
 "1. Open the Steam app on your phone and sign in. 2. Tap the shield (Steam "
 "Guard), then Scan a QR code. 3. Scan this code and approve the sign-in."
 msgstr ""
+"1. Войдите в Steam на телефоне. 2. Нажмите значок щита (Steam Guard) и "
+"выберите сканирование QR-кода. 3. Отсканируйте этот код и подтвердите вход."
 
 #: title/pc5_ui_steam.h:465
 msgid ""
 "Approve the sign-in in the Steam app on your phone, or type the code it "
 "shows."
 msgstr ""
+"Подтвердите вход в приложении Steam на телефоне или введите код из "
+"приложения."
 
 #: title/pc5_ui_steam.h:466
 msgid "Approve the sign-in in the Steam app on your phone."
-msgstr ""
+msgstr "Подтвердите вход в приложении Steam на телефоне."
 
 #: title/pc5_ui_steam.h:468
 #, c-format
 msgid "Steam sent a code to your e-mail address at %s. Type it here."
-msgstr ""
+msgstr "Steam отправил код на адрес %s. Введите его здесь."
 
 #: title/pc5_ui_steam.h:470
 msgid "Type the code the Steam app shows (Steam Guard)."
-msgstr ""
+msgstr "Введите код Steam Guard из приложения Steam."
 
 #: title/pc5_ui_steam.h:473
 msgid "That code wasn't right. Try again."
-msgstr ""
+msgstr "Неверный код. Попробуйте снова."
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
 #: title/pc5_ui_steam.h:475
 msgid "Type the code"
-msgstr ""
+msgstr "Ввести код"
 
 #: title/pc5_ui_steam.h:478
 msgid "Asking Steam"
-msgstr ""
+msgstr "Ждём ответа Steam"
 
 #: title/pc5_ui_steam.h:495
 msgid ""
@@ -7030,116 +7060,123 @@ msgid ""
 "where it was next time. A game whose copy protection needs Steam running "
 "may not start."
 msgstr ""
+"PC5 скачает игру и ваши дополнения из Steam в папку INSTALL и установит "
+"игру. Прерванную загрузку можно продолжить. Защита от копирования в "
+"некоторых играх требует запущенный клиент Steam. Такие игры могут не "
+"работать."
 
 #: title/pc5_ui_steam.h:499
 msgid ""
 "Steam has a newer build. Update downloads the files that changed and puts "
 "them over the game's; its saves and settings stay."
 msgstr ""
+"В Steam доступна новая версия. PC5 скачает и заменит только изменённые "
+"файлы. Сохранения и настройки останутся."
 
 #: title/pc5_ui_steam.h:502
 msgid "This is Steam's newest build."
-msgstr ""
+msgstr "Установлена последняя версия из Steam."
 
 #: title/pc5_ui_steam.h:524
 #, c-format
 msgid "Updating %s from Steam"
-msgstr ""
+msgstr "Обновляем %s из Steam"
 
 #: title/pc5_ui_steam.h:524
 #, c-format
 msgid "Downloading %s from Steam"
-msgstr ""
+msgstr "Скачиваем %s из Steam"
 
 #: title/pc5_ui_steam.h:536
 msgid "Asking Steam what the game is made of"
-msgstr ""
+msgstr "Получаем список файлов игры из Steam"
 
 #: title/pc5_ui_steam.h:560
 msgid "Type on the console's keyboard"
-msgstr ""
+msgstr "Ввести с клавиатуры консоли"
 
 #: title/pc5_ui_steam.h:567
 msgid "Sign out of Steam?"
-msgstr ""
+msgstr "Выйти из Steam?"
 
 #: title/pc5_ui_unpack.h:102
-#, c-format, fuzzy
+#, c-format
 msgid "PC5 couldn't name the game's folder: %s."
-msgstr "PC5 не может переместить папку игры: %s."
+msgstr "Не удалось задать имя папки игры (%s)."
 
 #: title/pc5_ui_unpack.h:153
-#, fuzzy
 msgid "PC5 can't read that installer"
-msgstr "PC5 не может прочитать эту папку"
+msgstr "Не удалось прочитать установщик"
 
 #: title/pc5_ui_unpack.h:159
 msgid "PC5 can't unpack that installer"
-msgstr ""
+msgstr "PC5 не может распаковать этот установщик"
 
 #: title/pc5_ui_unpack.h:179 title/pc5_ui_unpack.h:202
 #: title/pc5_ui_unpack.h:211
 msgid "The installer can't be unpacked"
-msgstr ""
+msgstr "Не удалось распаковать установщик"
 
 #: title/pc5_ui_unpack.h:186
-#, c-format, fuzzy
+#, c-format
 msgid "The game's files take %s and the console has %s free."
-msgstr "Игре нужно %s, а на консоли свободно %s."
+msgstr "Файлы игры занимают %s, на консоли свободно %s."
 
 #: title/pc5_ui_unpack.h:202
 msgid "A folder of that name is already in the INSTALL folder."
-msgstr ""
+msgstr "В папке INSTALL уже есть папка с таким именем."
 
 #: title/pc5_ui_unpack.h:211
 msgid "PC5 couldn't start unpacking it."
-msgstr ""
+msgstr "Не удалось начать распаковку."
 
 #: title/pc5_ui_unpack.h:281
 #, c-format
 msgid "Unpacking %s"
-msgstr ""
+msgstr "Распаковываем %s"
 
 #: title/pc5_ui_unpack.h:286
 msgid "Stopped. What was unpacked was deleted; the installer is as it was."
 msgstr ""
+"Распаковка остановлена. Извлечённые файлы удалены. Установщик остался без "
+"изменений."
 
 #: title/pc5_ui_unpack.h:295
-#, fuzzy
 msgid "Stopping: deleting what was unpacked"
-msgstr "Останавливаем: удаляем скопированное"
+msgstr "Останавливаем распаковку и удаляем извлечённые файлы"
 
 #. · separates parts of a line; keep it.
 #: title/pc5_ui_unpack.h:304
 #, c-format
 msgid "Installer %d of %d · unpacking and checking each file"
-msgstr ""
+msgstr "Установщик %d из %d · распаковка и проверка файлов"
 
 #: title/pc5_ui_unpack.h:305
-#, fuzzy
 msgid "Unpacking and checking each file"
-msgstr "Распаковываем и проверяем каждый файл"
+msgstr "Распаковываем и проверяем файлы"
 
 #. · separates parts of a line; keep it.
 #: title/pc5_ui_unpack.h:310
 #, c-format
 msgid "%s of %s · file %u of %u"
-msgstr ""
+msgstr "%s из %s · файл %u из %u"
 
 #: title/pc5_ui_unpack.h:313
 msgid ""
 "Then PC5 installs the game as any other. The installer stays where it is: "
 "delete it once the game runs."
 msgstr ""
+"Затем PC5 установит игру. Установщик останется на месте. Удалите его, "
+"когда убедитесь, что игра работает."
 
 #: title/pc5_ui_unpack.h:323
 msgid "Reading the installer"
-msgstr ""
+msgstr "Читаем установщик"
 
 #: title/pc5_ui_unpack.h:328
 #, c-format
 msgid "Unpack %s?"
-msgstr ""
+msgstr "Распаковать %s?"
 
 #: title/pc5_ui_unpack.h:330
 #, c-format
@@ -7149,6 +7186,9 @@ msgid ""
 "any other. Setup itself isn't run, so what it would do besides copying the "
 "game's files is left out."
 msgstr ""
+"PC5 распакует установщики (%d) в папку INSTALL и установит игру. Сначала "
+"распакуется игра, затем дополнения. Всего файлов — %u, объём — %s. Сами "
+"установщики не запускаются, поэтому файлы только копируются."
 
 #: title/pc5_ui_unpack.h:334
 #, c-format
@@ -7157,56 +7197,58 @@ msgid ""
 "folder, then installs the game as any other. Setup itself isn't run, so "
 "what it would do besides copying the game's files is left out."
 msgstr ""
+"PC5 распакует файлы в папку INSTALL (всего %u, объём — %s) и установит "
+"игру. Сам установщик не запускается, поэтому файлы только копируются."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
 #: title/pc5_ui_unpack.h:337
 msgid "Unpack"
-msgstr ""
+msgstr "Распаковать"
 
 #: title/pc5_web_localize.h:7
 msgctxt "web"
 msgid "PC5 phone upload"
-msgstr ""
+msgstr "Отправка с телефона в PC5"
 
 #: title/pc5_web_localize.h:8
 msgctxt "web"
 msgid "Cover"
-msgstr ""
+msgstr "Обложка"
 
 #: title/pc5_web_localize.h:9
 msgctxt "web"
 msgid "Background image"
-msgstr ""
+msgstr "Фоновое изображение"
 
 #: title/pc5_web_localize.h:10
 msgctxt "web"
 msgid "Tile picture"
-msgstr ""
+msgstr "Значок плитки"
 
 #: title/pc5_web_localize.h:11
 msgctxt "web"
 msgid "Library music"
-msgstr ""
+msgstr "Музыка библиотеки"
 
 #: title/pc5_web_localize.h:12
 msgctxt "web"
 msgid "Background video"
-msgstr ""
+msgstr "Фоновое видео"
 
 #: title/pc5_web_localize.h:13
 msgctxt "web"
 msgid "Library appearance"
-msgstr ""
+msgstr "Оформление библиотеки"
 
 #: title/pc5_web_localize.h:14
 msgctxt "web"
 msgid "Loading screen"
-msgstr ""
+msgstr "Экран загрузки"
 
 #: title/pc5_web_localize.h:15
 msgctxt "web"
 msgid "MP3 or PCM16 WAV, up to 512 MiB."
-msgstr ""
+msgstr "MP3 или WAV (PCM16), до 512 МиБ."
 
 #: title/pc5_web_localize.h:16
 msgctxt "web"
@@ -7214,11 +7256,13 @@ msgid ""
 "H.264 MP4/MOV, up to 1080p, 60 fps and 1 GiB. Audio is ignored. HEVC is "
 "not supported."
 msgstr ""
+"MP4 или MOV (H.264) до 1080p, 60 кадр/с и 1 ГиБ. Звук отключён. HEVC не "
+"поддерживается."
 
 #: title/pc5_web_localize.h:17
 msgctxt "web"
 msgid "JPEG or PNG, up to 20 MiB. HEIC is not supported."
-msgstr ""
+msgstr "JPEG или PNG до 20 МиБ. HEIC не поддерживается."
 
 #: title/pc5_web_localize.h:18
 msgctxt "web"
@@ -7226,16 +7270,18 @@ msgid ""
 "Keep PC5's QR screen open. Choose one file. Your current selection stays "
 "until validation succeeds."
 msgstr ""
+"Не закрывайте экран с QR-кодом в PC5. Выберите один файл. Он заменит "
+"прежний только после проверки."
 
 #: title/pc5_web_localize.h:19
 msgctxt "web"
 msgid "Send to this game"
-msgstr ""
+msgstr "Отправить для этой игры"
 
 #: title/pc5_web_localize.h:20
 msgctxt "web"
 msgid "Cancel"
-msgstr ""
+msgstr "Отмена"
 
 #: title/pc5_web_localize.h:21
 msgctxt "web"
@@ -7243,6 +7289,8 @@ msgid ""
 "Choose a game and send its pictures, music or silent video. Existing media "
 "stays until the new file is validated."
 msgstr ""
+"Выберите игру и отправьте изображения, музыку или видео без звука. Новые "
+"файлы заменят прежние только после проверки."
 
 #. Web page text.
 #. A text box's hint, shown in it while it is empty.
@@ -7254,33 +7302,32 @@ msgstr "Найти игру"
 #: title/pc5_web_localize.h:23
 msgctxt "web"
 msgid "Search your library"
-msgstr ""
+msgstr "Поиск в библиотеке"
 
 #: title/pc5_web_localize.h:24
-#, fuzzy
 msgctxt "web"
 msgid "Game"
-msgstr "Игры"
+msgstr "Игра"
 
 #: title/pc5_web_localize.h:25
 msgctxt "web"
 msgid "Appearance"
-msgstr ""
+msgstr "Оформление"
 
 #: title/pc5_web_localize.h:26
 msgctxt "web"
 msgid "Send to selected game"
-msgstr ""
+msgstr "Отправить для выбранной игры"
 
 #: title/pc5_web_localize.h:27
 msgctxt "web"
 msgid "Cancel upload"
-msgstr ""
+msgstr "Отменить отправку"
 
 #: title/pc5_web_localize.h:28
 msgctxt "web"
 msgid "Loading your library…"
-msgstr ""
+msgstr "Загружаем библиотеку…"
 
 #: title/pc5_web_localize.h:29
 msgctxt "web"
@@ -7288,179 +7335,186 @@ msgid ""
 "Keep PC5 open. Share its Wi-Fi or hotspot. Link expires after 10 idle "
 "minutes."
 msgstr ""
+"Оставьте PC5 открытым. Подключитесь к той же сети Wi-Fi или точке доступа. "
+"Ссылка действует 10 минут без активности."
 
 #: title/pc5_web_localize.h:30
 msgctxt "web"
 msgid "Uploading…"
-msgstr ""
+msgstr "Отправляем…"
 
 #: title/pc5_web_localize.h:31
 msgctxt "web"
 msgid ""
 "Received. PC5 is validating/importing. Check the TV for the final result."
 msgstr ""
+"Файл получен. PC5 проверяет и импортирует его. Результат появится на "
+"экране телевизора."
 
 #: title/pc5_web_localize.h:32
 msgctxt "web"
 msgid "Connection failed. Check the network and QR screen."
 msgstr ""
+"Нет соединения. Проверьте сеть и убедитесь, что экран с QR-кодом открыт."
 
 #: title/pc5_web_localize.h:33
 msgctxt "web"
 msgid "Cancelled. Your previous selection was kept."
-msgstr ""
+msgstr "Отправка отменена. Ваш выбор сохранён."
 
 #: title/pc5_web_localize.h:34
 msgctxt "web"
 msgid "H.264 MP4/MOV up to 1080p / 60 fps, 1 GiB. Audio is ignored."
-msgstr ""
+msgstr "MP4 или MOV (H.264) до 1080p, 60 кадр/с и 1 ГиБ. Звук отключён."
 
 #: title/pc5_web_localize.h:35
 msgctxt "web"
 msgid "JPEG or PNG up to 20 MiB. HEIC is not supported."
-msgstr ""
+msgstr "JPEG или PNG до 20 МиБ. HEIC не поддерживается."
 
 #: title/pc5_web_localize.h:36
 msgctxt "web"
 msgid "Ready. Choose a game."
-msgstr ""
+msgstr "Готово. Выберите игру."
 
 #: title/pc5_web_localize.h:37
 msgctxt "web"
 msgid "No games PC5 installed."
-msgstr ""
+msgstr "В PC5 пока нет установленных игр."
 
 #: title/pc5_web_localize.h:38
 msgctxt "web"
 msgid "Link expired. Open a new QR code."
-msgstr ""
+msgstr "Срок действия ссылки истёк. Откройте новый QR-код."
 
 #: title/pc5_web_localize.h:39
 msgctxt "web"
 msgid "PC5 is validating and saving. Please wait…"
-msgstr ""
+msgstr "PC5 проверяет и сохраняет файл. Подождите…"
 
 #: title/pc5_web_localize.h:40
 msgctxt "web"
 msgid "Saved to this game. You may send another file."
-msgstr ""
+msgstr "Файл сохранён для этой игры. Можно отправить ещё один."
 
 #: title/pc5_web_localize.h:41
 msgctxt "web"
 msgid ""
 "Import failed or was cancelled. Your previous media was kept. Check the TV."
 msgstr ""
+"Импорт отменён или не удался. Прежние файлы сохранены. Подробности на "
+"экране телевизора."
 
 #: title/pc5_web_localize.h:42
 msgctxt "web"
 msgid "Connection unavailable. Check the TV and network."
-msgstr ""
+msgstr "Нет соединения. Проверьте сеть и экран телевизора."
 
 #: title/pc5_web_localize.h:43
 msgctxt "web"
 msgid "Choose a supported file type."
-msgstr ""
+msgstr "Выберите файл поддерживаемого формата."
 
 #: title/pc5_web_localize.h:44
 msgctxt "web"
 msgid "Upload failed. Check your connection."
-msgstr ""
+msgstr "Не удалось отправить файл. Проверьте соединение."
 
 #: title/pc5_web_localize.h:45
 msgctxt "web"
 msgid "Upload cancelled."
-msgstr ""
+msgstr "Отправка отменена."
 
 #. · separates parts of a line; keep it.
 #: title/pc5_web_localize.h:46
 msgctxt "web"
 msgid "PC5 · Library appearance"
-msgstr ""
+msgstr "PC5 · Оформление библиотеки"
 
 #: title/pc5_web_localize.h:47
 msgctxt "web"
 msgid "Invalid game or media type"
-msgstr ""
+msgstr "Неверная игра или тип файла"
 
 #: title/pc5_web_localize.h:48
 msgctxt "web"
 msgid "Invalid game"
-msgstr ""
+msgstr "Неверная игра"
 
 #: title/pc5_web_localize.h:49
 msgctxt "web"
 msgid "Unsupported media extension"
-msgstr ""
+msgstr "Неподдерживаемое расширение файла"
 
 #: title/pc5_web_localize.h:50
 msgctxt "web"
 msgid "Expired appearance link. Open a new QR code."
-msgstr ""
+msgstr "Ссылка на оформление устарела. Откройте новый QR-код."
 
 #: title/pc5_web_localize.h:51
 msgctxt "web"
 msgid "Expired appearance link"
-msgstr ""
+msgstr "Ссылка на оформление устарела"
 
 #: title/pc5_web_localize.h:52
 msgctxt "web"
 msgid "Not an appearance action"
-msgstr ""
+msgstr "Действие не относится к оформлению"
 
 #: title/pc5_web_localize.h:53
 msgctxt "web"
 msgid "The selected game is no longer available"
-msgstr ""
+msgstr "Выбранная игра больше недоступна"
 
 #: title/pc5_web_localize.h:54
 msgctxt "web"
 msgid "An upload is already in progress"
-msgstr ""
+msgstr "Уже идёт отправка файла"
 
 #: title/pc5_web_localize.h:55
 msgctxt "web"
 msgid "PC5 is still validating the previous file"
-msgstr ""
+msgstr "PC5 ещё проверяет предыдущий файл"
 
 #: title/pc5_web_localize.h:56
 msgctxt "web"
 msgid "Out of memory"
-msgstr ""
+msgstr "Не хватает памяти"
 
 #: title/pc5_web_localize.h:57
 msgctxt "web"
 msgid "Unsupported extension for this option"
-msgstr ""
+msgstr "Для этого варианта расширение файла не поддерживается"
 
 #: title/pc5_web_localize.h:58
 msgctxt "web"
 msgid "Expired link. Open a new QR code on PC5."
-msgstr ""
+msgstr "Срок действия ссылки истёк. Откройте новый QR-код в PC5."
 
 #: title/pc5_web_localize.h:59
 msgctxt "web"
 msgid "Expired link"
-msgstr ""
+msgstr "Срок действия ссылки истёк"
 
 #: title/pc5_web_localize.h:60
 msgctxt "web"
 msgid "Choose one file on the upload page"
-msgstr ""
+msgstr "Выберите один файл на странице отправки"
 
 #: title/pc5_web_localize.h:61
 msgctxt "web"
 msgid "An upload is already in progress or has been received"
-msgstr ""
+msgstr "Отправка уже идёт или файл уже получен"
 
 #: title/pc5_web_localize.h:62
 msgctxt "web"
 msgid "File is empty or exceeds the upload limit"
-msgstr ""
+msgstr "Файл пуст или превышает допустимый размер"
 
 #: title/pc5_web_localize.h:63
 msgctxt "web"
 msgid "Path too long"
-msgstr ""
+msgstr "Слишком длинный путь"
 
 #. Web page text.
 #: title/pc5_web_page.html:52
@@ -7558,9 +7612,9 @@ msgid ""
 "<b>Report a problem</b> above downloads its newest log and opens GitHub's "
 "form with the game, PC5 and its settings filled in."
 msgstr ""
-"Приложите его к обращению на GitHub, когда у игры проблема: кнопка "
-"<b>Сообщить о проблеме</b> у игры выше скачивает её последний журнал и "
-"открывает форму GitHub с уже заполненными игрой, PC5 и её настройками."
+"При сбое приложите журнал к обращению на GitHub. Кнопка <b>Сообщить о "
+"проблеме</b> скачает последний журнал игры и откроет форму с данными об "
+"игре, PC5 и настройках."
 
 #. Web page text.
 #. A text box's hint, shown in it while it is empty.
@@ -7865,7 +7919,7 @@ msgstr ""
 #: title/pc5_web_page.html:314
 msgctxt "web"
 msgid "Report it works"
-msgstr ""
+msgstr "Сообщить об успехе"
 
 #. Web page text.
 #: title/pc5_web_page.html:315
@@ -7874,6 +7928,8 @@ msgid ""
 "Opens GitHub's game compatibility form, filled in: say how well it runs "
 "there, then post it."
 msgstr ""
+"Откроется заполненная форма совместимости на GitHub. Опишите, как идёт "
+"игра, и опубликуйте отчёт."
 
 #. Web page text.
 #: title/pc5_web_page.html:320

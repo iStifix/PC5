@@ -1,0 +1,64 @@
+From b88672bb55a4f7f1d14bdedb1f18427534b3aead Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 15:55:31 +0700
+Subject: [PATCH] PC5: compact fragmented direct memory runs in one pass
+
+Releasing a virtual range used to shift the remaining table once per
+removed run under the global spinlock. Keep a write position while
+walking the range and move the untouched tail once. Preserve the
+physical release order, partial edge runs, caller-owned mappings,
+accounting and the existing single-run split path.
+
+The host regression releases a range covering 4097 runs of an 8192-run
+table. The table moves 98,280 bytes instead of 603,734,040.
+---
+ wine/ps5/pw_wine_dmem.c | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+index 12882c2..727d8cb 100644
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -71,9 +71,9 @@ static void remove_at(PwWineDmem *d, uint32_t index)
+  * caller keeps one entry free. */
+ static void forget(PwWineDmem *d, uintptr_t low, uintptr_t high)
+ {
+-    uint32_t i = first_after(d, low);
++    uint32_t i = first_after(d, low), kept = i;
+ 
+-    while (i < d->run_count && d->runs[i].address < high) {
++    for (; i < d->run_count && d->runs[i].address < high; i++) {
+         PwWineDmemRun run = d->runs[i];
+         uintptr_t from = run.address > low ? run.address : low;
+         uintptr_t to = end_of(&run) < high ? end_of(&run) : high;
+@@ -86,13 +86,24 @@ static void forget(PwWineDmem *d, uintptr_t low, uintptr_t high)
+                 d->stats.releases++;
+             note_backed(d, from, to - from, -1);
+         }
+-        if (keep_left) d->runs[i].bytes = from - run.address;
++        /* Only the first run can extend below low. */
++        if (keep_left) d->runs[kept++].bytes = from - run.address;
+         if (keep_right) {
+             PwWineDmemRun right = { to, end_of(&run) - to, run.offset };
+             if (run.offset != PW_WINE_DMEM_CALLER) right.offset += (int64_t)(to - run.address);
+-            if (keep_left) insert_at(d, ++i, right); else d->runs[i] = right;
++            if (keep_left) {
++                /* The whole range fell inside one run. */
++                insert_at(d, kept, right);
++                return;
++            }
++            d->runs[kept++] = right;
+         }
+-        if (keep_left || keep_right) i++; else remove_at(d, i);
++    }
++    /* Shift the untouched tail once under the lock, even for a range
++     * backed by thousands of separate allocations. */
++    if (kept != i) {
++        memmove(&d->runs[kept], &d->runs[i], (d->run_count - i) * sizeof(d->runs[0]));
++        d->run_count -= i - kept;
+     }
+ }
+ 
+-- 
+2.43.0
+
