@@ -1,0 +1,214 @@
+From 4d56040047d1341e47cf0c116b792739e76b288c Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 20:18:06 +0700
+Subject: [PATCH] Trace around guarded PM4 spans without rewriting their
+ lengths and record per-stream coverage
+
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c     | 27 ++++++++--
+ src/amd/vulkan/winsys/ps5/radv_ps5_trace.h  | 57 ++++++++++++++++-----
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c | 12 +++--
+ 3 files changed, 75 insertions(+), 21 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 758954d..653e148 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -681,6 +681,9 @@ radv_ps5_trace_plan(struct radv_ps5_queue *queue, const struct radv_winsys_submi
+     * Split units can share a stream and a payload offset. */
+    memset(r, 0, offsetof(struct radv_ps5_record, points));
+    r->sample_stride = trace->stride;
++   r->part_words = layout->words;
++   r->preamble_dw = layout->preamble;
++   r->first_dw = layout->preamble + (queue->stamps.cpu ? RADV_PS5_STAMP_START_WORDS : 0);
+    struct radv_ps5_walk walk = {.record = r, .limit = limit, .stride = trace->stride};
+    struct radv_ps5_cursor cursor = {0};
+    struct radv_ps5_unit unit;
+@@ -690,8 +693,13 @@ radv_ps5_trace_plan(struct radv_ps5_queue *queue, const struct radv_winsys_submi
+       walk.stream = unit.stream;
+       walk.unit = unit.first;
+       walk.merging = false;
++      walk.guard = 0;
++      walk.bad_offset = start;
++      walk.bad_op = walk.bad_len = walk.bad_remaining = 0;
+       walk.prior = 0;
+       walk.last_release = (struct radv_ps5_producer){0};
++      if (unit.words)
++         radv_ps5_add_point(&walk, start, 0, RADV_PS5_ENTER, 0, 0, 0, 0);
+       bool valid = true;
+       for (unsigned p = unit.first; p < unit.end; p++) {
+          const struct radv_ps5_cs_chunk chunk = radv_ps5_chunk(unit.cs, p);
+@@ -700,12 +708,22 @@ radv_ps5_trace_plan(struct radv_ps5_queue *queue, const struct radv_winsys_submi
+             break;
+          }
+       }
+-      if (!valid || walk.merging) {
++      if (!valid || walk.merging || walk.guard) {
++         /* No interior insertion if the length could not be proven. The
++          * beginning is an independently valid stream entry point. */
+          r->count = points;
++         if (unit.words)
++            radv_ps5_add_point(&walk, start, 0, RADV_PS5_ENTER, 0, 0, 0, 0);
++         if (!r->rejected++) {
++            r->rejected_stream = unit.stream;
++            r->rejected_dw = walk.bad_offset;
++            r->rejected_op = walk.bad_op;
++            r->rejected_len = walk.bad_len;
++            r->rejected_remaining = walk.bad_remaining;
++         }
+          r->skipped++;
+          walk.offset = start + (uint32_t)unit.words;
+-      }
+-      if (unit.words && valid && !walk.merging)
++      } else if (unit.words)
+          radv_ps5_add_point(&walk, walk.offset, 0, RADV_PS5_BOUNDARY, 0, 0, 0, 0);
+    }
+    const uint32_t extra = r->count * RADV_PS5_POINT_DW;
+@@ -870,6 +888,9 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+          .values = radv_ps5_trace_values(queue, seq),
+          .token = radv_ps5_trace_token(seq),
+       };
++      /* Report offsets only, relative to this process's command ring. */
++      points->record.ring_dw = layout.claim <= RADV_PS5_RING_WORDS / 2 ?
++                                  (uint32_t)(words - (uint32_t *)queue->ring.cpu) : UINT32_MAX;
+       const size_t bytes = points->record.count * sizeof(*writer.values);
+       memset(writer.values, 0, bytes);
+       radv_ps5_cpu_flush(writer.values, bytes);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+index f70c2bb..08d4c3b 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+@@ -26,6 +26,8 @@ enum radv_ps5_point_kind {
+    RADV_PS5_AFTER,
+    RADV_PS5_WORK,
+    RADV_PS5_BOUNDARY,
++   RADV_PS5_CONDITION,
++   RADV_PS5_ENTER,
+ };
+ 
+ enum radv_ps5_wait_source {
+@@ -49,6 +51,8 @@ struct radv_ps5_point {
+ struct radv_ps5_record {
+    uint64_t seq;
+    uint32_t count, waits, draws, dispatches, dma, predicated, zero_index, skipped, sample_stride;
++   uint32_t conditions, rejected, rejected_stream, rejected_dw, rejected_op, rejected_len, rejected_remaining;
++   uint32_t ring_dw, part_words, preamble_dw, first_dw;
+    struct radv_ps5_point points[RADV_PS5_TRACE_POINTS];
+ };
+ 
+@@ -73,7 +77,8 @@ radv_ps5_trace_token(uint64_t seq)
+ {
+    /* Reuse is at least 64 submissions apart. Wrap is handled by clearing
+     * just the used prefix of this slot before publishing its new owner. */
+-   return (uint32_t)(seq ^ (seq >> 32)) | 1u;
++   const uint32_t token = (uint32_t)(seq ^ (seq >> 32));
++   return token ? token : UINT32_MAX;
+ }
+ 
+ static inline uint32_t *
+@@ -98,6 +103,7 @@ struct radv_ps5_producer {
+ struct radv_ps5_walk {
+    struct radv_ps5_record *record;
+    uint32_t offset, stream, unit, limit, ordinal, work, stride;
++   uint32_t guard, bad_offset, bad_op, bad_len, bad_remaining;
+    bool merging;
+    uint8_t prior;
+    struct radv_ps5_producer last_release;
+@@ -168,22 +174,45 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+    for (uint32_t i = 0; i < count;) {
+       const uint32_t *p = words + i;
+       const uint32_t header = p[0];
+-      if (header == PKT3_NOP_PAD || header == PKT2_NOP_PAD) {
+-         i++;
+-         continue;
+-      }
+-      const unsigned op = PKT3_IT_OPCODE_G(header);
+-      const uint32_t len = PKT_COUNT_G(header) + 2;
+-      /* Never guess packet boundaries or change relative execution counts.
+-       * Discard instrumentation of this entire unit on unfamiliar flow. */
+-      if (PKT_TYPE_G(header) != 3 || len > count - i || op == PKT3_COND_EXEC || op == PKT3_PRED_EXEC ||
+-          op == PKT3_INDIRECT_BUFFER || op == PKT3_INDIRECT_BUFFER_CONST || op == PKT3_REWIND)
+-         return false;
++      const bool pad = header == PKT3_NOP_PAD || header == PKT2_NOP_PAD;
++      const unsigned op = pad ? PKT3_NOP : PKT3_IT_OPCODE_G(header);
++      const uint32_t len = pad ? 1 : PKT_COUNT_G(header) + 2;
+       const uint32_t offset = walk->offset + i;
++      walk->bad_offset = offset;
++      walk->bad_op = op;
++      walk->bad_len = len;
++      walk->bad_remaining = count - i;
++      if ((!pad && PKT_TYPE_G(header) != 3) || len > count - i || op == PKT3_INDIRECT_BUFFER ||
++          op == PKT3_INDIRECT_BUFFER_CONST || op == PKT3_REWIND)
++         return false;
++
++      /* COND_EXEC is used for hardware depth-clear metadata even when the
++       * application never enables conditional rendering. The encoded count
++       * is in dwords, may cross recording chunks, and must never change.
++       * Preserve the entire controlled span, including its first packet. */
+       i += len;
++      walk->ordinal += op != PKT3_NOP;
++      if (walk->guard) {
++         if (len > walk->guard || op == PKT3_COND_EXEC || op == PKT3_PRED_EXEC ||
++             (op == PKT3_DRAW_INDEX_2 && (len != 6 || G_0287F0_NOT_EOP(p[5]))))
++            return false;
++         walk->guard -= len;
++         if (!walk->guard) {
++            walk->last_release = (struct radv_ps5_producer){0};
++            radv_ps5_add_point(walk, offset + len, op, RADV_PS5_CONDITION, 0, 0, 0, 0);
++         }
++         continue;
++      }
+       if (op == PKT3_NOP)
+          continue;
+-      walk->ordinal++;
++      if (op == PKT3_COND_EXEC || op == PKT3_PRED_EXEC) {
++         if (walk->merging || len != (op == PKT3_COND_EXEC ? 5u : 2u))
++            return false;
++         walk->guard = op == PKT3_COND_EXEC ? G_224_EXEC_COUNT(p[4]) : G_231_EXEC_COUNT(p[1]);
++         r->conditions++;
++         radv_ps5_add_point(walk, offset, op, RADV_PS5_CONDITION, 0, 0, walk->guard, 0);
++         continue;
++      }
+       const bool predicated = PKT3_PREDICATE(header);
+       r->predicated += predicated;
+       if (op == PKT3_DRAW_INDEX_2) {
+@@ -237,9 +266,9 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+          break;
+       }
+       if (sample) {
+-         walk->prior = op;
+          if (!(walk->work++ & (walk->stride - 1)))
+             radv_ps5_add_point(walk, offset + len, op, RADV_PS5_WORK, 0, 0, 0, 0);
++         walk->prior = op;
+       }
+    }
+    walk->offset += count;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index fafda77..bfbcd70 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -121,13 +121,17 @@ radv_ps5_trace_report(struct radv_ps5_queue *queue, uint64_t seq)
+                       " draws=%u dispatches=%u dma=%u predicated=%u zero_index=%u skipped=%u stride=%u\n",
+               seq, r->count, observed, last, last - observed, r->waits, r->draws, r->dispatches, r->dma,
+               r->predicated, r->zero_index, r->skipped, r->sample_stride);
+-      const unsigned first = last > 3 ? last - 3 : 0;
+-      for (unsigned i = first; i < r->count && i < last + 3; i++) {
++      fprintf(stderr, "radv/ps5: layout seq=%" PRIu64 " base_dw=%u raw_dw=%u preamble=%u first_dw=%u"
++                      " conditions=%u rejected=%u bad_stream=%u bad_dw=%u bad_op=%u bad_len=%u remaining=%u\n",
++              seq, r->ring_dw, r->part_words, r->preamble_dw, r->first_dw, r->conditions, r->rejected,
++              r->rejected_stream, r->rejected_dw, r->rejected_op, r->rejected_len, r->rejected_remaining);
++      const unsigned first = last > 6 ? last - 6 : 0;
++      for (unsigned i = first; i < r->count && i < last + 5; i++) {
+          const struct radv_ps5_point *p = &r->points[i];
+          fprintf(stderr, "radv/ps5: point seq=%" PRIu64 " index=%u seen=%u stream=%u dw=%u packet=%u op=%u kind=%u"
+-                         " src=%u fn=%u ref=%u event=%u prior=%u\n",
++                         " src=%u fn=%u ref=%u event=%u prior=%u unit=%u\n",
+                  seq, i + 1, values[i] == token, p->stream, p->offset, p->ordinal, p->opcode, p->kind,
+-                 p->source, p->function, p->ref, p->event, p->prior);
++                 p->source, p->function, p->ref, p->event, p->prior, p->unit);
+       }
+    }
+    p_atomic_set(&slot->busy, 0);
+-- 
+2.43.0
+
