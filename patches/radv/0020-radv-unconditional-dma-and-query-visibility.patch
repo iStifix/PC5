@@ -1,0 +1,89 @@
+From 8d62108ab46717ae3be37755cac6e431dc5dd366 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 19:29:50 +0700
+Subject: [PATCH] Keep CP DMA dependencies and query resets independent of draw
+ predication
+
+---
+ src/amd/vulkan/radv_cmd_buffer.c |  4 ++++
+ src/amd/vulkan/radv_cp_dma.c     | 15 ++++++++++-----
+ src/amd/vulkan/radv_query.c      |  4 ++++
+ 3 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 081596d..fd57b2f 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -13947,6 +13947,10 @@ radv_split_cmd_stream_if_due(struct radv_cmd_buffer *cmd_buffer)
+        (state->render.active && !state->render.has_image_views))
+       return;
+ 
++   /* A new hardware submission may start here with its own preamble.
++    * As at EndCommandBuffer, carry no asynchronous CP DMA across it.
++    * The helper emits nothing if no copy is outstanding. */
++   radv_cp_dma_wait_for_idle(cmd_buffer);
+    device->ws->cs_split(cs->b);
+ 
+    /* What the hardware holds is what a command buffer begins with. */
+diff --git a/src/amd/vulkan/radv_cp_dma.c b/src/amd/vulkan/radv_cp_dma.c
+index b7b192b..1446af0 100644
+--- a/src/amd/vulkan/radv_cp_dma.c
++++ b/src/amd/vulkan/radv_cp_dma.c
+@@ -106,10 +106,13 @@ static void
+ radv_emit_cp_dma(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint64_t src_va, unsigned size, unsigned flags)
+ {
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+-   const struct radv_cond_render_state *cond_render = &cmd_buffer->state.cond_render;
++   /* An explicit idle packet drains earlier transfers, including unconditional
++    * copies recorded while rendering was suspended. It has no payload to
++    * predicate. Keep the ME drain and the PFP dependency indivisible. */
++   const bool predicating = size != 0 && cmd_buffer->state.cond_render.enabled;
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+ 
+-   radv_cs_emit_cp_dma(device, cs, cond_render->enabled, dst_va, src_va, size, flags);
++   radv_cs_emit_cp_dma(device, cs, predicating, dst_va, src_va, size, flags);
+ 
+    /* CP DMA is executed in ME, but index buffers are read by PFP.
+     * This ensures that ME (CP DMA) is idle before PFP starts fetching
+@@ -118,11 +121,13 @@ radv_emit_cp_dma(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint64_t s
+     */
+    if (flags & CP_DMA_SYNC) {
+       if (cmd_buffer->qf == RADV_QUEUE_GENERAL) {
+-         ac_emit_cp_pfp_sync_me(cs->b, cond_render->enabled);
++         ac_emit_cp_pfp_sync_me(cs->b, predicating);
+       }
+ 
+-      /* CP will see the sync flag and wait for all DMAs to complete. */
+-      cmd_buffer->state.dma_is_busy = false;
++      /* A predicated payload might be skipped. Preserve any outstanding
++       * work until an unconditional completion is guaranteed. */
++      if (!predicating)
++         cmd_buffer->state.dma_is_busy = false;
+    }
+ 
+    if (radv_device_fault_detection_enabled(device))
+diff --git a/src/amd/vulkan/radv_query.c b/src/amd/vulkan/radv_query.c
+index 20d29df..32b8a5b 100644
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -2721,6 +2721,9 @@ radv_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uin
+     */
+    cmd_buffer->state.flush_bits |= cmd_buffer->active_query_flush_bits;
+ 
++   /* Both the query contents and the availability array must be reset
++    * even if draws in this conditional rendering region are discarded. */
++   radv_suspend_conditional_rendering(cmd_buffer);
+    radv_meta_begin(cmd_buffer);
+ 
+    flush_bits |= radv_fill_buffer(cmd_buffer, pool->bo, radv_buffer_get_va(pool->bo) + firstQuery * pool->stride,
+@@ -2734,6 +2737,7 @@ radv_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uin
+    }
+ 
+    radv_meta_end(cmd_buffer);
++   radv_resume_conditional_rendering(cmd_buffer);
+ 
+    if (flush_bits) {
+       /* Only need to flush caches for the compute shader path. */
+-- 
+2.43.0
+
