@@ -138,24 +138,70 @@ void pc5_usb_roots(const char *const *roots)
     usb_roots = roots ? roots : default_usb_roots;
 }
 
-/* ext0 and ext1 are mount slots, not media types. Compare them with the
- * expansion SSD's mount. An empty mount directory shares its parent's device,
- * so require the same directory in that case. Never guess for usbN. */
+/* A wrapper can change the device, root inode and filesystem type, or share
+ * the parent's device. Compare the underlying PC5 directory and the actual
+ * block counts. A synthetic empty mount must not win on its parent's space. */
+static int m2_score(const Pc5DriveView *ssd, const Pc5DriveView *slot, uint64_t parent_device)
+{
+    if (!slot) return 0;
+    if (ssd->device == slot->device && ssd->inode && ssd->inode == slot->inode) return 4;
+    const Pc5VolumeStats *a = &ssd->volume, *b = &slot->volume;
+    int child = ssd->pc5_inode && ssd->pc5_inode == slot->pc5_inode &&
+                ssd->pc5_mtime && ssd->pc5_mtime == slot->pc5_mtime;
+    if (a->blocks && b->blocks && (a->blocks != b->blocks || a->block_size != b->block_size)) return 0;
+    if (child) return 3;
+    if (ssd->device == slot->device && slot->device != parent_device) return 2;
+    if (!a->blocks || !a->block_size || !b->blocks || !b->block_size) return 0;
+    if (slot->device == parent_device && ssd->pc5_inode && !slot->pc5_inode) return 0;
+    return a->free_blocks == b->free_blocks && a->available_blocks == b->available_blocks;
+}
+
+int pc5_m2_matches(const Pc5DriveView *original, const Pc5DriveView *candidate,
+                   const Pc5DriveView *other, uint64_t parent_device)
+{
+    return m2_score(original, candidate, parent_device) > m2_score(original, other, parent_device);
+}
+
+static int drive_view(const char *path, Pc5DriveView *view)
+{
+    struct stat st;
+    if (stat(path, &st) || !S_ISDIR(st.st_mode)) return -1;
+    *view = (Pc5DriveView){ .device = st.st_dev, .inode = st.st_ino };
+    char child[PC5_PATH];
+    if (!pc5_join(child, sizeof(child), path, PC5_USB_HOME) && !stat(child, &st) && S_ISDIR(st.st_mode)) {
+        view->pc5_inode = st.st_ino;
+        view->pc5_mtime = st.st_mtime;
+    }
+    return 0;
+}
+
 int pc5_drive_is_m2(const char *drive)
 {
     const char *name = drive ? strrchr(drive, '/') : NULL;
     if (!name) return 0;
     if (!strcmp(name, "/original_m2")) return 1;
     if (strcmp(name, "/ext0") && strcmp(name, "/ext1")) return 0;
-    char parent[PC5_PATH], original[PC5_PATH];
-    struct stat candidate, ssd, mounts;
+    char parent[PC5_PATH], original[PC5_PATH], sibling[PC5_PATH];
+    Pc5DriveView candidate, ssd, other;
+    struct stat mounts;
     if (pc5_format(parent, sizeof(parent), "%.*s", (int)(name - drive), drive) ||
-        pc5_join(original, sizeof(original), parent, "original_m2")) return 0;
-    if (stat(original, &ssd) || stat(drive, &candidate))
+        pc5_join(original, sizeof(original), parent, "original_m2") ||
+        pc5_join(sibling, sizeof(sibling), parent, !strcmp(name, "/ext0") ? "ext1" : "ext0")) return 0;
+    if (drive_view(drive, &candidate)) return 0;
+    if (drive_view(original, &ssd))
         return !strcmp(drive, "/mnt/ext1");   /* console sandbox without the original mount */
-    if (ssd.st_dev != candidate.st_dev) return 0;
-    if (ssd.st_ino == candidate.st_ino) return 1;
-    return !stat(parent, &mounts) && mounts.st_dev != ssd.st_dev;
+    uint64_t parent_device = stat(parent, &mounts) ? UINT64_MAX : (uint64_t)mounts.st_dev;
+    int have_other = !drive_view(sibling, &other);
+    /* An install or log write can change the counters between the two reads. */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (have_other && pc5_volume_stats(sibling, &other.volume)) other.volume = (Pc5VolumeStats){ 0 };
+        if (pc5_volume_stats(original, &ssd.volume)) ssd.volume = (Pc5VolumeStats){ 0 };
+        if (pc5_volume_stats(drive, &candidate.volume)) candidate.volume = (Pc5VolumeStats){ 0 };
+        if (pc5_m2_matches(&ssd, &candidate, have_other ? &other : NULL, parent_device)) return 1;
+        if (ssd.volume.free_blocks == candidate.volume.free_blocks &&
+            ssd.volume.available_blocks == candidate.volume.available_blocks) break;
+    }
+    return 0;
 }
 
 static int game_on_m2(const Pc5Info *info)

@@ -35,7 +35,17 @@ typedef struct Pc5Info {
     char usb[PC5_PATH];
 } Pc5Info;
 
-/* Classify a drive root, not a game path. This may stat the mount aliases. */
+/* The PS5 can expose one volume through different mount IDs. Empty mount
+ * directories may also report the volume containing their parent. */
+typedef struct Pc5DriveView {
+    uint64_t device, inode;
+    Pc5VolumeStats volume;
+    uint64_t pc5_inode;
+    int64_t pc5_mtime;
+} Pc5DriveView;
+int pc5_m2_matches(const Pc5DriveView *original, const Pc5DriveView *candidate,
+                   const Pc5DriveView *other, uint64_t parent_device);
+/* Classify a drive root, not a game path. This may query the mount aliases. */
 int pc5_drive_is_m2(const char *drive);
 
 typedef struct Pc5Game {

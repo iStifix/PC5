@@ -2295,6 +2295,55 @@ static Pc5InstallPhase install_run(Pc5Install *install, int *copied)
     return phase;
 }
 
+/* Mount IDs and root inodes can differ for two views of one expansion SSD.
+ * Use fixed snapshots so these cases also run on a host with only one filesystem. */
+static void test_m2_mount_views(void)
+{
+    const uint64_t parent = 1;
+    const Pc5DriveView ssd = { 7, 41, { 24, 4096, 488378646, 434020000, 434005606 }, 0, 0 };
+    const Pc5DriveView idle = { .device = 1, .inode = 47 };
+    const Pc5DriveView usb = { 4, 14, { 7, 131072, 3906250, 3258225, 3258225 }, 0, 0 };
+    Pc5DriveView alias = { 12, 71, ssd.volume, 0, 0 };
+    CHECK(pc5_m2_matches(&ssd, &alias, &idle, parent), "different IDs and root inodes for the same M.2 SSD");
+    CHECK(pc5_m2_matches(&ssd, &alias, &usb, parent), "M.2 and separate USB extended storage");
+    CHECK(!pc5_m2_matches(&ssd, &usb, &alias, parent), "distinct USB storage stays USB");
+    CHECK(!pc5_m2_matches(&ssd, &idle, &alias, parent), "empty ext slot is not the SSD");
+    CHECK(!pc5_m2_matches(&ssd, &alias, &alias, parent), "two matching slots are ambiguous");
+    CHECK(!pc5_m2_matches(&ssd, &alias, &ssd, parent), "prefer a direct alias in the other slot");
+    CHECK(pc5_m2_matches(&ssd, &ssd, &alias, parent), "direct mount alias still wins");
+    Pc5DriveView different = alias;
+    different.volume.free_blocks--;
+    CHECK(!pc5_m2_matches(&ssd, &different, NULL, parent), "matching available space alone is insufficient");
+    different = alias;
+    different.volume.available_blocks--;
+    CHECK(!pc5_m2_matches(&ssd, &different, NULL, parent), "reserved space differs");
+    different = alias;
+    different.volume.type++;
+    CHECK(pc5_m2_matches(&ssd, &different, &usb, parent), "wrapper filesystem type and IDs can both differ");
+    Pc5DriveView wrapped = different, original = ssd, empty = idle;
+    wrapped.device = original.device = parent;
+    CHECK(pc5_m2_matches(&original, &wrapped, &usb, parent), "unique geometry with synthetic parent IDs");
+    wrapped.pc5_inode = original.pc5_inode = 987;
+    wrapped.pc5_mtime = original.pc5_mtime = 1712345678;
+    empty.volume = original.volume;
+    CHECK(pc5_m2_matches(&original, &wrapped, &empty, parent) &&
+          !pc5_m2_matches(&original, &empty, &wrapped, parent), "common parent IDs with an empty ext0 placeholder");
+    wrapped.volume.free_blocks--;
+    CHECK(pc5_m2_matches(&original, &wrapped, &empty, parent), "PC5 directory still matches during a log write");
+    wrapped.pc5_inode++;
+    CHECK(!pc5_m2_matches(&original, &wrapped, &empty, parent), "equal mtime alone cannot prove identity");
+    different = alias;
+    different.volume.blocks++;
+    CHECK(!pc5_m2_matches(&ssd, &different, NULL, parent), "different block count");
+    different = alias;
+    different.volume.block_size *= 2;
+    CHECK(!pc5_m2_matches(&ssd, &different, NULL, parent), "different block size");
+    different = alias;
+    different.volume = (Pc5VolumeStats){ 0 };
+    CHECK(!pc5_m2_matches(&different, &idle, NULL, 0), "missing volume information never matches");
+    CHECK(!pc5_drive_is_m2("/mnt/usb0") && !pc5_drive_is_m2("/mnt/usb7"), "usbN never becomes M.2");
+}
+
 /* A game installed on a USB drive: its folder in the drive's PC5 folder, only its Windows on the
  * console, its folder there a link to the drive's, found on whichever drive it is in; moved
  * there from the drive's PC5/INSTALL folder; deleted from there when uninstalled. */
@@ -12369,6 +12418,7 @@ int main(int argc, char **argv)
     test_game_update();
     test_keep_saves();
     test_reset();
+    test_m2_mount_views();
     test_usb_play();
     test_sources_skip_apps();
     test_play_speed();

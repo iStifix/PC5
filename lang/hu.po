@@ -345,8 +345,8 @@ msgid "PC5 ran out of memory planning the work."
 msgstr "A PC5-nek elfogyott a memóriája a művelet tervezése közben."
 
 #: title/pc5_files.c:385 title/pc5_files.c:406 title/pc5_files.c:419
-#: title/pc5_library.c:3238 title/pc5_library.c:3492 title/pc5_library.c:3502
-#: title/pc5_library.c:3515
+#: title/pc5_library.c:3284 title/pc5_library.c:3538 title/pc5_library.c:3548
+#: title/pc5_library.c:3561
 #, c-format
 msgid "PC5 can't write %s: %s."
 msgstr "A PC5 nem tudja írni: %s (%s)."
@@ -356,7 +356,7 @@ msgstr "A PC5 nem tudja írni: %s (%s)."
 msgid "PC5 ran out of memory copying %s."
 msgstr "A PC5-nek elfogyott a memóriája másolás közben: %s."
 
-#: title/pc5_files.c:427 title/pc5_library.c:2281
+#: title/pc5_files.c:427 title/pc5_library.c:2327
 #, c-format
 msgid "PC5 can't put %s in place: %s."
 msgstr "A PC5 nem tudja a helyére tenni: %s (%s)."
@@ -567,7 +567,7 @@ msgstr ""
 msgid "PC5 couldn't make the game's folder."
 msgstr "A PC5 nem tudja létrehozni a játék mappáját: %s."
 
-#: title/pc5_library.c:199
+#: title/pc5_library.c:245
 #, c-format
 msgid ""
 "Plug in the USB drive with %.100s: it plays from the folder %.200s on it."
@@ -575,213 +575,213 @@ msgstr ""
 "Csatlakoztasd az USB-meghajtót, amelyen ez van: %.100s. A játék a meghajtó "
 "%.200s mappájából fut."
 
-#: title/pc5_library.c:205 title/pc5_library.c:4120 title/pc5_library.c:4181
+#: title/pc5_library.c:251 title/pc5_library.c:4166 title/pc5_library.c:4227
 #, c-format
 msgid "PC5 can't make the game's folder: %s."
 msgstr "A PC5 nem tudja létrehozni a játék mappáját: %s."
 
-#: title/pc5_library.c:225
+#: title/pc5_library.c:271
 #, c-format
 msgid "PC5 can't link the game's folder on the USB drive: %s."
 msgstr ""
 "A PC5 nem tudja összekapcsolni a játék mappáját az USB-meghajtón: %s."
 
-#: title/pc5_library.c:811 title/pc5_library.c:828
+#: title/pc5_library.c:857 title/pc5_library.c:874
 msgid "Choose one of the game's programs."
 msgstr "Válaszd ki a játék egyik programját."
 
-#: title/pc5_library.c:824 title/pc5_library.c:1039 title/pc5_library.c:1285
+#: title/pc5_library.c:870 title/pc5_library.c:1085 title/pc5_library.c:1331
 msgid "PC5's notes on this game are missing."
 msgstr "Hiányoznak a PC5 jegyzetei erről a játékról."
 
-#: title/pc5_library.c:836
+#: title/pc5_library.c:882
 msgid "That program is too deep in the game's folder for Windows."
 msgstr "Ez a program a Windowsnak túl mélyen van a játék mappájában."
 
-#: title/pc5_library.c:841 title/pc5_library.c:2298 title/pc5_library.c:3679
-#: title/pc5_library.c:3682 title/pc5_library.c:3691 title/pc5_library.c:3765
-#: title/pc5_library.c:3917 title/pc5_library.c:4133
+#: title/pc5_library.c:887 title/pc5_library.c:2344 title/pc5_library.c:3725
+#: title/pc5_library.c:3728 title/pc5_library.c:3737 title/pc5_library.c:3811
+#: title/pc5_library.c:3963 title/pc5_library.c:4179
 #, c-format
 msgid "PC5 can't write its notes: %s."
 msgstr "A PC5 nem tudja írni a jegyzeteit: %s."
 
-#: title/pc5_library.c:862
+#: title/pc5_library.c:908
 msgid "PC5 is out of memory."
 msgstr "A PC5-nek nincs elég memóriája."
 
-#: title/pc5_library.c:866
+#: title/pc5_library.c:912
 #, c-format
 msgid "%.200s doesn't start any of the game's programs."
 msgstr "Nem indítja el a játék egyik programját sem: %.200s."
 
-#: title/pc5_library.c:1149
+#: title/pc5_library.c:1195
 msgid "The game's launch options are too long: 511 characters at most."
 msgstr ""
 "A játék indítási beállításai túl hosszúak: legfeljebb 511 karakter lehet."
 
-#: title/pc5_library.c:1166
+#: title/pc5_library.c:1212
 msgid "The game's path is too long for Windows."
 msgstr "A játék elérési útja túl hosszú a Windowsnak."
 
-#: title/pc5_library.c:1182 title/pc5_library.c:1401
+#: title/pc5_library.c:1228 title/pc5_library.c:1447
 #, c-format
 msgid "PC5 can't write the game's profile: %s."
 msgstr "A PC5 nem tudja írni a játék profilját: %s."
 
-#: title/pc5_library.c:1310
+#: title/pc5_library.c:1356
 #, c-format
 msgid "The program its launcher started isn't one of the game's: %.200s"
 msgstr "Az indítója által elindított program nem a játék része: %.200s"
 
-#: title/pc5_library.c:1324
+#: title/pc5_library.c:1370
 msgid "The arguments its launcher gave are too long."
 msgstr "Az indítója által átadott argumentumok túl hosszúak."
 
-#: title/pc5_library.c:1347
+#: title/pc5_library.c:1393
 #, c-format
 msgid "Its programs kept starting each other: %d hand-offs in a row."
 msgstr "A programjai folyton egymást indították: %d átadás egymás után."
 
-#: title/pc5_library.c:1361
+#: title/pc5_library.c:1407
 msgid "The program's path is too long for Windows."
 msgstr "A program elérési útja túl hosszú a Windowsnak."
 
-#: title/pc5_library.c:1459
+#: title/pc5_library.c:1505
 #, c-format
 msgid "Its profile has a mistake (%s)."
 msgstr "A profiljában hiba van (%s)."
 
-#: title/pc5_library.c:1476
+#: title/pc5_library.c:1522
 msgid "Its Windows folder is missing."
 msgstr "Hiányzik a Windows-mappája."
 
-#: title/pc5_library.c:1480
+#: title/pc5_library.c:1526
 msgid "Resetting its Windows isn't finished: close PC5 and open it again."
 msgstr ""
 
-#: title/pc5_library.c:1623
+#: title/pc5_library.c:1669
 #, c-format
 msgid "PC5 can't delete %s: %s."
 msgstr "A PC5 nem tudja törölni: %s (%s)."
 
-#: title/pc5_library.c:1723 title/pc5_library.c:2065 title/pc5_library.c:2123
-#: title/pc5_library.c:2594
+#: title/pc5_library.c:1769 title/pc5_library.c:2111 title/pc5_library.c:2169
+#: title/pc5_library.c:2640
 #, c-format
 msgid "PC5 can't move the game's folder: %s."
 msgstr "A PC5 nem tudja áthelyezni a játék mappáját: %s."
 
-#: title/pc5_library.c:1732 title/pc5_library.c:2072
+#: title/pc5_library.c:1778 title/pc5_library.c:2118
 #, c-format
 msgid "PC5 can't delete the game's profile: %s."
 msgstr "A PC5 nem tudja törölni a játék profilját: %s."
 
-#: title/pc5_library.c:1746 title/pc5_library.c:2005 title/pc5_library.c:2057
-#: title/pc5_library.c:2515 title/pc5_library.c:2541 title/pc5_library.c:2550
-#: title/pc5_library.c:2590 title/pc5_library.c:3830 title/pc5_library.c:3838
-#: title/pc5_library.c:3884 title/pc5_library.c:3920
+#: title/pc5_library.c:1792 title/pc5_library.c:2051 title/pc5_library.c:2103
+#: title/pc5_library.c:2561 title/pc5_library.c:2587 title/pc5_library.c:2596
+#: title/pc5_library.c:2636 title/pc5_library.c:3876 title/pc5_library.c:3884
+#: title/pc5_library.c:3930 title/pc5_library.c:3966
 msgid "A path is too long."
 msgstr "Egy elérési út túl hosszú."
 
-#: title/pc5_library.c:1949
+#: title/pc5_library.c:1995
 msgid "PC5 can't read the game's folder."
 msgstr "A PC5 nem tudja olvasni a játék mappáját."
 
-#: title/pc5_library.c:1957 title/pc5_library.c:2278 title/pc5_library.c:3428
+#: title/pc5_library.c:2003 title/pc5_library.c:2324 title/pc5_library.c:3474
 #, c-format
 msgid "A path in the game is too long: %s."
 msgstr "A játék egyik elérési útja túl hosszú: %s."
 
-#: title/pc5_library.c:1966
+#: title/pc5_library.c:2012
 #, c-format
 msgid "PC5 can't keep %s: %s."
 msgstr "A PC5 nem tudja megtartani: %s (%s)."
 
-#: title/pc5_library.c:1997 title/pc5_library.c:2014 title/pc5_library.c:2384
-#: title/pc5_library.c:2415 title/pc5_library.c:2465 title/pc5_library.c:2473
-#: title/pc5_library.c:2504 title/pc5_library.c:2524 title/pc5_library.c:3175
-#: title/pc5_library.c:3265 title/pc5_library.c:3301 title/pc5_library.c:3578
-#: title/pc5_library.c:3846 title/pc5_library.c:3900 title/pc5_ui.c:3403
+#: title/pc5_library.c:2043 title/pc5_library.c:2060 title/pc5_library.c:2430
+#: title/pc5_library.c:2461 title/pc5_library.c:2511 title/pc5_library.c:2519
+#: title/pc5_library.c:2550 title/pc5_library.c:2570 title/pc5_library.c:3221
+#: title/pc5_library.c:3311 title/pc5_library.c:3347 title/pc5_library.c:3624
+#: title/pc5_library.c:3892 title/pc5_library.c:3946 title/pc5_ui.c:3403
 msgid "Out of memory."
 msgstr "Elfogyott a memória."
 
-#: title/pc5_library.c:2021 title/pc5_library.c:2031
+#: title/pc5_library.c:2067 title/pc5_library.c:2077
 #, c-format, fuzzy
 msgid "PC5 can't keep the saves apart: %s."
 msgstr "A PC5 nem tudja áthelyezni a mentéseket: %s."
 
-#: title/pc5_library.c:2091
+#: title/pc5_library.c:2137
 #, c-format
 msgid "PC5 can't put the saves in place: %s."
 msgstr "A PC5 nem tudja a helyükre tenni a mentéseket: %s."
 
-#: title/pc5_library.c:2106
+#: title/pc5_library.c:2152
 msgid "This game's saves can't be kept apart from it."
 msgstr "Ennek a játéknak a mentései nem tarthatók meg tőle külön."
 
-#: title/pc5_library.c:2112
+#: title/pc5_library.c:2158
 #, c-format
 msgid "PC5 can't make its saves folder: %s."
 msgstr "A PC5 nem tudja létrehozni a mentések mappáját: %s."
 
-#: title/pc5_library.c:2116
+#: title/pc5_library.c:2162
 msgid "PC5 is still keeping this game's saves from before: start PC5 again."
 msgstr "A PC5 még őrzi a játék korábbi mentéseit: indítsd újra a PC5-öt."
 
-#: title/pc5_library.c:2149
+#: title/pc5_library.c:2195
 #, c-format
 msgid "PC5 can't move the saves: %s."
 msgstr "A PC5 nem tudja áthelyezni a mentéseket: %s."
 
-#: title/pc5_library.c:2236
+#: title/pc5_library.c:2282
 #, c-format
 msgid "A path in the update is too long: %s."
 msgstr "A frissítés egyik elérési útja túl hosszú: %s."
 
-#: title/pc5_library.c:2318
+#: title/pc5_library.c:2364
 #, c-format
 msgid "PC5 can't write the game's list of files: %s."
 msgstr "A PC5 nem tudja írni a játék fájllistáját: %s."
 
-#: title/pc5_library.c:2443 title/pc5_library.c:2480
+#: title/pc5_library.c:2489 title/pc5_library.c:2526
 #, c-format
 msgid "PC5 can't move %.150s into the new Windows: %s."
 msgstr ""
 
-#: title/pc5_library.c:2560 title/pc5_library.c:2566 title/pc5_library.c:2572
+#: title/pc5_library.c:2606 title/pc5_library.c:2612 title/pc5_library.c:2618
 #, c-format
 msgid "PC5 can't keep the old registry: %s."
 msgstr ""
 
-#: title/pc5_library.c:2598 title/pc5_library.c:3702
+#: title/pc5_library.c:2644 title/pc5_library.c:3748
 #, c-format
 msgid "PC5 can't put the game in place: %s."
 msgstr "A PC5 nem tudja a helyére tenni a játékot: %s."
 
-#: title/pc5_library.c:2937
+#: title/pc5_library.c:2983
 msgid ""
 "PC5's Windows template is missing from the app: copy the PC5 folder again."
 msgstr ""
 "A PC5 Windows-sablonja hiányzik az alkalmazásból: másold újra a PC5 mappát."
 
-#: title/pc5_library.c:2961
+#: title/pc5_library.c:3007
 msgid "PC5's Windows template is damaged: copy the PC5 folder again."
 msgstr "A PC5 Windows-sablonja sérült: másold újra a PC5 mappát."
 
-#: title/pc5_library.c:3097 title/pc5_library.c:3157
+#: title/pc5_library.c:3143 title/pc5_library.c:3203
 #, c-format
 msgid "PC5 can't make its folders in %s: %s."
 msgstr "A PC5 nem tudja létrehozni a mappáit itt: %s (%s)."
 
-#: title/pc5_library.c:3108
+#: title/pc5_library.c:3154
 #, c-format
 msgid "PC5 can't make its folder on the USB drive: %s."
 msgstr "A PC5 nem tudja létrehozni a mappáját az USB-meghajtón: %s."
 
-#: title/pc5_library.c:3111
+#: title/pc5_library.c:3157
 msgid "PC5 can't name the game's folder on the USB drive."
 msgstr "A PC5 nem tud nevet adni a játék mappájának az USB-meghajtón."
 
-#: title/pc5_library.c:3129
+#: title/pc5_library.c:3175
 #, c-format
 msgid ""
 "The drive reads at %.0f MB/s here, too slow to play from (%.0f needed). "
@@ -792,25 +792,25 @@ msgstr ""
 "játékhoz (%.0f kell). Csatlakoztasd egy hátsó porthoz vagy az elülső USB-C "
 "porthoz. A konzolra telepítés így is működik."
 
-#: title/pc5_library.c:3137
+#: title/pc5_library.c:3183
 #, c-format
 msgid ""
 "Not enough space on the USB drive: the game needs %s and it has %s free."
 msgstr "Nincs elég hely az USB-meghajtón: a játéknak %s kell, és %s szabad."
 
-#: title/pc5_library.c:3141
+#: title/pc5_library.c:3187
 msgid ""
 "Only a game on a USB drive can play from it: this folder isn't on one."
 msgstr ""
 "USB-meghajtóról csak olyan játék futhat, amely rajta van: ez a mappa nincs "
 "USB-meghajtón."
 
-#: title/pc5_library.c:3143
+#: title/pc5_library.c:3189
 msgid "A game in PC5's INSTALL folder is installed, not played from there."
 msgstr ""
 "A PC5 INSTALL mappájában lévő játék telepíthető, onnan nem futtatható."
 
-#: title/pc5_library.c:3148
+#: title/pc5_library.c:3194
 #, c-format
 msgid ""
 "The drive reads at %.0f MB/s in this USB port, too slow to play from (at "
@@ -823,70 +823,70 @@ msgstr ""
 "USB-A port a lassú: csatlakoztasd a meghajtót egy hátsó porthoz vagy az "
 "elülső USB-C porthoz. Telepíteni erről a portról is lehet."
 
-#: title/pc5_library.c:3154
+#: title/pc5_library.c:3200
 msgid "The game's program is too deep in its folder for Windows."
 msgstr "A játék programja a Windowsnak túl mélyen van a mappájában."
 
-#: title/pc5_library.c:3162
+#: title/pc5_library.c:3208
 #, c-format
 msgid "Not enough space: the game needs %s and the console has %s free."
 msgstr "Nincs elég hely: a játéknak %s kell, a konzolon %s szabad."
 
-#: title/pc5_library.c:3165
+#: title/pc5_library.c:3211
 msgid "PC5 can't name the game."
 msgstr "A PC5 nem tud nevet adni a játéknak."
 
-#: title/pc5_library.c:3168 title/pc5_library.c:3594
+#: title/pc5_library.c:3214 title/pc5_library.c:3640
 #, c-format
 msgid "PC5 can't start the install: %s."
 msgstr "A PC5 nem tudja elindítani a telepítést: %s."
 
-#: title/pc5_library.c:3211 title/pc5_library.c:3224
+#: title/pc5_library.c:3257 title/pc5_library.c:3270
 msgid "A path in the Windows template is too long."
 msgstr "A Windows-sablon egyik elérési útja túl hosszú."
 
-#: title/pc5_library.c:3212
+#: title/pc5_library.c:3258
 #, c-format
 msgid "PC5 can't put back the game's registry: %s."
 msgstr ""
 
-#: title/pc5_library.c:3227 title/pc5_library.c:3232 title/pc5_library.c:3436
+#: title/pc5_library.c:3273 title/pc5_library.c:3278 title/pc5_library.c:3482
 #: title/pc5_tile.c:522
 #, c-format
 msgid "PC5 can't make %s: %s."
 msgstr "A PC5 nem tudja létrehozni: %s (%s)."
 
-#: title/pc5_library.c:3235
+#: title/pc5_library.c:3281
 #, c-format
 msgid "PC5's Windows template is missing %s."
 msgstr "A PC5 Windows-sablonjából hiányzik: %s."
 
-#: title/pc5_library.c:3254
+#: title/pc5_library.c:3300
 #, c-format
 msgid "PC5 can't copy %s: %s."
 msgstr "A PC5 nem tudja másolni: %s (%s)."
 
-#: title/pc5_library.c:3279
+#: title/pc5_library.c:3325
 #, c-format
 msgid "PC5 can't read %s on the USB drive: %s."
 msgstr "A PC5 nem tudja olvasni az USB-meghajtón: %s (%s)."
 
-#: title/pc5_library.c:3443 title/pc5_library.c:3455
+#: title/pc5_library.c:3489 title/pc5_library.c:3501
 #, c-format
 msgid "PC5 can't read back %s: %s."
 msgstr "A PC5 nem tudja visszaolvasni: %s (%s)."
 
-#: title/pc5_library.c:3443
+#: title/pc5_library.c:3489
 #, c-format
 msgid "PC5 can't open %s on the USB drive: %s."
 msgstr "A PC5 nem tudja megnyitni az USB-meghajtón: %s (%s)."
 
-#: title/pc5_library.c:3456
+#: title/pc5_library.c:3502
 #, c-format
 msgid "The USB drive stopped answering while PC5 copied %s (%s)."
 msgstr "Az USB-meghajtó nem válaszolt, miközben a PC5 ezt másolta: %s (%s)."
 
-#: title/pc5_library.c:3525
+#: title/pc5_library.c:3571
 #, c-format
 msgid ""
 "The copy of %s doesn't match the USB drive. The drive or its cable may be "
@@ -895,23 +895,23 @@ msgstr ""
 "A másolat nem egyezik az USB-meghajtón lévővel: %s. Lehet, hogy a meghajtó "
 "vagy a kábele hibás; semmi sem maradt meg."
 
-#: title/pc5_library.c:3644 title/pc5_library.c:3656
+#: title/pc5_library.c:3690 title/pc5_library.c:3702
 #, c-format
 msgid ""
 "The game couldn't be put back in the INSTALL folder: it is in %.180s."
 msgstr ""
 "A játékot nem sikerült visszatenni az INSTALL mappába: itt van: %.180s."
 
-#: title/pc5_library.c:3695
+#: title/pc5_library.c:3741
 #, c-format
 msgid "PC5 can't save the cover: %s."
 msgstr "A PC5 nem tudja menteni a borítót: %s."
 
-#: title/pc5_library.c:3811
+#: title/pc5_library.c:3857
 msgid "PC5 didn't install this game, so it can't update it."
 msgstr "Ezt a játékot nem a PC5 telepítette, így nem is tudja frissíteni."
 
-#: title/pc5_library.c:3813
+#: title/pc5_library.c:3859
 #, c-format
 msgid ""
 "%s plays from its USB drive: copy the newer version over its folder %s "
@@ -920,11 +920,11 @@ msgstr ""
 "%s az USB-meghajtójáról fut: másold az újabb verziót a meghajtón lévő "
 "mappája (%s) fölé."
 
-#: title/pc5_library.c:3818 title/pc5_library.c:3880
+#: title/pc5_library.c:3864 title/pc5_library.c:3926
 msgid "The game's folder is missing: uninstall it and install it again."
 msgstr "A játék mappája hiányzik: távolítsd el, és telepítsd újra."
 
-#: title/pc5_library.c:3821
+#: title/pc5_library.c:3867
 #, c-format
 msgid ""
 "This folder doesn't have %s, the program %s starts. Choose the folder of a "
@@ -933,12 +933,12 @@ msgstr ""
 "Ebben a mappában nincs meg a(z) %s program, amelyet a(z) %s indít. Válaszd "
 "ki a(z) %s egy újabb példányának a mappáját."
 
-#: title/pc5_library.c:3835
+#: title/pc5_library.c:3881
 #, c-format
 msgid "Not enough space: the update needs %s and the console has %s free."
 msgstr "Nincs elég hely: a frissítésnek %s kell, a konzolon %s szabad."
 
-#: title/pc5_library.c:3841
+#: title/pc5_library.c:3887
 msgid ""
 "An earlier update of this game isn't finished: close PC5 and open it again "
 "to finish it."
@@ -946,18 +946,18 @@ msgstr ""
 "A játék egy korábbi frissítése nem fejeződött be: a befejezéshez zárd be a "
 "PC5-öt, és nyisd meg újra."
 
-#: title/pc5_library.c:3843
+#: title/pc5_library.c:3889
 #, c-format
 msgid "PC5 can't start the update: %s."
 msgstr "A PC5 nem tudja elindítani a frissítést: %s."
 
-#: title/pc5_library.c:3878
+#: title/pc5_library.c:3924
 msgid ""
 "PC5 didn't install this game in a Windows of its own, so its Windows can't "
 "be reset."
 msgstr ""
 
-#: title/pc5_library.c:3883
+#: title/pc5_library.c:3929
 #, fuzzy
 msgid ""
 "An update or a reset of this game isn't finished: close PC5 and open it "
@@ -966,37 +966,37 @@ msgstr ""
 "A játék egy korábbi frissítése nem fejeződött be: a befejezéshez zárd be a "
 "PC5-öt, és nyisd meg újra."
 
-#: title/pc5_library.c:3889
+#: title/pc5_library.c:3935
 #, c-format, fuzzy
 msgid ""
 "Not enough space: a new Windows needs %s and the console has %s free."
 msgstr "Nincs elég hely: a frissítésnek %s kell, a konzolon %s szabad."
 
-#: title/pc5_library.c:3893
+#: title/pc5_library.c:3939
 #, c-format
 msgid "PC5 can't start resetting its Windows: %s."
 msgstr ""
 
-#: title/pc5_library.c:4036
+#: title/pc5_library.c:4082
 msgid ""
 "Kept saves can't be put back for a game that plays from its USB drive."
 msgstr ""
 "A megtartott mentések nem tehetők vissza olyan játékhoz, amely az "
 "USB-meghajtójáról fut."
 
-#: title/pc5_library.c:4043
+#: title/pc5_library.c:4089
 msgid "The install has begun already."
 msgstr "A telepítés már elkezdődött."
 
-#: title/pc5_library.c:4073
+#: title/pc5_library.c:4119
 msgid "PC5 can't read the kept saves."
 msgstr "A PC5 nem tudja olvasni a megtartott mentéseket."
 
-#: title/pc5_library.c:4145 title/pc5_library.c:4176
+#: title/pc5_library.c:4191 title/pc5_library.c:4222
 msgid "PC5 could not move the download. Check the selected drive and retry."
 msgstr ""
 
-#: title/pc5_library.c:4150
+#: title/pc5_library.c:4196
 #, c-format
 msgid "PC5 can't make the game's folder on the USB drive: %s."
 msgstr "A PC5 nem tudja létrehozni a játék mappáját az USB-meghajtón: %s."

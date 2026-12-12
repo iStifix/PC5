@@ -272,7 +272,7 @@ int pc5_write_file(const char *path, const void *data, size_t size)
  * every layout. */
 int _fstatfs(int fd, struct statfs *buf);
 
-int pc5_free_bytes(const char *path, uint64_t *bytes)
+int pc5_volume_stats(const char *path, Pc5VolumeStats *stats)
 {
     union { struct statfs st; uint64_t room[512]; } answer;
     int fd = open(path, O_RDONLY | O_DIRECTORY);
@@ -282,19 +282,28 @@ int pc5_free_bytes(const char *path, uint64_t *bytes)
     int status = _fstatfs(fd, &answer.st);
     close(fd);
     if (status || !answer.st.f_bsize || answer.st.f_bavail < 0) return -1;
-    *bytes = (uint64_t)answer.st.f_bavail * answer.st.f_bsize;
+    *stats = (Pc5VolumeStats){ answer.st.f_type, answer.st.f_bsize, answer.st.f_blocks,
+                              answer.st.f_bfree, (uint64_t)answer.st.f_bavail };
     return 0;
 }
 #else
-int pc5_free_bytes(const char *path, uint64_t *bytes)
+int pc5_volume_stats(const char *path, Pc5VolumeStats *stats)
 {
     struct statvfs st;
 
     if (statvfs(path, &st)) return -1;
-    *bytes = (uint64_t)st.f_bavail * (uint64_t)(st.f_frsize ? st.f_frsize : st.f_bsize);
+    *stats = (Pc5VolumeStats){ 0, st.f_frsize ? st.f_frsize : st.f_bsize, st.f_blocks, st.f_bfree, st.f_bavail };
     return 0;
 }
 #endif
+
+int pc5_free_bytes(const char *path, uint64_t *bytes)
+{
+    Pc5VolumeStats stats;
+    if (pc5_volume_stats(path, &stats)) return -1;
+    *bytes = stats.available_blocks * stats.block_size;
+    return 0;
+}
 
 /* ---- SHA-256 (FIPS 180-4) ------------------------------------------------------------ */
 

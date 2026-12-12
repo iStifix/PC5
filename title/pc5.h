@@ -83,6 +83,12 @@ int pc5_mkdirs(const char *path);                 /* mkdir -p */
 int pc5_read_file(const char *path, Pc5Buf *out, size_t max);
 /* Written through path.part, flushed and renamed into place. */
 int pc5_write_file(const char *path, const void *data, size_t size);
+/* A single filesystem snapshot. Block counts, including space reserved by the
+ * filesystem, are useful for comparing different mount views of one volume. */
+typedef struct Pc5VolumeStats {
+    uint64_t type, block_size, blocks, free_blocks, available_blocks;
+} Pc5VolumeStats;
+int pc5_volume_stats(const char *path, Pc5VolumeStats *stats);
 /* Free bytes on the file system that holds path; -1 if unknown. */
 int pc5_free_bytes(const char *path, uint64_t *bytes);
 

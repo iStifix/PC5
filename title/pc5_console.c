@@ -7,6 +7,7 @@
 #include "pc5_home.h"
 #include "pc5.h"
 #include "pc5_game.h"
+#include "pc5_library.h"
 #include "pc5_net.h"
 #include "pc5_settings.h"
 #include "pc5_sound.h"
@@ -590,6 +591,11 @@ void pc5_console_run(const Pc5Console *config)
         }
         if (mnt) closedir(mnt);
         plain_log(drives);
+        /* Report the actual decision separately. The drive listing can be
+         * truncated and rounded free space cannot identify a mount alias. */
+        snprintf(line, sizeof(line), "PC5 expansion ext0_m2=%d ext1_m2=%d",
+                 pc5_drive_is_m2("/mnt/ext0"), pc5_drive_is_m2("/mnt/ext1"));
+        plain_log(line);
     }
     {
         /* What an update left, before anything reads the app's files. */
