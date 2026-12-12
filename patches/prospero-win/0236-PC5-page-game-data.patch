@@ -1,4 +1,4 @@
-From 6efd8b163337d72f0f18d57825adf2a7b75cdc0f Mon Sep 17 00:00:00 2001
+From 0e2bdbfa193a72ba6e5ab6e2ac08261f56b5fa21 Mon Sep 17 00:00:00 2001
 From: PC5 <pc5@invalid>
 Date: Sat, 12 Dec 2026 16:10:53 +0700
 Subject: [PATCH] PC5: bound physical backing of read-only game data and
@@ -8,8 +8,8 @@ Subject: [PATCH] PC5: bound physical backing of read-only game data and
  native/wine64_main.c                          |   9 +-
  .../1100-ntdll-ps5-page-game-data.patch       | 242 +++++++++++++++
  wine/ps5/pw_wine_dmem_ps5.c                   |  16 +-
- wine/ps5/pw_wine_file_cache.h                 | 276 ++++++++++++++++++
- 4 files changed, 537 insertions(+), 6 deletions(-)
+ wine/ps5/pw_wine_file_cache.h                 | 278 ++++++++++++++++++
+ 4 files changed, 539 insertions(+), 6 deletions(-)
  create mode 100644 wine/patches/1100-ntdll-ps5-page-game-data.patch
  create mode 100644 wine/ps5/pw_wine_file_cache.h
 
@@ -331,10 +331,10 @@ index bcbe6a2..8775e25 100644
  }
 diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
 new file mode 100644
-index 0000000..b54e392
+index 0000000..85dbf12
 --- /dev/null
 +++ b/wine/ps5/pw_wine_file_cache.h
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,278 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/* Demand reads of immutable game bundles. Included by pw_wine_dmem_ps5.c.
 + * The owner is virtual.c, under virtual_mutex. Only the diagnostic counters
@@ -509,8 +509,10 @@ index 0000000..b54e392
 +    CACHE_ADD(cache_misses, 1);
 +    file_pressure();
 +    if (!(slot = file_get_slot())) return -1;
-+    if (sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, &phys)) {
-+        if (!file_victim() || sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, &phys)) return -1;
++    /* A short last block may release less than a full block. Reclaim
++     * enough neighbours to coalesce a run without draining the whole cache. */
++    for (unsigned tries = 0; sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, &phys); ++tries) {
++        if (tries == FILE_BLOCK / PAGE || !file_victim()) return -1;
 +    }
 +    if (sceKernelMapDirectMemory(&alias, bytes, map_protection, 0, phys, PAGE) || !alias) goto release_block;
 +    if ((off_t)wanted > v->length - start) wanted = (size_t)(v->length - start);
