@@ -11,9 +11,11 @@ Cumulative counters are differences from the previous report in the same input.
 Deltas land in the ending second. They may span several seconds, especially for
 older cache reports. Blank fields mean unavailable, including CPU/GPU = -1.
 CPU ms/s counts all threads and can exceed 1000. Cache reads are disk misses.
-Present timings are only slow or failed reports, not every presented frame.
+Present timings cover only reported slow frames and failures.
 FPS percentiles describe one-second samples. Flip percentiles are already
 summarized by the producer and cannot reconstruct a global frame distribution.
+CP reports use numeric fields from the last snapshot in each second. cp_reports
+counts distinct snapshots. Summary text describes each observed snapshot.
 """
 import argparse
 import csv
@@ -30,7 +32,7 @@ from statistics import median
 # absolute clocks, or arbitrary key/value pairs enter the report or the CSV.
 RECORD = re.compile(rb"REC\s+seq=(\d{1,20})\s+t=(\d{1,15})(?:\.(\d{1,9}))?\s+")
 MESSAGE = re.compile(rb"(?:[A-Z][A-Z0-9_]*\s+)?(pw_pc5_hud: second|alive|memory|PC5 file cache|"
-                     rb"PC5 present|radv/ps5: GPU (?:stall|lost))(?:\s+|$)")
+                     rb"PC5 present|radv/ps5: (?:GPU (?:stall|lost)|stream|checkpoints|point|layout))(?:\s+|$)")
 FIELD = re.compile(rb"(?:^|\s)([a-z][a-z0-9_]{0,23})=(-?\d{1,20})(?=\s|$)")
 OOM = re.compile(rb"\b(?:out of (?:device |host |video )?memory|outofmemory(?:error|exception)?|"
                  rb"(?:vk_error_)?out_of_(?:device|host)_memory|e_outofmemory|bad_alloc|enomem|"
@@ -46,6 +48,160 @@ COLUMNS = ("input", "second", *HUD, "cpu_ms_delta", "cpu_interval_ms", "cpu_ms_p
            "present_reports", "queue_us", "fence_us", "present_errors", "gpu_stalls", "gpu_lost",
            "gpu_wait_ms", "dmem_failures_delta", "oom_reports")
 NS = 1_000_000_000
+
+# RADV patches 0019, 0023 and 0024. A slot is reused every 64 submissions.
+# Preserve the full unsigned 64-bit sequence internally. Never expose reference
+# operands, addresses, absolute times or sequence IDs in either output format.
+STREAM = b"radv/ps5: stream"
+CHECKPOINTS = b"radv/ps5: checkpoints"
+LAYOUT = b"radv/ps5: layout"
+POINT = b"radv/ps5: point"
+CP_FIELDS = {
+    STREAM: ("words", "parts", "streams", "waits"),
+    CHECKPOINTS: ("points", "seen", "last", "holes", "internal_waits", "skipped", "stride"),
+    LAYOUT: ("conditions", "rejected"),
+    POINT: ("index", "seen", "stream", "unit", "packet", "kind", "op", "src", "fn", "ref"),
+}
+POINT_FIELDS = ("index", "stream", "unit", "packet", "kind", "op", "src", "fn")
+CP_COLUMNS = ("cp_reports", *(f"cp_{k}" for tag in (STREAM, CHECKPOINTS, LAYOUT) for k in CP_FIELDS[tag]),
+              *(f"cp_{side}_{k}" for side in ("last", "next") for k in POINT_FIELDS),
+              "cp_wait_pairs", "cp_wait_before_only", "cp_wait_after_only",
+              "cp_wait_both_seen", "cp_wait_neither_seen", "cp_incomplete")
+KINDS = {1: "before", 2: "after", 3: "work sample", 4: "unit boundary", 5: "condition", 6: "unit entry"}
+FUNCTIONS = {0: "always", 1: "less than", 2: "less than or equal", 3: "equal", 4: "not equal",
+             5: "greater than or equal", 6: "greater than"}
+SOURCES = {0: "unclassified", 1: "32-bit release", 2: "timestamp release", 3: "availability",
+           4: "query bit", 5: "timestamp high word", 6: "release value mismatch"}
+WAIT_REG_MEM = 0x3C
+
+
+def same_wait(before, after):
+    """The producer adds consecutive before/after points for one ME WAIT_REG_MEM."""
+    keys = ("stream", "packet", "src", "fn", "ref")
+    return (before.get("kind") == 1 and after.get("kind") == 2 and
+            before.get("op") == after.get("op") == WAIT_REG_MEM and
+            before.get("unit") == after.get("unit") and
+            all(k in before and before[k] == after.get(k) for k in keys))
+
+
+def decode_snapshot(parts):
+    """Interpret a single report. 'last' is the highest observed one-based index."""
+    values, points, ambiguous = {}, {}, set()
+    for tag, fields in parts:
+        if tag == POINT:
+            index = fields.get("index", 0)
+            if 1 <= index <= 1024 and fields.get("seen") in (0, 1):
+                if index in points and points[index] != fields:
+                    ambiguous.add(index)
+                points[index] = fields
+        else:
+            values.update(fields)
+    for index in ambiguous:
+        del points[index]
+
+    result = {"cp_" + key: value for key, value in values.items()}
+    result["cp_incomplete"] = 1
+    count, last = values.get("points"), values.get("last")
+    seen, holes = values.get("seen"), values.get("holes")
+    if count is None or last is None or count > 1024 or last > count:
+        return result
+    if seen is not None and (seen > last or (seen == 0 and last != 0) or
+                             (holes is not None and seen + holes != last)):
+        return result
+    if any(i > count or (i > last and p["seen"]) or (i == last and not p["seen"])
+           or (i < last and holes == 0 and not p["seen"]) for i, p in points.items()):
+        return result
+    complete = not ambiguous and seen is not None and holes is not None
+    for side, index in (("last", last), ("next", last + 1)):
+        if 1 <= index <= count:
+            point = points.get(index, {})
+            if not {"kind", "op", "packet", "stream"} <= point.keys():
+                complete = False
+                continue
+            if point["kind"] in (1, 2) and (point["op"] != WAIT_REG_MEM or
+                                           not {"src", "fn", "ref"} <= point.keys()):
+                complete = False
+            for k in POINT_FIELDS:
+                if k in point:
+                    result[f"cp_{side}_{k}"] = point[k]
+    pairs = [(p, points[i + 1]) for i, p in points.items()
+             if i + 1 in points and same_wait(p, points[i + 1])]
+    result["cp_wait_pairs"] = len(pairs)
+    for name, before, after in (("before_only", 1, 0), ("after_only", 0, 1),
+                                ("both_seen", 1, 1), ("neither_seen", 0, 0)):
+        result["cp_wait_" + name] = sum(p["seen"] == before and q["seen"] == after for p, q in pairs)
+    if result.get("cp_last_kind") == 1 and result.get("cp_next_kind") == 2:
+        complete &= same_wait(points[last], points[last + 1])
+    result["cp_incomplete"] = int(not complete)
+    return result
+
+
+def snapshots(records):
+    """Group out-of-order records by submission and a short reporting burst.
+
+    The driver writes a checkpoint header, optional layout, points and stream
+    summary back-to-back. A later stall/lost sample can repeat the same markers.
+    An isolated snapshot avoids pairing points across time or ring reuse.
+    """
+    for events in records.values():
+        parts, start, header, previous = [], None, None, None
+        for record in sorted(events, key=lambda e: e[:2]):
+            if record == previous:
+                continue
+            previous = record
+            clock, _, tag, fields = record
+            # Identical data in a new header is a new snapshot. An overlapping
+            # copy of the original record has the same timestamp and record ID.
+            if parts and (clock - start > NS // 2 or (tag == CHECKPOINTS and header is not None)):
+                yield header if header is not None else start, decode_snapshot(parts)
+                parts, header = [], None
+            if not parts:
+                start = clock
+            if tag == CHECKPOINTS:
+                header = clock
+            parts.append((tag, fields))
+        if parts:
+            yield header if header is not None else start, decode_snapshot(parts)
+
+
+def marker_text(event, side):
+    prefix = "cp_" + side + "_"
+    kind = event.get(prefix + "kind")
+    if kind is None:
+        if (side == "last" and event.get("cp_last") == 0) or (
+                side == "next" and "cp_last" in event and event["cp_last"] == event.get("cp_points")):
+            return "none"
+        return "unavailable"
+    label = KINDS.get(kind, "unknown kind")
+    if kind in (1, 2) and event[prefix + "op"] == WAIT_REG_MEM:
+        function = FUNCTIONS.get(event.get(prefix + "fn"), "unknown comparison")
+        source = SOURCES.get(event.get(prefix + "src"), "unknown source")
+        label += f" ME wait ({function}, {source})"
+    position = f"stream {event[prefix + 'stream']}, packet {event[prefix + 'packet']}"
+    if prefix + "unit" in event:
+        position += f", unit {event[prefix + 'unit']}"
+    return f"#{event[prefix + 'index']} {label}, {position}"
+
+
+def checkpoint_report(events):
+    for second, event in events:
+        fields = "  ".join(f"{k}={event['cp_' + k]}" for k in
+                           ("words", "parts", "streams", "waits", "internal_waits", "points", "seen", "last",
+                            "holes", "skipped", "conditions", "rejected") if "cp_" + k in event)
+        yield f"CP snapshot at second {second}  {fields}"
+        yield f"  Last observed marker  {marker_text(event, 'last')}"
+        yield f"  Next marker in trace order  {marker_text(event, 'next')}"
+        if event.get("cp_wait_pairs"):
+            yield (f"  Paired ME waits={event['cp_wait_pairs']}  "
+                   f"both observed={event['cp_wait_both_seen']}  neither observed={event['cp_wait_neither_seen']}  "
+                   f"before observed without after={event['cp_wait_before_only']}  "
+                   f"after observed without before={event['cp_wait_after_only']}")
+        if event.get("cp_holes"):
+            yield "  Marker order is ambiguous because the recorded sequence has holes."
+        if event.get("cp_incomplete"):
+            yield "  Incomplete or inconsistent marker data."
+    if events:
+        yield "CP markers record observed writes. They do not establish completion or the cause of a stall."
 
 
 def records(stream):
@@ -66,6 +222,14 @@ def records(stream):
         if match:
             tag = match[1]
             values = {m[1].decode("ascii"): int(m[2]) for m in FIELD.finditer(line, match.end() - 1)}
+            if tag in CP_FIELDS:
+                seq = values.get("seq", -1)
+                if not 0 <= seq < (1 << 64):
+                    continue  # includes the startup banner
+                values = {k: values[k] for k in CP_FIELDS[tag] if 0 <= values.get(k, -1) < (1 << 32)}
+                if not values:
+                    continue
+                values["seq"] = seq
             if tag == b"alive" and "cpu_ms" not in values:
                 continue
             if tag == b"memory" and "dmem_failures" not in values:
@@ -109,14 +273,21 @@ def maximum(row, key, value):
     row[key] = max(row.get(key, 0), value)
 
 
-def summarize_records(source):
+def summarize_records(source, events=None):
     """Keep one numeric row per observed second, including only measured fields."""
-    rows, previous = {}, {}
+    rows, previous, cp = {}, {}, {}
     min_second = None
-    for clock, _, tag, fields in source:
+    for clock, number, tag, fields in source:
         second = clock // NS
         if min_second is None or second < min_second:
             min_second = second
+        if tag in CP_FIELDS:
+            # Work on a copy. ZIP merging still compares the original record
+            # when the generator resumes after yielding its previous item.
+            data = fields.copy()
+            submission = data.pop("seq")
+            cp.setdefault(submission, []).append((clock, number, tag, data))
+            continue
         row = rows.setdefault(second, {})
         if tag == b"pw_pc5_hud: second":
             for key in HUD:
@@ -165,6 +336,17 @@ def summarize_records(source):
         if not row:
             rows.pop(second)
 
+    # Preserve every snapshot in the summary. CSV has one row per second, so it
+    # counts snapshots and includes fields from the last one without mixing them.
+    for clock, event in sorted(snapshots(cp), key=lambda item: item[0]):
+        second = clock // NS
+        if events is not None:
+            events.append((second - min_second, event))
+        row = rows.setdefault(second, {})
+        add(row, "cp_reports", 1)
+        for field in CP_COLUMNS[1:]:
+            row.pop(field, None)
+        row.update(event)
     for second in sorted(rows):
         row = rows[second]
         if "cpu_interval_ms" in row:
@@ -259,14 +441,15 @@ def main(argv=None):
             try:
                 output = sys.stdout if args.csv == Path("-") else stack.enter_context(
                     args.csv.open("x", encoding="utf-8", newline=""))
-                writer = csv.DictWriter(output, fieldnames=COLUMNS, lineterminator="\n")
+                writer = csv.DictWriter(output, fieldnames=COLUMNS + CP_COLUMNS, lineterminator="\n")
                 writer.writeheader()
             except (ValueError, OSError):
                 print("Cannot create CSV. Choose a new writable file.", file=sys.stderr)
                 return 2
         for index, path in enumerate(args.logs, 1):
             try:
-                rows = list(summarize_records(read_log(path)))
+                events = []
+                rows = list(summarize_records(read_log(path), events))
             except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error):
                 print(f"Input {index} could not be read as a log or ZIP.", file=sys.stderr)
                 failed = True
@@ -275,7 +458,7 @@ def main(argv=None):
                 print(f"Input {index} contains no recognized PC5 metrics.", file=sys.stderr)
                 failed = True
                 continue
-            print(f"Input {index}", *report(rows), sep="\n  ", file=summary)
+            print(f"Input {index}", *report(rows), *checkpoint_report(events), sep="\n  ", file=summary)
             if writer:
                 for row in rows:
                     writer.writerow(dict(row, input=index))

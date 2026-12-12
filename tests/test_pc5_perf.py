@@ -136,6 +136,142 @@ class PerfTests(unittest.TestCase):
         self.assertIn("bad_alloc", self.log.read_text(encoding="ascii"))
         self.run_cli(self.log, "--" + PRIVATE, code=2)
 
+    def trace(self, parts):
+        """Build synthetic telemetry without relying on a real console or local logs."""
+        data = "".join(f"REC seq={n} t={when} STDERR radv/ps5: {body}\n" for n, when, body in parts)
+        self.log.write_text(data, encoding="ascii")
+        run = self.run_cli(self.log, "--csv", "-")
+        rows = list(csv.DictReader(io.StringIO(run.stdout)))
+        for row in rows:
+            self.assertTrue(all(not v or v.replace(".", "").isdecimal() for v in row.values()))
+        return run.stderr, rows
+
+    def test_markers_out_of_order_and_private_fields(self):
+        parts = [
+            (5, "10.005", "stream seq=300 words=10000 parts=2 streams=7 waits=4"),
+            (2, "10.002", "layout seq=300 base_dw=4242001 conditions=8 rejected=2 bad_dw=4242001"),
+            (4, "10.004", "point seq=300 index=2 seen=0 stream=4 packet=5 op=60 kind=2 src=1 fn=3 ref=4242001 unit=6"),
+            (1, "10.001", "checkpoints seq=300 points=12 seen=1 last=1 holes=0 internal_waits=2 skipped=4 stride=64"),
+            (3, "10.003", "point seq=300 index=1 seen=1 stream=4 packet=5 op=60 kind=1 src=1 fn=3 ref=4242001 unit=6 PrivateMarker"),
+        ]
+        text, (row,) = self.trace(parts)
+        for expected in ("Last observed marker  #1 before ME wait (equal, 32-bit release)",
+                         "Next marker in trace order  #2 after ME wait", "stream 4, packet 5, unit 6",
+                         "holes=0", "skipped=4", "rejected=2", "conditions=8", "before observed without after=1"):
+            self.assertIn(expected, text)
+        self.assertEqual(row["cp_last_fn"], "3")
+        self.assertEqual(row["cp_wait_pairs"], "1")
+        self.assertEqual(row["cp_wait_before_only"], "1")
+        self.assertEqual(row["cp_incomplete"], "0")
+        self.assertEqual(row["cp_internal_waits"], "2")
+        self.assertNotIn("cp_ref", row)
+        self.assertNotIn("cp_seq", row)
+        self.assertNotIn("cp_base_dw", row)
+
+    def test_same_reference_different_wait(self):
+        before = "point seq=9 index=1 seen=1 stream=3 packet=6 op=60 kind=1 src=2 fn=4 ref=4242001 unit=3"
+        after = before.replace("index=1 seen=1", "index=2 seen=0").replace("kind=1", "kind=2")
+        for old, new in (("packet=6", "packet=16"), ("stream=3", "stream=2"), ("unit=3", "unit=2"),
+                         ("src=2", "src=5"), ("fn=4", "fn=3"), ("seq=9", "seq=73"),
+                         ("ref=4242001", "ref=1"), ("seq=9", "seq=4294967305")):
+            with self.subTest(old=old, new=new):
+                text, (row,) = self.trace([
+                    (1, "1.2", "checkpoints seq=9 points=3 seen=1 last=1 holes=0"),
+                    (2, "1.201", before), (3, "1.202", after.replace(old, new))])
+                self.assertNotIn("Paired ME waits=1", text)
+                self.assertIn("Incomplete", text)
+                self.assertNotEqual(row["cp_wait_pairs"], "1")
+
+    def test_duplicate_and_later_snapshot(self):
+        parts = [(1, "1.01", "checkpoints seq=4 points=2 seen=1 last=1 holes=0 skipped=3"),
+                 (2, "1.02", "point seq=4 index=1 seen=1 stream=0 packet=5 op=60 kind=1 src=2 fn=4 ref=4242001"),
+                 (3, "1.03", "point seq=4 index=2 seen=0 stream=0 packet=5 op=60 kind=2 src=2 fn=4 ref=4242001")]
+        later = [(number + 10, clock.replace("1.", "10."), body) for number, clock, body in parts]
+        text, rows = self.trace(parts + list(reversed(parts)) + later)
+        self.assertEqual(text.count("CP snapshot"), 2)
+        self.assertEqual(text.count("before ME wait (not equal, timestamp release)"), 2)
+        self.assertEqual([row["cp_wait_pairs"] for row in rows], ["1", "1"])
+        self.assertEqual([row["second"] for row in rows], ["0", "9"])
+        self.assertEqual([row["cp_reports"] for row in rows], ["1", "1"])
+
+    def test_unobserved_wait_and_missing_point(self):
+        text, (row,) = self.trace([
+            (1, "10.01", "checkpoints seq=4 points=4 seen=1 last=1 holes=0 skipped=4"),
+            (2, "10.02", "point seq=4 index=1 seen=1 stream=0 packet=1 op=0 kind=4"),
+            (3, "10.03", "point seq=4 index=2 seen=0 stream=5 packet=12 op=60 kind=1 src=1 fn=3 ref=99"),
+            (4, "10.04", "point seq=4 index=3 seen=0 stream=5 packet=12 op=60 kind=2 src=1 fn=3 ref=99"),
+            (5, "10.05", "point seq=4 index=4 seen=0 stream=5 packet=13 op=60 kind=1 src=1 fn=3 ref=99"),
+        ])
+        self.assertIn("neither observed=1", text)
+        self.assertEqual(row["cp_wait_before_only"], "0")
+        self.assertEqual(row["cp_wait_neither_seen"], "1")
+        self.assertEqual(row["cp_wait_pairs"], "1")
+
+    def test_two_distinct_reports_in_same_second(self):
+        header = "checkpoints seq=6 points=2 seen=1 last=1 holes=0"
+        text, (row,) = self.trace([
+            (1, "10.101", header),
+            (2, "10.102", "point seq=6 index=1 seen=1 stream=1 packet=5 op=60 kind=1 src=2 fn=4 ref=6"),
+            (3, "10.201", header),
+            (4, "10.202", "point seq=6 index=2 seen=0 stream=1 packet=5 op=60 kind=2 src=2 fn=4 ref=6"),
+        ])
+        self.assertEqual(text.count("CP snapshot"), 2)
+        self.assertNotIn("Paired ME waits", text)
+        self.assertEqual(row["cp_reports"], "2")
+        self.assertEqual(row["cp_last_index"], "")
+        self.assertEqual(row["cp_next_index"], "2")
+
+    def test_holes_wrap_and_stale(self):
+        text, (first, second, third) = self.trace([
+            (10, "6.0", "checkpoints seq=18446744073709551615 points=5 seen=2 last=3 holes=1 skipped=2"),
+            (11, "6.1", "point seq=18446744073709551615 index=3 seen=1 stream=2 packet=6 op=0 kind=6"),
+            (12, "6.2", "point seq=18446744073709551615 index=4 seen=0 stream=2 packet=7 op=34 kind=5"),
+            (13, "7.0", "checkpoints seq=0 points=4 seen=0 last=0 holes=0"),
+            (14, "7.1", "point seq=0 index=1 seen=0 stream=0 packet=1 op=60 kind=1 src=4 fn=5 ref=5"),
+            (15, "9.0", "point seq=0 index=2 seen=0 stream=0 packet=1 op=60 kind=2 src=4 fn=5 ref=5"),
+        ])
+        self.assertIn("Marker order is ambiguous", text)
+        self.assertIn("unit entry", text)
+        self.assertIn("condition", text)
+        self.assertIn("greater than or equal, query bit", text)
+        self.assertNotIn("18446744073709551615", text)
+        self.assertNotIn("Paired ME waits", text)
+        self.assertEqual(first["cp_holes"], "1")
+        self.assertEqual(second["cp_next_index"], "1")
+        self.assertEqual(third["cp_incomplete"], "1")
+
+    def test_zip_overlap_and_conflicting_points(self):
+        rec = "REC seq=1 t=10.3 radv/ps5: checkpoints seq=17 points=2 seen=1 last=1 holes=0\n"
+        point = "REC seq=2 t=10.4 radv/ps5: point seq=17 index=1 seen=1 stream=1 packet=2 op=0 kind=4\n"
+        archive = self.folder / (PRIVATE + ".zip")
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("start.log", rec + point)
+            z.writestr("end.log", rec + point + point.replace("seq=2 ", "seq=3 ").replace("packet=2", "packet=8"))
+        run = self.run_cli(archive, "--csv", "-")
+        row, = csv.DictReader(io.StringIO(run.stdout))
+        self.assertEqual(row["cp_reports"], "1")
+        self.assertEqual(row["cp_last_index"], "")
+        self.assertEqual(row["cp_incomplete"], "1")
+        self.assertEqual(run.stderr.count("CP snapshot"), 1)
+
+    def test_missing_points_and_old_log(self):
+        text, rows = self.trace([
+            (1, "2.1", "checkpoints seq=38 points=12 seen=4 last=4 holes=0"),
+            (2, "2.2", "point seq=38 index=5 seen=0 stream=1 packet=7 op=0 kind=4"),
+            (3, "3.1", "checkpoints seq=39 points=1 seen=3 last=3 holes=0"),
+        ])
+        self.assertIn("Last observed marker  unavailable", text)
+        self.assertIn("unit boundary", text)
+        self.assertTrue(all(r["cp_incomplete"] == "1" for r in rows))
+        self.log.write_text(START + END, encoding="ascii")
+        baseline = self.run_cli(self.log, "--csv", "-")
+        self.log.write_text("REC seq=0 t=800.0 STDERR radv/ps5: checkpoints enabled stride=1 slots=64 points=1024\n"
+                            + START + END, encoding="ascii")
+        old = self.run_cli(self.log, "--csv", "-")
+        self.assertEqual(old.stdout, baseline.stdout)
+        self.assertEqual(old.stderr, baseline.stderr)
+        self.assertNotIn("CP snapshot", old.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
