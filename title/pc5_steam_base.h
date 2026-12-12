@@ -212,9 +212,11 @@ extern int steam_retry_ms;
 enum { STEAM_CHUNK_TRIES = 6 };
 /* One chunk fetched, decrypted, decoded and checked, into out (chunk->original bytes), asked of
  * servers[*server] first, then of those after it; *server comes back as the one that served it.
- * times (NULL: not kept) gains what it took. */
+ * The worker supplies two scratch areas, each at least chunk->compressed + STEAM_CHUNK_SLACK
+ * bytes long. times (NULL: not kept) gains what it took. */
+enum { STEAM_CHUNK_SLACK = 4096 + 32 };
 int steam_chunk_fetch(const SteamServer *servers, int server_count, int *server, uint32_t depot, const SteamChunk *chunk,
-                      const uint8_t key[32], uint8_t *out, volatile int *cancel, SteamTimes *times, char *error,
-                      size_t size);
+                      const uint8_t key[32], uint8_t *out, uint8_t *wire, uint8_t *plain, volatile int *cancel,
+                      SteamTimes *times, char *error, size_t size);
 
 #endif

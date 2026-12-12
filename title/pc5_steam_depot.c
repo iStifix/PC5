@@ -184,7 +184,7 @@ typedef struct Collect {
 static int collect_write(void *context, const void *data, size_t size)
 {
     Collect *c = context;
-    if (c->buf->len + size > c->cap) return -1;
+    if (size > c->cap - c->buf->len) return -1;
     return pc5_buf_put(c->buf, data, size);
 }
 
@@ -215,19 +215,16 @@ uint64_t steam_now_ms(void)
 int steam_retry_ms = 1000;
 
 int steam_chunk_fetch(const SteamServer *servers, int server_count, int *server, uint32_t depot, const SteamChunk *chunk,
-                      const uint8_t key[32], uint8_t *out, volatile int *cancel, SteamTimes *times, char *error,
-                      size_t size)
+                      const uint8_t key[32], uint8_t *out, uint8_t *wire, uint8_t *plain, volatile int *cancel,
+                      SteamTimes *times, char *error, size_t size)
 {
     char hex[41], url[512];
     int first = *server;
-    Pc5Buf body = { 0 };
-    uint8_t *plain = pc5_alloc((size_t)chunk->compressed + 32);
+    /* collect_write enforces the response limit before appending, so there is always
+     * room for pc5_buf_put's trailing zero and the worker's area never needs to grow. */
+    Pc5Buf body = { wire, 0, (size_t)chunk->compressed + STEAM_CHUNK_SLACK };
     int attempts = server_count < 2 ? 3 * server_count : STEAM_CHUNK_TRIES;
     steam_hex(chunk->sha, 20, hex);
-    if (!plain) {
-        snprintf(error, size, "%s", "Out of memory.");
-        return -1;
-    }
     for (int attempt = 0; attempt < attempts && !(cancel && *cancel); attempt++) {
         /* another server is asked at once; after that, a growing wait */
         int at_once = !attempt || (attempt == 1 && server_count > 1);
@@ -239,12 +236,6 @@ int steam_chunk_fetch(const SteamServer *servers, int server_count, int *server,
         uint64_t came = steam_now_ms();
         if (times) times->network += came - asked;
         if (got) continue;
-        if (body.len > (size_t)chunk->compressed + 16) {
-            /* room for what came, whatever the manifest said */
-            uint8_t *grown = pc5_realloc(plain, body.len + 32);
-            if (!grown) break;
-            plain = grown;
-        }
         long n = pc5_steam_symmetric_decrypt(key, body.data, body.len, plain);
         if (n < 0 || pc5_steam_chunk_decode(plain, (size_t)n, out, chunk->original)) continue;
         if (chunk->crc) {
@@ -255,13 +246,9 @@ int steam_chunk_fetch(const SteamServer *servers, int server_count, int *server,
             if (memcmp(digest, chunk->sha, 20)) continue;
         }
         if (times) times->unpack += steam_now_ms() - came;
-        pc5_buf_free(&body);
-        pc5_free(plain);
         *server = asking;
         return 0;
     }
-    pc5_buf_free(&body);
-    pc5_free(plain);
     snprintf(error, size, "%s", (cancel && *cancel) ? "Stopped." : "A part of the game didn't come whole from Steam. Try again later.");
     return -1;
 }

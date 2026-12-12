@@ -539,9 +539,9 @@ static int lineset_has(const LineSet *set, const char *line)
 /* ---- the chunks, several fetched at once ------------------------------------------------------ */
 
 enum {
-    FETCHERS = 8,              /* chunks on their way at once, each on a connection of its own */
-    FETCH_SERVERS = 4,         /* spread over this many of the best servers */
-    FETCH_MEMORY = 64 << 20,   /* the fetchers' chunk buffers together, at most */
+    FETCHERS = PC5_NET_DOWNLOAD_SLOTS,
+    FETCH_SERVERS = 8,         /* two connections per host on a long download */
+    FETCH_MEMORY = 64 << 20,   /* shared budget for wire, decrypted and unpacked data */
     FETCH_ROUNDS = 6,          /* a chunk's rounds of tries with nothing written by anyone, then no more */
 };
 static int fetch_wait_ms = 5000;   /* between those rounds (tests shorten it) */
@@ -562,7 +562,7 @@ typedef struct Download {
     uint32_t count, next, written;   /* wants; the one to take next; those on the disk */
     uint32_t *left;                  /* each file's chunks still to be written */
     atomic_int *fds;                 /* each file's descriptor, -1 when it isn't open */
-    uint32_t biggest;                /* the largest chunk to be written */
+    size_t biggest, scratch;         /* per worker: output, then each of two scratch areas */
     pthread_mutex_t lock;            /* next, written, left, journal, bytes, times, running, no_memory, error */
     pthread_mutex_t open_lock;       /* a file is opened once */
     volatile int stop;               /* the user's Stop, or the first error */
@@ -593,11 +593,16 @@ static int open_file(const char *dir, const SteamFile *f, char *error, size_t si
         snprintf(error, size, "%s", "A file's path is too long for the console.");
         return -1;
     }
-    if (steam_parent_dirs(path)) {
-        snprintf(error, size, "The console couldn't make a folder: %s.", strerror(errno));
-        return -1;
-    }
+    /* Most directories already exist. Avoid walking back up the entire path with
+     * mkdir/stat for each of a game's many thousands of small files. */
     int fd = open(path, O_WRONLY | O_CREAT, 0666);
+    if (fd < 0 && (errno == ENOENT || errno == ENOTDIR)) {
+        if (steam_parent_dirs(path)) {
+            snprintf(error, size, "The console couldn't make a folder: %s.", strerror(errno));
+            return -1;
+        }
+        fd = open(path, O_WRONLY | O_CREAT, 0666);
+    }
     if (fd < 0 || ftruncate(fd, (off_t)f->size)) {
         snprintf(error, size, "The console couldn't make %s: %s.", f->path, strerror(errno));
         if (fd >= 0) close(fd);
@@ -632,10 +637,14 @@ static int fetch_one(Download *d, const Want *want, int *server, uint8_t *buffer
         snprintf(error, size, "Steam didn't give the key for part of the game (depot %u).", f->depot);
         return -1;
     }
-    if (steam_chunk_fetch(plan->servers, plan->server_count, server, f->depot, c, key, buffer, &d->stop, times, error, size))
+    uint8_t *wire = buffer + d->biggest;
+    if (steam_chunk_fetch(plan->servers, plan->server_count, server, f->depot, c, key, buffer,
+                          wire, wire + d->scratch, &d->stop, times, error, size))
         return 1;
     uint64_t came = steam_now_ms();
-    int fd = atomic_load(&d->fds[want->file]);
+    /* No other worker can open a one-chunk file. Those need no shared lock. */
+    int fd = f->chunks == 1 ? open_file(d->dir, f, error, size) : atomic_load(&d->fds[want->file]);
+    if (f->chunks == 1 && fd < 0) return -1;
     if (fd < 0) {
         pthread_mutex_lock(&d->open_lock);
         if ((fd = atomic_load(&d->fds[want->file])) < 0 && (fd = open_file(d->dir, f, error, size)) >= 0)
@@ -649,6 +658,14 @@ static int fetch_one(Download *d, const Want *want, int *server, uint8_t *buffer
         if (n <= 0) break;
         written += (size_t)n;
     }
+    if (f->chunks == 1) {
+        int saved = errno;
+        if (close(fd) && written == c->original) {
+            snprintf(error, size, "The console couldn't write %s: %s.", f->path, strerror(errno));
+            return -1;
+        }
+        errno = saved;
+    }
     if (written != c->original) {
         snprintf(error, size, "The console couldn't write %s: %s.", f->path, strerror(errno));
         return -1;
@@ -657,14 +674,19 @@ static int fetch_one(Download *d, const Want *want, int *server, uint8_t *buffer
     char line[PC5_PATH + 64];
     chunk_line(line, sizeof(line), f, c);
     pthread_mutex_lock(&d->lock);
-    fprintf(d->journal, "%s\n", line);
-    fflush(d->journal);
+    /* Bound the cost of a sudden shutdown to a short tail of already checked
+     * chunks. A normal stop, retry or completion always flushes before returning. */
+    if (fprintf(d->journal, "%s\n", line) < 0 || ((d->written + 1) % 16 == 0 && fflush(d->journal))) {
+        pthread_mutex_unlock(&d->lock);
+        snprintf(error, size, "%s", "The console couldn't keep the download's progress.");
+        return -1;
+    }
     d->written++;
     d->bytes += c->compressed;
     int whole = !--d->left[want->file];
     pthread_mutex_unlock(&d->lock);
     /* every chunk of it is written, so no other fetcher has it */
-    if (whole) close(atomic_exchange(&d->fds[want->file], -1));
+    if (whole && f->chunks > 1) close(atomic_exchange(&d->fds[want->file], -1));
     pthread_mutex_lock(&d->job->lock);
     d->job->done += c->compressed;
     d->job->files_done += (uint32_t)whole;
@@ -708,7 +730,9 @@ static void *fetch_main(void *arg)
     int own = fetcher->number % servers;
     int server = own;     /* then whichever served the last chunk */
     uint64_t away = 0;    /* when another than its own was first seen to serve it */
-    uint8_t *buffer = pc5_alloc(d->biggest);
+    /* A single allocation for the lifetime of the worker. On the console, growing
+     * a chunk as the HTTPS body arrived meant several mmap/copy/munmap cycles. */
+    uint8_t *buffer = pc5_alloc(d->biggest + 2 * d->scratch);
     /* With no memory it leaves the chunks to the others. */
     while (buffer && !d->stop && !d->job->cancel) {
         /* What moved it off its own server may have passed: asked again after a while. */
@@ -736,14 +760,24 @@ static void *fetch_main(void *arg)
     return NULL;
 }
 
+static int fetch_count(const Download *d)
+{
+    int wanted = d->count < 256 ? 8 : FETCHERS;
+    int hosts = d->plan->server_count;
+    if (hosts < 4) hosts = 4;  /* retain the existing eight streams with few servers */
+    if (wanted > hosts * 2) wanted = hosts * 2;
+    if ((uint32_t)wanted > d->count) wanted = (int)d->count;
+    /* One unusually large chunk must still be downloadable on its own. */
+    while (wanted > 1 && (size_t)wanted * (d->biggest + 2 * d->scratch) > FETCH_MEMORY) wanted--;
+    return wanted;
+}
+
 /* d's wants fetched by several threads at once, until all are written, one fails or the job is
  * stopped: how many fetched at once, 0 when none could start. */
 static int fetch_all(Download *d)
 {
     Fetcher fetchers[FETCHERS];
-    int wanted = FETCHERS, started = 0;
-    while (wanted > 1 && (uint64_t)wanted * d->biggest > FETCH_MEMORY) wanted--;
-    if ((uint32_t)wanted > d->count) wanted = (int)d->count;
+    int wanted = fetch_count(d), started = 0;
     for (; started < wanted; started++) {
         fetchers[started].download = d;
         fetchers[started].number = started;
@@ -879,7 +913,9 @@ static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, con
             wants[d.count].chunk = f->first_chunk + k;
             d.count++;
             d.left[i]++;
-            if (c->original > d.biggest) d.biggest = c->original;
+            if (c->original > d.biggest) d.biggest = ((size_t)c->original + 15) & ~(size_t)15;
+            size_t scratch = (size_t)c->compressed + STEAM_CHUNK_SLACK;
+            if (scratch > d.scratch) d.scratch = (scratch + 15) & ~(size_t)15;
         }
         int whole = !d.left[i];
         if (whole && !f->chunks) {   /* an empty file; the other whole ones are written already */
@@ -919,7 +955,10 @@ out:
     pc5_free(wants);
     pc5_free(d.left);
     pc5_free(d.fds);
-    fclose(out);
+    if (fclose(out) && !result) {
+        snprintf(error, size, "%s", "The console couldn't keep the download's progress.");
+        result = -1;
+    }
     pc5_free(written.hashes);
     return result;
 }

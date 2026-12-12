@@ -313,7 +313,7 @@ static int send_get(Tls *t, const char *host, const char *path, const char *auth
 
 /* ---- connections kept for the next download from the same host ------------------------------- */
 
-enum { IDLE_MAX = 8, IDLE_SECONDS = 20 };
+enum { IDLE_MAX = PC5_NET_DOWNLOAD_SLOTS, IDLE_SECONDS = 20 };
 static struct { Tls *tls; char host[256]; uint16_t port; time_t since; } idle[IDLE_MAX];
 static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
 

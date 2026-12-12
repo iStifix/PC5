@@ -329,10 +329,12 @@ static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
     }
     case S_STEAM_WORK: {
         Pc5SteamStatus st;
+        if (!ui->steam.job) { go(ui, S_STEAM); break; }
         pc5_steam_status(ui->steam.job, &st);
         store_speed_update(&ui->steam.speed, ui->now, st.done, st.phase == PC5_STEAM_DOWNLOADING);
-        ui->dirty = 1;
-        if (!ui->steam.job) { go(ui, S_STEAM); break; }
+        if (st.phase == PC5_STEAM_DOWNLOADING && st.total)
+            progress_redraw(ui, 200 + st.phase, st.done, st.files_done);
+        else ui->dirty = 1;
         if (st.phase == PC5_STEAM_DONE && !ui->steam.job_handed) {
             ui->steam.job_handed = 1;
             say(ui, "PC5 Steam %s done app=%u", ui->steam.job_update ? "update" : "download", ui->steam.job_app);

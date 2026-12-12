@@ -677,6 +677,13 @@ int main(int argc, char **argv)
 
     Plan *plan = calloc(1, sizeof(Plan));
     make_depot(plan);
+    Download burst = { .plan = plan, .count = 4096, .biggest = 1u << 20, .scratch = (1u << 20) + STEAM_CHUNK_SLACK };
+    plan->server_count = 8;
+    CHECK(fetch_count(&burst) == 16, "large download uses up to sixteen connections");
+    burst.scratch = 4u << 20;
+    CHECK(fetch_count(&burst) == 7, "encrypted and decrypted buffers count towards the 64 MiB limit");
+    burst.count = 2;
+    CHECK(fetch_count(&burst) == 2, "no idle workers at the end of a resume");
     plan->server_count = 4;
     for (int i = 0; i < plan->server_count; i++)
         snprintf(plan->servers[i].host, sizeof(plan->servers[i].host), "good%d.test", i);

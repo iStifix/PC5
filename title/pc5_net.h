@@ -7,6 +7,9 @@
 #define PC5_NET_H
 #include "pc5.h"
 
+/* Enough idle slots to keep a full burst of concurrent downloads warm. */
+enum { PC5_NET_DOWNLOAD_SLOTS = 16 };
+
 typedef struct Pc5NetOps {
     /* The IPv4 address of host, in network order; 0 or -1. */
     int (*resolve)(const char *host, uint32_t *address);
