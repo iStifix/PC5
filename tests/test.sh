@@ -33,6 +33,7 @@ python3 tests/make-sample-covers.py "$out/covers" >/dev/null
 python3 tools/update-po.py --check
 # The issue Actions' scripts (.github/scripts).
 python3 tests/test_github_scripts.py >/dev/null
+python3 tests/test_pc5_perf.py
 cjk=()
 [[ -f $B/downloads/DroidSansFallbackFull.ttf ]] && cjk+=(--cjk "$B/downloads/DroidSansFallbackFull.ttf")
 [[ -f $B/downloads/NotoSansKR-Regular.otf && -f $B/downloads/NotoSansKR-Bold.otf ]] &&

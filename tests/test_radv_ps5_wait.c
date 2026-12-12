@@ -28,9 +28,17 @@ struct radv_ps5_queue {
     struct { uint64_t seq; uint32_t words, parts, streams, waits; } trace[RADV_PS5_MAX_IN_FLIGHT];
     struct radv_ps5_in_flight in_flight[2];
     struct { uint8_t *cpu; } stamps;
+    void *checkpoints;
     int sync_lock, sync_cond;
 };
 
+/* Checkpoint placement and contents are exercised by test_radv_ps5_submit. */
+static void radv_ps5_trace_report(struct radv_ps5_queue *queue, uint64_t seq)
+{
+    (void)queue;
+    (void)seq;
+    assert(!"unexpected checkpoint inspection");
+}
 static struct radv_ps5_queue q;
 static struct vk_device device;
 static struct radv_ps5_sync syncs[2];
