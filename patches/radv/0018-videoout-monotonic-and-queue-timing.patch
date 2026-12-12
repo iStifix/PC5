@@ -1,0 +1,224 @@
+From 6d228f02f68ec0101a6ff86d2480015b8aa4a22d Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 17:20:50 +0700
+Subject: [PATCH] Use monotonic display waits, stop unsafe flips and detach HUD
+ sampling from submission lock
+
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c | 11 ++--
+ src/vulkan/wsi/wsi_common_videoout.c    | 68 ++++++++++++++++++++-----
+ 2 files changed, 62 insertions(+), 17 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 1506f80..407f72d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -443,7 +443,7 @@ radv_ps5_stamp_count(struct radv_ps5_queue *queue, uint64_t seq)
+       return;
+    const uint64_t from = MAX2(start, queue->stamp_last_end);
+    if (end > from)
+-      queue->busy_ticks += end - from;
++      p_atomic_set(&queue->busy_ticks, p_atomic_read(&queue->busy_ticks) + end - from);
+    queue->stamp_last_end = MAX2(end, queue->stamp_last_end);
+ }
+ 
+@@ -755,10 +755,11 @@ radv_ps5_gpu_busy_ns(uint64_t *ns)
+    struct radv_ps5_queue *const queue = radv_ps5_queue_peek();
+    if (!radv_ps5_platform_runs_gpu() || !queue || !queue->stamps.cpu)
+       return false;
+-   simple_mtx_lock(&queue->submit_lock);
+-   radv_ps5_queue_retire(queue);
+-   const uint64_t ticks = queue->busy_ticks;
+-   simple_mtx_unlock(&queue->submit_lock);
++   /* The submission thread already retires records on every claim.
++    * The title's HUD must never wait for a blocked GPU while holding up
++    * its input, diagnostics and close handling. The snapshot can lag by
++    * the last unfinished submission. */
++   const uint64_t ticks = p_atomic_read(&queue->busy_ticks);
+    *ns = ticks * 10;
+    return true;
+ }
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+index 04aa506..7512d26 100644
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -63,6 +63,7 @@
+ #include <string.h>
+ 
+ #include "c11/threads.h"
++#include "util/cnd_monotonic.h"
+ #include "util/macros.h"
+ #include "util/os_time.h"
+ #include "util/u_math.h"
+@@ -245,12 +246,15 @@ struct wsi_videoout_present {
+    struct wsi_videoout_swapchain *chain;
+    uint32_t buffer;
+    VkFence fence;
++   uint64_t enqueued;
+ };
+ 
+ /* VideoOut, its framebuffers and what each holds, under lock. */
+ struct wsi_videoout_output {
+    mtx_t lock;
+-   cnd_t changed;
++   struct u_cnd_monotonic changed;
++   bool cond_ready;
++   VkResult failure;
+    bool opened;
+    int handle;
+    bool high_frame_rate;
+@@ -308,7 +312,7 @@ static void
+ videoout_output_init_once(void)
+ {
+    mtx_init(&videoout_output.lock, mtx_plain);
+-   cnd_init(&videoout_output.changed);
++   videoout_output.cond_ready = u_cnd_monotonic_init(&videoout_output.changed) == thrd_success;
+    const char *const cap = getenv("PW_PC5_FPS_CAP");
+    const long fps = cap ? strtol(cap, NULL, 10) : 0;
+    if (fps >= 10 && fps <= 120)
+@@ -630,15 +634,37 @@ videoout_flip_thread(void *data)
+    mtx_lock(&out->lock);
+    for (;;) {
+       while (out->queue_count == 0)
+-         cnd_wait(&out->changed, &out->lock);
++         u_cnd_monotonic_wait(&out->changed, &out->lock);
+       const struct wsi_videoout_present present = out->queue[out->queue_head];
+       mtx_unlock(&out->lock);
+ 
+       struct wsi_videoout_swapchain *chain = present.chain;
+       const struct wsi_device *wsi = chain->base.wsi;
+-      wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
+-
++      const uint64_t begin = os_time_get_nano();
++      const VkResult ready = wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
++      const uint64_t finished = os_time_get_nano();
++      if (finished - present.enqueued > UINT64_C(50000000) || ready != VK_SUCCESS) {
++         static uint64_t last_report;
++         if (ready != VK_SUCCESS || finished - last_report >= UINT64_C(500000000)) {
++            fprintf(stderr, "PC5 present queue_us=%" PRIu64 " fence_us=%" PRIu64 " result=%d\n",
++                    (begin - present.enqueued) / 1000, (finished - begin) / 1000, (int)ready);
++            last_report = finished;
++         }
++      }
+       mtx_lock(&out->lock);
++      if (ready != VK_SUCCESS) {
++         /* No flip without a completed fence. Stop all further acquires
++          * on this output and let teardown drain the pending references. */
++         out->failure = VK_ERROR_DEVICE_LOST;
++         while (out->queue_count) {
++            out->queue[out->queue_head].chain->in_flight--;
++            out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
++            out->queue_count--;
++         }
++         u_cnd_monotonic_broadcast(&out->changed);
++         mtx_unlock(&out->lock);
++         return 0;
++      }
+       const int64_t argument = out->flip_argument + 1;
+       const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
+                                                argument);
+@@ -654,7 +680,7 @@ videoout_flip_thread(void *data)
+       out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
+       out->queue_count--;
+       chain->in_flight--;
+-      cnd_broadcast(&out->changed);
++      u_cnd_monotonic_broadcast(&out->changed);
+       /* The frame rate cap: the next flip no sooner than the frame has been
+        * on screen its refreshes. This one shows at the next vblank; the next
+        * is submitted after the refreshes - 1 after it, so it shows at the one
+@@ -1492,6 +1518,10 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
+ 
+    mtx_lock(&out->lock);
+    for (;;) {
++      if (out->failure) {
++         mtx_unlock(&out->lock);
++         return VK_ERROR_DEVICE_LOST;
++      }
+       if (chain->retired) {
+          mtx_unlock(&out->lock);
+          return VK_ERROR_OUT_OF_DATE_KHR;
+@@ -1524,7 +1554,10 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
+          const uint64_t wake = MIN2(deadline, os_time_get_nano() + UINT64_C(20000000));
+          until.tv_sec = wake / 1000000000;
+          until.tv_nsec = wake % 1000000000;
+-         cnd_timedwait(&out->changed, &out->lock, &until);
++         if (u_cnd_monotonic_timedwait(&out->changed, &out->lock, &until) == thrd_error) {
++            mtx_unlock(&out->lock);
++            return VK_ERROR_UNKNOWN;
++         }
+       }
+    }
+ }
+@@ -1539,7 +1572,7 @@ videoout_swapchain_release_images(struct wsi_swapchain *wsi_chain, uint32_t coun
+    mtx_lock(&out->lock);
+    for (uint32_t i = 0; i < count; i++)
+       out->buffer[chain->first + indices[i]].held = false;
+-   cnd_broadcast(&out->changed);
++   u_cnd_monotonic_broadcast(&out->changed);
+    mtx_unlock(&out->lock);
+    return VK_SUCCESS;
+ }
+@@ -1563,8 +1596,12 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+    const uint32_t buffer = chain->first + image_index;
+    mtx_lock(&out->lock);
+    out->buffer[buffer].held = false;
++   if (out->failure) {
++      mtx_unlock(&out->lock);
++      return VK_ERROR_DEVICE_LOST;
++   }
+    if (chain->retired) {
+-      cnd_broadcast(&out->changed);
++      u_cnd_monotonic_broadcast(&out->changed);
+       mtx_unlock(&out->lock);
+       return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+@@ -1580,13 +1617,14 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+       .chain = chain,
+       .buffer = buffer,
+       .fence = chain->base.fences[image_index],
++      .enqueued = os_time_get_nano(),
+    };
+    out->queue_count++;
+    out->buffer[buffer].pending = true;
+    chain->in_flight++;
+    chain->presented = true;
+    chain->present_ns = os_time_get_nano();
+-   cnd_broadcast(&out->changed);
++   u_cnd_monotonic_broadcast(&out->changed);
+    mtx_unlock(&out->lock);
+    return VK_SUCCESS;
+ }
+@@ -1609,7 +1647,7 @@ videoout_swapchain_destroy(struct wsi_swapchain *wsi_chain, const VkAllocationCa
+    /* Its flips use its fences: they go first. */
+    mtx_lock(&out->lock);
+    while (chain->in_flight)
+-      cnd_wait(&out->changed, &out->lock);
++      u_cnd_monotonic_wait(&out->changed, &out->lock);
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       if (chain->images[i].acquired)
+          out->buffer[chain->first + i].held = false;
+@@ -1617,7 +1655,7 @@ videoout_swapchain_destroy(struct wsi_swapchain *wsi_chain, const VkAllocationCa
+       out->current = NULL;
+       videoout_current_serial++;
+    }
+-   cnd_broadcast(&out->changed);
++   u_cnd_monotonic_broadcast(&out->changed);
+    mtx_unlock(&out->lock);
+ 
+ images:
+@@ -1838,6 +1876,12 @@ wsi_display_init_wsi(struct wsi_device *wsi_device, const VkAllocationCallbacks
+ 
+    call_once(&videoout_once, videoout_output_init_once);
+ 
++   if (!videoout_output.cond_ready) {
++      vk_free(alloc, wsi);
++      wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY] = NULL;
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++
+    wsi->base.get_support = videoout_surface_get_support;
+    wsi->base.get_capabilities2 = videoout_surface_get_capabilities2;
+    wsi->base.get_formats = videoout_surface_get_formats;
+-- 
+2.43.0
+
