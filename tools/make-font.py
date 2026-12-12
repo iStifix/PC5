@@ -202,6 +202,10 @@ def main() -> int:
             extra |= {ord(c) for c in text}
     names = "".join(language_names())
     extra |= {ord(c) for c in names}
+    # pc5_upper also runs after translation, e.g. Запуск игры -> ЗАПУСК ИГРЫ.
+    # Include case pairs even if the uppercase form never occurs in the catalogue.
+    extra |= {ord(letter) for cp in extra for letter in chr(cp).upper()}
+    extra |= set(range(0x410, 0x450)) | {0x401, 0x451}
     extra = {c for c in extra if c >= 0x20 and c != 0x7F}
     autonyms = {ord(c) for c in names if ord(c) >= 0x2E80}
 
@@ -217,7 +221,7 @@ def main() -> int:
 
     def main_wanted(name):
         if name in TITLE_FACES:
-            return set(CODEPOINTS)
+            return set(CODEPOINTS) | {cp for cp in extra if 0x400 <= cp < 0x500}
         return set(CODEPOINTS) | ARABIC | {c for c in extra if c not in autonyms and c < 0x2E80} | \
             (autonyms if args.cjk or korean else set())
 

@@ -11130,6 +11130,14 @@ static void test_language(const char *fonts_path)
                                  "\xe3\x83\xbc\xe3\x83\xab\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x99\xe3\x80\x82\xe3\x82\xb2\xe3\x83\xbc"
                                  "\xe3\x83\xa0\xe3\x82\x92\xe3\x82\xa4\xe3\x83\xb3\xe3\x82\xb9\xe3\x83\x88\xe3\x83\xbc\xe3\x83\xab";
         CHECK(!pc5_fonts_load(&fonts, fonts_path), "fonts.bin read");
+        pc5_upper("Запуск игры", out, sizeof(out));
+        CHECK(!strcmp(out, "ЗАПУСК ИГРЫ"), "Russian launch caption");
+        for (uint32_t cp = 0x410; cp <= 0x42f; ++cp) {
+            int present = 0;
+            for (uint32_t i = 0; i < fonts.count[PC5_FACE_SMALL]; ++i)
+                if (fonts.glyphs[PC5_FACE_SMALL][i].codepoint == cp) present = 1;
+            CHECK(present, "launch screen Cyrillic capital U+%04x", cp);
+        }
         int before = pc5_text_width(&fonts, PC5_FACE_BODY, "\xe3\x82\xb2");   /* ゲ: "?" in fonts.bin */
         CHECK(pc5_text_lines(&fonts, PC5_FACE_BODY, 200, jp) > 1 && pc5_text_lines(&fonts, PC5_FACE_BODY, 200, "Settings") == 1,
               "Japanese wraps without spaces: %d lines", pc5_text_lines(&fonts, PC5_FACE_BODY, 200, jp));
