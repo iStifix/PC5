@@ -1,0 +1,170 @@
+From 60251a73517c407d7aef795a91b067f7fb6000c5 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 21:02:02 +0700
+Subject: [PATCH] Reuse revoked file cache pages and stop scanning memory when
+ the pressure threshold is met
+
+---
+ wine/ps5/pw_wine_dmem_ps5.c   |  7 +++--
+ wine/ps5/pw_wine_file_cache.h | 56 +++++++++++++++++++++++++----------
+ 2 files changed, 46 insertions(+), 17 deletions(-)
+
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index 8f4ccb5..e9f70e2 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -79,7 +79,7 @@ static int largest_free_block(size_t pool, size_t *bytes);
+  * minute line reads it): with the largest free block, it tells a full pool
+  * (little free) from a fragmented one (much free, no large block). At most
+  * 512 questions to the kernel; no allocation. */
+-static size_t total_free_bytes(size_t pool)
++static size_t free_bytes_until(size_t pool, size_t threshold)
+ {
+     struct range { int64_t low, high; } waiting[64], now = { 0, (int64_t)pool };
+     const size_t alignment = 0x4000;
+@@ -96,6 +96,9 @@ static size_t total_free_bytes(size_t pool)
+             struct range after = { start + (int64_t)size, now.high };
+ 
+             free_bytes += size;
++            /* Once the pager knows enough space remains, the sizes of
++             * hundreds of smaller holes cannot affect its decision. */
++            if (free_bytes >= threshold) return free_bytes;
+             if (after.high - after.low >= (int64_t)alignment && count < sizeof(waiting) / sizeof(waiting[0]))
+                 waiting[count++] = after;
+             now.high = start;
+@@ -125,7 +128,7 @@ static void log_refusal(const char *step, uintptr_t address, size_t bytes, unsig
+ 
+     if (count > 32 && count % 1000) return;
+     if (largest_free_block(pool, &free_bytes)) free_bytes = 0;
+-    all_free = total_free_bytes(pool);
++    all_free = free_bytes_until(pool, SIZE_MAX);
+     length = snprintf(line, sizeof(line), "wine-ps5: direct memory %s refused: address %#llx, %zu bytes, "
+                       "protection %#x, status %#x, largest free block %zu MiB, free in all %zu MiB (refusal %u)\n",
+                       step, (unsigned long long)address, bytes, protection, (unsigned)status, free_bytes >> 20,
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index f3cdeb3..6d2dda2 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -95,20 +95,36 @@ static uintptr_t file_address(struct file_cache_view *view, unsigned i)
+ /* Revoke the old address before allowing another block to use its pages.
+  * Nobody can observe a refill through the evicted address. A failed unmap
+  * leaves the mapping and its owner intact. */
+-static int file_drop(struct file_cache_slot *slot, int evict)
++static int file_drop(struct file_cache_slot *slot, int evict, size_t reuse_bytes, int64_t *reused)
+ {
+     struct file_cache_view *view = slot->view;
+     void *address = (void *)file_address(view, slot->index);
+     if (sceKernelMunmap(address, slot->bytes)) return -1;
+     if (evict) {
+         void *at = address;
+-        sceKernelReserveVirtualRange(&at, slot->bytes, KERNEL_FIXED | KERNEL_NO_OVERWRITE, PAGE);
++        if (sceKernelReserveVirtualRange(&at, slot->bytes, KERNEL_FIXED | KERNEL_NO_OVERWRITE, PAGE) ||
++            at != address) {
++            /* A vacant address must never alias a temporary refill. Restore
++             * the old read-only mapping if the reservation was refused. */
++            at = address;
++            if (!sceKernelMapDirectMemory(&at, slot->bytes, PROT_READ, KERNEL_FIXED, slot->offset, PAGE) &&
++                at == address) return -1;
++            CACHE_ADD(cache_errors, 1);
++            reuse_bytes = 0;
++        }
+         CACHE_ADD(cache_evictions, 1);
+     }
+     view->slots[slot->index] = 0;
+     slot->view = NULL;
+     file_used--;
+-    if (sceKernelReleaseDirectMemory(slot->offset, slot->bytes)) CACHE_ADD(cache_errors, 1);
++    if (reused && slot->bytes == reuse_bytes) {
++        /* The old VA is already revoked. Transfer ownership without a
++         * release/allocation pair. file_fill initializes every byte before
++         * it publishes the new address, including a zero-padded tail. */
++        *reused = slot->offset;
++    } else if (sceKernelReleaseDirectMemory(slot->offset, slot->bytes)) {
++        CACHE_ADD(cache_errors, 1);
++    }
+     CACHE_ADD(cache_bytes, -slot->bytes);
+     return 0;
+ }
+@@ -116,20 +132,27 @@ static int file_drop(struct file_cache_slot *slot, int evict)
+ /* A bounded clock with one ghost bit per block. Streaming data gets no
+  * second chance until its first refault. Repeated reads of resident pages
+  * cost no software bookkeeping. */
+-static struct file_cache_slot *file_victim(void)
++static struct file_cache_slot *file_victim(size_t bytes, int64_t *reused)
+ {
++    /* Failures cannot be repaired by repeatedly unmapping the same victim.
++     * Retry only entries that still have second-chance credit. */
++    unsigned deferred = 0;
+     for (unsigned n = 0; n < (FILE_WARM + 1) * FILE_SLOTS; n++) {
++        if (n && n % FILE_SLOTS == 0) {
++            if (!deferred) break;
++            deferred = 0;
++        }
+         struct file_cache_slot *s = &file_slots[file_hand++ % FILE_SLOTS];
+         if (!s->view) continue;
+-        if (s->credit) { s->credit--; continue; }
+-        if (!file_drop(s, 1)) return s;
++        if (s->credit) { s->credit--; deferred++; continue; }
++        if (!file_drop(s, 1, bytes, reused)) return s;
+     }
+     return NULL;
+ }
+ 
+-static struct file_cache_slot *file_get_slot(void)
++static struct file_cache_slot *file_get_slot(size_t bytes, int64_t *reused)
+ {
+-    if (file_used >= file_limit) return file_victim();
++    if (file_used >= file_limit) return file_victim(bytes, reused);
+     for (unsigned n = 0; n < FILE_SLOTS; n++) {
+         struct file_cache_slot *s = &file_slots[file_hand++ % FILE_SLOTS];
+         if (!s->view) return s;
+@@ -142,7 +165,8 @@ static void file_pressure(void)
+     /* Sample only once per 8 MiB of misses. Keep the pool elastic for the
+      * graphics driver without chasing small changes on each fault. */
+     if ((CACHE_GET(cache_misses) & 31) != 1) return;
+-    size_t avail = total_free_bytes(sceKernelGetDirectMemorySize());
++    size_t threshold = file_limit == FILE_SLOTS ? (512u << 20) : (1024u << 20) + 1u;
++    size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), threshold);
+     if (avail < (512u << 20) && file_limit > FILE_MIN_SLOTS) {
+         file_limit = file_limit > FILE_MIN_SLOTS + 128 ? file_limit - 128 : FILE_MIN_SLOTS;
+         /* Spread reclamation over subsequent misses to avoid a burst of
+@@ -165,7 +189,7 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     size_t wanted = v->size - pos < bytes ? v->size - pos : bytes;
+     off_t start = v->offset + (off_t)pos;
+     void *dst = (void *)file_address(v, index), *alias = NULL, *at = dst;
+-    int64_t phys;
++    int64_t phys = -1;
+     int fd = supplied_fd;
+     if (v->slots[index]) return 0;
+     if (fd < 0) {
+@@ -175,12 +199,14 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     CACHE_ADD(cache_misses, 1);
+     file_pressure();
+     for (unsigned trim = 0; trim < 4 && file_used > file_limit; ++trim)
+-        if (!file_victim()) break;
+-    if (!(slot = file_get_slot())) return -1;
++        if (!file_victim(0, NULL)) break;
++    if (!(slot = file_get_slot(bytes, &phys))) return -1;
+     /* A short last block may release less than a full block. Reclaim
+      * enough neighbours to coalesce a run without draining the whole cache. */
+-    for (unsigned tries = 0; sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, &phys); ++tries) {
+-        if (tries == FILE_BLOCK / PAGE || !file_victim()) return -1;
++    for (unsigned tries = 0; phys < 0; ++tries) {
++        if (!sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, &phys)) break;
++        phys = -1;
++        if (tries == FILE_BLOCK / PAGE || !file_victim(bytes, &phys)) return -1;
+     }
+     if (sceKernelMapDirectMemory(&alias, bytes, map_protection, 0, phys, PAGE) || !alias) goto release_block;
+     if ((off_t)wanted > v->length - start) wanted = (size_t)(v->length - start);
+@@ -285,7 +311,7 @@ void __wine_ps5_file_end(void *opaque)
+     for (unsigned i = 0; (size_t)i * FILE_BLOCK < v->size; ++i) {
+         if (!v->slots[i]) continue;
+         struct file_cache_slot *s = &file_slots[v->slots[i] - 1];
+-        if (file_drop(s, 0)) {
++        if (file_drop(s, 0, 0, NULL)) {
+             /* Never retain a pointer into a destroyed view. */
+             s->view = NULL;
+             file_used--;
+-- 
+2.43.0
+

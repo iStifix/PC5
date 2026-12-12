@@ -1,0 +1,207 @@
+From 56772f199b013e9929fb1a8913a4d738632e9c85 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 20:48:20 +0700
+Subject: [PATCH] Limit flexible-memory fallback to new gaps, preserving
+ existing mappings on mprotect
+
+---
+ Makefile                      |  2 +-
+ tests/test_pw_wine_dmem_ps5.c | 34 +++++++++++++++++++++++++---------
+ wine/ps5/pw_wine_dmem.c       |  8 ++++++++
+ wine/ps5/pw_wine_dmem.h       |  3 +++
+ wine/ps5/pw_wine_dmem_ps5.c   | 35 ++++++++++++++++++++---------------
+ 5 files changed, 57 insertions(+), 25 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 2013927..899fe45 100644
+--- a/Makefile
++++ b/Makefile
+@@ -46,7 +46,7 @@ $(eval $(call test_rule,test_pw_profile_catalog,tests/test_pw_profile_catalog.c
+ $(eval $(call test_rule,test_pw_present,tests/test_pw_present.c src/pw_present.c,))
+ $(eval $(call test_rule,test_pw_wine_heap,tests/test_pw_wine_heap.c wine/ps5/pw_wine_heap.c,-pthread))
+ $(eval $(call test_rule,test_pw_wine_dmem,tests/test_pw_wine_dmem.c wine/ps5/pw_wine_dmem.c,))
+-$(eval $(call test_rule,test_pw_wine_dmem_ps5,tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c,-std=gnu11 -pthread -DPW_WINE_HEAP_SLOTS=16))
++$(eval $(call test_rule,test_pw_wine_dmem_ps5,tests/test_pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem_ps5.c wine/ps5/pw_wine_dmem.c wine/ps5/pw_wine_heap.c,-std=gnu11 -pthread -DPW_WINE_HEAP_SLOTS=16 -D__real_open=open -D__real_close=close))
+ $(eval $(call test_rule,test_pw_wine_prx,tests/test_pw_wine_prx.c wine/ps5/pw_wine_prx.c,-I.))
+ $(eval $(call test_rule,test_pw_wine_threads,tests/test_pw_wine_threads.c wine/ps5/pw_wine_threads.c,-pthread))
+ $(eval $(call test_rule,test_pw_wine_sink,tests/test_pw_wine_sink.c wine/ps5/pw_wine_sink.c,-pthread))
+diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
+index a638194..3af4f60 100644
+--- a/tests/test_pw_wine_dmem_ps5.c
++++ b/tests/test_pw_wine_dmem_ps5.c
+@@ -27,8 +27,8 @@ int __wine_ps5_munmap(void *address, size_t bytes);
+ int __wine_ps5_mprotect(void *address, size_t bytes, int protection);
+ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count);
+ 
+-enum { PAGE = 0x4000, PHYS_PAGES = 1024, COUNTERS = 13 };
+-static int phys_fd, refuse_map, cpu_only_refused;
++enum { PAGE = 0x4000, PHYS_PAGES = 1024, COUNTERS = 22 };
++static int phys_fd, refuse_map, refuse_protect, cpu_only_refused;
+ static unsigned char allocated[PHYS_PAGES];
+ static size_t budget_pool, budget_free;
+ /* budget_from_pages: the free block is the largest run of free pages. */
+@@ -102,6 +102,7 @@ int sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int f
+ }
+ int sceKernelMprotect(const void *address, size_t bytes, int protection)
+ {
++    if (refuse_protect) return (int)0x80020016;
+     return mprotect((void *)address, bytes, protection);
+ }
+ int sceKernelMunmap(void *address, size_t bytes) { return munmap(address, bytes); }
+@@ -388,24 +389,39 @@ int main(void)
+     assert(!sceKernelReserveVirtualRange((void **)&base, 8 * PAGE, 0x90, PAGE));
+     __wine_ps5_dmem_region(base, 8 * PAGE);
+     assert(!__wine_ps5_mprotect(base, PAGE, PROT_READ | PROT_WRITE) && used() == 1 && base[0] == 0);
+-    /* Out of direct memory: the call fails with ENOMEM and the range stays
+-     * reserved. */
++    /* Under pressure, changing protections across a live page followed by
++     * a reservation must preserve every byte of the live mapping. */
+     {
+         unsigned char saved[PHYS_PAGES];
+         memcpy(saved, allocated, sizeof(saved));
+         memset(allocated, 1, sizeof(allocated));
++        base[0] = 0x61;
++        refuse_protect = 1;
+         errno = 0;
++        assert(__wine_ps5_mprotect(base, PAGE, PROT_READ) == -1 && errno == ENOMEM);
++        assert(base[0] == 0x61);
++        refuse_protect = 0;
++        base[PAGE - 1] = 0x93;
++        assert(!__wine_ps5_mprotect(base, 2 * PAGE, PROT_READ | PROT_WRITE));
++        assert(base[0] == 0x61 && base[PAGE - 1] == 0x93 && base[PAGE] == 0);
++        base[PAGE] = 0xac;
++        uint64_t counters[COUNTERS];
++        assert(__wine_ps5_memory_stats(counters, COUNTERS) == COUNTERS);
++        assert(counters[0] == PAGE);
++        assert(!__wine_ps5_mprotect(base, 3 * PAGE, PROT_READ));
++        assert(base[0] == 0x61 && base[PAGE] == 0xac && base[2 * PAGE] == 0);
++        assert(!__wine_ps5_mprotect(base, 3 * PAGE, PROT_READ | PROT_WRITE));
+         assert(__wine_ps5_mmap(base + PAGE, PAGE, PROT_READ | PROT_WRITE,
+-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED && errno == ENOMEM);
+-        assert(__wine_ps5_mprotect(base + 2 * PAGE, PAGE, PROT_READ) == -1 && errno == ENOMEM);
++                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base + PAGE);
++        assert(!base[PAGE] && base[0] == 0x61);
+         memcpy(allocated, saved, sizeof(saved));
+         assert(!free_space(base + PAGE, PAGE));
+-        /* A map refused after the GPU-bits variant was chosen fails the
+-         * call; nothing is written to the unmapped page, nothing leaks. */
++        /* A refused direct map can still use a fresh anonymous page. */
+         refuse_map = 1;
+         errno = 0;
+         assert(__wine_ps5_mmap(base + PAGE, PAGE, PROT_READ | PROT_WRITE,
+-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED && errno == ENOMEM);
++                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base + PAGE);
++        assert(base[0] == 0x61 && !base[PAGE]);
+         assert(!memcmp(allocated, saved, sizeof(saved)));
+         refuse_map = 0;
+     }
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+index 727d8cb..4963140 100644
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -237,6 +237,14 @@ static int back(PwWineDmem *d, uintptr_t address, size_t bytes, unsigned protect
+     for (unsigned i = 0; i < count; i++) add_run(d, blocks[i]);
+     return 0;
+ failed:
++    /* A change of protection may cover several still-live mappings as
++     * well as this hole. A fixed anonymous map of the whole caller range
++     * would silently erase them. Publish only the newly mapped gap. */
++    if (d->map_gap && !d->map_gap(address, bytes, protection)) {
++        add_run(d, (PwWineDmemRun){ address, bytes, PW_WINE_DMEM_CALLER });
++        d->stats.maps++;
++        return 0;
++    }
+     d->stats.failures++;
+     return -1;
+ }
+diff --git a/wine/ps5/pw_wine_dmem.h b/wine/ps5/pw_wine_dmem.h
+index ce14ae0..1012cbd 100644
+--- a/wine/ps5/pw_wine_dmem.h
++++ b/wine/ps5/pw_wine_dmem.h
+@@ -82,6 +82,9 @@ typedef struct PwWineDmem {
+     PwWineDmemRun *runs;       /* sorted by address, never overlapping */
+     uint32_t run_count, run_capacity;
+     unsigned zero_fill;
++    /* Optional fallback for an unbacked gap only. Called under the run lock,
++     * after the allocator has checked table capacity and unwound direct pages. */
++    int (*map_gap)(uintptr_t address, size_t bytes, unsigned protection);
+     PwWineDmemStats stats;
+ } PwWineDmem;
+ 
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index 2e976bd..8f4ccb5 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -398,6 +398,17 @@ static void heap_use_direct_memory(void)
+             heap_spill_cap >> 20);
+ }
+ 
++/* Flexible memory can supply an anonymous commitment, but cannot replace
++ * unrelated live pages or serve as recovery for an invalid protection. */
++static int map_flexible_gap(uintptr_t address, size_t bytes, unsigned protection)
++{
++    void *at = mmap((void *)address, bytes, (int)protection, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++    if (at == MAP_FAILED) return -1;
++    if ((uintptr_t)at == address) return 0;
++    munmap(at, bytes);
++    return -1;
++}
++
+ /* ntdll's reserved area [base, +size), already reserved: backed by direct
+  * memory from now on. ntdll also gives each reservation it makes at a fixed
+  * address outside those areas: the console does not back a bare reservation
+@@ -413,6 +424,7 @@ void __wine_ps5_dmem_region(void *base, size_t size)
+     }
+     if (!state) {
+         state = self_check((uintptr_t)base) ? 1 : -1;
++        if (state > 0) dmem.map_gap = map_flexible_gap;
+         fprintf(stderr, "wine-ps5: direct memory %s for anonymous memory (region %p, %zu MiB)\n",
+                 state > 0 ? "in use" : "refused", base, size >> 20);
+         if (state > 0 && !getenv("WINE_PS5_HEAP_FLEXIBLE")) heap_use_direct_memory();
+@@ -560,12 +572,7 @@ void *__wine_ps5_mmap(void *address, size_t bytes, int protection, int flags, in
+     }
+     for (; at < end; at += piece)
+         if (pw_wine_dmem_split(&dmem, at, end - at, &piece)) {
+-            if (pw_wine_dmem_replace(&dmem, at, piece, (unsigned)protection & 7)) {
+-                if (mmap((void *)at, piece, protection, flags, -1, 0) == MAP_FAILED)
+-                    status = -1;
+-                else
+-                    (void)pw_wine_dmem_adopt(&dmem, at, piece);
+-            }
++            status |= pw_wine_dmem_replace(&dmem, at, piece, (unsigned)protection & 7);
+         } else if (mmap((void *)at, piece, protection, flags, -1, 0) == MAP_FAILED)
+             status = -1;
+     if (!status) return address;
+@@ -582,9 +589,12 @@ int __wine_ps5_munmap(void *address, size_t bytes)
+ 
+     if (state <= 0) return munmap(address, bytes);
+     for (; at < end; at += piece)
+-        if (pw_wine_dmem_split(&dmem, at, end - at, &piece))
+-            status |= pw_wine_dmem_replace(&dmem, at, piece, 0) | sceKernelMunmap((void *)at, piece);
+-        else
++        if (pw_wine_dmem_split(&dmem, at, end - at, &piece)) {
++            /* replace first releases backing and restores the reservation.
++             * Drop that reservation last. Bitwise OR does not order calls. */
++            if (pw_wine_dmem_replace(&dmem, at, piece, 0) || sceKernelMunmap((void *)at, piece))
++                status = -1;
++        } else
+             status |= munmap((void *)at, piece);
+     pw_wine_dmem_remove_regions(&dmem, page_down(address), page_span(address, bytes));
+     if (status) errno = EINVAL;
+@@ -600,12 +610,7 @@ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
+     if (state <= 0) return mprotect(address, bytes, protection);
+     for (; at < end; at += piece)
+         if (pw_wine_dmem_split(&dmem, at, end - at, &piece)) {
+-            if (pw_wine_dmem_protect(&dmem, at, piece, (unsigned)protection & 7)) {
+-                if (mmap((void *)at, piece, protection, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED)
+-                    status = -1;
+-                else
+-                    (void)pw_wine_dmem_adopt(&dmem, at, piece);
+-            }
++            status |= pw_wine_dmem_protect(&dmem, at, piece, (unsigned)protection & 7);
+         } else
+             status |= mprotect((void *)at, piece, protection);
+     if (status) errno = ENOMEM;
+-- 
+2.43.0
+

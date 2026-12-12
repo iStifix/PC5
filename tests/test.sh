@@ -52,6 +52,24 @@ for case_name in test_wine_file_cache test_wine_dmem_compact test_pc5_pacing; do
         -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
     "$out/$case_name"
 done
+# The patched direct-memory allocator and its PS5 adapter, using a memfd for the physical pool.
+for case_name in test_pw_wine_dmem test_pw_wine_dmem_ps5; do
+    adapter=()
+    if [[ $case_name == test_pw_wine_dmem_ps5 ]]; then
+        adapter=("$PW/wine/ps5/pw_wine_dmem_ps5.c" "$PW/wine/ps5/pw_wine_heap.c"
+                 -DPW_WINE_HEAP_SLOTS=16 -D__real_open=open -D__real_close=close)
+    fi
+    cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -pthread "$PW/tests/$case_name.c" "$PW/wine/ps5/pw_wine_dmem.c" "${adapter[@]}" -o "$out/$case_name"
+    "$out/$case_name"
+done
+# A sources-only checkout does not have the generated AMD packet headers.
+amd_work=$B/PS5_Vulkan/.deps/work
+if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
+      -f $amd_work/radv-build-ps5-release/src/amd/common/amdgfxregs.h ]]; then
+    python3 tests/test_radv_ps5_wait.py "$amd_work/radv-src"
+    python3 tests/test_radv_ps5_submit.py "$amd_work/radv-src"
+fi
 # All programs that draw text use the exact same joining and bidi implementation.
 text_sources=(title/pc5_bidi.c "$out/fribidi/libfribidi-pc5.a")
 cc "${common[@]}" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DPC5_HEAP_ONLY \
