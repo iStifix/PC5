@@ -1,0 +1,570 @@
+From ec69e047b8f800bd475ab74812c5bc89e611469c Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 19:52:09 +0700
+Subject: [PATCH] Trace PS5 hardware queue progress at PM4 waits and work
+ boundaries on demand
+
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c     | 125 +++++++++-
+ src/amd/vulkan/winsys/ps5/radv_ps5_trace.h  | 249 ++++++++++++++++++++
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c |  57 +++++
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h |   3 +
+ 4 files changed, 429 insertions(+), 5 deletions(-)
+ create mode 100644 src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index d7840d4..758954d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -14,6 +14,7 @@
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "sid.h"
++#include "radv_ps5_trace.h"
+ 
+ /* Command streams. The console faults a PM4 INDIRECT_BUFFER into title memory
+  * (PS5_Vulkan B8), so nothing is chained: a stream's words stay in CPU memory,
+@@ -578,7 +579,7 @@ radv_ps5_next_unit(const struct radv_winsys_submit_info *submit, struct radv_ps5
+ }
+ 
+ struct radv_ps5_layout {
+-   uint32_t preamble, room, words, parts, claim;
++   uint32_t preamble, room, words, parts, claim, peak;
+ };
+ 
+ /* Use exactly the same greedy rule on both passes. 'fill' always excludes
+@@ -604,7 +605,9 @@ radv_ps5_plan(const struct radv_winsys_submit_info *submit, uint32_t stamp_words
+    }
+    if (submit->postamble_count > UINT32_MAX - submit->cs_count)
+       return false;
+-   *layout = (struct radv_ps5_layout){.room = room, .preamble = (uint32_t)preamble, .parts = 1};
++   *layout = (struct radv_ps5_layout){
++      .room = room, .preamble = (uint32_t)preamble, .parts = 1, .peak = (uint32_t)preamble,
++   };
+    uint64_t count = preamble + RADV_PS5_COMPLETION_WORDS + stamp_words;
+    uint32_t fill = layout->preamble;
+    struct radv_ps5_cursor cursor = {0};
+@@ -616,6 +619,7 @@ radv_ps5_plan(const struct radv_winsys_submit_info *submit, uint32_t stamp_words
+          layout->parts++;
+          count += preamble;
+       }
++      layout->peak = MAX2(layout->peak, fill);
+       count += unit.words;
+       if (count > UINT32_MAX)
+          return false;
+@@ -651,9 +655,97 @@ radv_ps5_copy_preamble(uint32_t *at, const struct radv_winsys_submit_info *submi
+    return at;
+ }
+ 
++/* Called only for opt-in diagnostics. On wrap, let the old slot owner
++ * finish. Never throttle a submission just to get a diagnostic slot. */
++static struct radv_ps5_trace_slot *
++radv_ps5_trace_plan(struct radv_ps5_queue *queue, const struct radv_winsys_submit_info *submit,
++                    struct radv_ps5_layout *layout, uint64_t seq)
++{
++   struct radv_ps5_trace *trace = queue->checkpoints;
++   struct radv_ps5_trace_slot *slot = &trace->slots[seq % RADV_PS5_TRACE_SLOTS];
++   if (p_atomic_cmpxchg(&slot->busy, 0, 1))
++      return NULL;
++   struct radv_ps5_record *r = &slot->record;
++   if (r->seq && r->seq > p_atomic_read(&queue->completed_seq)) {
++      p_atomic_set(&slot->busy, 0);
++      return NULL;
++   }
++
++   /* Bound insertions by the tightest part. The original split decisions
++    * remain valid even if every checkpoint falls in that same part. */
++   uint32_t spare = MIN2(layout->room - layout->peak, UINT32_MAX - layout->claim);
++   if (layout->claim <= RADV_PS5_RING_WORDS / 2)
++      spare = MIN2(spare, RADV_PS5_RING_WORDS / 2 - layout->claim);
++   const unsigned limit = MIN2(RADV_PS5_TRACE_POINTS, spare / RADV_PS5_POINT_DW);
++   /* An ME write before a wait must be in the same AGC part as the wait.
++    * Split units can share a stream and a payload offset. */
++   memset(r, 0, offsetof(struct radv_ps5_record, points));
++   r->sample_stride = trace->stride;
++   struct radv_ps5_walk walk = {.record = r, .limit = limit, .stride = trace->stride};
++   struct radv_ps5_cursor cursor = {0};
++   struct radv_ps5_unit unit;
++   while (radv_ps5_next_unit(submit, &cursor, &unit) && unit.stream < submit->cs_count) {
++      const unsigned start = walk.offset;
++      const unsigned points = r->count;
++      walk.stream = unit.stream;
++      walk.unit = unit.first;
++      walk.merging = false;
++      walk.prior = 0;
++      walk.last_release = (struct radv_ps5_producer){0};
++      bool valid = true;
++      for (unsigned p = unit.first; p < unit.end; p++) {
++         const struct radv_ps5_cs_chunk chunk = radv_ps5_chunk(unit.cs, p);
++         if (!radv_ps5_trace_chunk(&walk, chunk.words, chunk.cdw)) {
++            valid = false;
++            break;
++         }
++      }
++      if (!valid || walk.merging) {
++         r->count = points;
++         r->skipped++;
++         walk.offset = start + (uint32_t)unit.words;
++      }
++      if (unit.words && valid && !walk.merging)
++         radv_ps5_add_point(&walk, walk.offset, 0, RADV_PS5_BOUNDARY, 0, 0, 0, 0);
++   }
++   const uint32_t extra = r->count * RADV_PS5_POINT_DW;
++   layout->words += extra;
++   layout->claim += extra;
++   return slot;
++}
++
++struct radv_ps5_writer {
++   const struct radv_ps5_record *record;
++   uint32_t *values;
++   uint32_t token, next, offset, stream, unit;
++};
++
++static inline uint32_t *
++radv_ps5_trace_copy(struct radv_ps5_writer *writer, uint32_t *at, const struct radv_ps5_cs_chunk *chunk)
++{
++   const struct radv_ps5_record *r = writer->record;
++   const uint32_t end = writer->offset + chunk->cdw;
++   uint32_t from = 0;
++   while (writer->next < r->count && r->points[writer->next].stream == writer->stream &&
++          r->points[writer->next].unit == writer->unit && r->points[writer->next].offset <= end) {
++      const uint32_t pos = r->points[writer->next].offset - writer->offset;
++      assert(from <= pos && pos <= chunk->cdw);
++      if (pos != from) {
++         memcpy(at, chunk->words + from, (size_t)(pos - from) * sizeof(*at));
++         at += pos - from;
++      }
++      at = radv_ps5_point_words(at, (uint64_t)(uintptr_t)&writer->values[writer->next++], writer->token);
++      from = pos;
++   }
++   if (chunk->cdw != from)
++      memcpy(at, chunk->words + from, (size_t)(chunk->cdw - from) * sizeof(*at));
++   writer->offset = end;
++   return at + (chunk->cdw - from);
++}
++
+ static uint32_t *
+ radv_ps5_assemble(const struct radv_winsys_submit_info *submit, const struct radv_ps5_layout *layout,
+-                  uint32_t *words, uint32_t *at)
++                  uint32_t *words, uint32_t *at, struct radv_ps5_writer *writer)
+ {
+    uint32_t *starts = words + layout->words;
+    uint32_t fill = layout->preamble;
+@@ -665,12 +757,17 @@ radv_ps5_assemble(const struct radv_winsys_submit_info *submit, const struct rad
+          *starts++ = (uint32_t)(at - words);
+          at = radv_ps5_copy_preamble(at, submit);
+       }
++      if (writer) {
++         writer->stream = unit.stream;
++         writer->unit = unit.first;
++      }
+       for (unsigned p = unit.first; p < unit.end; p++) {
+          const struct radv_ps5_cs_chunk piece = radv_ps5_chunk(unit.cs, p);
+-         at = radv_ps5_copy_chunk(at, &piece);
++         at = writer ? radv_ps5_trace_copy(writer, at, &piece) : radv_ps5_copy_chunk(at, &piece);
+       }
+    }
+    assert(starts == words + layout->claim);
++   assert(!writer || writer->next == writer->record->count);
+    return at;
+ }
+ 
+@@ -747,9 +844,13 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+       return VK_ERROR_DEVICE_LOST;
+    }
+    const uint64_t seq = queue->submitted_seq + 1;
++   struct radv_ps5_trace_slot *points =
++      queue->checkpoints ? radv_ps5_trace_plan(queue, submit, &layout, seq) : NULL;
+    const uint32_t count = layout.words;
+    uint32_t *const words = radv_ps5_queue_claim(queue, layout.claim, seq);
+    if (!words) {
++      if (points)
++         p_atomic_set(&points->busy, 0);
+       simple_mtx_unlock(&queue->submit_lock);
+       return p_atomic_read(&queue->lost) ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+@@ -763,7 +864,21 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+       radv_ps5_stamp_start_words(at, (uint64_t)(uintptr_t)&slot[0]);
+       at += RADV_PS5_STAMP_START_WORDS;
+    }
+-   at = radv_ps5_assemble(submit, &layout, words, at);
++   if (points) {
++      struct radv_ps5_writer writer = {
++         .record = &points->record,
++         .values = radv_ps5_trace_values(queue, seq),
++         .token = radv_ps5_trace_token(seq),
++      };
++      const size_t bytes = points->record.count * sizeof(*writer.values);
++      memset(writer.values, 0, bytes);
++      radv_ps5_cpu_flush(writer.values, bytes);
++      at = radv_ps5_assemble(submit, &layout, words, at, &writer);
++      points->record.seq = seq;
++      p_atomic_set(&points->busy, 0);
++   } else {
++      at = radv_ps5_assemble(submit, &layout, words, at, NULL);
++   }
+    if (stamped) {
+       radv_ps5_stamp_end_words(at, (uint64_t)(uintptr_t)&slot[1]);
+       at += RADV_PS5_STAMP_END_WORDS;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+new file mode 100644
+index 0000000..f70c2bb
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+@@ -0,0 +1,249 @@
++/* SPDX-License-Identifier: MIT
++ *
++ * Optional PS5 command-processor checkpoints. One hardware queue, one
++ * storage pool at startup, no trace state in a reusable command buffer.
++ * Only the existing completion packet can release GPU resources.
++ */
++#ifndef RADV_PS5_TRACE_H
++#define RADV_PS5_TRACE_H
++
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "sid.h"
++#include "util/u_atomic.h"
++
++#define RADV_PS5_TRACE_SLOTS 64u
++#define RADV_PS5_TRACE_POINTS 1024u
++#define RADV_PS5_POINT_DW 5u
++
++enum radv_ps5_point_kind {
++   RADV_PS5_BEFORE = 1,
++   RADV_PS5_AFTER,
++   RADV_PS5_WORK,
++   RADV_PS5_BOUNDARY,
++};
++
++enum radv_ps5_wait_source {
++   RADV_PS5_OTHER,
++   RADV_PS5_RELEASE32,
++   RADV_PS5_TIMESTAMP,
++   RADV_PS5_AVAILABILITY,
++   RADV_PS5_QUERY_BIT,
++   RADV_PS5_TIME_HIGH,
++   RADV_PS5_RELEASE_MISMATCH,
++};
++
++/* No raw commands, pointers, shader data, or user-provided strings are
++ * retained. 'offset' counts original payload dwords, excluding preambles. */
++struct radv_ps5_point {
++   uint32_t offset, stream, unit, ordinal, ref;
++   uint8_t opcode, kind, source, function;
++   uint8_t prior, event;
++};
++
++struct radv_ps5_record {
++   uint64_t seq;
++   uint32_t count, waits, draws, dispatches, dma, predicated, zero_index, skipped, sample_stride;
++   struct radv_ps5_point points[RADV_PS5_TRACE_POINTS];
++};
++
++struct radv_ps5_trace_slot {
++   uint32_t busy;
++   struct radv_ps5_record record;
++};
++
++struct radv_ps5_trace {
++   struct radv_ps5_trace_slot slots[RADV_PS5_TRACE_SLOTS];
++   uint32_t stride;
++};
++
++static inline uint32_t *
++radv_ps5_trace_values(struct radv_ps5_queue *queue, uint64_t seq)
++{
++   return (uint32_t *)queue->point_memory.cpu + (seq % RADV_PS5_TRACE_SLOTS) * RADV_PS5_TRACE_POINTS;
++}
++
++static inline uint32_t
++radv_ps5_trace_token(uint64_t seq)
++{
++   /* Reuse is at least 64 submissions apart. Wrap is handled by clearing
++    * just the used prefix of this slot before publishing its new owner. */
++   return (uint32_t)(seq ^ (seq >> 32)) | 1u;
++}
++
++static inline uint32_t *
++radv_ps5_point_words(uint32_t *at, uint64_t va, uint32_t token)
++{
++   /* One posted write from the micro engine to a private dword. A visit
++    * is not a shader completion. Never force a wait or a cache flush. */
++   at[0] = PKT3(PKT3_WRITE_DATA, 3, 0);
++   at[1] = S_371_DST_SEL(V_371_MEMORY) | S_371_ENGINE_SEL(V_371_MICRO_ENGINE);
++   at[2] = (uint32_t)va;
++   at[3] = (uint32_t)(va >> 32);
++   at[4] = token;
++   return at + RADV_PS5_POINT_DW;
++}
++
++struct radv_ps5_producer {
++   uint64_t address;
++   uint32_t value;
++   uint8_t data, event;
++};
++
++struct radv_ps5_walk {
++   struct radv_ps5_record *record;
++   uint32_t offset, stream, unit, limit, ordinal, work, stride;
++   bool merging;
++   uint8_t prior;
++   struct radv_ps5_producer last_release;
++};
++
++static inline void
++radv_ps5_add_point(struct radv_ps5_walk *walk, uint32_t offset, uint8_t op, uint8_t kind,
++                   uint8_t source, uint8_t function, uint32_t ref, uint8_t event)
++{
++   struct radv_ps5_record *r = walk->record;
++   if (r->count == walk->limit) {
++      r->skipped++;
++      return;
++   }
++   r->points[r->count++] = (struct radv_ps5_point){
++      .offset = offset, .stream = walk->stream, .unit = walk->unit, .ordinal = walk->ordinal,
++      .ref = ref, .opcode = op, .kind = kind, .source = source,
++      .function = function, .prior = walk->prior, .event = event,
++   };
++}
++
++static inline uint64_t
++radv_ps5_address_pair(const uint32_t *dw)
++{
++   /* Only compare encoded addresses. Never dereference a command operand. */
++   return ((uint64_t)dw[1] << 32) | dw[0];
++}
++
++static inline void
++radv_ps5_trace_wait(struct radv_ps5_walk *walk, const uint32_t *packet, uint32_t offset)
++{
++   struct radv_ps5_record *r = walk->record;
++   const uint32_t flags = packet[1];
++   const uint8_t function = G_3C1_FUNCTION(flags);
++   const uint64_t address = radv_ps5_address_pair(packet + 2);
++   const uint32_t ref = packet[4] & packet[5];
++   const struct radv_ps5_producer *producer = &walk->last_release;
++   uint8_t source = RADV_PS5_OTHER, event = 0;
++   r->waits++;
++   if (G_3C1_MEM_SPACE(flags) != 1 || G_3C1_OPERATION(flags) || G_3C1_ENGINE_SEL(flags) ||
++       r->count + 2 > walk->limit) {
++      r->skipped++;
++      return;
++   }
++   if (producer->data == EOP_DATA_SEL_VALUE_32BIT && address == producer->address &&
++       function == WAIT_REG_MEM_EQUAL) {
++      source = (producer->value & packet[5]) == ref ? RADV_PS5_RELEASE32 : RADV_PS5_RELEASE_MISMATCH;
++      event = producer->event;
++   } else if (function == WAIT_REG_MEM_NOT_EQUAL && ref == UINT32_MAX) {
++      source = RADV_PS5_TIME_HIGH;
++      if (producer->data == EOP_DATA_SEL_TIMESTAMP && producer->address + 4 == address) {
++         source = RADV_PS5_TIMESTAMP;
++         event = producer->event;
++      }
++   } else if (function == WAIT_REG_MEM_EQUAL && ref == 1) {
++      source = RADV_PS5_AVAILABILITY;
++   } else if (function == WAIT_REG_MEM_GREATER_OR_EQUAL && ref == 0x80000000u) {
++      source = RADV_PS5_QUERY_BIT;
++   }
++   radv_ps5_add_point(walk, offset, PKT3_WAIT_REG_MEM, RADV_PS5_BEFORE, source, function, ref, event);
++   radv_ps5_add_point(walk, offset + 7, PKT3_WAIT_REG_MEM, RADV_PS5_AFTER, source, function, ref, event);
++}
++
++static inline bool
++radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t count)
++{
++   struct radv_ps5_record *r = walk->record;
++   for (uint32_t i = 0; i < count;) {
++      const uint32_t *p = words + i;
++      const uint32_t header = p[0];
++      if (header == PKT3_NOP_PAD || header == PKT2_NOP_PAD) {
++         i++;
++         continue;
++      }
++      const unsigned op = PKT3_IT_OPCODE_G(header);
++      const uint32_t len = PKT_COUNT_G(header) + 2;
++      /* Never guess packet boundaries or change relative execution counts.
++       * Discard instrumentation of this entire unit on unfamiliar flow. */
++      if (PKT_TYPE_G(header) != 3 || len > count - i || op == PKT3_COND_EXEC || op == PKT3_PRED_EXEC ||
++          op == PKT3_INDIRECT_BUFFER || op == PKT3_INDIRECT_BUFFER_CONST || op == PKT3_REWIND)
++         return false;
++      const uint32_t offset = walk->offset + i;
++      i += len;
++      if (op == PKT3_NOP)
++         continue;
++      walk->ordinal++;
++      const bool predicated = PKT3_PREDICATE(header);
++      r->predicated += predicated;
++      if (op == PKT3_DRAW_INDEX_2) {
++         if (len != 6)
++            return false;
++         r->zero_index += p[1] == 0;
++         walk->merging = G_0287F0_NOT_EOP(p[5]);
++      } else if (op == PKT3_INDEX_BUFFER_SIZE && len == 2) {
++         r->zero_index += p[1] == 0;
++      }
++      if (walk->merging || predicated)
++         continue;
++      bool sample = false;
++      switch (op) {
++      case PKT3_RELEASE_MEM:
++         if (len != 8)
++            return false;
++         walk->last_release = (struct radv_ps5_producer){
++            .address = radv_ps5_address_pair(p + 3), .value = p[5],
++            .data = G_492_DATA_SEL(p[2]), .event = G_491_EVENT_TYPE(p[1]),
++         };
++         break;
++      case PKT3_WAIT_REG_MEM:
++         if (len != 7)
++            return false;
++         radv_ps5_trace_wait(walk, p, offset);
++         break;
++      case PKT3_DRAW_INDEX_2:
++      case PKT3_DRAW_INDEX_AUTO:
++      case PKT3_DRAW_INDIRECT:
++      case PKT3_DRAW_INDEX_INDIRECT:
++      case PKT3_DRAW_INDIRECT_MULTI:
++      case PKT3_DRAW_INDEX_INDIRECT_MULTI:
++         r->draws++;
++         sample = true;
++         break;
++      case PKT3_DISPATCH_DIRECT:
++      case PKT3_DISPATCH_INDIRECT:
++         r->dispatches++;
++         sample = true;
++         break;
++      case PKT3_DMA_DATA:
++         if (len != 7)
++            return false;
++         if (G_501_DST_SEL(p[1]) != V_501_DST_NOWHERE) {
++            r->dma++;
++            sample = true;
++         }
++         break;
++      default:
++         break;
++      }
++      if (sample) {
++         walk->prior = op;
++         if (!(walk->work++ & (walk->stride - 1)))
++            radv_ps5_add_point(walk, offset + len, op, RADV_PS5_WORK, 0, 0, 0, 0);
++      }
++   }
++   walk->offset += count;
++   return true;
++}
++
++#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 81bfda4..fafda77 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -19,6 +19,7 @@
+ #include "util/u_math.h"
+ #include "ac_linux_drm.h"
+ #include "sid.h"
++#include "radv_ps5_trace.h"
+ 
+ /* ------------------------------------------------------------------ queue */
+ 
+@@ -62,6 +63,20 @@ radv_ps5_queue_create(void)
+       radv_ps5_memory_free(&queue->ring);
+       return;
+    }
++   const char *mode = getenv("RADV_PS5_CHECKPOINTS");
++   if (mode && (!strcmp(mode, "1") || !strcmp(mode, "dense"))) {
++      const uint64_t bytes = (uint64_t)RADV_PS5_TRACE_SLOTS * RADV_PS5_TRACE_POINTS * sizeof(uint32_t);
++      struct radv_ps5_trace *trace = calloc(1, sizeof(*trace));
++      if (trace && radv_ps5_memory_alloc(bytes, RADV_PS5_PAGE_BYTES, true, &queue->point_memory)) {
++         trace->stride = !strcmp(mode, "dense") ? 1 : 16;
++         queue->checkpoints = trace;
++         fprintf(stderr, "radv/ps5: checkpoints enabled stride=%u slots=%u points=%u\n",
++                 trace->stride, RADV_PS5_TRACE_SLOTS, RADV_PS5_TRACE_POINTS);
++      } else {
++         free(trace);
++         fprintf(stderr, "radv/ps5: checkpoint storage unavailable\n");
++      }
++   }
+    p_atomic_set(&radv_ps5_queue_instance, queue);
+ }
+ 
+@@ -78,6 +93,46 @@ radv_ps5_queue_peek(void)
+    return p_atomic_read(&radv_ps5_queue_instance);
+ }
+ 
++static void
++radv_ps5_trace_report(struct radv_ps5_queue *queue, uint64_t seq)
++{
++   struct radv_ps5_trace_slot *slot = &queue->checkpoints->slots[seq % RADV_PS5_TRACE_SLOTS];
++   if (p_atomic_cmpxchg(&slot->busy, 0, 1))
++      return;
++   const struct radv_ps5_record *r = &slot->record;
++   if (r->seq != seq || p_atomic_read(&queue->completed_seq) >= seq) {
++      p_atomic_set(&slot->busy, 0);
++      return;
++   }
++   const uint32_t token = radv_ps5_trace_token(seq);
++   const volatile uint32_t *values = radv_ps5_trace_values(queue, seq);
++   radv_ps5_cpu_flush((const void *)values, (size_t)r->count * sizeof(*values));
++   unsigned observed = 0, last = 0;
++   for (unsigned i = 0; i < r->count; i++) {
++      if (values[i] == token) {
++         observed++;
++         last = i + 1;
++      }
++   }
++   /* 'last' is one past the highest observed write, not a retired draw.
++    * A hole makes the order ambiguous. Record both sides of the frontier. */
++   if (p_atomic_read(&queue->completed_seq) < seq) {
++      fprintf(stderr, "radv/ps5: checkpoints seq=%" PRIu64 " points=%u seen=%u last=%u holes=%u internal_waits=%u"
++                      " draws=%u dispatches=%u dma=%u predicated=%u zero_index=%u skipped=%u stride=%u\n",
++              seq, r->count, observed, last, last - observed, r->waits, r->draws, r->dispatches, r->dma,
++              r->predicated, r->zero_index, r->skipped, r->sample_stride);
++      const unsigned first = last > 3 ? last - 3 : 0;
++      for (unsigned i = first; i < r->count && i < last + 3; i++) {
++         const struct radv_ps5_point *p = &r->points[i];
++         fprintf(stderr, "radv/ps5: point seq=%" PRIu64 " index=%u seen=%u stream=%u dw=%u packet=%u op=%u kind=%u"
++                         " src=%u fn=%u ref=%u event=%u prior=%u\n",
++                 seq, i + 1, values[i] == token, p->stream, p->offset, p->ordinal, p->opcode, p->kind,
++                 p->source, p->function, p->ref, p->event, p->prior);
++      }
++   }
++   p_atomic_set(&slot->busy, 0);
++}
++
+ uint64_t
+ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
+ {
+@@ -133,6 +188,8 @@ radv_ps5_report_wait(struct radv_ps5_queue *queue, uint64_t seq, uint64_t comple
+       ended = slot[1] != 0;
+    }
+    const uint64_t target = completed + 1;
++   if (queue->checkpoints)
++      radv_ps5_trace_report(queue, target);
+    const unsigned audit = target % RADV_PS5_MAX_IN_FLIGHT;
+    if (p_atomic_read(&queue->trace[audit].seq) == target) {
+       const uint32_t words = p_atomic_read(&queue->trace[audit].words);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 114198f..48b403f 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -76,6 +76,9 @@ struct radv_ps5_queue {
+     * picks (none when the memory for them could not be had), and the
+     * 100 MHz ticks counted from those retired so far (submit_lock). */
+    struct radv_ps5_memory stamps;
++   /* Private, optional PM4 checkpoints. Allocated once on first use. */
++   struct radv_ps5_trace *checkpoints;
++   struct radv_ps5_memory point_memory;
+    uint64_t busy_ticks;
+    uint64_t stamp_last_end;
+ 
+-- 
+2.43.0
+
