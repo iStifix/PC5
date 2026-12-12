@@ -7,6 +7,7 @@
 #include "pc5_library.h"
 #include "pc5_gog.h"
 #include "pc5_pe.h"
+#include "pc5_steam_store.h"
 #include "pw_pc5_hud.h"
 
 #include <ctype.h>
@@ -25,24 +26,27 @@
 #ifdef PW_PC5
 #include "pc5_identity.h"
 #include "pc5_net.h"
-#include "pc5_steam_store.h"
 #include "pc5_steam_online.h"
 void pc5_net_ps5_init(const char *app, void (*log)(const char *line));
 static void *game_ws_open(const char *url, char *error, size_t size) { return pc5_ws_open(url, error, size); }
 static int game_ws_send(void *ws, const void *data, size_t size) { return pc5_ws_send((Pc5Ws *)ws, data, size); }
 static int game_ws_recv(void *ws, Pc5Buf *out, size_t cap, int timeout_ms) { return pc5_ws_recv((Pc5Ws *)ws, out, cap, timeout_ms); }
 static void game_ws_close(void *ws) { pc5_ws_close((Pc5Ws *)ws); }
+#endif
 
-static uint32_t read_steam_appid_file(const char *path)
+/* The Steam download's own record takes precedence over a loose steam_appid.txt.
+ * The latter is all that may be present for an existing USB installation. */
+static uint32_t game_steam_appid(const char *folder)
 {
+    char path[PC5_PATH];
     Pc5Buf b = { 0 };
-    uint32_t id = 0;
+    uint32_t id = pc5_steam_installed_app(folder);
+    if (id || pc5_join(path, sizeof(path), folder, "steam_appid.txt")) return id;
     if (!pc5_read_file(path, &b, 64) && !pc5_buf_terminate(&b))
         id = (uint32_t)strtoul((const char *)b.data, NULL, 10);
     pc5_buf_free(&b);
     return id;
 }
-#endif
 
 enum { LIGHT_EVERY_MS = 100 };
 
@@ -2463,6 +2467,15 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     game->light_target = bright(game->cover_tint);
     game->trigger_amplitude = 0;
     game->resistance = game->settings.triggers == PC5_TRIGGERS_RESISTANCE || game->settings.triggers == PC5_TRIGGERS_BOTH;
+    /* Wine patch 1098 copies small read-only views. Only PoE 2 needs this,
+     * and other games can depend on seeing later writes through a mapping. */
+    char steam_folder[PC5_PATH];
+    uint32_t steam_appid = 0;
+    if (root && root[0] && prefix && prefix[0] && strcmp(prefix, "default") &&
+        !pc5_game_folder(root, prefix, steam_folder, sizeof(steam_folder)))
+        steam_appid = game_steam_appid(steam_folder);
+    if (steam_appid == PC5_STEAM_POE2) setenv("WINE_PS5_POE2_READ_VIEWS", "1", 1);
+    else unsetenv("WINE_PS5_POE2_READ_VIEWS");
     if (prefix && app && app[0]) {
         int media = pc5_prefix_media(root, prefix, app);
         if (media) say(game, "PC5 prefix media %s", media > 0 ? "registered" : "registration failed");
@@ -2765,11 +2778,6 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     unsetenv("PC5_STEAM_ONLINE_TOKEN");
     unsetenv("PC5_STEAM_ONLINE_APPID");
     if (steam_online && root && root[0] && prefix && prefix[0] && strcmp(prefix, "default")) {
-        uint32_t steam_appid = 0;
-        char folder[PC5_PATH], appid_path[PC5_PATH];
-        if (!pc5_game_folder(root, prefix, folder, sizeof(folder)) &&
-            !pc5_join(appid_path, sizeof(appid_path), folder, "steam_appid.txt"))
-            steam_appid = read_steam_appid_file(appid_path);
         if (!steam_appid) {
             Pc5Identity ident;
             if (!pc5_identity_read(root, prefix, &ident) && ident.steam_appid)
@@ -2795,8 +2803,7 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
                     setenv("PC5_STEAM_ONLINE_PORT", port_s, 1);
                     setenv("PC5_STEAM_ONLINE_TOKEN", token, 1);
                     setenv("PC5_STEAM_ONLINE_APPID", appid_s, 1);
-                    say(game, "PC5 Steam Online: ready on 127.0.0.1:%u appid=%u steamid=%llu account=%s",
-                        (unsigned)port, steam_appid, (unsigned long long)steamid, account);
+                    say(game, "PC5 Steam Online: ready for appid=%u", steam_appid);
                 } else {
                     say(game, "PC5 Steam Online: unavailable for appid=%u (%s)", steam_appid, err);
                 }

@@ -7224,6 +7224,30 @@ static void test_game(const char *fonts_path)
     CHECK(game.cover_tint == 0x203040u && game.settings.triggers == PC5_TRIGGERS_RUMBLE, "settings and colour: %06x",
           (unsigned)game.cover_tint);
     CHECK(!game.frame_generation && !getenv("PW_PC5_FRAMEGEN"), "no frame generation by default");
+    {
+        /* Both Path of Exile games can have the same program name. Use the Steam app,
+         * and forget the override on the very next start, including a non-Steam game. */
+        Pc5Info info = { .title = "Path of Exile 2", .folder = "Exile", .exe = "PathOfExileSteam.exe",
+                         .bits = 64, .api = PC5_API_D3D12 };
+        char notes[4096];
+        CHECK(!pc5_info_text(&info, notes, sizeof(notes)), "PoE 2 notes");
+        path(file, sizeof(file), "%s/prefixes/exile/pc5/info.txt", game_root);
+        write_text(file, notes);
+        path(file, sizeof(file), "%s/prefixes/exile/drive_c/Games/Exile/steam_appid.txt", game_root);
+        write_text(file, "2694490\n");
+        pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile 2");
+        const char *read_views = getenv("WINE_PS5_POE2_READ_VIEWS");
+        CHECK(read_views && !strcmp(read_views, "1"), "PoE 2 reads small data views");
+        path(file, sizeof(file), "%s/prefixes/exile/drive_c/Games/Exile/.pc5-steam/record.txt", game_root);
+        write_text(file, "app\t238960\n");
+        pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile");
+        CHECK(!getenv("WINE_PS5_POE2_READ_VIEWS"), "original PoE still maps data views");
+        write_text(file, "app\t2694490\n");
+        pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile 2");
+        CHECK(getenv("WINE_PS5_POE2_READ_VIEWS"), "PoE 2 from the Steam library");
+        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
+        CHECK(!getenv("WINE_PS5_POE2_READ_VIEWS"), "no carryover to another game");
+    }
     CHECK(getenv("WINE_PS5_CURSOR_IDLE_MS") && !strcmp(getenv("WINE_PS5_CURSOR_IDLE_MS"), "0") &&
           getenv("WINE_PS5_KEYBOARD") && !strcmp(getenv("WINE_PS5_KEYBOARD"), "us"),
           "the pointer never hides by default, and the keyboard is the US one with no console language");
