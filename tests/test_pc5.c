@@ -12166,6 +12166,7 @@ typedef struct MockEpic {
     Pc5Buf manifest;
     Pc5Buf chunk;
     char expected_chunk_url[512];
+    unsigned chunk_requests;
 } MockEpic;
 
 static void fill_eg1(char *out, size_t len, const char *tail)
@@ -12244,6 +12245,7 @@ static int mock_epic_download(void *ctx, const char *url, const char *auth, cons
         return sink->write(sink->context, m->manifest.data, m->manifest.len);
     }
     if (!strcmp(url, m->expected_chunk_url)) {
+        ++m->chunk_requests;
         *status = 200;
         return sink->write(sink->context, m->chunk.data, m->chunk.len);
     }
@@ -12251,9 +12253,15 @@ static int mock_epic_download(void *ctx, const char *url, const char *auth, cons
     return 0;
 }
 
+static void epic_set_u32(uint8_t *d, uint32_t v)
+{
+    for (unsigned i = 0; i < 4; ++i) d[i] = (uint8_t)(v >> (8 * i));
+}
+
 static void put_u32(Pc5Buf *b, uint32_t v)
 {
-    uint8_t d[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    uint8_t d[4];
+    epic_set_u32(d, v);
     pc5_buf_put(b, d, 4);
 }
 static void put_u64(Pc5Buf *b, uint64_t v) { put_u32(b, (uint32_t)v); put_u32(b, (uint32_t)(v >> 32)); }
@@ -12309,15 +12317,19 @@ static void test_epic(void)
     put_u8(&cdl, 0); put_u32(&cdl, 1);
     put_u32(&cdl, 0x11111111u); put_u32(&cdl, 0x22222222u); put_u32(&cdl, 0x33333333u); put_u32(&cdl, 0x44444444u);
     put_u64(&cdl, 0x0123456789ABCDEFULL);
+    const size_t chunk_hash_at = mbody.len + 4 + cdl.len;
     pc5_buf_put(&cdl, sha, 20);
     put_u8(&cdl, 7);
+    const size_t window_at = mbody.len + 4 + cdl.len;
     put_u32(&cdl, (uint32_t)plen);
     put_u64(&cdl, mock.chunk.len);
     put_u32(&mbody, (uint32_t)(cdl.len + 4)); pc5_buf_put(&mbody, cdl.data, cdl.len);
 
+    const size_t files_at = mbody.len;
     put_u8(&fml, 0); put_u32(&fml, 1);
     put_fstr(&fml, "Bin/Game.exe");
     put_fstr(&fml, "");
+    const size_t file_hash_at = files_at + 4 + fml.len;
     pc5_buf_put(&fml, sha, 20);
     put_u8(&fml, 0);
     put_u32(&fml, 0); /* 0 install tags */
@@ -12371,18 +12383,67 @@ static void test_epic(void)
     CHECK(job != NULL, "Epic download job started: %s", err);
     if (job) {
         Pc5EpicStatus st = { 0 };
-        for (int tries = 0; tries < 200; tries++) {
-            pc5_epic_status(job, &st);
-            if (st.phase >= PC5_EPIC_DONE) break;
-            struct timespec ts = { 0, 10 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
-        }
+        pc5_epic_finish(job, &st);
         CHECK(st.phase == PC5_EPIC_DONE && st.files_done == 1 && st.done == plen,
               "Epic download completed & SHA-1 verified (phase=%d err=%s)", st.phase, st.error);
-        pc5_epic_end(job);
         char out_file[PC5_PATH];
         path(out_file, sizeof(out_file), "%s/Sample Epic Game/Bin/Game.exe", inst);
         CHECK(file_holds_text(out_file, "Hello Epic PS5!"), "Epic downloaded file matches payload");
+        job = pc5_epic_install_begin(&lib.games[0], inst, err, sizeof(err));
+        CHECK(job != NULL, "Epic resume started");
+        if (job) {
+            pc5_epic_finish(job, &st);
+            CHECK(st.phase == PC5_EPIC_DONE && st.done == plen && mock.chunk_requests == 1,
+                  "Epic resumed without another request for a verified file");
+        }
+        write_text(out_file, "Hello Epic PS6!");
+        job = pc5_epic_install_begin(&lib.games[0], inst, err, sizeof(err));
+        CHECK(job != NULL, "Epic repair started");
+        if (job) {
+            pc5_epic_finish(job, &st);
+            CHECK(st.phase == PC5_EPIC_DONE && mock.chunk_requests == 2 &&
+                  file_holds_text(out_file, "Hello Epic PS5!"), "Epic rechecked a changed file of the same length");
+        }
+
+        /* Resume a sparse file beyond the old 256 MiB verification ceiling.
+         * Reuse a single zero chunk 256 times and a short final slice. */
+        static const uint8_t large_sha[20] = {
+            0xc3, 0xfe, 0x42, 0x25, 0xd9, 0xdb, 0x19, 0x5b, 0x85, 0x92,
+            0x3e, 0x9c, 0x6f, 0xb9, 0x2f, 0x58, 0x13, 0x25, 0x16, 0xc7
+        };
+        const uint64_t length = (256u << 20) + 17;
+        const uint32_t block = 1u << 20;
+        const size_t body_at = 41;
+        int fd = open(out_file, O_WRONLY | O_TRUNC);
+        CHECK(fd >= 0 && !ftruncate(fd, (off_t)length), "create a sparse Epic resume fixture");
+        if (fd >= 0) close(fd);
+        const size_t part_count_at = file_hash_at + 20 + 1 + 4;
+        static const uint8_t zeros[1u << 20] = { 0 };
+        pc5_epic_sha1(zeros, sizeof(zeros), mock.manifest.data + body_at + chunk_hash_at);
+        memcpy(mock.manifest.data + body_at + file_hash_at, large_sha, sizeof(large_sha));
+        epic_set_u32(mock.manifest.data + body_at + window_at, block);
+        epic_set_u32(mock.manifest.data + body_at + window_at + 4, 41 + block);
+        mock.manifest.len = body_at + part_count_at;
+        put_u32(&mock.manifest, 257);
+        for (unsigned i = 0; i < 257; ++i) {
+            put_u32(&mock.manifest, 28);
+            for (unsigned j = 1; j <= 4; ++j) put_u32(&mock.manifest, 0x11111111u * j);
+            put_u32(&mock.manifest, 0);
+            put_u32(&mock.manifest, i < 256 ? block : 17);
+        }
+        const uint32_t body_size = (uint32_t)(mock.manifest.len - body_at);
+        epic_set_u32(mock.manifest.data + body_at + files_at, body_size - (uint32_t)files_at);
+        epic_set_u32(mock.manifest.data + 8, body_size);
+        epic_set_u32(mock.manifest.data + 12, body_size);
+        pc5_epic_sha1(mock.manifest.data + body_at, body_size, mock.manifest.data + 16);
+        job = pc5_epic_install_begin(&lib.games[0], inst, err, sizeof(err));
+        CHECK(job != NULL, "Epic large resume started");
+        if (job) {
+            pc5_epic_finish(job, &st);
+            CHECK(st.phase == PC5_EPIC_DONE && st.done == length && st.total == length && mock.chunk_requests == 2,
+                  "large file confirmed without fetching its chunks (phase=%d err=%s)", st.phase, st.error);
+        }
+        CHECK(!unlink(out_file), "release the sparse fixture");
     }
 
     pc5_epic_library_free(&lib);

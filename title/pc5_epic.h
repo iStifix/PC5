@@ -87,6 +87,8 @@ typedef struct Pc5EpicStatus {
 Pc5EpicJob *pc5_epic_install_begin(const Pc5EpicGame *game, const char *install_dir, char *error, size_t size);
 void pc5_epic_status(Pc5EpicJob *job, Pc5EpicStatus *status);
 void pc5_epic_cancel(Pc5EpicJob *job);
+/* Wait for completion and consume the job. end also requests cancellation. */
+void pc5_epic_finish(Pc5EpicJob *job, Pc5EpicStatus *status);
 void pc5_epic_end(Pc5EpicJob *job);
 
 /* ---- manifest & chunk helpers (also tested directly) ------------------------------------- */

@@ -3,12 +3,17 @@
 #include "pc5_epic.h"
 #include "pc5_gog.h"
 #include "pc5_json.h"
+#include "mbedtls/sha1.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 struct Pc5EpicJob {
     Pc5EpicGame game;
@@ -120,14 +125,35 @@ static int fetch_manifest_urls(const Pc5EpicGame *g, const char *bearer, char *m
     return ok ? 0 : -1;
 }
 
-static int file_matches_sha1(const char *path, const uint8_t expected[20])
+/* Check the on-disk bytes, including on resume. A file can exceed both the
+ * size of the download cache and the memory available to the title. */
+static int file_matches_sha1(const char *path, const Pc5EpicFile *file, const atomic_int *cancel)
 {
-    Pc5Buf buf = { 0 };
-    if (pc5_read_file(path, &buf, 256u << 20)) { pc5_buf_free(&buf); return 0; }
-    uint8_t got[20];
-    pc5_epic_sha1(buf.data ? buf.data : (const uint8_t *)"", buf.len, got);
-    pc5_buf_free(&buf);
-    return memcmp(got, expected, 20) == 0;
+    uint8_t buf[64 * 1024], got[20];
+    struct stat st;
+    mbedtls_sha1_context sha;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    int match = 0;
+    mbedtls_sha1_init(&sha);
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != file->size ||
+        mbedtls_sha1_starts(&sha)) goto done;
+    uint64_t left = file->size;
+    while (!atomic_load(cancel)) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 || (uint64_t)n > left) break;
+        if (!n) {
+            match = !left && !mbedtls_sha1_finish(&sha, got) && !memcmp(got, file->sha1, sizeof(got));
+            break;
+        }
+        if (mbedtls_sha1_update(&sha, buf, (size_t)n)) break;
+        left -= (uint64_t)n;
+    }
+done:
+    mbedtls_sha1_free(&sha);
+    close(fd);
+    return match;
 }
 
 static void *epic_job_main(void *arg)
@@ -222,7 +248,7 @@ static void *epic_job_main(void *arg)
         if (sl) { *sl = 0; pc5_mkdirs(parent); }
 
         /* Resume: skip files already on disk with matching SHA-1 */
-        if (pc5_is_file(dst) && file_matches_sha1(dst, f->sha1)) {
+        if (pc5_is_file(dst) && file_matches_sha1(dst, f, &job->cancel)) {
             pthread_mutex_lock(&job->lock);
             job->status.done += f->size;
             job->status.files_done = fi + 1;
@@ -230,6 +256,13 @@ static void *epic_job_main(void *arg)
             continue;
         }
 
+        /* A cancelled resume check must not truncate the existing file. */
+        if (atomic_load(&job->cancel)) {
+            pc5_free(chunk_plain);
+            pc5_epic_manifest_free(&m);
+            set_error(job, "Cancelled.", 0);
+            return NULL;
+        }
         FILE *fp = fopen(dst, "wb");
         if (!fp) {
             pc5_free(chunk_plain);
@@ -239,6 +272,13 @@ static void *epic_job_main(void *arg)
         }
 
         for (uint32_t pi = 0; pi < f->part_count; pi++) {
+            if (atomic_load(&job->cancel)) {
+                fclose(fp);
+                pc5_free(chunk_plain);
+                pc5_epic_manifest_free(&m);
+                set_error(job, "Cancelled.", 0);
+                return NULL;
+            }
             const Pc5EpicChunkPart *pt = &m.parts[f->first_part + pi];
             const Pc5EpicChunk *ch = &m.chunks[pt->chunk_index];
             if (cached_idx != pt->chunk_index) {
@@ -302,15 +342,20 @@ static void *epic_job_main(void *arg)
             job->status.done += pt->size;
             pthread_mutex_unlock(&job->lock);
         }
-        fclose(fp);
+        if (fclose(fp)) {
+            pc5_free(chunk_plain);
+            pc5_epic_manifest_free(&m);
+            set_error(job, "Couldn't write a game file.", 0);
+            return NULL;
+        }
 
         pthread_mutex_lock(&job->lock);
         job->status.phase = PC5_EPIC_CHECKING;
         pthread_mutex_unlock(&job->lock);
-        if (!file_matches_sha1(dst, f->sha1)) {
+        if (!file_matches_sha1(dst, f, &job->cancel)) {
             pc5_free(chunk_plain);
             pc5_epic_manifest_free(&m);
-            set_error(job, "A downloaded file failed Epic's SHA-1 check.", 0);
+            set_error(job, atomic_load(&job->cancel) ? "Cancelled." : "A downloaded file failed Epic's SHA-1 check.", 0);
             return NULL;
         }
         pthread_mutex_lock(&job->lock);
@@ -375,11 +420,17 @@ void pc5_epic_cancel(Pc5EpicJob *job)
     if (job) atomic_store(&job->cancel, 1);
 }
 
-void pc5_epic_end(Pc5EpicJob *job)
+void pc5_epic_finish(Pc5EpicJob *job, Pc5EpicStatus *status)
 {
     if (!job) return;
-    atomic_store(&job->cancel, 1);
     pthread_join(job->thread, NULL);
+    if (status) *status = job->status;
     pthread_mutex_destroy(&job->lock);
     pc5_free(job);
+}
+
+void pc5_epic_end(Pc5EpicJob *job)
+{
+    pc5_epic_cancel(job);
+    pc5_epic_finish(job, NULL);
 }
