@@ -1,0 +1,142 @@
+From f7d4976ccf7159a0b72c1fad46730231721ce905 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 17:53:26 +0700
+Subject: [PATCH] PC5: report and compare a Vulkan surface within display
+ bounds
+
+---
+ .../1102-win32u-ps5-surface-limit.patch       | 122 ++++++++++++++++++
+ 1 file changed, 122 insertions(+)
+ create mode 100644 wine/patches/1102-win32u-ps5-surface-limit.patch
+
+diff --git a/wine/patches/1102-win32u-ps5-surface-limit.patch b/wine/patches/1102-win32u-ps5-surface-limit.patch
+new file mode 100644
+index 0000000..5639a01
+--- /dev/null
++++ b/wine/patches/1102-win32u-ps5-surface-limit.patch
+@@ -0,0 +1,122 @@
++From 44a28882d17a081acb05937cd6cb1f5058346488 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sat, 12 Dec 2026 17:53:26 +0700
++Subject: [PATCH] win32u: bound Windows surface rectangles by VideoOut
++ capabilities on PS5
++
++---
++ dlls/win32u/vulkan.c | 42 ++++++++++++++++++++++++++++++++++++++----
++ 1 file changed, 38 insertions(+), 4 deletions(-)
++
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++index 7b43a04..7bb7d55 100644
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -155,6 +155,9 @@ struct swapchain
++     struct vulkan_swapchain obj;
++     struct surface *surface;
++     VkExtent2D extents;
+++#ifdef __PROSPERO__
+++    VkExtent2D host_limit;
+++#endif
++ };
++ 
++ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
++@@ -1599,6 +1602,20 @@ static BOOL get_surface_rect( HWND hwnd, RECT *rect, struct ratio dpi )
++     return TRUE;
++ }
++ 
+++#ifdef __PROSPERO__
+++/* A restored window may include non-client borders in the first rectangle
+++ * (3848 x 2194 on a 3840 x 2160 display). VideoOut cannot create a
+++ * framebuffer that large. Use the native limit both when advertising
+++ * extents and when deciding whether a subsequent resize needs a new chain. */
+++static void ps5_surface_limit( RECT *rect, const VkExtent2D *limit )
+++{
+++    if (limit->width && rect->right > 0 && (UINT)rect->right > limit->width)
+++        rect->right = limit->width;
+++    if (limit->height && rect->bottom > 0 && (UINT)rect->bottom > limit->height)
+++        rect->bottom = limit->height;
+++}
+++#endif
+++
++ static void adjust_surface_capabilities( struct vulkan_instance *instance, struct surface *surface,
++                                          VkSurfaceCapabilitiesKHR *capabilities )
++ {
++@@ -1615,7 +1632,10 @@ static void adjust_surface_capabilities( struct vulkan_instance *instance, struc
++ 
++     /* Update the image extents to match what the Win32 WSI would provide. */
++     /* FIXME: handle DPI scaling, somehow */
++-    get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) );
+++    if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) )) return;
+++#ifdef __PROSPERO__
+++    ps5_surface_limit( &client_rect, &capabilities->maxImageExtent );
+++#endif
++     capabilities->minImageExtent.width = client_rect.right - client_rect.left;
++     capabilities->minImageExtent.height = client_rect.bottom - client_rect.top;
++     capabilities->maxImageExtent.width = client_rect.right - client_rect.left;
++@@ -1831,6 +1851,14 @@ static BOOL extents_equals( const VkExtent2D *extents, const RECT *rect )
++     return extents->width == rect->right - rect->left && extents->height == rect->bottom - rect->top;
++ }
++ 
+++static BOOL swapchain_matches_rect( const struct swapchain *chain, RECT *rect )
+++{
+++#ifdef __PROSPERO__
+++    ps5_surface_limit( rect, &chain->host_limit );
+++#endif
+++    return extents_equals( &chain->extents, rect );
+++}
+++
++ static VkSwapchainKHR ps5_active_host_swapchain = VK_NULL_HANDLE;
++ static VkSurfaceKHR ps5_active_host_surface = VK_NULL_HANDLE;
++ 
++@@ -1893,6 +1921,9 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
++     }
++     if (res)
++     {
+++        ERR( "Swapchain %ux%u (host max %ux%u) failed, result %d\n",
+++             create_info_host.imageExtent.width, create_info_host.imageExtent.height,
+++             capabilities.maxImageExtent.width, capabilities.maxImageExtent.height, res );
++         free( swapchain );
++         return res;
++     }
++@@ -1902,6 +1933,9 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
++     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
++     swapchain->surface = surface;
++     swapchain->extents = create_info->imageExtent;
+++#ifdef __PROSPERO__
+++    swapchain->host_limit = capabilities.maxImageExtent;
+++#endif
++     instance->p_insert_object( instance, &swapchain->obj.obj );
++ 
++     *ret = swapchain->obj.client.swapchain;
++@@ -1945,7 +1979,7 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
++     res = device->p_vkAcquireNextImage2KHR( device->host.device, &acquire_info_host, image_index );
++ 
++     if (!res && get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) &&
++-        !extents_equals( &swapchain->extents, &client_rect ))
+++        !swapchain_matches_rect( swapchain, &client_rect ))
++     {
++         WARN( "Swapchain size %dx%d does not match client rect %s, returning VK_SUBOPTIMAL_KHR\n",
++               swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
++@@ -1971,7 +2005,7 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
++                                               image_index );
++ 
++     if (!res && get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ) &&
++-        !extents_equals( &swapchain->extents, &client_rect ))
+++        !swapchain_matches_rect( swapchain, &client_rect ))
++     {
++         WARN( "Swapchain size %dx%d does not match client rect %s, returning VK_SUBOPTIMAL_KHR\n",
++               swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
++@@ -2039,7 +2073,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
++         }
++         else if (swapchain_res)
++             WARN( "Present returned status %d for swapchain %p\n", swapchain_res, swapchain );
++-        else if (!extents_equals( &swapchain->extents, &client_rect ))
+++        else if (!swapchain_matches_rect( swapchain, &client_rect ))
++         {
++             WARN( "Swapchain size %dx%d does not match client rect %s, returning VK_SUBOPTIMAL_KHR\n",
++                   swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
++-- 
++2.43.0
++
+-- 
+2.43.0
+
