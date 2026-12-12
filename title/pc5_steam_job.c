@@ -178,34 +178,6 @@ int pc5_steam_launch_option(const char *game_dir, char *path, size_t path_size, 
     return path[0] ? 0 : -1;
 }
 
-void pc5_steam_mark_installed(Pc5SteamLibrary *library, const char *root)
-{
-    char dir[PC5_PATH];
-    DIR *d;
-    struct dirent *e;
-    if (pc5_format(dir, sizeof(dir), "%s/prefixes", root) || !(d = opendir(dir))) return;
-    while ((e = readdir(d))) {
-        char games[PC5_PATH];
-        DIR *g;
-        struct dirent *f;
-        if (e->d_name[0] == '.' || pc5_format(games, sizeof(games), "%s/%s/drive_c/Games", dir, e->d_name) ||
-            !(g = opendir(games)))
-            continue;
-        while ((f = readdir(g))) {
-            char folder[PC5_PATH];
-            if (f->d_name[0] == '.' || pc5_format(folder, sizeof(folder), "%s/%s", games, f->d_name)) continue;
-            uint32_t app = pc5_steam_installed_app(folder);
-            for (int i = 0; app && i < library->count; i++)
-                if (library->games[i].appid == app) {
-                    library->games[i].installed = 1;
-                    pc5_copy(library->games[i].installed_id, sizeof(library->games[i].installed_id), e->d_name);
-                }
-        }
-        closedir(g);
-    }
-    closedir(d);
-}
-
 /* ---- a job ---------------------------------------------------------------------------------- */
 
 struct Pc5SteamJob {

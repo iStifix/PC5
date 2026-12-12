@@ -4,6 +4,7 @@
 #include "pc5_i18n.h"
 #include "pc5_cover.h"
 #include "pc5_image.h"
+#include "pc5_steam_store.h"
 
 #include "pw_wine_library.h"
 
@@ -122,8 +123,10 @@ int pc5_info_read(const char *root, const char *id, Pc5Info *info)
 
 /* ---- games played from a USB drive --------------------------------------------------- */
 
+/* A game starts in a fresh process, before any PC5 UI has registered the
+ * drives. Its search must include both extended volumes, as the UI does. */
 static const char *const default_usb_roots[] = { "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3", "/mnt/usb4",
-                                                 "/mnt/usb5", "/mnt/usb6", "/mnt/usb7", NULL };
+                                                 "/mnt/usb5", "/mnt/usb6", "/mnt/usb7", "/mnt/ext0", "/mnt/ext1", NULL };
 static const char *const *usb_roots = default_usb_roots;
 
 /* The link table Wine on the console reads in a directory (wine/ps5/pw_wine_cwd.h,
@@ -2967,10 +2970,21 @@ int pc5_usb_install_root(const char *path, char *out, size_t size)
 
 static int takes(const char *path, const char *root)
 {
-    char prefixes[PC5_PATH];
+    char prefixes[PC5_PATH], internal[PC5_PATH];
     struct stat from, to;
-    return in_take_dir(path) && !pc5_format(prefixes, sizeof(prefixes), "%s/prefixes", root) && !stat(path, &from) && !stat(prefixes, &to) &&
-           from.st_dev == to.st_dev;
+    if (!in_take_dir(path) &&
+        (pc5_join(internal, sizeof(internal), root, PC5_INSTALL_FOLDER) ||
+         strncmp(path, internal, strlen(internal)) || path[strlen(internal)] != '/' ||
+         !path[strlen(internal) + 1] || strchr(path + strlen(internal) + 1, '/') || strstr(path, "/.."))) return 0;
+    if (pc5_join(prefixes, sizeof(prefixes), root, "prefixes") || stat(path, &from)) return 0;
+    if (stat(prefixes, &to) && (errno != ENOENT || stat(root, &to))) return 0;
+    return from.st_dev == to.st_dev;
+}
+
+uint64_t pc5_install_console_room(const char *root, const Pc5Folder *folder, const char *usb_root)
+{
+    if ((usb_root && *usb_root) || takes(folder->path, root)) return pc5_install_needs_usb(folder);
+    return pc5_install_needs(folder);
 }
 
 /* 1 when a and b are on the same drive. */
@@ -2978,6 +2992,49 @@ static int same_drive(const char *a, const char *b)
 {
     struct stat sa, sb;
     return !stat(a, &sa) && !stat(b, &sb) && sa.st_dev == sb.st_dev;
+}
+
+int pc5_steam_destination(const char *root, const char *install_dir, const char *drive, char *out, size_t size)
+{
+    uint64_t room = 0;
+    if (drive && *drive) {
+        int i = 0;
+        while (usb_roots[i] && strcmp(usb_roots[i], drive)) ++i;
+        if (!usb_roots[i] || !pc5_is_dir(drive) || access(drive, W_OK) ||
+            pc5_free_bytes(drive, &room) || !room || pc5_usb_install_dir(i, out, size)) return -1;
+    } else {
+        drive = root;
+        if (install_dir && *install_dir && same_drive(root, install_dir) && !access(install_dir, W_OK)) {
+            if (pc5_format(out, size, "%s", install_dir)) return -1;
+        } else if (pc5_join(out, size, root, PC5_INSTALL_FOLDER)) return -1;
+    }
+    return pc5_mkdirs(out) || access(out, W_OK) || !same_drive(drive, out) ? -1 : 0;
+}
+
+/* An external game has no physical copy in drive_c/Games. Resolve its
+ * prefix the same way the launcher does, including a remounted USB drive. */
+void pc5_steam_mark_installed(Pc5SteamLibrary *library, const char *root)
+{
+    char path[PC5_PATH], folder[PC5_PATH];
+    for (int i = 0; i < library->count; i++) {
+        library->games[i].installed = 0;
+        library->games[i].installed_id[0] = 0;
+    }
+    if (pc5_join(path, sizeof(path), root, "prefixes")) return;
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' || pc5_game_folder(root, e->d_name, folder, sizeof(folder))) continue;
+        uint32_t app = pc5_steam_installed_app(folder);
+        for (int i = 0; app && i < library->count; ++i) {
+            Pc5SteamGame *game = &library->games[i];
+            if (game->appid != app) continue;
+            game->installed = 1;
+            pc5_copy(game->installed_id, sizeof(game->installed_id), e->d_name);
+        }
+    }
+    closedir(d);
 }
 
 static int install_begin(Pc5Install *install, const char *root, const char *template_prefix, const Pc5Folder *folder,
@@ -4056,6 +4113,11 @@ Pc5InstallPhase pc5_install_step(Pc5Install *install, int budget_ms)
                     install->phase = PC5_INSTALL_FINISH;
                     return install->phase;
                 }
+                if (install->move_only) {
+                    fail(install, N_("PC5 could not move the download. Check the selected drive and retry."));
+                    start_cleanup(install, 0);
+                    break;
+                }
                 if (install->usb_move && pc5_mkdirs(games)) {
                     fail(install, N_("PC5 can't make the game's folder on the USB drive: %s."), strerror(errno));
                     start_cleanup(install, 0);
@@ -4082,6 +4144,11 @@ Pc5InstallPhase pc5_install_step(Pc5Install *install, int budget_ms)
             }
             if (install->take && !pc5_format(marker, sizeof(marker), "%s/" TAKEN_FILE, install->staging))
                 unlink(marker);   /* not moved after all: nothing to put back */
+            if (install->move_only) {
+                fail(install, N_("PC5 could not move the download. Check the selected drive and retry."));
+                start_cleanup(install, 0);
+                break;
+            }
             if (install->take && pc5_mkdirs(games)) {
                 fail(install, N_("PC5 can't make the game's folder: %s."), strerror(errno));
                 start_cleanup(install, 0);

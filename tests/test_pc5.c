@@ -7245,6 +7245,11 @@ static void test_game(const char *fonts_path)
         write_text(file, "app\t2694490\n");
         pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile 2");
         CHECK(getenv("WINE_PS5_POE2_READ_VIEWS"), "PoE 2 from the Steam library");
+        path(file, sizeof(file), "%s/prefixes/exile-cached/pc5/identity.txt", game_root);
+        write_text(file, "steam_appid=2694490\n");
+        unsetenv("WINE_PS5_POE2_READ_VIEWS");
+        pc5_game_begin(&game, &ops, game_root, app, "exile-cached", "Path of Exile 2");
+        CHECK(getenv("WINE_PS5_POE2_READ_VIEWS"), "PoE 2 early launch reads app ID before Steam Online starts");
         pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
         CHECK(!getenv("WINE_PS5_POE2_READ_VIEWS"), "no carryover to another game");
     }

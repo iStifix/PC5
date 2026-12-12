@@ -228,6 +228,7 @@ typedef struct Pc5Install {
      * folder moved into the game's Windows, not copied (take); and moved there now (taken), so
      * a cleanup moves it back first. */
     int take, taken;
+    int move_only;  /* A verified store download must remain on its chosen volume. */
     /* pc5_reset_begin: the game's Windows made new (in staging, prefixes/.resetting-<id>), nothing
      * copied but the template; moving is set once its note is written (finished from then on). */
     int reset;
@@ -276,6 +277,11 @@ void pc5_install_cancel(Pc5Install *install);
 void pc5_install_end(Pc5Install *install);
 /* Bytes an install of folder needs: the game, its Windows, some room. */
 uint64_t pc5_install_needs(const Pc5Folder *folder);
+/* Room on the console after choosing the destination, including the prefix. */
+uint64_t pc5_install_console_room(const char *root, const Pc5Folder *folder, const char *usb_root);
+/* A Steam download goes to the chosen drive's INSTALL folder. Internal downloads
+ * use the app's INSTALL when possible, otherwise one beside the prefixes. */
+int pc5_steam_destination(const char *root, const char *install_dir, const char *drive, char *out, size_t size);
 
 /* ---- kept saves ----------------------------------------------------------------------
  * Uninstalling a PC5 game can keep its saves: its own Windows (its saves and settings

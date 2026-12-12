@@ -8,6 +8,7 @@
 #include "pc5_gog.h"
 #include "pc5_pe.h"
 #include "pc5_steam_store.h"
+#include "pc5_identity.h"
 #include "pw_pc5_hud.h"
 
 #include <ctype.h>
@@ -24,7 +25,6 @@
 #include <unistd.h>
 
 #ifdef PW_PC5
-#include "pc5_identity.h"
 #include "pc5_net.h"
 #include "pc5_steam_online.h"
 void pc5_net_ps5_init(const char *app, void (*log)(const char *line));
@@ -2476,8 +2476,14 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     if (root && root[0] && prefix && prefix[0] && strcmp(prefix, "default") &&
         !pc5_game_folder(root, prefix, steam_folder, sizeof(steam_folder)))
         steam_appid = game_steam_appid(steam_folder);
-    if (steam_appid == PC5_STEAM_POE2) setenv("WINE_PS5_POE2_READ_VIEWS", "1", 1);
-    else unsetenv("WINE_PS5_POE2_READ_VIEWS");
+    if (!steam_appid && root && *root && prefix && *prefix) {
+        Pc5Identity identity;
+        if (!pc5_identity_read(root, prefix, &identity)) steam_appid = identity.steam_appid;
+    }
+    if (steam_appid == PC5_STEAM_POE2) {
+        setenv("WINE_PS5_POE2_READ_VIEWS", "1", 1);
+        say(game, "PC5 Path of Exile 2: direct reads enabled for app %u", steam_appid);
+    } else unsetenv("WINE_PS5_POE2_READ_VIEWS");
     if (prefix && app && app[0]) {
         int media = pc5_prefix_media(root, prefix, app);
         if (media) say(game, "PC5 prefix media %s", media > 0 ? "registered" : "registration failed");
@@ -2780,11 +2786,6 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     unsetenv("PC5_STEAM_ONLINE_TOKEN");
     unsetenv("PC5_STEAM_ONLINE_APPID");
     if (steam_online && root && root[0] && prefix && prefix[0] && strcmp(prefix, "default")) {
-        if (!steam_appid) {
-            Pc5Identity ident;
-            if (!pc5_identity_read(root, prefix, &ident) && ident.steam_appid)
-                steam_appid = ident.steam_appid;
-        }
         if (steam_appid) {
             pc5_net_ps5_init(app, game->ops.log);
             const Pc5SteamNet snet = { NULL, pc5_net_get, pc5_net_request, pc5_net_download,
