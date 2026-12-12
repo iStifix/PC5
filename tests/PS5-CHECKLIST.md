@@ -741,3 +741,4 @@ controller's speaker.
 |---|----|--------|------------|
 | 468 | Path of Exile 2 (Steam, over 60,000 files): start it and wait | it gets past its loading screens to the login screen; no "missing file" box | `wine-ps5: read-only views of files are read, not mapped` |
 | 469 | The same with △ › Manage › Steam Online On and PC5 signed in to Steam: log in with Steam on the login screen | the login goes through | the game folder's `steam_settings/pc5_online.log`: `RequestEncryptedAppTicket: SUCCESS real Valve ticket` |
+| 470 | With the Steam install on ext1, enter a zone with a character. Move through the zone and return to character selection. | The game renders the zone and returns to the menu. | Look for `PC5 file cache` with increasing reads, resident_kib at most 393216, errors=0 and no allocation failure. Check the game log for failed file mappings. |
