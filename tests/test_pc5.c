@@ -1292,6 +1292,14 @@ static void test_install_folder(void)
     run(file);
     path(game, sizeof(game), "%s/NeonDrift", take);
     pc5_install_take_from(take);
+    {
+        Pc5Folder pending = { .bytes = (uint64_t)100 << 30 };
+        pc5_copy(pending.path, sizeof(pending.path), game);
+        CHECK(pc5_install_console_room(root2, &pending, NULL) == pc5_install_needs_usb(&pending),
+              "an internal 100 GiB download only needs prefix space to register");
+        CHECK(!pc5_steam_destination(root2, take, "", file, sizeof(file)) && !strcmp(file, take),
+              "internal Steam staging shares the prefix volume");
+    }
 
     install_from(game, root2, &install, 0, 0);
     CHECK(install.phase == PC5_INSTALL_DONE && install.take, "installed by moving it: %s", install.error);
@@ -2427,8 +2435,21 @@ static void test_usb_play(void)
     run(file);
     path(dir, sizeof(dir), "%s/NeonDrift", drop);
     CHECK(!pc5_folder_inspect(dir, "NeonDrift", &folder), "read in the drive's INSTALL folder");
+    CHECK(!pc5_steam_destination(root, "", usb, file, sizeof(file)) && !strcmp(file, drop),
+          "Steam stages on the chosen drive");
+    CHECK(pc5_steam_destination(root, "", "/missing-drive", file, sizeof(file)),
+          "a missing destination is rejected instead of redirecting the download");
+    path(file, sizeof(file), "%s/.pc5-steam/record.txt", dir);
+    write_text(file, "app\t12345\n");
+    path(file, sizeof(file), "%s/.pc5-steam/journal.txt", dir);
+    write_text(file, "#v1\n");
+    CHECK(!pc5_steam_download_ready(drop, 12345, other, sizeof(other)), "partial game cannot be installed");
+    unlink(file);
+    CHECK(pc5_steam_download_ready(drop, 12345, other, sizeof(other)) && !strcmp(other, dir),
+          "finished download can be registered after restart");
     CHECK(!pc5_install_begin_on_usb(&install, root, template_prefix, &folder, 0, &cover, 0, "icon", usb), "begins: %s",
           install.error);
+    install.move_only = 1;
     phase = install_run(&install, &copied);
     CHECK(phase == PC5_INSTALL_DONE && !copied, "moved, not copied: %d %s", (int)phase, install.error);
     pc5_copy(id, sizeof(id), install.id);
@@ -2436,6 +2457,10 @@ static void test_usb_play(void)
     CHECK(!pc5_exists(dir), "out of the INSTALL folder");
     path(file, sizeof(file), "%s/data/level1.pak", game_usb);
     CHECK(file_is(file, "level one data\n"), "in the drive's PC5 folder");
+    Pc5SteamGame external = { .appid = 12345 };
+    Pc5SteamLibrary owned = { .games = &external, .count = 1 };
+    pc5_steam_mark_installed(&owned, root);
+    CHECK(external.installed && !strcmp(external.installed_id, id), "Steam finds external install for update");
     /* Uninstalled for good: its folder on the drive goes with it. */
     pc5_library_load(root, &library);
     i = pc5_library_find(&library, id);
@@ -2443,6 +2468,8 @@ static void test_usb_play(void)
     while (pc5_remove_step(&remove, 1)) {}
     pc5_remove_end(&remove);
     CHECK(!pc5_exists(game_usb), "its folder on the drive deleted");
+    pc5_steam_mark_installed(&owned, root);
+    CHECK(!external.installed && !external.installed_id[0], "Steam clears the status after removal");
 
     /* From the drive's INSTALL folder to the console: copied, then out of INSTALL. */
     path(file, sizeof(file), "cp -r '%s/NeonDrift' '%s/'", usb, drop);
@@ -2482,6 +2509,8 @@ static void test_usb_play(void)
     CHECK(!pc5_exists(file), "a leftover on the drive deleted");
 
     pc5_usb_roots(NULL);
+    CHECK(!pc5_usb_install_root("/mnt/ext1/PC5/Example", file, sizeof(file)) && !strcmp(file, "/mnt/ext1"),
+          "the game process resolves extended storage without the launcher");
     pc5_copy(root, sizeof(root), kept_root);
 }
 

@@ -14,6 +14,7 @@
 #include "pc5_game.h"
 #include "pc5_backgrounds.h"
 #include "pc5_i18n.h"
+#include "pc5_steam_store.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -475,6 +476,30 @@ int main(int argc, char **argv)
     step(ui, PC5_KEY_R1, 1);
     settle(ui);
     save("06c-install-tab");
+    {
+        /* Exercise both drive choices with a local list and no network callbacks. */
+        Pc5SteamNet net = { 0 };
+        pc5_steam_store_init(root, &net);
+        fmt(file, sizeof(file), "%s/pc5/steam/library.txt", root);
+        put(file, "2694490\tPath of Exile 2\n570\tDota 2\n");
+        fmt(file, sizeof(file), "%s/pc5/steam/session.txt", root);
+        put(file, "Sample\n1\nx.eyJzdWIiOiIxIiwiZXhwIjo0MDAwMDAwMDAwfQ.y\n");
+        fmt(file, sizeof(file), "%s/usb0", work);
+        pc5_mkdirs(file);
+        for (int i = 0; i < 5; i++) step(ui, PC5_KEY_DOWN, 1);
+        step(ui, PC5_KEY_ACCEPT, 1);
+        settle(ui);
+        save("06ca-steam-library");
+        step(ui, PC5_KEY_ACCEPT, 1);
+        settle(ui);
+        if (strcmp(pc5_ui_screen(ui), "steam-game")) return 1;
+        save("06cb-steam-console");
+        step(ui, PC5_KEY_RIGHT, 1);
+        settle(ui);
+        save("06cc-steam-external");
+        step(ui, PC5_KEY_BACK, 1);
+        step(ui, PC5_KEY_BACK, 1);
+    }
     step(ui, PC5_KEY_R1, 1);
     settle(ui);
     save("06d-settings-tab");
