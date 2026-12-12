@@ -180,20 +180,11 @@ static void steam_typed(Pc5Ui *ui)
 static void steam_drive_label(Pc5Ui *ui)
 {
     SteamUi *steam = &ui->steam;
-    const char *drive = ui->button ? ui->where_usb : ui->root;
-    uint64_t bytes;
-    char space[32];
-    if (ui->button) {
-        const char *name = strrchr(drive, '/');
-        name = name ? name + 1 : drive;
-        pc5_tf(steam->drive_label, sizeof(steam->drive_label), "%s (%s)",
-               !strncmp(name, "ext", 3) ? T("Extended storage") : T("USB drive"), name);
-    } else pc5_copy(steam->drive_label, sizeof(steam->drive_label), T("Console storage"));
-    if (pc5_free_bytes(drive, &bytes)) pc5_copy(steam->drive_free, sizeof(steam->drive_free), "?");
-    else {
-        pc5_size_text(bytes, space, sizeof(space));
-        pc5_tf(steam->drive_free, sizeof(steam->drive_free), "%s free", space);
-    }
+    const char *space = ui->button ? ui->where_drive_free : ui->where_console_free;
+    if (ui->button) drive_name(ui->where_usb, ui->where_m2, steam->drive_label, sizeof(steam->drive_label));
+    else pc5_copy(steam->drive_label, sizeof(steam->drive_label), T("Console storage"));
+    if (!strcmp(space, "?")) pc5_copy(steam->drive_free, sizeof(steam->drive_free), "?");
+    else pc5_tf(steam->drive_free, sizeof(steam->drive_free), "%s free", space);
     ui->dirty = 1;
 }
 
@@ -261,7 +252,7 @@ static void steam_hand_to_install(Pc5Ui *ui, const char *folder)
 {
     const char *leaf = strrchr(folder, '/');
     if (!leaf || !leaf[1] || pc5_steam_installed_app(folder) != ui->steam.job_app) {
-        message(ui, 0, T("PC5 can't read that folder"), T("Check that the USB drive is still plugged in."), S_STEAM);
+        message(ui, 0, T("PC5 can't read that folder"), T("Check that the selected drive is available."), S_STEAM);
         return;
     }
     pc5_copy(ui->steam.ready_folder, sizeof(ui->steam.ready_folder), folder);

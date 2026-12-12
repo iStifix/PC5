@@ -2362,6 +2362,34 @@ static void test_usb_play(void)
     i = pc5_library_find(&library, id);
     CHECK(i >= 0 && library.games[i].usb && !strncmp(library.games[i].detail, "USB \xc2\xb7 ", 5),
           "the library says USB: %s", i >= 0 ? library.games[i].detail : "-");
+    {
+        /* The same legacy usb entry resolves to the expansion SSD through its ext1 alias.
+         * Other folders on the test filesystem have the same st_dev, but are not aliases. */
+        char m2[PC5_PATH], ext[PC5_PATH], empty[PC5_PATH], real_usb[PC5_PATH], expected[PC5_PATH];
+        path(m2, sizeof(m2), "%s/mounts/original_m2", work);
+        path(ext, sizeof(ext), "%s/mounts/ext1", work);
+        path(empty, sizeof(empty), "%s/mounts/ext0", work);
+        path(real_usb, sizeof(real_usb), "%s/mounts/usb0", work);
+        pc5_mkdirs(empty);
+        CHECK(!symlink(usb, m2) && !symlink("original_m2", ext) && !symlink("original_m2", real_usb),
+              "mock expansion mount and drive aliases");
+        CHECK(pc5_drive_is_m2(ext) && pc5_drive_is_m2(m2) && !pc5_drive_is_m2(empty) &&
+              !pc5_drive_is_m2(real_usb) && !pc5_drive_is_m2("/mnt/usb1"), "only the expansion slot is M.2");
+        const char *aliases[] = { empty, ext, NULL };
+        pc5_usb_roots(aliases);
+        pc5_library_load(root, &library);
+        i = pc5_library_find(&library, id);
+        CHECK(i >= 0 && library.games[i].m2 && !library.games[i].usb &&
+              !strncmp(library.games[i].detail, "M.2 SSD ", 8), "expansion game is M.2, never USB");
+        CHECK(!pc5_info_read(root, id, &info) && !strcmp(info.usb, "PC5/NeonDrift"), "legacy usb entry is preserved");
+        path(expected, sizeof(expected), "%s/PC5/INSTALL", ext);
+        CHECK(!pc5_steam_destination(root, "", ext, file, sizeof(file)) && !strcmp(file, expected),
+              "Steam installs via the M.2 mount: %s", file);
+        pc5_usb_roots(roots);
+        pc5_library_load(root, &library);
+        i = pc5_library_find(&library, id);
+        CHECK(i >= 0 && library.games[i].usb && !library.games[i].m2, "a real USB game keeps its USB identity");
+    }
 
     /* The drive in another port: found there, the link follows; another link of Wine's kept. */
     path(file, sizeof(file), "%s/%s/drive_c/Games/.pw-symlinks", prefixes, id);

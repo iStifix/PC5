@@ -1,0 +1,172 @@
+From 96439965350cd8a02947579f983d7847ea7d16b6 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 18:20:48 +0700
+Subject: [PATCH] Keep replaced queue backing alive through completion and use
+ inline storage for common submits
+
+---
+ src/amd/vulkan/radv_queue.c                 | 35 ++++++++++++++++++---
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c     | 20 +++++++++---
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c | 11 +++++++
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h |  4 +++
+ 4 files changed, 61 insertions(+), 9 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+index 8f200a4..3f7fafc 100644
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -1114,6 +1114,24 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
+          goto fail;
+    }
+ 
++#ifdef RADV_PS5
++   /* PS5 submits copied command words. The kernel does not take BO
++    * references for us. An earlier preamble can still address the old
++    * descriptor or scratch storage when the next command list grows it.
++    * Quiesce only on actual replacement, before committing new state.
++    * The PS5 winsys has a single submission timeline for all BOs. */
++   struct radeon_winsys_bo *retiring =
++      descriptor_bo != queue->descriptor_bo && queue->descriptor_bo ? queue->descriptor_bo :
++      scratch_bo != queue->scratch_bo && queue->scratch_bo ? queue->scratch_bo :
++      compute_scratch_bo != queue->compute_scratch_bo && queue->compute_scratch_bo ? queue->compute_scratch_bo :
++      esgs_ring_bo != queue->esgs_ring_bo && queue->esgs_ring_bo ? queue->esgs_ring_bo :
++      gsvs_ring_bo != queue->gsvs_ring_bo ? queue->gsvs_ring_bo : NULL;
++   if (retiring && !ws->bo_wait_for_idle(ws, retiring)) {
++      result = VK_ERROR_DEVICE_LOST;
++      goto fail;
++   }
++#endif
++
+    if (queue->initial_full_flush_preamble_cs)
+       radv_destroy_cmd_stream(device, queue->initial_full_flush_preamble_cs);
+ 
+@@ -1673,7 +1691,11 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
+    const unsigned max_cs_submission = radv_device_fault_detection_enabled(device) ? 1 : cmd_buffer_count;
+    const unsigned cs_array_size = (use_ace ? 2 : 1) * MIN2(max_cs_submission, cmd_buffer_count);
+ 
+-   struct ac_cmdbuf **cs_array = malloc(sizeof(struct ac_cmdbuf *) * cs_array_size);
++   /* Keep normal submits on the stack. Preserve arbitrary list lengths. */
++   struct ac_cmdbuf *local_cs[32];
++   struct vk_sync_wait local_waits[8];
++   struct ac_cmdbuf **cs_array = cs_array_size <= ARRAY_SIZE(local_cs) ? local_cs :
++                                  malloc(sizeof(*cs_array) * cs_array_size);
+    if (!cs_array)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+@@ -1687,13 +1709,15 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
+ 
+    if (shader_upload_seq > queue->last_shader_upload_seq) {
+       /* Patch the wait array to add waiting for referenced shaders to upload. */
+-      struct vk_sync_wait *new_waits = malloc(sizeof(struct vk_sync_wait) * (wait_count + 1));
++      struct vk_sync_wait *new_waits = wait_count < ARRAY_SIZE(local_waits) ? local_waits :
++                                        malloc(sizeof(*new_waits) * ((size_t)wait_count + 1));
+       if (!new_waits) {
+          result = VK_ERROR_OUT_OF_HOST_MEMORY;
+          goto fail;
+       }
+ 
+-      memcpy(new_waits, submission->waits, sizeof(struct vk_sync_wait) * submission->wait_count);
++      if (submission->wait_count)
++         memcpy(new_waits, submission->waits, sizeof(struct vk_sync_wait) * submission->wait_count);
+       radv_get_shader_upload_sync_wait(device, shader_upload_seq, &new_waits[submission->wait_count]);
+ 
+       waits = new_waits;
+@@ -1849,8 +1873,9 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
+    radv_dump_printf_data(device, stderr, true);
+ 
+ fail:
+-   free(cs_array);
+-   if (waits != submission->waits)
++   if (cs_array != local_cs)
++      free(cs_array);
++   if (waits != submission->waits && waits != local_waits)
+       free(waits);
+    if (radv_device_fault_detection_enabled(device))
+       simple_mtx_unlock(&device->trace_mtx);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 407f72d..249bdc0 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -632,8 +632,10 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+     * submission starts with the preambles again. */
+    const uint32_t preamble_words = radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
+    struct util_dynarray pieces, units;
+-   util_dynarray_init(&pieces, NULL);
+-   util_dynarray_init(&units, NULL);
++   struct radv_ps5_cs_chunk local_pieces[32];
++   struct radv_ps5_unit local_units[32];
++   util_dynarray_init_from_stack(&pieces, local_pieces, sizeof(local_pieces));
++   util_dynarray_init_from_stack(&units, local_units, sizeof(local_units));
+    for (unsigned i = 0; i < submit->cs_count + submit->postamble_count; i++) {
+       struct ac_cmdbuf *const stream =
+          i < submit->cs_count ? submit->cs_array[i] : submit->postamble_cs[i - submit->cs_count];
+@@ -681,7 +683,8 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    }
+ 
+    struct util_dynarray starts;
+-   util_dynarray_init(&starts, NULL);
++   uint32_t local_starts[16];
++   util_dynarray_init_from_stack(&starts, local_starts, sizeof(local_starts));
+    util_dynarray_append(&starts, 0u);
+    uint32_t *at = words;
+    volatile uint64_t *const slot = stamped ? radv_ps5_stamp_slot(queue, seq) : NULL;
+@@ -724,9 +727,18 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+       simple_mtx_unlock(&queue->submit_lock);
+       return VK_ERROR_DEVICE_LOST;
+    }
++   const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
++   /* Coherent, numeric diagnostics for the next stalled sequence. The
++    * logging thread cannot acquire submit_lock from a queue wait. */
++   const unsigned audit = seq % RADV_PS5_MAX_IN_FLIGHT;
++   p_atomic_set(&queue->trace[audit].seq, 0);
++   p_atomic_set(&queue->trace[audit].words, count);
++   p_atomic_set(&queue->trace[audit].parts, parts);
++   p_atomic_set(&queue->trace[audit].streams, submit->cs_count);
++   p_atomic_set(&queue->trace[audit].waits, wait_count);
++   p_atomic_set(&queue->trace[audit].seq, seq);
+    p_atomic_set(&queue->submitted_seq, seq);
+    int submitted = 0;
+-   const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
+       const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 2140aab..4b22ed6 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -132,6 +132,17 @@ radv_ps5_report_wait(struct radv_ps5_queue *queue, uint64_t seq, uint64_t comple
+       started = slot[0] != 0;
+       ended = slot[1] != 0;
+    }
++   const uint64_t target = completed + 1;
++   const unsigned audit = target % RADV_PS5_MAX_IN_FLIGHT;
++   if (p_atomic_read(&queue->trace[audit].seq) == target) {
++      const uint32_t words = p_atomic_read(&queue->trace[audit].words);
++      const uint32_t parts = p_atomic_read(&queue->trace[audit].parts);
++      const uint32_t streams = p_atomic_read(&queue->trace[audit].streams);
++      const uint32_t waits = p_atomic_read(&queue->trace[audit].waits);
++      if (p_atomic_read(&queue->trace[audit].seq) == target)
++         fprintf(stderr, "radv/ps5: stream seq=%" PRIu64 " words=%u parts=%u streams=%u waits=%u\n",
++                 target, words, parts, streams, waits);
++   }
+    fprintf(stderr, "radv/ps5: GPU %s wait_ms=%" PRIu64 " target=%" PRIu64 " completed=%" PRIu64
+                    " submitted=%" PRIu64 " next_started=%d next_ended=%d driver_MiB=%" PRIu64 "\n",
+            lost ? "lost" : "stall", elapsed / UINT64_C(1000000), seq, completed, submitted, started, ended,
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 8105dc4..a5524c5 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -60,6 +60,10 @@ struct radv_ps5_queue {
+    /* A failed hardware queue cannot be reset by creating another VkDevice.
+     * This flag never substitutes for a completion marker. */
+    uint32_t lost;
++   struct {
++      uint64_t seq;
++      uint32_t words, parts, streams, waits;
++   } trace[RADV_PS5_MAX_IN_FLIGHT];
+ 
+    /* The tessellation factor ring AGC holds, and whether it holds RADV's
+     * off-chip parameter (submit_lock). */
+-- 
+2.43.0
+

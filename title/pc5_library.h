@@ -30,10 +30,13 @@ typedef struct Pc5Info {
     uint64_t bytes;
     uint32_t files;
     char cover[64];              /* where the cover came from */
-    /* Played from a USB drive, not copied: its folder on the drive, from the drive's top
-     * ("Games/Neon Drift"), on whichever drive it is plugged into; "" for a game copied. */
+    /* Legacy "usb" key: the relative game folder on USB or an expansion SSD.
+     * The current mount is resolved when the library loads. */
     char usb[PC5_PATH];
 } Pc5Info;
+
+/* Classify a drive root, not a game path. This may stat the mount aliases. */
+int pc5_drive_is_m2(const char *drive);
 
 typedef struct Pc5Game {
     char id[PC5_ID];
@@ -47,7 +50,8 @@ typedef struct Pc5Game {
     int vulkan;                  /* drawn through Vulkan (Direct3D, Vulkan, OpenGL), so Resolution applies */
     int api;                     /* what it draws with (Pc5Api), for its Graphics API; PC5_API_GDI when not PC5's */
     int playable;                /* the profile is valid and its prefix is there */
-    int usb;                     /* played from a USB drive (Pc5Info.usb) */
+    int usb;                     /* played from USB, including USB extended storage */
+    int m2;                      /* played from the M.2 expansion SSD */
     char problem[128];           /* why not, when it isn't */
 } Pc5Game;
 

@@ -138,6 +138,33 @@ void pc5_usb_roots(const char *const *roots)
     usb_roots = roots ? roots : default_usb_roots;
 }
 
+/* ext0 and ext1 are mount slots, not media types. Compare them with the
+ * expansion SSD's mount. An empty mount directory shares its parent's device,
+ * so require the same directory in that case. Never guess for usbN. */
+int pc5_drive_is_m2(const char *drive)
+{
+    const char *name = drive ? strrchr(drive, '/') : NULL;
+    if (!name) return 0;
+    if (!strcmp(name, "/original_m2")) return 1;
+    if (strcmp(name, "/ext0") && strcmp(name, "/ext1")) return 0;
+    char parent[PC5_PATH], original[PC5_PATH];
+    struct stat candidate, ssd, mounts;
+    if (pc5_format(parent, sizeof(parent), "%.*s", (int)(name - drive), drive) ||
+        pc5_join(original, sizeof(original), parent, "original_m2")) return 0;
+    if (stat(original, &ssd) || stat(drive, &candidate))
+        return !strcmp(drive, "/mnt/ext1");   /* console sandbox without the original mount */
+    if (ssd.st_dev != candidate.st_dev) return 0;
+    if (ssd.st_ino == candidate.st_ino) return 1;
+    return !stat(parent, &mounts) && mounts.st_dev != ssd.st_dev;
+}
+
+static int game_on_m2(const Pc5Info *info)
+{
+    char dir[PC5_PATH], drive[PC5_PATH];
+    return info->usb[0] && !pc5_usb_game_dir(info, dir, sizeof(dir)) &&
+           !pc5_usb_install_root(dir, drive, sizeof(drive)) && pc5_drive_is_m2(drive);
+}
+
 int pc5_usb_relative(const char *path, char *out, size_t size)
 {
     for (int i = 0; usb_roots[i]; i++) {
@@ -1458,10 +1485,11 @@ int pc5_library_load(const char *root, Pc5Library *library)
             game->vulkan = info.api > PC5_API_DDRAW;
             game->api = (int)info.api;
             pc5_detail_text(info.bits, info.api, info.bytes, game->detail, sizeof(game->detail));
-            /* Played from its USB drive: said first ("USB · 64-bit · ..."). */
-            if ((game->usb = info.usb[0] != 0)) {
+            if (info.usb[0]) {
                 char detail[sizeof(game->detail)];
-                snprintf(detail, sizeof(detail), "USB \xc2\xb7 %s", game->detail);
+                game->m2 = game_on_m2(&info);
+                game->usb = !game->m2;
+                snprintf(detail, sizeof(detail), "%s \xc2\xb7 %s", game->m2 ? "M.2 SSD" : "USB", game->detail);
                 pc5_copy(game->detail, sizeof(game->detail), detail);
             }
         } else {
@@ -3094,7 +3122,7 @@ static int install_begin(Pc5Install *install, const char *root, const char *temp
                                 !pc5_usb_install_root(folder->path, from_root, sizeof(from_root)) &&
                                 !strcmp(from_root, usb_root);
         }
-        if (same_drive(folder->path, home)) {
+        if (!pc5_drive_is_m2(usb_root) && same_drive(folder->path, home)) {
             /* A slow port (USB 2.0) can't keep a game fed: refused, with where to plug in instead. */
             double speed = pc5_usb_read_speed(folder->path);
             if (speed > 0 && speed < pc5_play_min_speed)

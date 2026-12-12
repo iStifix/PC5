@@ -25,6 +25,7 @@ struct radv_ps5_queue {
     volatile uint32_t *marker;
     uint64_t completed_seq, submitted_seq;
     uint32_t lost, in_flight_count, in_flight_first;
+    struct { uint64_t seq; uint32_t words, parts, streams, waits; } trace[RADV_PS5_MAX_IN_FLIGHT];
     struct radv_ps5_in_flight in_flight[2];
     struct { uint8_t *cpu; } stamps;
     int sync_lock, sync_cond;

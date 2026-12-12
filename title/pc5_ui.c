@@ -70,8 +70,8 @@ enum { HOME_COVERS, HOME_PLAY, HOME_OPTIONS };
 enum { TAB_HOME, TAB_LIBRARY, TAB_COMPATIBILITY, TAB_INSTALL, TAB_SETTINGS, TABS };
 static const char *const tab_names[TABS] = { N_("Home"), N_("Library"), N_("Compatibility"), N_("Install"), N_("Settings") };
 /* The Library tab's filters, its pills (L2 and R2 move between them). */
-enum { LIST_ALL, LIST_RECENT, LIST_FAVOURITES, LIST_USB, LIST_ATTENTION, LISTS };
-static const char *const list_names[LISTS] = { N_("All"), N_("Recently played"), N_("Favourites"), N_("USB drive"), N_("Needs attention") };
+enum { LIST_ALL, LIST_RECENT, LIST_FAVOURITES, LIST_USB, LIST_M2, LIST_ATTENTION, LISTS };
+static const char *const list_names[LISTS] = { N_("All"), N_("Recently played"), N_("Favourites"), N_("USB drive"), N_("M.2 SSD"), N_("Needs attention") };
 
 /* The USB drives and extended storage drives at most (Pc5UiConfig.usb_roots). */
 #define PC5_DRIVES 12
@@ -653,6 +653,7 @@ struct Pc5Ui {
     /* The USB drives' PC5/INSTALL folders (pc5_usb_install_dir), "" where there is no drive;
      * how many drives were there when last looked (usb_seen, -1 never), and when (usb_looked). */
     char usb_install[PC5_DRIVES][PC5_PATH];
+    int usb_m2[PC5_DRIVES];
     int usb_seen;
     uint64_t usb_looked;
     /* S_INSTALL_WHERE: for the review's game (0) or the queue (1); the USB drive offered
@@ -662,6 +663,8 @@ struct Pc5Ui {
     int where_for;
     char where_usb[PC5_PATH], install_usb[PC5_PATH];
     int where_drive[PC5_DRIVES], where_count;
+    int where_m2;
+    char where_console_free[32], where_drive_free[32];
     char pc5_folder[PC5_PATH];     /* PC5's own folder on the console's drives, "" when not found */
     int install_waiting, install_looked, install_scanned;
     /* The INSTALL folder's FTP server: why it didn't start, and the uploads already asked about. */
@@ -2043,12 +2046,26 @@ static int usb_target(const Pc5Ui *ui, const char *source, char *out, size_t siz
     return out[0] != 0;
 }
 
+/* Refresh the destination information on selection changes, outside the draw loop. */
+static void where_refresh(Pc5Ui *ui)
+{
+    uint64_t room;
+    ui->where_m2 = pc5_drive_is_m2(ui->where_usb);
+    pc5_copy(ui->where_console_free, sizeof(ui->where_console_free), "?");
+    pc5_copy(ui->where_drive_free, sizeof(ui->where_drive_free), "?");
+    if (!pc5_free_bytes(ui->root, &room))
+        pc5_size_text(room, ui->where_console_free, sizeof(ui->where_console_free));
+    if (ui->where_usb[0] && !pc5_free_bytes(ui->where_usb, &room))
+        pc5_size_text(room, ui->where_drive_free, sizeof(ui->where_drive_free));
+}
+
 /* Every drive a game could be installed on, for S_INSTALL_WHERE's left and right: the one
  * usb_target offered (ui->where_usb) first, then the others in usb_roots' order. */
 static void where_drives(Pc5Ui *ui)
 {
     uint64_t room;
     ui->where_count = 0;
+    where_refresh(ui);
     if (!ui->usb_roots) return;
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; ui->usb_roots[i] && ui->where_count < PC5_DRIVES; i++) {
@@ -2070,16 +2087,19 @@ static void where_step(Pc5Ui *ui, int step)
     at = (at + step + places) % places;
     ui->button = at > 0;
     if (at) pc5_copy(ui->where_usb, sizeof(ui->where_usb), ui->usb_roots[ui->where_drive[at - 1]]);
+    where_refresh(ui);
 }
 
 /* A drive's name as PC5 shows it: USB drive 1, Extended storage 1, the console's storage. */
-static void drive_name(const char *root, char *out, size_t size)
+static void drive_name(const char *root, int m2, char *out, size_t size)
 {
     const char *slash = strrchr(root, '/'), *name = slash && slash[1] ? slash + 1 : root;
-    if (!strncmp(name, "usb", 3) && name[3] >= '0' && name[3] <= '9')
+    if (m2)
+        pc5_copy(out, size, T("M.2 SSD"));
+    else if (!strncmp(name, "usb", 3) && name[3] >= '0' && name[3] <= '9')
         pc5_tf(out, size, "USB drive %d", atoi(name + 3) + 1);
     else if (!strncmp(name, "ext", 3) && name[3] >= '0' && name[3] <= '9')
-        pc5_tf(out, size, "Extended storage %d", atoi(name + 3) + 1);
+        pc5_tf(out, size, "USB extended storage %d", atoi(name + 3) + 1);
     else if (!strcmp(root, "/data"))
         pc5_copy(out, size, T("Console storage"));
     else
@@ -2214,10 +2234,12 @@ static int usb_install_refresh(Pc5Ui *ui)
     for (int i = 0; i < PC5_DRIVES; i++) {
         char drop[PC5_PATH];
         ui->usb_install[i][0] = 0;
+        ui->usb_m2[i] = 0;
         if (!ui->usb_roots || pc5_usb_install_dir(i, drop, sizeof(drop))) continue;
         const char *root = ui->usb_roots[i];
         if (!root) break;
         if (!pc5_is_dir(root)) continue;
+        ui->usb_m2[i] = pc5_drive_is_m2(root);
         drives++;
         if (!pc5_is_dir(drop) && (access(root, W_OK) || pc5_mkdirs(drop))) continue;
         pc5_copy(ui->usb_install[i], sizeof(ui->usb_install[i]), drop);
@@ -3938,7 +3960,7 @@ static void files_places(Pc5Ui *ui)
     for (const char *const *d = files_drives(ui); *d && n < FILES_PLACES - 3; d++) {
         if (!pc5_is_dir(*d)) continue;
         FilesPlace *place = &ui->files_place[n++];
-        drive_name(*d, place->name, sizeof(place->name));
+        drive_name(*d, pc5_drive_is_m2(*d), place->name, sizeof(place->name));
         pc5_copy(place->path, sizeof(place->path), *d);
         place->read_only = 0;
     }
@@ -6730,9 +6752,10 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
             } else {
                 say(ui, "PC5 play id=%s", ui->launch_id);
             }
-            if (index >= 0 && ui->library.games[index].usb) {
+            if (index >= 0 && (ui->library.games[index].usb || ui->library.games[index].m2)) {
                 char where[PC5_PATH];
-                if (!pc5_game_folder(ui->root, ui->launch_id, where, sizeof(where))) say(ui, "PC5 play from usb dir=%s", where);
+                if (!pc5_game_folder(ui->root, ui->launch_id, where, sizeof(where)))
+                    say(ui, "PC5 play from %s dir=%s", ui->library.games[index].m2 ? "M.2 SSD" : "usb", where);
             }
             ui->launch_ready = 1;   /* the fade, then launch_hand_over */
             ui->launch_ready_at = ui->now;
@@ -7379,7 +7402,8 @@ static void hero(Pc5Ui *ui, Pc5Canvas *c)
         parts[count++] = pc5_api_name((Pc5Api)game->api);
         pc5_tf(bits, sizeof(bits), "%d-bit", game->bits ? game->bits : 64);
         parts[count++] = bits;
-        if (game->usb) parts[count++] = T("USB drive");
+        if (game->m2) parts[count++] = T("M.2 SSD");
+        else if (game->usb) parts[count++] = T("USB drive");
     }
     if (ready && game->vulkan) parts[count++] = k->resolution == 2 ? "2160p" : k->resolution == 1 ? "1440p" : "1080p";
     if (ready && k->frame_generation) parts[count++] = T("Frame gen");
@@ -7437,6 +7461,7 @@ static void lists_make(Pc5Ui *ui)
         if (when[i] > 0) ui->lists[LIST_RECENT][ui->list_count[LIST_RECENT]++] = i;
         if (ui->favourite[i]) ui->lists[LIST_FAVOURITES][ui->list_count[LIST_FAVOURITES]++] = i;
         if (game->usb) ui->lists[LIST_USB][ui->list_count[LIST_USB]++] = i;
+        if (game->m2) ui->lists[LIST_M2][ui->list_count[LIST_M2]++] = i;
         if (!game->playable) ui->lists[LIST_ATTENTION][ui->list_count[LIST_ATTENTION]++] = i;
         ui->lists[LIST_ALL][ui->list_count[LIST_ALL]++] = i;
     }
@@ -7475,7 +7500,8 @@ static void library_grid(Pc5Ui *ui, Pc5Canvas *c)
     if (!n) {
         static const char *const empty[LISTS] = { N_("No games yet."), N_("Nothing played yet: games show here once you play them."),
                                                   N_("No favourites yet: press Square on a game to add it."),
-                                                  N_("No game is played from a USB drive."), N_("Every game can start.") };
+                                                  N_("No game is played from a USB drive."), N_("No games on the M.2 SSD."),
+                                                  N_("Every game can start.") };
         pc5_text_wrap(c, &ui->fonts, PC5_FACE_BODY, 320, 536, 1280, 3, 40, 0xffc4d2e4u, T(empty[l]), 1);
         return;
     }
@@ -8498,7 +8524,13 @@ static void source_row(Pc5Ui *ui, Pc5Canvas *c, int i, float x, float y, float w
     const char *from = ui->scan_roots[ui->sources[i].drive];
     char drive_root[PC5_PATH];
     int setup = ui->sources[i].setup;
-    if (from == ui->install_dir) pc5_tf(line, sizeof(line), setup ? "Installer \xc2\xb7 INSTALL folder" : "INSTALL folder");
+    int m2 = 0;
+    for (int d = 0; d < PC5_DRIVES; d++)
+        if (from == ui->usb_install[d]) m2 = ui->usb_m2[d];
+    if (m2)
+        pc5_tf(line, sizeof(line), setup ? "Installer \xc2\xb7 INSTALL folder, %.20s" : "INSTALL folder, %.20s", "M.2 SSD");
+    else if (from == ui->install_dir || from == ui->steam.internal)
+        pc5_tf(line, sizeof(line), setup ? "Installer \xc2\xb7 INSTALL folder" : "INSTALL folder");
     else if (strstr(from, "/" PC5_USB_HOME "/" PC5_INSTALL_FOLDER) && !pc5_usb_install_root(from, drive_root, sizeof(drive_root)))
         pc5_tf(line, sizeof(line), setup ? "Installer \xc2\xb7 INSTALL folder, %.20s" : "INSTALL folder, %.20s", strrchr(drive_root, '/') + 1);
     else pc5_tf(line, sizeof(line), setup ? "Installer \xc2\xb7 USB drive %d" : "USB drive %d", ui->sources[i].drive + 1);
@@ -9664,20 +9696,15 @@ void pc5_ui_draw(Pc5Ui *ui, Pc5Canvas *c)
         break;
     }
     case S_INSTALL_WHERE: {
-        char title[300], body[600], console_free[32] = "?", usb_free[32] = "?";
-        uint64_t room = 0;
+        char title[300], body[600];
+        const char *console_free = ui->where_console_free, *usb_free = ui->where_drive_free;
         const char *drive = strrchr(ui->where_usb, '/');
-        if (!pc5_free_bytes(ui->root, &room)) pc5_size_text(room, console_free, sizeof(console_free));
-        if (!pc5_free_bytes(ui->where_usb, &room)) pc5_size_text(room, usb_free, sizeof(usb_free));
         if (ui->where_for) pc5_tf(title, sizeof(title), "Where should the %d games go?", ticked_count(ui));
         else pc5_tf(title, sizeof(title), "Where should %s go?", ui->folder.name);
-        /* extended storage (/mnt/ext0, the M.2 drive) is named as such */
-        int extended = !strncmp(ui->where_usb, "/mnt/ext", 8);
-        if (extended)
+        if (ui->where_m2)
             pc5_tf(body, sizeof(body),
-                     "The console has %s free. Extended storage (%.40s) has %s free: a game there plays from its PC5 "
-                     "folder. Its saves stay on the console either way.",
-                     console_free, drive ? drive + 1 : ui->where_usb, usb_free);
+                     "The console has %s free. The M.2 SSD has %s free. Games on the SSD run from its PC5 folder. "
+                     "Saves stay on the console either way.", console_free, usb_free);
         else
             pc5_tf(body, sizeof(body),
                      "The console has %s free. The USB drive (%.40s) has %s free: a game there plays from its PC5 folder, so "
@@ -9688,10 +9715,10 @@ void pc5_ui_draw(Pc5Ui *ui, Pc5Canvas *c)
         if (ui->where_count > 1) {
             char more[200];
             size_t n = strlen(body);
-            drive_name(ui->where_usb, drive_label, sizeof(drive_label));
+            drive_name(ui->where_usb, ui->where_m2, drive_label, sizeof(drive_label));
             pc5_tf(more, sizeof(more), "Left and right choose among the %d drives a game can go on.", ui->where_count);
             snprintf(body + n, sizeof(body) - n, " %s", more);
-        } else pc5_copy(drive_label, sizeof(drive_label), extended ? T("Extended storage") : T("USB drive"));
+        } else pc5_copy(drive_label, sizeof(drive_label), ui->where_m2 ? T("M.2 SSD") : T("USB drive"));
         if (ui->where_for) sources_screen(ui, c);
         else review_screen(ui, c);
         confirm_dialog(ui, c, title, body, T("Console"), drive_label, 0, NULL);
