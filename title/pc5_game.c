@@ -492,8 +492,10 @@ static int64_t embedded_cabinet(int fd, uint64_t size, uint64_t *cab_size)
     while (at < size) {
         size_t want = size - at < sizeof(buf) ? (size_t)(size - at) : sizeof(buf), have = 0;
         while (have < want) {
-            ssize_t got = pread(fd, buf + have, want - have, (off_t)(at + have));
-            if (got <= 0) return -1;
+            size_t left = want - have;
+            if (left > sizeof(buf) - have) return -1;
+            ssize_t got = pread(fd, buf + have, left, (off_t)(at + have));
+            if (got <= 0 || (size_t)got > left) return -1;
             have += (size_t)got;
         }
         for (size_t i = 0; i + HEADER <= have; i++) {
