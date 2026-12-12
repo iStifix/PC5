@@ -32,7 +32,7 @@ from statistics import median
 # absolute clocks, or arbitrary key/value pairs enter the report or the CSV.
 RECORD = re.compile(rb"REC\s+seq=(\d{1,20})\s+t=(\d{1,15})(?:\.(\d{1,9}))?\s+")
 MESSAGE = re.compile(rb"(?:[A-Z][A-Z0-9_]*\s+)?(pw_pc5_hud: second|alive|memory|PC5 file cache|"
-                     rb"PC5 present|radv/ps5: (?:GPU (?:stall|lost)|stream|checkpoints|point|layout))(?:\s+|$)")
+                     rb"PC5 present|radv/ps5: (?:GPU (?:stall|lost)|stream|checkpoints|point|layout|interlock))(?:\s+|$)")
 FIELD = re.compile(rb"(?:^|\s)([a-z][a-z0-9_]{0,23})=(-?\d{1,20})(?=\s|$)")
 OOM = re.compile(rb"\b(?:out of (?:device |host |video )?memory|outofmemory(?:error|exception)?|"
                  rb"(?:vk_error_)?out_of_(?:device|host)_memory|e_outofmemory|bad_alloc|enomem|"
@@ -49,37 +49,46 @@ COLUMNS = ("input", "second", *HUD, "cpu_ms_delta", "cpu_interval_ms", "cpu_ms_p
            "gpu_wait_ms", "dmem_failures_delta", "oom_reports")
 NS = 1_000_000_000
 
-# RADV patches 0019, 0023 and 0024. A slot is reused every 64 submissions.
+# RADV queue telemetry. A slot is reused every 64 submissions.
 # Preserve the full unsigned 64-bit sequence internally. Never expose reference
 # operands, addresses, absolute times or sequence IDs in either output format.
 STREAM = b"radv/ps5: stream"
 CHECKPOINTS = b"radv/ps5: checkpoints"
 LAYOUT = b"radv/ps5: layout"
 POINT = b"radv/ps5: point"
+INTERLOCK = b"radv/ps5: interlock"
 CP_FIELDS = {
     STREAM: ("words", "parts", "streams", "waits"),
     CHECKPOINTS: ("points", "seen", "last", "holes", "internal_waits", "skipped", "stride"),
     LAYOUT: ("conditions", "rejected"),
+    INTERLOCK: ("paired", "released", "actual", "expected"),
     POINT: ("index", "seen", "stream", "unit", "packet", "kind", "op", "src", "fn", "ref"),
 }
 POINT_FIELDS = ("index", "stream", "unit", "packet", "kind", "op", "src", "fn")
 CP_COLUMNS = ("cp_reports", *(f"cp_{k}" for tag in (STREAM, CHECKPOINTS, LAYOUT) for k in CP_FIELDS[tag]),
               *(f"cp_{side}_{k}" for side in ("last", "next") for k in POINT_FIELDS),
               "cp_wait_pairs", "cp_wait_before_only", "cp_wait_after_only",
-              "cp_wait_both_seen", "cp_wait_neither_seen", "cp_incomplete")
+              "cp_wait_both_seen", "cp_wait_neither_seen", "cp_incomplete", "cp_parser_pairs",
+              "cp_barrier_observed")
 KINDS = {1: "before", 2: "after", 3: "work sample", 4: "unit boundary", 5: "condition", 6: "unit entry"}
 FUNCTIONS = {0: "always", 1: "less than", 2: "less than or equal", 3: "equal", 4: "not equal",
              5: "greater than or equal", 6: "greater than"}
 SOURCES = {0: "unclassified", 1: "32-bit release", 2: "timestamp release", 3: "availability",
-           4: "query bit", 5: "timestamp high word", 6: "release value mismatch"}
+           4: "query bit", 5: "timestamp high word", 6: "release value mismatch", 7: "queue release"}
 WAIT_REG_MEM = 0x3C
+WAIT_REG_MEM64 = 0x93
+
+
+def is_wait(point):
+    return (point.get("op") == WAIT_REG_MEM or
+            (point.get("op") == WAIT_REG_MEM64 and point.get("src") == 7 and point.get("fn") == 3))
 
 
 def same_wait(before, after):
-    """The producer adds consecutive before/after points for one ME WAIT_REG_MEM."""
+    """Require both points to belong to the same hardware dependency."""
     keys = ("stream", "packet", "src", "fn", "ref")
     return (before.get("kind") == 1 and after.get("kind") == 2 and
-            before.get("op") == after.get("op") == WAIT_REG_MEM and
+            is_wait(before) and before.get("op") == after.get("op") and
             before.get("unit") == after.get("unit") and
             all(k in before and before[k] == after.get(k) for k in keys))
 
@@ -87,8 +96,13 @@ def same_wait(before, after):
 def decode_snapshot(parts):
     """Interpret a single report. 'last' is the highest observed one-based index."""
     values, points, ambiguous = {}, {}, set()
+    interlock = None
+    conflicting = False
     for tag, fields in parts:
-        if tag == POINT:
+        if tag == INTERLOCK:
+            conflicting |= interlock is not None and interlock != fields
+            interlock = fields
+        elif tag == POINT:
             index = fields.get("index", 0)
             if 1 <= index <= 1024 and fields.get("seen") in (0, 1):
                 if index in points and points[index] != fields:
@@ -118,7 +132,7 @@ def decode_snapshot(parts):
             if not {"kind", "op", "packet", "stream"} <= point.keys():
                 complete = False
                 continue
-            if point["kind"] in (1, 2) and (point["op"] != WAIT_REG_MEM or
+            if point["kind"] in (1, 2) and (not is_wait(point) or
                                            not {"src", "fn", "ref"} <= point.keys()):
                 complete = False
             for k in POINT_FIELDS:
@@ -127,11 +141,29 @@ def decode_snapshot(parts):
     pairs = [(p, points[i + 1]) for i, p in points.items()
              if i + 1 in points and same_wait(p, points[i + 1])]
     result["cp_wait_pairs"] = len(pairs)
+    result["cp_parser_pairs"] = sum(p["op"] == WAIT_REG_MEM64 for p, _ in pairs)
     for name, before, after in (("before_only", 1, 0), ("after_only", 0, 1),
                                 ("both_seen", 1, 1), ("neither_seen", 0, 0)):
         result["cp_wait_" + name] = sum(p["seen"] == before and q["seen"] == after for p, q in pairs)
     if result.get("cp_last_kind") == 1 and result.get("cp_next_kind") == 2:
         complete &= same_wait(points[last], points[last + 1])
+    if conflicting:
+        complete = False
+    elif interlock is not None:
+        before, after = points.get(last, {}), points.get(last + 1, {})
+        edge = before.get("op") == WAIT_REG_MEM64 and same_wait(before, after)
+        if (interlock.get("paired") != int(edge) or interlock.get("released") not in (0, 1)
+                or "actual" not in interlock or "expected" not in interlock):
+            complete = False
+        elif edge:
+            matched = interlock["actual"] == interlock["expected"]
+            if (not interlock["expected"] or interlock["expected"] != before["ref"]
+                    or matched != bool(interlock["released"])):
+                complete = False
+            elif complete and not holes:
+                result["cp_barrier_observed"] = int(matched)
+        elif interlock["expected"] or interlock["released"]:
+            complete = False
     result["cp_incomplete"] = int(not complete)
     return result
 
@@ -173,10 +205,11 @@ def marker_text(event, side):
             return "none"
         return "unavailable"
     label = KINDS.get(kind, "unknown kind")
-    if kind in (1, 2) and event[prefix + "op"] == WAIT_REG_MEM:
+    if kind in (1, 2) and event[prefix + "op"] in (WAIT_REG_MEM, WAIT_REG_MEM64):
         function = FUNCTIONS.get(event.get(prefix + "fn"), "unknown comparison")
         source = SOURCES.get(event.get(prefix + "src"), "unknown source")
-        label += f" ME wait ({function}, {source})"
+        engine = "ME wait" if event[prefix + "op"] == WAIT_REG_MEM else "parser barrier"
+        label += f" {engine} ({function}, {source})"
     position = f"stream {event[prefix + 'stream']}, packet {event[prefix + 'packet']}"
     if prefix + "unit" in event:
         position += f", unit {event[prefix + 'unit']}"
@@ -192,10 +225,14 @@ def checkpoint_report(events):
         yield f"  Last observed marker  {marker_text(event, 'last')}"
         yield f"  Next marker in trace order  {marker_text(event, 'next')}"
         if event.get("cp_wait_pairs"):
-            yield (f"  Paired ME waits={event['cp_wait_pairs']}  "
+            pair_type = "GPU waits" if event.get("cp_parser_pairs") else "ME waits"
+            yield (f"  Paired {pair_type}={event['cp_wait_pairs']}  "
                    f"both observed={event['cp_wait_both_seen']}  neither observed={event['cp_wait_neither_seen']}  "
                    f"before observed without after={event['cp_wait_before_only']}  "
                    f"after observed without before={event['cp_wait_after_only']}")
+        if "cp_barrier_observed" in event:
+            state = "matched" if event["cp_barrier_observed"] else "did not match"
+            yield f"  Queue fence {state} the expected release at sampling time."
         if event.get("cp_holes"):
             yield "  Marker order is ambiguous because the recorded sequence has holes."
         if event.get("cp_incomplete"):

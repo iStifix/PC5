@@ -168,6 +168,36 @@ class PerfTests(unittest.TestCase):
         self.assertNotIn("cp_seq", row)
         self.assertNotIn("cp_base_dw", row)
 
+    def test_parser_barrier_confirmation(self):
+        for actual, released in ((4242000, 0), (4242001, 1)):
+            with self.subTest(released=released):
+                text, (row,) = self.trace([
+                    (1, "2.001", "checkpoints seq=52 points=2 seen=1 last=1 holes=0"),
+                    (2, "2.002", f"interlock seq=52 paired=1 actual={actual} expected=4242001 released={released}"),
+                    (3, "2.003", "point seq=52 index=1 seen=1 stream=4 packet=6 op=147 kind=1 src=7 fn=3 ref=4242001"),
+                    (4, "2.004", "point seq=52 index=2 seen=0 stream=4 packet=6 op=147 kind=2 src=7 fn=3 ref=4242001")])
+                self.assertIn("parser barrier (equal, queue release)", text)
+                self.assertIn("Queue fence matched" if released else "Queue fence did not match", text)
+                self.assertEqual(row["cp_wait_pairs"], "1")
+                self.assertEqual(row["cp_parser_pairs"], "1")
+                self.assertEqual(row["cp_barrier_observed"], str(released))
+                self.assertEqual(row["cp_incomplete"], "0")
+                self.assertNotIn("cp_actual", row)
+                self.assertNotIn("cp_expected", row)
+
+    def test_unreliable_parser_snapshot(self):
+        for line in ("paired=1 actual=13 expected=13 released=0", "paired=1 actual=12 expected=12 released=1",
+                     "paired=1 expected=13 released=1", "paired=0 actual=12 expected=0 released=0"):
+            with self.subTest(line=line):
+                text, (row,) = self.trace([
+                    (1, "2.001", "checkpoints seq=52 points=2 seen=1 last=1 holes=0"),
+                    (2, "2.002", "interlock seq=52 " + line),
+                    (3, "2.003", "point seq=52 index=1 seen=1 stream=4 packet=6 op=147 kind=1 src=7 fn=3 ref=13"),
+                    (4, "2.004", "point seq=52 index=2 seen=0 stream=4 packet=6 op=147 kind=2 src=7 fn=3 ref=13")])
+                self.assertEqual(row["cp_incomplete"], "1")
+                self.assertEqual(row["cp_barrier_observed"], "")
+                self.assertNotIn("Queue fence", text)
+
     def test_same_reference_different_wait(self):
         before = "point seq=9 index=1 seen=1 stream=3 packet=6 op=60 kind=1 src=2 fn=4 ref=4242001 unit=3"
         after = before.replace("index=1 seen=1", "index=2 seen=0").replace("kind=1", "kind=2")
