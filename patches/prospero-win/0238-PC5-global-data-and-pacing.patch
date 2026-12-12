@@ -1,0 +1,529 @@
+From 0f2cb3685665958a0c5118a9a8c5d23b3b757c56 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 17:25:22 +0700
+Subject: [PATCH] PC5: page read-only game data globally, measure frame gaps
+ and time spent on file faults
+
+---
+ native/wine64_main.c                          |  41 +++--
+ .../1101-ntdll-ps5-generic-data-paging.patch  | 174 ++++++++++++++++++
+ wine/ps5/pw_pc5_pacing.h                      |  36 ++++
+ wine/ps5/pw_vulkan_radv.c                     |  28 ++-
+ wine/ps5/pw_wine_dmem_ps5.c                   |   9 +-
+ wine/ps5/pw_wine_file_cache.h                 |  42 +++--
+ 6 files changed, 290 insertions(+), 40 deletions(-)
+ create mode 100644 wine/patches/1101-ntdll-ps5-generic-data-paging.patch
+ create mode 100644 wine/ps5/pw_pc5_pacing.h
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 6900714..920bfbe 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -1573,7 +1573,7 @@ static void pc5_game_tick(const PwPrxDescriptor *ntdll, PwPadPs5 *pad, int pad_o
+         }
+         if (lines && pc5_vulkan.hud_stats && pc5_game_overlay_sample(&pc5_game, ms, &stats))
+             pc5_vulkan.hud_stats(&stats);
+-        if (pc5_vulkan.hud_tick && lines) pc5_vulkan.hud_tick();
++        if (pc5_vulkan.hud_tick) pc5_vulkan.hud_tick();
+     } else if (video_ok) {
+         pc5_game_hud(&pc5_game, video->handle, shown, ms);
+     }
+@@ -2653,29 +2653,32 @@ int main(int argc, char **argv)
+                 PS5LOG_LOG("PW_WINE64 direct memory free=%zu MiB of %zu MiB, largest free block %zu MiB",
+                            free_bytes >> 20, total >> 20, largest >> 20);
+             }
+-            if (tick % 300 == 0) {
+-                uint64_t m[19] = { 0 };
++            if (tick % 60 == 0) {
++                uint64_t m[22] = { 0 };
+                 size_t flexible = 0;
+ 
+-                if (start.memory_stats) start.memory_stats(m, 19);
++                if (start.memory_stats) start.memory_stats(m, 22);
+                 if (m[18] || m[17])
+-                    PS5LOG_LOG("PC5 file cache views=%llu resident_kib=%llu reads=%llu refaults=%llu evictions=%llu errors=%llu",
++                    PS5LOG_LOG("PC5 file cache views=%llu resident_kib=%llu reads=%llu refaults=%llu evictions=%llu errors=%llu fault_us=%llu worst_us=%llu slow=%llu",
+                                (unsigned long long)m[18], (unsigned long long)(m[13] >> 10),
+                                (unsigned long long)m[14], (unsigned long long)m[15],
+-                               (unsigned long long)m[16], (unsigned long long)m[17]);
+-                (void)sceKernelAvailableFlexibleMemorySize(&flexible);
+-                /* dmem_low: the part below 4 GiB, where an i386 guest's own
+-                 * memory lives (2 GiB, or 4 GiB when large-address-aware). */
+-                PS5LOG_LOG("PW_WINE64 memory flexible_free=%zuK dmem=%lluK dmem_peak=%lluK runs=%llu "
+-                           "dmem_failures=%llu heap=%lluK heap_peak=%lluK dmem_low=%lluK dmem_low_peak=%lluK "
+-                           "runs_peak=%llu runs_max=%llu runs_full=%llu heap_dmem=%lluK heap_spill=%lluK",
+-                           flexible >> 10, (unsigned long long)(m[0] >> 10),
+-                           (unsigned long long)(m[1] >> 10), (unsigned long long)m[2],
+-                           (unsigned long long)m[3], (unsigned long long)(m[4] >> 10),
+-                           (unsigned long long)(m[5] >> 10), (unsigned long long)(m[6] >> 10),
+-                           (unsigned long long)(m[7] >> 10), (unsigned long long)m[8],
+-                           (unsigned long long)m[9], (unsigned long long)m[10],
+-                           (unsigned long long)(m[11] >> 10), (unsigned long long)(m[12] >> 10));
++                               (unsigned long long)m[16], (unsigned long long)m[17],
++                               (unsigned long long)m[19], (unsigned long long)m[20], (unsigned long long)m[21]);
++                if (tick % 300 == 0) {
++                    (void)sceKernelAvailableFlexibleMemorySize(&flexible);
++                    /* dmem_low: the part below 4 GiB, where an i386 guest's own
++                     * memory lives (2 GiB, or 4 GiB when large-address-aware). */
++                    PS5LOG_LOG("PW_WINE64 memory flexible_free=%zuK dmem=%lluK dmem_peak=%lluK runs=%llu "
++                               "dmem_failures=%llu heap=%lluK heap_peak=%lluK dmem_low=%lluK dmem_low_peak=%lluK "
++                               "runs_peak=%llu runs_max=%llu runs_full=%llu heap_dmem=%lluK heap_spill=%lluK",
++                               flexible >> 10, (unsigned long long)(m[0] >> 10),
++                               (unsigned long long)(m[1] >> 10), (unsigned long long)m[2],
++                               (unsigned long long)m[3], (unsigned long long)(m[4] >> 10),
++                               (unsigned long long)(m[5] >> 10), (unsigned long long)(m[6] >> 10),
++                               (unsigned long long)(m[7] >> 10), (unsigned long long)m[8],
++                               (unsigned long long)m[9], (unsigned long long)m[10],
++                               (unsigned long long)(m[11] >> 10), (unsigned long long)(m[12] >> 10));
++                }
+             }
+         }
+     }
+diff --git a/wine/patches/1101-ntdll-ps5-generic-data-paging.patch b/wine/patches/1101-ntdll-ps5-generic-data-paging.patch
+new file mode 100644
+index 0000000..52f4cb2
+--- /dev/null
++++ b/wine/patches/1101-ntdll-ps5-generic-data-paging.patch
+@@ -0,0 +1,174 @@
++From f79d0f952529dfc782ca3aa508d86b1f922abf72 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sat, 12 Dec 2026 17:25:22 +0700
++Subject: [PATCH] ntdll: select read-only data views by section access and open
++ file state on PS5
++
++---
++ dlls/ntdll/unix/virtual.c | 36 +++++++++++++++---------------------
++ server/fd.c               | 16 ++++++++++++++++
++ server/file.h             |  3 +++
++ server/mapping.c          |  5 +++--
++ 4 files changed, 37 insertions(+), 23 deletions(-)
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++index 283eb27..883343f 100644
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -374,6 +374,7 @@ struct file_view
++     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
++ #ifdef __PROSPERO__
++     void *file_cache;            /* only immutable, read-only data mappings */
+++    BOOL read_only_data;
++ #endif
++ };
++ 
++@@ -870,7 +871,7 @@ extern int sceKernelVirtualQuery( const void *addr, int flags, void *info, size_
++ #define PS5_HIGH_KEEP        ((size_t)64 << 30)
++ /* Where the high areas end: map_view reserves more from here. */
++ static char *ps5_high_top = (char *)PS5_HIGH_BASE;
++-static BOOL ps5_copy_data_views;
+++static BOOL ps5_cache_files;
++ /* Where an allocation free to go anywhere starts in the high areas. WINE_PS5_HIGH_FREE_GIB=n
++  * leaves their first n GiB to a program that maps there at addresses of its own: a static
++  * recompilation of an Xbox 360 game (gtav-recomp, ReXGlue, Xenia's memory) maps its guest
++@@ -1101,11 +1102,11 @@ static void mmap_init( const struct preload_info *preload_info )
++      * heap wherever the kernel has space above 4 GiB. */
++     {
++         void *heap = NULL;
++-        const char *copy = getenv( "WINE_PS5_POE2_READ_VIEWS" );
+++        const char *cache = getenv( "WINE_PS5_FILE_CACHE" );
++         void *high = PS5_HIGH_BASE;
++         if (!sceKernelReserveVirtualRange( &heap, PS5_HEAP_RESERVE, 0, granularity_mask + 1 ))
++             mmap_add_reserved_area( heap, PS5_HEAP_RESERVE );
++-        ps5_copy_data_views = copy && !strcmp( copy, "1" );
+++        ps5_cache_files = !cache || strcmp( cache, "0" );
++         if (!sceKernelReserveVirtualRange( &high, PS5_HIGH_RESERVE, PS5_MAP_FIXED | PS5_MAP_NO_OVERWRITE,
++                                            granularity_mask + 1 ))
++         {
++@@ -2368,6 +2369,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
++     view->protect = vprot;
++ #ifdef __PROSPERO__
++     view->file_cache = NULL;
+++    view->read_only_data = FALSE;
++ #endif
++     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
++     set_page_vprot( base, size, vprot );
++@@ -3130,22 +3132,12 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
++         if (pread( fd, &dmem_magic, sizeof(dmem_magic), 0 ) == sizeof(dmem_magic) &&
++             dmem_magic == 0x505335444D454D31ULL)
++             use_dmem_direct = FALSE;
++-        else if (ps5_copy_data_views && (view->protect & (SEC_FILE | SEC_IMAGE)) == SEC_FILE &&
++-                 view->size <= ((size_t)128 << 20))
++-        {
++-            /* mmap() of a game's data file stalled for up to 139 s on the console with
++-             * virtual_mutex held, so every thread that needed memory waited behind it
++-             * (Path of Exile 2); reading the same view takes milliseconds. So a view of
++-             * a data file without write access is read into direct memory, as below when
++-             * flexible memory runs short. It is a copy: it doesn't see what is written to
++-             * the file later. Views over 128 MB stay mapped: Path of Exile 2 reserves
++-             * 100 GB for its databases and must see what it writes to them. */
++-            static int told;
++-            if (!told)
++-            {
++-                told = 1;
++-                fprintf( stderr, "wine-ps5: read-only views of files are read, not mapped\n" );
++-            }
+++        else if (ps5_cache_files && (view->protect & (SEC_FILE | SEC_IMAGE)) == SEC_FILE &&
+++                 view->size <= ((size_t)128 << 20) && !(vprot & (VPROT_EXEC | VPROT_WRITE)) &&
+++                 (vprot & VPROT_WRITECOPY || view->read_only_data))
+++        {
+++            /* Fast direct reads for short immutable data and private copies.
+++             * Ordinary shared writable files retain their mapping semantics. */
++             use_dmem_direct = TRUE;
++         }
++         else if (sceKernelAvailableFlexibleMemorySize( &flex_avail ) == 0 &&
++@@ -3433,6 +3425,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
++         new_view->protect = view->protect;
++ #ifdef __PROSPERO__
++         new_view->file_cache = NULL;
+++        new_view->read_only_data = FALSE;
++ #endif
++ 
++         unregister_view( view );
++@@ -4487,7 +4480,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
++     int unix_handle = -1, needs_close;
++ #ifdef __PROSPERO__
++     char path[1024] = {0};
++-    char *data_path = ps5_copy_data_views && protect == PAGE_READONLY ? path : NULL;
+++    char *data_path = ps5_cache_files && protect == PAGE_READONLY ? path : NULL;
++ #else
++     char *data_path = NULL;
++ #endif
++@@ -4578,7 +4571,8 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
++ 
++     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
++ #ifdef __PROSPERO__
++-    if (data_path && *data_path && !(alloc_type & MEM_REPLACE_PLACEHOLDER) && !force_exec_prot &&
+++    view->read_only_data = data_path && *data_path;
+++    if (view->read_only_data && !(alloc_type & MEM_REPLACE_PLACEHOLDER) && !force_exec_prot &&
++         mmap_is_in_reserved_area( view->base, size ) == 1)
++         view->file_cache = __wine_ps5_file_begin( view->base, size, offset.QuadPart, unix_handle, data_path );
++     if (!view->file_cache)
++diff --git a/server/fd.c b/server/fd.c
++index de6f4c7..952cc58 100644
++--- a/server/fd.c
+++++ b/server/fd.c
++@@ -3972,6 +3972,22 @@ DECL_HANDLER(get_handle_unix_name)
++     }
++ }
++ 
+++#ifdef __PROSPERO__
+++/* A PAGE_READONLY view may have a writable underlying section. Reject
+++ * such sections and files with a writer or pending deletion, including
+++ * writers whose descriptors have been parked. */
+++int ps5_readonly_data( struct fd *fd )
+++{
+++    struct fd *other;
+++    if (!fd->inode || !fd->unix_name || fd->access != FILE_MAPPING_ACCESS) return 0;
+++    LIST_FOR_EACH_ENTRY( other, &fd->inode->open, struct fd, inode_entry )
+++        if ((other->access & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_MAPPING_WRITE | FILE_MAPPING_IMAGE)) ||
+++            (other->options & FILE_DELETE_ON_CLOSE) || (other->closed && other->closed->disp_flags))
+++            return 0;
+++    return 1;
+++}
+++#endif
+++
++ const char *get_fd_unix_name( struct fd *fd )
++ {
++     return fd->unix_name;
++diff --git a/server/file.h b/server/file.h
++index c224fa2..b31edc4 100644
++--- a/server/file.h
+++++ b/server/file.h
++@@ -151,6 +151,9 @@ static inline timeout_t abstime_to_timeout( abstime_t abstime )
++ extern void set_current_time( void );
++ extern struct timeout_user *add_timeout_user( timeout_t when, timeout_callback func, void *private );
++ extern const char *get_fd_unix_name( struct fd *fd );
+++#ifdef __PROSPERO__
+++extern int ps5_readonly_data( struct fd *fd );
+++#endif
++ extern void set_fd_watched_by_name( struct fd *fd );
++ extern void remove_timeout_user( struct timeout_user *user );
++ extern const char *get_timeout_str( timeout_t timeout );
++diff --git a/server/mapping.c b/server/mapping.c
++index 0bc123b..f81205d 100644
++--- a/server/mapping.c
+++++ b/server/mapping.c
++@@ -1797,10 +1797,11 @@ DECL_HANDLER(get_mapping_info)
++     /* A read-only data section has no PE data. Return its resolved name
++      * in that unused reply area so ntdll can park the backing descriptor.
++      * Keep total == 0, which identifies a data section to older clients. */
++-    if (req->access == SECTION_MAP_READ && mapping->flags == SEC_FILE && mapping->fd)
+++    if (req->access == SECTION_MAP_READ && mapping->flags == SEC_FILE && mapping->fd &&
+++        ps5_readonly_data( mapping->fd ))
++     {
++         const char *path = get_fd_unix_name( mapping->fd );
++-        if (path && path[0] == '/' && strstr( path, "/Bundles2/" ))
+++        if (path && path[0] == '/')
++         {
++             size_t len = strlen( path ) + 1;
++             if (len <= get_reply_max_size()) set_reply_data( path, len );
++-- 
++2.43.0
++
+diff --git a/wine/ps5/pw_pc5_pacing.h b/wine/ps5/pw_pc5_pacing.h
+new file mode 100644
+index 0000000..9e6ee60
+--- /dev/null
++++ b/wine/ps5/pw_pc5_pacing.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef PW_PC5_PACING_H
++#define PW_PC5_PACING_H
++
++#include <stdint.h>
++#include <string.h>
++
++/* Count consecutive successful flips using one clock. A capped histogram
++ * preserves the real maximum and the number of long gaps independently. */
++typedef struct PwPc5Pacing {
++    uint32_t ms[129];
++    uint32_t count, over25, over50, max_us;
++} PwPc5Pacing;
++
++static inline void pw_pc5_pacing_note(PwPc5Pacing *s, uint64_t ns)
++{
++    uint64_t us = ns / 1000;
++    unsigned index = us >= 128000 ? 128 : (unsigned)((us + 500) / 1000);
++    ++s->ms[index];
++    ++s->count;
++    if (us > 25000) ++s->over25;
++    if (us > 50000) ++s->over50;
++    if (us > s->max_us) s->max_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
++}
++
++static inline unsigned pw_pc5_pacing_percentile(const PwPc5Pacing *s, unsigned percentile)
++{
++    if (!s->count) return 0;
++    unsigned remaining = (s->count * percentile + 99) / 100;
++    for (unsigned i = 0; i <= 128; ++i) {
++        if (remaining <= s->ms[i]) return i;
++        remaining -= s->ms[i];
++    }
++    return 128;
++}
++#endif
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+index a4058f4..8e816ca 100644
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -22,6 +22,7 @@
+ #endif
+ #include "pw_vk_radv_profile_wrap.h"
+ #include "pw_pc5_hud.h"
++#include "pw_pc5_pacing.h"
+ #include "pw_framegen.h"
+ #include "pw_mihawkgen.h"
+ #include <time.h>
+@@ -291,7 +292,8 @@ static struct {
+      * set, -1 not set since it was enabled; refused once, it isn't asked again. */
+     int hud_magnified, hud_magnify_refused;
+     PwPc5HudStats hud_stats;                /* PC5's numbers: the CPU, the temperatures, the memory */
+-    uint64_t flips, second_flips, second_at;
++    uint64_t flips, second_flips, second_at, last_flip;
++    PwPc5Pacing pacing;
+ } pc5 = { .shown = -1, .hud_magnified = -1,
+            .hud_stats = { .cpu_percent = -1, .cpu_top_percent = -1, .gpu_percent = -1, .cpu_celsius = -1, .soc_celsius = -1 } };
+ 
+@@ -416,6 +418,10 @@ int __wrap_sceVideoOutSubmitFlip(int32_t handle, int32_t buffer_index, uint32_t
+ 
+     if (result == 0) {
+         pc5_lock();
++        const uint64_t now = pc5_now_ns();
++        if (pc5.last_flip && now > pc5.last_flip)
++            pw_pc5_pacing_note(&pc5.pacing, now - pc5.last_flip);
++        pc5.last_flip = now;
+         pc5.shown = buffer_index;
+         pc5.flips++;
+         pc5_unlock();
+@@ -432,7 +438,8 @@ void pw_pc5_hud(int lines, int corner)
+ 
+     pc5_lock();
+     pc5.hud_corner = corner;
+-    pc5.second_at = 0;
++    pc5.second_at = pc5.last_flip = 0;
++    memset(&pc5.pacing, 0, sizeof(pc5.pacing));
+     pc5.hud_lines = (unsigned)lines & PW_PC5_HUD_FLAGS;
+     pc5_unlock();
+     if (!(lines & PW_PC5_HUD_ALL) && handle >= 0) {
+@@ -487,6 +494,7 @@ void pw_pc5_hud_tick(void)
+ {
+     int handle = __atomic_load_n(&videoout_handle, __ATOMIC_ACQUIRE), show = 0, second = 0;
+     PwPc5HudStats stats;
++    PwPc5Pacing sample;
+     uint64_t now = pc5_now_ns();
+ 
+     if (handle < 0) return;
+@@ -495,11 +503,11 @@ void pw_pc5_hud_tick(void)
+     stats.lines = pc5.hud_lines;
+     stats.fps = 0;
+     stats.frame_us = 0;
+-    if (pc5.hud_lines) {
++    {
+         if (!pc5.second_at) {
+             pc5.second_at = now;
+             pc5.second_flips = pc5.flips;
+-            show = !pc5.hud_enabled;
++            show = pc5.hud_lines && !pc5.hud_enabled;
+             second = 2;   /* the GPU's time starts being counted */
+         } else if (now - pc5.second_at >= 1000000000u) {
+             uint64_t frames = pc5.flips - pc5.second_flips, elapsed = now - pc5.second_at;
+@@ -508,7 +516,10 @@ void pw_pc5_hud_tick(void)
+             pc5.second_at = now;
+             pc5.second_flips = pc5.flips;
+             stats.seconds = ++pc5.hud_seconds;
+-            show = second = 1;
++            show = pc5.hud_lines != 0;
++            second = 1;
++            sample = pc5.pacing;
++            memset(&pc5.pacing, 0, sizeof(pc5.pacing));
+         }
+     }
+     pc5_unlock();
+@@ -516,8 +527,11 @@ void pw_pc5_hud_tick(void)
+      * a submission holds. */
+     stats.gpu_percent = second ? pc5_gpu_percent(now, second == 2) : -1;
+     if (second == 1)
+-        fprintf(stderr, "pw_pc5_hud: second fps=%u frame_us=%u gpu=%d cpu=%d busiest_cpu=%d\n", stats.fps,
+-                (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent, stats.cpu_top_percent);
++        fprintf(stderr, "pw_pc5_hud: second fps=%u frame_us=%u gpu=%d cpu=%d busiest_cpu=%d "
++                        "p50_ms=%u p95_ms=%u p99_ms=%u max_us=%u over25=%u over50=%u\n",
++                stats.fps, (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent, stats.cpu_top_percent,
++                pw_pc5_pacing_percentile(&sample, 50), pw_pc5_pacing_percentile(&sample, 95),
++                pw_pc5_pacing_percentile(&sample, 99), sample.max_us, sample.over25, sample.over50);
+     if (show) {
+         cursor_lock();
+         pc5_hud_show_locked(handle, &stats);
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index 8775e25..2e976bd 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -634,7 +634,7 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count)
+ {
+     PwWineDmemStats dmem_stats = { 0 };
+     PwWineHeapStats heap_stats;
+-    uint64_t values[19];
++    uint64_t values[22];
+ 
+     if (state > 0) pw_wine_dmem_stats(&dmem, &dmem_stats);
+     pw_wine_heap_stats(&heap_stats);
+@@ -657,6 +657,9 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count)
+     values[16] = CACHE_GET(cache_evictions);
+     values[17] = CACHE_GET(cache_errors);
+     values[18] = CACHE_GET(cache_views);
+-    for (unsigned int i = 0; i < count && i < 19; i++) out[i] = values[i];
+-    return 19;
++    values[19] = CACHE_GET(cache_time_us);
++    values[20] = count >= 22 ? __atomic_exchange_n(&cache_worst_us, 0, __ATOMIC_RELAXED) : 0;
++    values[21] = CACHE_GET(cache_slow);
++    for (unsigned int i = 0; i < count && i < 22; i++) out[i] = values[i];
++    return 22;
+ }
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index 85dbf12..f3cdeb3 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -1,5 +1,5 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+-/* Demand reads of immutable game bundles. Included by pw_wine_dmem_ps5.c.
++/* Demand reads of read-only game data. Included by pw_wine_dmem_ps5.c.
+  * The owner is virtual.c, under virtual_mutex. Only the diagnostic counters
+  * are also sampled from outside it. The fault path must never use Wine IPC,
+  * the heap, the path resolver or stdio. */
+@@ -8,10 +8,11 @@
+ 
+ #include <fcntl.h>
+ #include <stdint.h>
++#include <time.h>
+ 
+ enum {
+     FILE_BLOCK = 256 * 1024,         /* sixteen 16 KiB PS5 pages */
+-    FILE_MAX_VIEW = 128 * 1024 * 1024,
++    FILE_MAX_VIEW = 1024 * 1024 * 1024,
+     FILE_MAX_BLOCKS = FILE_MAX_VIEW / FILE_BLOCK,
+     FILE_HANDLES = 32,
+     FILE_SLOTS = 1536,               /* 384 MiB ceiling, shared across views */
+@@ -28,9 +29,9 @@ struct file_cache_view {
+     time_t modified;
+     int fd;
+     /* Entry i is the slot number plus one. A zero is not resident. */
+-    uint16_t slots[FILE_MAX_BLOCKS];
+-    uint64_t seen[FILE_MAX_BLOCKS / 64];
+-    char path[];
++    uint16_t *slots;
++    uint64_t *seen;
++    char *path;
+ };
+ 
+ struct file_cache_slot {
+@@ -44,6 +45,7 @@ struct file_cache_slot {
+ static struct file_cache_slot file_slots[FILE_SLOTS];
+ static struct file_cache_view *file_handles[FILE_HANDLES];
+ static unsigned file_hand, handle_hand, file_used, file_limit = FILE_SLOTS;
++static uint64_t cache_time_us, cache_worst_us, cache_slow;
+ static uint64_t cache_bytes, cache_misses, cache_refaults, cache_evictions, cache_errors, cache_views;
+ #define CACHE_GET(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+ #define CACHE_ADD(x,n) ((void)__atomic_fetch_add(&(x), (uint64_t)(n), __ATOMIC_RELAXED))
+@@ -143,7 +145,8 @@ static void file_pressure(void)
+     size_t avail = total_free_bytes(sceKernelGetDirectMemorySize());
+     if (avail < (512u << 20) && file_limit > FILE_MIN_SLOTS) {
+         file_limit = file_limit > FILE_MIN_SLOTS + 128 ? file_limit - 128 : FILE_MIN_SLOTS;
+-        while (file_used > file_limit && file_victim()) {}
++        /* Spread reclamation over subsequent misses to avoid a burst of
++         * 128 unmaps and kernel calls while virtual_mutex is held. */
+     } else if (avail > (1024u << 20) && file_limit < FILE_SLOTS) {
+         file_limit += 32;
+         if (file_limit > FILE_SLOTS) file_limit = FILE_SLOTS;
+@@ -171,6 +174,8 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     }
+     CACHE_ADD(cache_misses, 1);
+     file_pressure();
++    for (unsigned trim = 0; trim < 4 && file_used > file_limit; ++trim)
++        if (!file_victim()) break;
+     if (!(slot = file_get_slot())) return -1;
+     /* A short last block may release less than a full block. Reclaim
+      * enough neighbours to coalesce a run without draining the whole cache. */
+@@ -217,14 +222,19 @@ void *__wine_ps5_file_begin(void *address, size_t bytes, off_t offset, int fd, c
+ {
+     struct stat st;
+     size_t span = page_span(address, bytes);
+-    if (!path || path[0] != '/' || !strstr(path, "/Bundles2/") ||
+-        bytes < FILE_BLOCK || bytes > FILE_MAX_VIEW || offset < 0 ||
++    if (!path || path[0] != '/' || bytes < FILE_BLOCK * 2 || bytes > FILE_MAX_VIEW || offset < 0 ||
+         state <= 0 || !pw_wine_dmem_owns(&dmem, (uintptr_t)address, span)) return NULL;
+     size_t n = strlen(path);
+-    if (n < 11 || strcmp(path + n - 11, ".bundle.bin") || fstat(fd, &st) ||
+-        !S_ISREG(st.st_mode) || offset >= st.st_size) return NULL;
+-    struct file_cache_view *v = calloc(1, sizeof(*v) + n + 1);
++    if (n >= 1024 || fstat(fd, &st) || !S_ISREG(st.st_mode) || offset >= st.st_size ||
++        bytes > (uint64_t)(st.st_size - offset) + PAGE - 1) return NULL;
++    size_t blocks = (span + FILE_BLOCK - 1) / FILE_BLOCK;
++    if (blocks > FILE_MAX_BLOCKS) return NULL;
++    size_t words = (blocks + 63) / 64;
++    struct file_cache_view *v = calloc(1, sizeof(*v) + words * sizeof(uint64_t) + blocks * sizeof(uint16_t) + n + 1);
+     if (!v) return NULL;
++    v->seen = (uint64_t *)(v + 1);
++    v->slots = (uint16_t *)(v->seen + words);
++    v->path = (char *)(v->slots + blocks);
+     v->base = (uintptr_t)address;
+     v->span = span;
+     v->size = bytes;
+@@ -252,7 +262,17 @@ int __wine_ps5_file_fault(void *opaque, const void *address)
+     struct file_cache_view *v = opaque;
+     size_t delta = (uintptr_t)address - v->base;
+     int saved = errno;
++    if (delta < v->size && v->slots[delta / FILE_BLOCK]) return 0;
++    struct timespec start, end;
++    clock_gettime(CLOCK_MONOTONIC, &start);
+     int ret = delta < v->size ? file_fill(v, (unsigned)(delta / FILE_BLOCK), -1) : -1;
++    clock_gettime(CLOCK_MONOTONIC, &end);
++    uint64_t us = ((end.tv_sec - start.tv_sec) * INT64_C(1000000000) + end.tv_nsec - start.tv_nsec) / 1000;
++    CACHE_ADD(cache_time_us, us);
++    if (us >= 2000) CACHE_ADD(cache_slow, 1);
++    uint64_t worst = CACHE_GET(cache_worst_us);
++    while (us > worst && !__atomic_compare_exchange_n(&cache_worst_us, &worst, us, 0,
++                                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+     if (ret) CACHE_ADD(cache_errors, 1);
+     errno = saved;
+     return ret;
+-- 
+2.43.0
+

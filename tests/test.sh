@@ -46,6 +46,11 @@ upstream=("$PW/src/pw_game_profile.c" "$PW/src/pw_app_profile.c" "$PW/src/pw_pro
 common=(-std=c11 -Wall -Wextra -Wpedantic -Werror -D_DEFAULT_SOURCE -Ititle -I"$PW/src" -I"$PW/native" -I"$PW/include"
         -I"$PW/wine/ps5" -DFRIBIDI_LIB_STATIC -Ithird_party/fribidi-1.0.18/lib -Ithird_party/fribidi-1.0.18/pc5-config)
 bash tools/build-fribidi.sh "$out/fribidi" cc ar
+for case_name in test_wine_file_cache test_wine_dmem_compact; do
+    cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
+    "$out/$case_name"
+done
 # All programs that draw text use the exact same joining and bidi implementation.
 text_sources=(title/pc5_bidi.c "$out/fribidi/libfribidi-pc5.a")
 cc "${common[@]}" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DPC5_HEAP_ONLY \

@@ -110,6 +110,10 @@ static void scan_folder(const char *path, int drive, Pc5Source *out, int max, in
         /* A USB drive's PC5 folder: the games PC5 installed there, and its INSTALL folder,
          * which is looked in on its own (pc5_usb_install_dir). */
         if (!pc5_casecmp(entry->d_name, "PC5")) continue;
+        /* A partial Steam download may already contain an executable.
+         * Keep it in the downloader until the final record is in place. */
+        char journal[PC5_PATH];
+        if (!pc5_join(journal, sizeof(journal), inner, ".pc5-steam/journal.txt") && pc5_exists(journal)) continue;
         if (strlen(entry->d_name) >= PC5_NAME || ps5_app(inner) || !holds_program(inner, PC5_DEPTH)) continue;
         Pc5Source *source = &out[(*count)++];
         memset(source, 0, sizeof(*source));

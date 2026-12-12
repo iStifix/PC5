@@ -63,11 +63,16 @@ static void steam_take_loaded(Pc5Ui *ui)
 {
     pthread_mutex_lock(&ui->steam.lock);
     if (ui->steam.load_result > 0) {
+        uint32_t selected = ui->steam.menu < ui->steam.library.count
+            ? ui->steam.library.games[ui->steam.menu].appid : 0;
         pc5_steam_library_free(&ui->steam.library);
         ui->steam.library = ui->steam.loaded_library;
         memset(&ui->steam.loaded_library, 0, sizeof(ui->steam.loaded_library));
         ui->steam.load_result = 0;
-        if (ui->steam.menu >= ui->steam.library.count) ui->steam.menu = 0;
+        int i = 0;
+        while (i < ui->steam.library.count && ui->steam.library.games[i].appid != selected) ++i;
+        if (i == ui->steam.library.count && ui->screen == S_STEAM_GAME) go(ui, S_STEAM);
+        ui->steam.menu = i < ui->steam.library.count ? i : 0;
         ui->dirty = 1;
     } else if (ui->steam.load_result < 0 && ui->steam.load_signed_out) {
         /* Steam refused the sign-in (changed password, revoked): signed out, to sign in again */
@@ -92,8 +97,8 @@ static void steam_open(Pc5Ui *ui)
     }
     if (!ui->steam.library.count) {
         pc5_steam_library_cached(&ui->steam.library);
-        pc5_steam_mark_installed(&ui->steam.library, ui->root);
     }
+    pc5_steam_mark_installed(&ui->steam.library, ui->root);
     steam_load(ui);
     go(ui, S_STEAM);
 }
@@ -172,6 +177,28 @@ static void steam_typed(Pc5Ui *ui)
 
 /* ---- a download ---- */
 
+static void steam_drive_label(Pc5Ui *ui)
+{
+    SteamUi *steam = &ui->steam;
+    const char *drive = ui->button ? ui->where_usb : ui->root;
+    uint64_t bytes;
+    char space[32];
+    if (ui->button) {
+        const char *name = strrchr(drive, '/');
+        name = name ? name + 1 : drive;
+        pc5_tf(steam->drive_label, sizeof(steam->drive_label), "%s (%s)",
+               !strncmp(name, "ext", 3) ? T("Extended storage") : T("USB drive"), name);
+    } else pc5_copy(steam->drive_label, sizeof(steam->drive_label), T("Console storage"));
+    if (pc5_free_bytes(drive, &bytes)) pc5_copy(steam->drive_free, sizeof(steam->drive_free), "?");
+    else {
+        pc5_size_text(bytes, space, sizeof(space));
+        pc5_tf(steam->drive_free, sizeof(steam->drive_free), "%s free", space);
+    }
+    ui->dirty = 1;
+}
+
+static void steam_hand_to_install(Pc5Ui *ui, const char *folder);
+
 static void steam_job_begin(Pc5Ui *ui, int update)
 {
     char error[PC5_ERROR] = "";
@@ -180,6 +207,10 @@ static void steam_job_begin(Pc5Ui *ui, int update)
     if (ui->steam.job) {
         Pc5SteamStatus st;
         pc5_steam_status(ui->steam.job, &st);
+        if (ui->steam.job_app == g->appid || st.phase == PC5_STEAM_DONE) {
+            go(ui, S_STEAM_WORK);
+            return;
+        }
         if (st.phase < PC5_STEAM_DONE) {
             message(ui, 0, T("A Steam download is under way"), T("Wait for it to finish, or stop it, before starting another."),
                     S_STEAM);
@@ -192,10 +223,25 @@ static void steam_job_begin(Pc5Ui *ui, int update)
         char dir[PC5_PATH];
         if (!g->installed || pc5_game_folder(ui->root, g->installed_id, dir, sizeof(dir))) return;
         ui->steam.job = pc5_steam_update_begin(dir, error, sizeof(error));
-    } else if (!ui->install_dir[0]) {
-        pc5_copy(error, sizeof(error), T("PC5's INSTALL folder isn't there."));
     } else {
-        ui->steam.job = pc5_steam_install_begin(g->appid, g->name, ui->install_dir, gog_language(), error, sizeof(error));
+        char into[PC5_PATH], ready[PC5_PATH];
+        uint64_t room;
+        const char *drive = ui->button ? ui->where_usb : "";
+        if (pc5_steam_destination(ui->root, ui->install_dir, drive, into, sizeof(into))) {
+            pc5_copy(error, sizeof(error), T("The selected drive is unavailable. Check its connection and free space."));
+        } else if (!pc5_free_bytes(ui->root, &room) && room < pc5_install_needs_usb(NULL)) {
+            pc5_copy(error, sizeof(error), T("Free some space on the console for the game's Windows files."));
+        } else {
+            pc5_copy(ui->steam.job_drive, sizeof(ui->steam.job_drive), drive);
+            ui->steam.ready_folder[0] = 0;
+            ui->steam.job_app = g->appid;
+            if (pc5_steam_download_ready(into, g->appid, ready, sizeof(ready))) {
+                steam_hand_to_install(ui, ready);
+                return;
+            }
+            ui->steam.job = pc5_steam_install_begin(g->appid, g->name, into, gog_language(), error, sizeof(error));
+            if (ui->steam.job) say(ui, "PC5 Steam download destination=%s", into);
+        }
     }
     if (!ui->steam.job) {
         message(ui, 0, update ? T("The update can't start") : T("The download can't start"), TX(error), S_STEAM);
@@ -209,27 +255,28 @@ static void steam_job_begin(Pc5Ui *ui, int update)
     go(ui, S_STEAM_WORK);
 }
 
-/* A finished download: its folder read as one in the INSTALL folder, then PC5's install. */
+/* Use the exact verified folder even if there are more queued games than
+ * the USB browser can display. Remember the destination across screen changes. */
 static void steam_hand_to_install(Pc5Ui *ui, const char *folder)
 {
-    const char *folders[PC5_DRIVES + 2];
-    int n = 0;
-    usb_install_refresh(ui);
-    for (int i = 0, count = install_folders(ui, folders); i < count && n < 15; i++) ui->scan_roots[n++] = folders[i];
-    ui->scan_roots[n] = NULL;
-    ui->source_count = pc5_source_scan(ui->scan_roots, ui->sources, PC5_SOURCES);
+    const char *leaf = strrchr(folder, '/');
+    if (!leaf || !leaf[1] || pc5_steam_installed_app(folder) != ui->steam.job_app) {
+        message(ui, 0, T("PC5 can't read that folder"), T("Check that the USB drive is still plugged in."), S_STEAM);
+        return;
+    }
+    pc5_copy(ui->steam.ready_folder, sizeof(ui->steam.ready_folder), folder);
+    ui->sources[0] = (Pc5Source){ 0 };
+    pc5_copy(ui->sources[0].path, sizeof(ui->sources[0].path), folder);
+    pc5_copy(ui->sources[0].name, sizeof(ui->sources[0].name), leaf + 1);
+    ui->scan_roots[0] = ui->steam.job_drive[0] ? ui->steam.job_drive : ui->install_dir;
+    ui->scan_roots[1] = NULL;
+    ui->source_count = 1;
     ui->install_only = 1;
     ui->update_for = 0;
     memset(ui->ticked, 0, sizeof(ui->ticked));
-    for (int i = 0; i < ui->source_count; i++)
-        if (!strcmp(ui->sources[i].path, folder)) {
-            ui->menu = i;
-            ui->list_top = 0;
-            go(ui, S_READING);
-            return;
-        }
     ui->menu = 0;
-    go(ui, S_SOURCES);
+    ui->list_top = 0;
+    go(ui, S_READING);
 }
 
 /* ---- each frame ---- */
@@ -259,6 +306,11 @@ static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
         } else if ((k & accept) && ui->steam.library.count) {
             ui->button = 0;
             ui->steam.update_state = 0;
+            if (!ui->steam.library.games[ui->steam.menu].installed) {
+                ui->where_usb[0] = 0;
+                where_drives(ui);
+                steam_drive_label(ui);
+            }
             go(ui, S_STEAM_GAME);
         } else if ((k & PC5_KEY_SQUARE) && ui->steam.job) {
             go(ui, S_STEAM_WORK);
@@ -315,6 +367,11 @@ static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
         const Pc5SteamGame *g = ui->steam.menu < ui->steam.library.count ? &ui->steam.library.games[ui->steam.menu] : NULL;
         if (!g) { go(ui, S_STEAM); break; }
         if (k & back) { go(ui, S_STEAM); break; }
+        if (!g->installed && (k & (PC5_KEY_LEFT | PC5_KEY_RIGHT))) {
+            where_step(ui, (k & PC5_KEY_RIGHT) ? 1 : -1);
+            steam_drive_label(ui);
+            break;
+        }
         if (g->installed && (k & PC5_KEY_TRIANGLE) && !ui->steam.update_state) {
             char dir[PC5_PATH], error[PC5_ERROR] = "";
             int r = pc5_game_folder(ui->root, g->installed_id, dir, sizeof(dir)) ? -1
@@ -494,9 +551,8 @@ static void steam_draw_game(Pc5Ui *ui, Pc5Canvas *c)
     pc5_text(c, &ui->fonts, PC5_FACE_HEAD, (int)x + 64, (int)y + 110, C_TEXT, g->name, (int)w - 128, 0);
     const char *body;
     if (!g->installed)
-        body = T("PC5 downloads it from Steam, with the DLC you own, into its INSTALL folder, then installs it as any other "
-                 "game. A download that stops goes on where it was next time. A game whose copy protection needs Steam "
-                 "running may not start.");
+        body = T("Steam downloads directly to the selected drive. Choose the same drive to resume. "
+                 "Games that require the desktop Steam client may not start.");
     else if (ui->steam.update_state == 2)
         body = T("Steam has a newer build. Update downloads the files that changed and puts them over the game's; its saves "
                  "and settings stay.");
@@ -506,7 +562,20 @@ static void steam_draw_game(Pc5Ui *ui, Pc5Canvas *c)
         body = TX(ui->steam.update_error);
     else
         body = T("Installed. Check for a newer build with Triangle, or update it now.");
-    pc5_text_wrap(c, &ui->fonts, PC5_FACE_BODY, (int)x + 64, (int)y + 190, (int)w - 128, 6, 42, C_DIM, body, 0);
+    if (!g->installed) {
+        int left = (int)x + 64, width = (int)w - 128;
+        pc5_text(c, &ui->fonts, PC5_FACE_SMALL, left, (int)y + 168, C_DIM,
+                 ui->where_count ? T("Choose a drive with Left or Right") : T("Download location"), width, 0);
+        pc5_round_rect(c, left, y + 192, width, 80, 16, 0xff203652u);
+        pc5_round_frame(c, left, y + 192, width, 80, 16, 2, C_ACCENT);
+        if (ui->where_count) {
+            pc5_text(c, &ui->fonts, PC5_FACE_LABEL, left + 28, (int)y + 242, C_TEXT, "‹", 0, 1);
+            pc5_text(c, &ui->fonts, PC5_FACE_LABEL, left + width - 28, (int)y + 242, C_TEXT, "›", 0, 1);
+        }
+        pc5_text(c, &ui->fonts, PC5_FACE_LABEL, left + 56, (int)y + 242, C_TEXT, ui->steam.drive_label, width - 432, 0);
+        pc5_text(c, &ui->fonts, PC5_FACE_SMALL, left + width - 56, (int)y + 241, C_TEXT, ui->steam.drive_free, 296, 2);
+        pc5_text_wrap(c, &ui->fonts, PC5_FACE_BODY, left, (int)y + 328, width, 4, 38, C_DIM, body, 0);
+    } else pc5_text_wrap(c, &ui->fonts, PC5_FACE_BODY, (int)x + 64, (int)y + 190, (int)w - 128, 6, 42, C_DIM, body, 0);
     Hint list[3];
     int n = 0;
     list[n++] = (Hint){ accept_glyph(ui), g->installed ? T("Update") : T("Download and install") };

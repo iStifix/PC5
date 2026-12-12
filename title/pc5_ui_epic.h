@@ -166,7 +166,7 @@ static void epic_job_begin(Pc5Ui *ui)
 
 static void epic_hand_to_install(Pc5Ui *ui, const char *folder)
 {
-    const char *folders[PC5_DRIVES + 2];
+    const char *folders[PC5_DRIVES + 3];
     int n = 0;
     usb_install_refresh(ui);
     for (int i = 0, count = install_folders(ui, folders); i < count && n < 15; i++) ui->scan_roots[n++] = folders[i];

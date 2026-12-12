@@ -15,8 +15,6 @@
 #define PC5_STEAM_STORE_H
 #include "pc5.h"
 
-enum { PC5_STEAM_POE2 = 2694490 };
-
 /* The network: pc5_net.h's on the console, the tests' own. */
 typedef struct Pc5SteamNet {
     void *context;
@@ -91,6 +89,8 @@ int pc5_steam_library_load(Pc5SteamLibrary *library, char *error, size_t size, i
 int pc5_steam_library_cached(Pc5SteamLibrary *library);
 void pc5_steam_library_free(Pc5SteamLibrary *library);
 void pc5_steam_mark_installed(Pc5SteamLibrary *library, const char *root);
+/* A completed download awaiting registration on this volume. */
+int pc5_steam_download_ready(const char *install_dir, uint32_t appid, char *out, size_t size);
 
 /* ---- a download -------------------------------------------------------------------------- */
 

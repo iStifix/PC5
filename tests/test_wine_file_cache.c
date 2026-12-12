@@ -77,9 +77,9 @@ int main(void)
     enum { BLOCKS = 96, LENGTH = BLOCKS * FILE_BLOCK + 173 };
     char tmp[] = "/tmp/pc5-pager-XXXXXX", folder[256], file[512];
     assert(mkdtemp(tmp));
-    snprintf(folder, sizeof(folder), "%s/Bundles2", tmp);
+    snprintf(folder, sizeof(folder), "%s/Game Data", tmp);
     assert(!mkdir(folder, 0700));
-    snprintf(file, sizeof(file), "%s/demo.bundle.bin", folder);
+    snprintf(file, sizeof(file), "%s/world.pak", folder);
     int fd = open(file, O_RDWR | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0);
     static unsigned char block[FILE_BLOCK];

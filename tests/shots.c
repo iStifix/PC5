@@ -445,6 +445,15 @@ int main(int argc, char **argv)
     settle(ui);
     save("04c-focus-mode");
     step(ui, PC5_KEY_UP, 1);
+    step(ui, PC5_KEY_UP, 1);
+    save("04d-home-play");
+    step(ui, PC5_KEY_RIGHT, 1);
+    save("04e-home-options");
+    step(ui, PC5_KEY_ACCEPT, 1);
+    save("04f-home-options-menu");
+    step(ui, PC5_KEY_BACK, 1);
+    step(ui, PC5_KEY_DOWN, 1);
+    save("04g-home-covers");
     pc5_ui_destroy(ui);
 
     make_library(root, 40, 1);

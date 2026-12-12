@@ -239,7 +239,7 @@ static void gog_hand_to_install(Pc5Ui *ui, const char *folder)
             pc5_write_file(launch, line, strlen(line));
         }
     }
-    const char *folders[PC5_DRIVES + 2];
+    const char *folders[PC5_DRIVES + 3];
     int n = 0;
     usb_install_refresh(ui);
     for (int i = 0, count = install_folders(ui, folders); i < count && n < 15; i++) ui->scan_roots[n++] = folders[i];

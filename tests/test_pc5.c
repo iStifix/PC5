@@ -7224,35 +7224,6 @@ static void test_game(const char *fonts_path)
     CHECK(game.cover_tint == 0x203040u && game.settings.triggers == PC5_TRIGGERS_RUMBLE, "settings and colour: %06x",
           (unsigned)game.cover_tint);
     CHECK(!game.frame_generation && !getenv("PW_PC5_FRAMEGEN"), "no frame generation by default");
-    {
-        /* Both Path of Exile games can have the same program name. Use the Steam app,
-         * and forget the override on the very next start, including a non-Steam game. */
-        Pc5Info info = { .title = "Path of Exile 2", .folder = "Exile", .exe = "PathOfExileSteam.exe",
-                         .bits = 64, .api = PC5_API_D3D12 };
-        char notes[4096];
-        CHECK(!pc5_info_text(&info, notes, sizeof(notes)), "PoE 2 notes");
-        path(file, sizeof(file), "%s/prefixes/exile/pc5/info.txt", game_root);
-        write_text(file, notes);
-        path(file, sizeof(file), "%s/prefixes/exile/drive_c/Games/Exile/steam_appid.txt", game_root);
-        write_text(file, "2694490\n");
-        pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile 2");
-        const char *read_views = getenv("WINE_PS5_POE2_READ_VIEWS");
-        CHECK(read_views && !strcmp(read_views, "1"), "PoE 2 reads small data views");
-        path(file, sizeof(file), "%s/prefixes/exile/drive_c/Games/Exile/.pc5-steam/record.txt", game_root);
-        write_text(file, "app\t238960\n");
-        pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile");
-        CHECK(!getenv("WINE_PS5_POE2_READ_VIEWS"), "original PoE still maps data views");
-        write_text(file, "app\t2694490\n");
-        pc5_game_begin(&game, &ops, game_root, app, "exile", "Path of Exile 2");
-        CHECK(getenv("WINE_PS5_POE2_READ_VIEWS"), "PoE 2 from the Steam library");
-        path(file, sizeof(file), "%s/prefixes/exile-cached/pc5/identity.txt", game_root);
-        write_text(file, "steam_appid=2694490\n");
-        unsetenv("WINE_PS5_POE2_READ_VIEWS");
-        pc5_game_begin(&game, &ops, game_root, app, "exile-cached", "Path of Exile 2");
-        CHECK(getenv("WINE_PS5_POE2_READ_VIEWS"), "PoE 2 early launch reads app ID before Steam Online starts");
-        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
-        CHECK(!getenv("WINE_PS5_POE2_READ_VIEWS"), "no carryover to another game");
-    }
     CHECK(getenv("WINE_PS5_CURSOR_IDLE_MS") && !strcmp(getenv("WINE_PS5_CURSOR_IDLE_MS"), "0") &&
           getenv("WINE_PS5_KEYBOARD") && !strcmp(getenv("WINE_PS5_KEYBOARD"), "us"),
           "the pointer never hides by default, and the keyboard is the US one with no console language");
@@ -8208,7 +8179,38 @@ static void test_screens(const char *fonts)
     int neon = pc5_library_find(&library, "neondrift");
     CHECK(neon >= 0, "installed from the screens");
 
-    /* Play: the profile is written again, then the console asked. */
+    /* Home actions keep their game, including when the user holds the direction at either end. */
+    press(ui, PC5_KEY_UP, &canvas);
+    frames(ui, PC5_KEY_RIGHT, PC5_KEY_RIGHT, 32, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "game-menu") && !console.plays, "Home options open the game menu");
+    press(ui, PC5_KEY_BACK, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "game-menu"), "closing the menu restores its button");
+    press(ui, PC5_KEY_BACK, &canvas);
+    press(ui, PC5_KEY_BACK, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "library"), "Back from actions returns to covers");
+    {
+        char mark[PC5_PATH];
+        path(mark, sizeof(mark), "%s/prefixes/neondrift/pc5/favourite.txt", root);
+        press(ui, PC5_KEY_UP, &canvas);
+        press(ui, PC5_KEY_RIGHT, &canvas);
+        frames(ui, PC5_KEY_DOWN, PC5_KEY_DOWN, 32, &canvas);
+        press(ui, PC5_KEY_SQUARE, &canvas);
+        CHECK(pc5_is_file(mark), "holding Down from actions stops on the same cover");
+        press(ui, PC5_KEY_SQUARE, &canvas);
+        press(ui, PC5_KEY_DOWN, &canvas);
+        press(ui, PC5_KEY_SQUARE, &canvas);
+        CHECK(!pc5_is_file(mark), "Down from covers enters the artwork view");
+        frames(ui, PC5_KEY_UP, PC5_KEY_UP, 32, &canvas);
+        press(ui, PC5_KEY_TRIANGLE, &canvas);
+        CHECK(!strcmp(pc5_ui_screen(ui), "game-menu"), "Triangle still opens the game menu");
+        press(ui, PC5_KEY_BACK, &canvas);
+    }
+    /* Play from the action row: the same profile is written again, then the console asked. */
+    press(ui, PC5_KEY_UP, &canvas);
+    press(ui, PC5_KEY_RIGHT, &canvas);
+    frames(ui, PC5_KEY_LEFT, PC5_KEY_LEFT, 32, &canvas);
     press(ui, PC5_KEY_ACCEPT, &canvas);
     frames(ui, 0, 0, 3, &canvas);
     CHECK(console.plays == 0 && !strcmp(pc5_ui_screen(ui), "launch"), "the loading picture fading in first: %d",

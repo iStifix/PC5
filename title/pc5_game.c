@@ -493,7 +493,7 @@ static int64_t embedded_cabinet(int fd, uint64_t size, uint64_t *cab_size)
         size_t want = size - at < sizeof(buf) ? (size_t)(size - at) : sizeof(buf), have = 0;
         while (have < want) {
             size_t left = want - have;
-            if (left > sizeof(buf) - have) return -1;
+            if (left > sizeof(buf) || have > sizeof(buf) - left) return -1;
             ssize_t got = pread(fd, buf + have, left, (off_t)(at + have));
             if (got <= 0 || (size_t)got > left) return -1;
             have += (size_t)got;
@@ -2469,8 +2469,6 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     game->light_target = bright(game->cover_tint);
     game->trigger_amplitude = 0;
     game->resistance = game->settings.triggers == PC5_TRIGGERS_RESISTANCE || game->settings.triggers == PC5_TRIGGERS_BOTH;
-    /* Wine patch 1098 copies small read-only views. Only PoE 2 needs this,
-     * and other games can depend on seeing later writes through a mapping. */
     char steam_folder[PC5_PATH];
     uint32_t steam_appid = 0;
     if (root && root[0] && prefix && prefix[0] && strcmp(prefix, "default") &&
@@ -2480,10 +2478,6 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
         Pc5Identity identity;
         if (!pc5_identity_read(root, prefix, &identity)) steam_appid = identity.steam_appid;
     }
-    if (steam_appid == PC5_STEAM_POE2) {
-        setenv("WINE_PS5_POE2_READ_VIEWS", "1", 1);
-        say(game, "PC5 Path of Exile 2: direct reads enabled for app %u", steam_appid);
-    } else unsetenv("WINE_PS5_POE2_READ_VIEWS");
     if (prefix && app && app[0]) {
         int media = pc5_prefix_media(root, prefix, app);
         if (media) say(game, "PC5 prefix media %s", media > 0 ? "registered" : "registration failed");

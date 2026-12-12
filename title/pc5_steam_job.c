@@ -168,6 +168,22 @@ uint32_t pc5_steam_installed_app(const char *game_dir)
     return (uint32_t)strtoul(value, NULL, 10);
 }
 
+int pc5_steam_download_ready(const char *install_dir, uint32_t appid, char *out, size_t size)
+{
+    DIR *dir = opendir(install_dir);
+    if (!dir) return 0;
+    struct dirent *entry;
+    int found = 0;
+    while (!found && (entry = readdir(dir))) {
+        char path[PC5_PATH], journal[PC5_PATH];
+        if (entry->d_name[0] == '.' || pc5_join(path, sizeof(path), install_dir, entry->d_name) ||
+            pc5_format(journal, sizeof(journal), "%s/" META "/journal.txt", path) || pc5_exists(journal)) continue;
+        if (appid && pc5_steam_installed_app(path) == appid && !pc5_format(out, size, "%s", path)) found = 1;
+    }
+    closedir(dir);
+    return found;
+}
+
 int pc5_steam_launch_option(const char *game_dir, char *path, size_t path_size, char *arguments, size_t arguments_size,
                             char *working, size_t working_size)
 {
@@ -834,7 +850,7 @@ static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, con
         char need[32], have[32];
         pc5_size_text(left + (64u << 20), need, sizeof(need));
         pc5_size_text(free_bytes, have, sizeof(have));
-        snprintf(error, size, "The game needs %s more; the console has %s free.", need, have);
+        snprintf(error, size, "The game needs %s more. The selected drive has %s free.", need, have);
         fclose(out);
         pc5_free(written.hashes);
         return -1;
