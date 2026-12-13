@@ -1,0 +1,344 @@
+From 3560242a1bc91b173438a9b05e11d548f47a96a5 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 15:00:03 +0700
+Subject: [PATCH] PC5: serialize Wine event transfer and handle tagged waits
+
+---
+ .../patches/1109-ntdll-ps5-sync-handoff.patch | 328 ++++++++++++++++++
+ 1 file changed, 328 insertions(+)
+ create mode 100644 wine/patches/1109-ntdll-ps5-sync-handoff.patch
+
+diff --git a/wine/patches/1109-ntdll-ps5-sync-handoff.patch b/wine/patches/1109-ntdll-ps5-sync-handoff.patch
+new file mode 100644
+index 0000000..c3b1e3e
+--- /dev/null
++++ b/wine/patches/1109-ntdll-ps5-sync-handoff.patch
+@@ -0,0 +1,328 @@
++From 3cffb0c534356610fe68e970282deff11fbbb025 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sun, 13 Dec 2026 15:00:03 +0700
++Subject: [PATCH] ntdll: Serialize PS5 event handoff and preserve tagged handle
++ identity
++
++Transfer an outstanding event or semaphore count under the same stripe
++used by local mutations. A concurrent reset must not observe the empty
++server state before the old value has arrived.
++
++Use the server's h >> 2 identity for tagged waits, notifications, close
++and shared slot invalidation. Preserve the caller's IOCP tag in the
++actual I/O operation. Keep restricted and protected handles server-side
++and transfer state before enabling inheritance or close protection.
++
++Avoid wrapping the semaphore limit check. Correct the server diagnostics
++and declaration order for the PS5 compiler.
++---
++ dlls/ntdll/unix/file.c   |   5 ++
++ dlls/ntdll/unix/server.c |  13 +++--
++ dlls/ntdll/unix/sync.c   | 108 ++++++++++++++++++++++-----------------
++ 3 files changed, 73 insertions(+), 53 deletions(-)
++
++diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
++index 8e25081..8105f3e 100644
++--- a/dlls/ntdll/unix/file.c
+++++ b/dlls/ntdll/unix/file.c
++@@ -9286,6 +9286,11 @@ NTSTATUS WINAPI NtSetInformationObject( HANDLE handle, OBJECT_INFORMATION_CLASS
++ 
++         if (len < sizeof(*p)) return STATUS_INVALID_BUFFER_SIZE;
++ 
+++#ifdef __PROSPERO__
+++        /* Inherited objects must be visible to other processes. A failed
+++         * protected close also must not discard an in-process signal. */
+++        if (p->Inherit || p->ProtectFromClose) ps5_fast_sem_demote( handle );
+++#endif
++         SERVER_START_REQ( set_handle_info )
++         {
++             req->handle = wine_server_obj_handle( handle );
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++index aad7c7a..bc30d6a 100644
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -592,7 +592,8 @@ static unsigned int server_try_shared_sync_inprocess(HANDLE handle, unsigned int
++ /* Called under fd_cache_mutex through all existing mutex cache invalidations. */
++ static void server_clear_shared_sync_slot(HANDLE handle)
++ {
++-    uintptr_t *slot = shared_sync_slot(wine_server_obj_handle(handle), 0);
+++    /* Tagged handles bypass the shared lookup but still close the same slot. */
+++    uintptr_t *slot = shared_sync_slot(wine_server_obj_handle(handle) & ~3u, 0);
++     if (slot) __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
++ }
++ 
++@@ -689,12 +690,14 @@ unsigned int server_try_shared_sync(HANDLE handle, unsigned int operation, unsig
++ /* Caller already holds fd_cache_mutex, beside close_inproc_sync. */
++ void server_clear_shared_mutex_slot( HANDLE handle )
++ {
+++#ifdef WINE_INPROCESS_SERVER
+++    uintptr_t *slot = shared_mutex_slot( wine_server_obj_handle( handle ), 0 );
+++#endif
++ #ifdef __PROSPERO__
++     extern void ps5_fast_sem_close( HANDLE h );
++     ps5_fast_sem_close( handle );
++ #endif
++ #ifdef WINE_INPROCESS_SERVER
++-    uintptr_t *slot = shared_mutex_slot( wine_server_obj_handle( handle ), 0 );
++     server_clear_shared_sync_slot(handle);
++     if (slot) __atomic_store_n( slot, 0, __ATOMIC_RELEASE );
++ #endif
++@@ -785,7 +788,7 @@ unsigned int server_call_unlocked( void *req_ptr )
++     ret = wait_reply( data->reply_fd, req );
++     if (start && ps5_now_us() - start > 200000)
++         fprintf( stderr, "wine-ps5: slow request=%d ms=%llu tid=%04x\n", (int)req->u.req.request_header.req,
++-                 (ps5_now_us() - start) / 1000, (int)data->tid );
+++                 (unsigned long long)((ps5_now_us() - start) / 1000), (int)data->tid );
++     return ret;
++ }
++ 
++@@ -831,7 +834,7 @@ void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigse
++     mutex_lock( mutex );
++     if (ps5_now_us() - start > 100000)
++         fprintf( stderr, "wine-ps5: slow lock=%p ms=%llu tid=%04x caller=%p\n", (void *)mutex,
++-                 (ps5_now_us() - start) / 1000, (int)get_thread_data()->tid, __builtin_return_address( 0 ) );
+++                 (unsigned long long)((ps5_now_us() - start) / 1000), (int)get_thread_data()->tid, __builtin_return_address( 0 ) );
++ }
++ 
++ 
++@@ -2552,7 +2555,7 @@ void server_init_thread( struct thread_data *data )
++     data->pthread_id = pthread_self();
++     pthread_setspecific( thread_data_key, data );
++     if (data->ps5_spawn_us && ps5_now_us() - data->ps5_spawn_us > 100000)
++-        fprintf( stderr, "wine-ps5: slow thread start ms=%llu\n", (ps5_now_us() - data->ps5_spawn_us) / 1000 );
+++        fprintf( stderr, "wine-ps5: slow thread start ms=%llu\n", (unsigned long long)((ps5_now_us() - data->ps5_spawn_us) / 1000) );
++ 
++     reply_pipe = init_thread_pipe( data );
++ #ifdef WINE_INPROCESS_SERVER
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++index 28431e0..0980fa4 100644
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1012,6 +1012,14 @@ static inline struct ps5_fast_sem *ps5_fast_sem_slot( HANDLE h )
++     return &ps5_fast_sems[(v >> 2) & (PS5_FSEM_SLOTS - 1)];
++ }
++ 
+++/* The server indexes local handles by h >> 2. In particular an
+++ * OVERLAPPED event with the IOCP suppression bit still names the same
+++ * object. Keep the tags on the caller's handle for the I/O protocol. */
+++static inline BOOL ps5_fast_sem_matches( const struct ps5_fast_sem *s, HANDLE h )
+++{
+++    return s->handle == (HANDLE)((ULONG_PTR)h & ~(ULONG_PTR)3);
+++}
+++
++ static void ps5_fast_sem_wake_links( const unsigned short *links, int n )
++ {
++     int i;
++@@ -1068,7 +1076,7 @@ void ps5_fast_sem_close( HANDLE h )
++     pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++     s = ps5_fast_sem_slot( h );
++     pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++-    if (s->handle == h)
+++    if (s->handle && ps5_fast_sem_matches( s, h ))
++     {
++         n = s->linked_cnt;
++         if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
++@@ -1085,19 +1093,42 @@ void ps5_fast_sem_demote( HANDLE h )
++ {
++     struct ps5_fast_sem *s;
++     unsigned short links[PS5_FSEM_MAX_LINKS];
++-    int n = 0, kind = 0;
++-    LONG rem = 0;
++-    BOOL was_fast = FALSE;
+++    int n = 0;
++ 
++     if (!h) return;
++     pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++     s = ps5_fast_sem_slot( h );
++     pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++-    if (s->handle == h && s->state == 1)
++-    {
++-        was_fast = TRUE;
++-        kind = s->kind;
++-        rem = s->count;
+++    if (ps5_fast_sem_matches( s, h ) && s->state == 1)
+++    {
+++        /* Publish the pending state before allowing any user to fall
+++         * through to the server. Otherwise a reset could observe the
+++         * initially empty server event and race a late SET_EVENT. Only
+++         * direct non-waiting requests run under this stripe, never an
+++         * operation that can acquire fd_cache_mutex or a second stripe. */
+++        if (s->count)
+++        {
+++            if (s->kind == 0)
+++            {
+++                SERVER_START_REQ( release_semaphore )
+++                {
+++                    req->handle = wine_server_obj_handle( s->handle );
+++                    req->count  = s->count;
+++                    wine_server_call( req );
+++                }
+++                SERVER_END_REQ;
+++            }
+++            else
+++            {
+++                SERVER_START_REQ( event_op )
+++                {
+++                    req->handle = wine_server_obj_handle( s->handle );
+++                    req->op     = SET_EVENT;
+++                    wine_server_call( req );
+++                }
+++                SERVER_END_REQ;
+++            }
+++        }
++         n = s->linked_cnt;
++         if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
++         s->state = 2;
++@@ -1106,29 +1137,6 @@ void ps5_fast_sem_demote( HANDLE h )
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++     if (n > 0) ps5_fast_sem_wake_links( links, n );
++-    if (was_fast && rem > 0)
++-    {
++-        if (kind == 0)
++-        {
++-            SERVER_START_REQ( release_semaphore )
++-            {
++-                req->handle = wine_server_obj_handle( h );
++-                req->count  = rem;
++-                wine_server_call( req );
++-            }
++-            SERVER_END_REQ;
++-        }
++-        else
++-        {
++-            SERVER_START_REQ( event_op )
++-            {
++-                req->handle = wine_server_obj_handle( h );
++-                req->op     = SET_EVENT;
++-                wine_server_call( req );
++-            }
++-            SERVER_END_REQ;
++-        }
++-    }
++ }
++ #endif
++ 
++@@ -1142,7 +1150,9 @@ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJ
++     data_size_t len;
++     struct object_attributes *objattr;
++ #ifdef __PROSPERO__
++-    BOOL try_fast = (!attr || (!attr->ObjectName && !(attr->Attributes & OBJ_INHERIT)));
+++    const ACCESS_MASK required = SYNCHRONIZE | SEMAPHORE_MODIFY_STATE;
+++    BOOL try_fast = (access & required) == required &&
+++                    (!attr || (!attr->ObjectName && !(attr->Attributes & (OBJ_INHERIT | OBJ_PROTECT_CLOSE))));
++ #endif
++ 
++     TRACE( "access %#x, name %s, initial %d, max %d\n", access,
++@@ -1284,30 +1294,31 @@ NTSTATUS WINAPI NtReleaseSemaphore( HANDLE handle, ULONG count, ULONG *previous
++     TRACE( "handle %p, count %u, prev_count %p\n", handle, count, previous );
++ 
++ #ifdef __PROSPERO__
++-    if (handle && count > 0)
+++    if (handle)
++     {
++         struct ps5_fast_sem *s;
++         pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++-        if (s->handle == handle && s->state == 1 && s->kind == 0)
+++        if (ps5_fast_sem_matches( s, handle ) && s->state == 1 && s->kind == 0)
++         {
++             LONG prev = s->count;
++-            if ((ULONG)prev + count > (ULONG)s->max)
+++            if (count > (ULONG)(s->max - prev))
++             {
++                 pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++                 return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++             }
++-            s->count = prev + (LONG)count;
++-            if (count == 1) pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
++-            else pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
+++            if (count)
++             {
++                 unsigned short links[PS5_FSEM_MAX_LINKS];
++                 int n = s->linked_cnt;
+++                s->count = prev + count;
+++                pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
++                 if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
++                 pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++                 if (n > 0) ps5_fast_sem_wake_links( links, n );
++             }
+++            else pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++             if (previous) *previous = (ULONG)prev;
++             return STATUS_SUCCESS;
++         }
++@@ -1348,7 +1359,9 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
++     data_size_t len;
++     struct object_attributes *objattr;
++ #ifdef __PROSPERO__
++-    BOOL try_fast = (!attr || (!attr->ObjectName && !(attr->Attributes & OBJ_INHERIT)));
+++    const ACCESS_MASK required = SYNCHRONIZE | EVENT_MODIFY_STATE;
+++    BOOL try_fast = (access & required) == required &&
+++                    (!attr || (!attr->ObjectName && !(attr->Attributes & (OBJ_INHERIT | OBJ_PROTECT_CLOSE))));
++ #endif
++ 
++     TRACE( "access %#x, name %s, type %u, state %u\n", access,
++@@ -1452,15 +1465,14 @@ NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
++         pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++-        if (s->handle == handle && s->state == 1 && (s->kind == 1 || s->kind == 2))
+++        if (ps5_fast_sem_matches( s, handle ) && s->state == 1 && (s->kind == 1 || s->kind == 2))
++         {
++             LONG prev = s->count;
++             unsigned short links[PS5_FSEM_MAX_LINKS];
++             int n = s->linked_cnt;
++             if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
++             s->count = 1;
++-            if (s->kind == 2) pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
++-            else pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
+++            pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
++             pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++             if (n > 0) ps5_fast_sem_wake_links( links, n );
++             if (prev_state) *prev_state = prev;
++@@ -1516,7 +1528,7 @@ NTSTATUS WINAPI NtResetEvent( HANDLE handle, LONG *prev_state )
++         pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++-        if (s->handle == handle && s->state == 1 && (s->kind == 1 || s->kind == 2))
+++        if (ps5_fast_sem_matches( s, handle ) && s->state == 1 && (s->kind == 1 || s->kind == 2))
++         {
++             LONG prev = s->count;
++             s->count = 0;
++@@ -2722,7 +2734,7 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
++                 BOOL all_fast = TRUE;
++                 for (j = 0; j < uniq_n; j++) pthread_mutex_lock( &ps5_fast_locks[uniq[j]] );
++                 for (j = 0; j < count; j++)
++-                    if (slots[j]->handle != handles[j] || slots[j]->state != 1) { all_fast = FALSE; break; }
+++                    if (!ps5_fast_sem_matches( slots[j], handles[j] ) || slots[j]->state != 1) { all_fast = FALSE; break; }
++                 if (!all_fast)
++                 {
++                     for (j = uniq_n; j > 0; j--) pthread_mutex_unlock( &ps5_fast_locks[uniq[j - 1]] );
++@@ -2754,7 +2766,7 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
++                     if (uniq[j - 1] != s0) pthread_mutex_unlock( &ps5_fast_locks[uniq[j - 1]] );
++                 if (tmode == 0) wrc = pthread_cond_wait( &ps5_fast_conds[s0], &ps5_fast_locks[s0] );
++                 else wrc = pthread_cond_timedwait( &ps5_fast_conds[s0], &ps5_fast_locks[s0], &ts );
++-                if (slots[0]->handle == handles[0] && slots[0]->state == 1 && slots[0]->count > 0)
+++                if (ps5_fast_sem_matches( slots[0], handles[0] ) && slots[0]->state == 1 && slots[0]->count > 0)
++                 {
++                     if (slots[0]->kind != 2) slots[0]->count--;
++                     pthread_mutex_unlock( &ps5_fast_locks[s0] );
++@@ -2808,7 +2820,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
++         pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++-        while (s->handle == handle && s->state == 1)
+++        while (ps5_fast_sem_matches( s, handle ) && s->state == 1)
++         {
++             int wrc;
++             if (s->count > 0)
++@@ -2826,7 +2838,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
++             else wrc = pthread_cond_timedwait( ps5_fast_sem_cond( s ), ps5_fast_sem_lock( s ), &ts );
++             if (wrc == ETIMEDOUT)
++             {
++-                if (s->handle == handle && s->state == 1 && s->count > 0)
+++                if (ps5_fast_sem_matches( s, handle ) && s->state == 1 && s->count > 0)
++                 {
++                     if (s->kind != 2) s->count--;
++                     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );

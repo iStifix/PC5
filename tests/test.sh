@@ -53,6 +53,10 @@ for case_name in test_wine_file_cache test_wine_growing_file test_wine_dmem_comp
     "$out/$case_name"
 done
 # The patched direct-memory allocator and its PS5 adapter, using a memfd for the physical pool.
+cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
+    tests/test_wine_dmem_views.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_dmem_views"
+"$out/test_wine_dmem_views"
 for case_name in test_pw_wine_dmem test_pw_wine_dmem_ps5; do
     adapter=()
     if [[ $case_name == test_pw_wine_dmem_ps5 ]]; then
@@ -79,6 +83,7 @@ if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_va.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_private.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_page_edges.py "$PW/.deps/wine-ps5/source"
+    python3 tests/test_wine_fast_sync.py "$PW/.deps/wine-ps5/source"
 fi
 if [[ -f $PW/.deps/wine-host/source/dlls/kernelbase/debug.c ]]; then
     python3 tests/test_wine_counters.py "$PW/.deps/wine-host/source"

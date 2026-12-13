@@ -1,0 +1,94 @@
+From 9e652eafe705dd3ba469c1db227fa3fd1620c902 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 15:05:16 +0700
+Subject: [PATCH] PC5: isolate private views of Wine direct-memory sections
+
+Route fixed PAGE_WRITECOPY views to the private snapshot path. A fixed
+address alone used to select a shared physical mapping and made private
+writes visible to other views.
+
+Check descriptor bounds without wrapping, reject ambiguous sharing flags
+and propagate failed DMEM replacement or adoption to the mapping caller.
+---
+ wine/ps5/pw_wine_dmem_ps5.c | 42 +++++++++++++++++++++++++++++--------
+ 1 file changed, 33 insertions(+), 9 deletions(-)
+
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index 1e3518f..c19d7c3 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -469,18 +469,25 @@ void *__wine_ps5_mmap(void *address, size_t bytes, int protection, int flags, in
+         if (read_dmem_shm_header(fd, &hdr)) {
+             const size_t span = (flags & MAP_FIXED) ? (end - at)
+                                                     : ((bytes + PAGE - 1) & ~(size_t)(PAGE - 1));
++            const int kind = flags & (MAP_SHARED | MAP_PRIVATE);
+             uintptr_t cur;
+ 
+-            if (offset < 0 || (offset & (PAGE - 1)) || (uint64_t)offset + span > hdr.phys_size) {
++            if ((kind != MAP_SHARED && kind != MAP_PRIVATE) ||
++                !bytes || end < at || span < bytes || offset < 0 || (offset & (PAGE - 1)) ||
++                span > hdr.phys_size || (uint64_t)offset > hdr.phys_size - span ||
++                hdr.phys_offset > INT64_MAX - offset) {
+                 errno = EINVAL;
+                 return MAP_FAILED;
+             }
+-            if ((flags & MAP_FIXED) && (uintptr_t)address == at) {
++            if (kind == MAP_SHARED && (flags & MAP_FIXED) && (uintptr_t)address == at) {
+                 static int logged;
+ 
+                 for (cur = at; cur < end; cur += piece)
+-                    if (pw_wine_dmem_split(&dmem, cur, end - cur, &piece))
+-                        (void)pw_wine_dmem_replace(&dmem, cur, piece, 0);
++                    if (pw_wine_dmem_split(&dmem, cur, end - cur, &piece) &&
++                        pw_wine_dmem_replace(&dmem, cur, piece, 0)) {
++                        errno = ENOMEM;
++                        return MAP_FAILED;
++                    }
+                 if (map(NULL, at, span, hdr.phys_offset + offset)) {
+                     errno = ENOMEM;
+                     return MAP_FAILED;
+@@ -493,13 +500,28 @@ void *__wine_ps5_mmap(void *address, size_t bytes, int protection, int flags, in
+                     return MAP_FAILED;
+                 }
+                 for (cur = at; cur < end; cur += piece)
+-                    if (pw_wine_dmem_split(&dmem, cur, end - cur, &piece))
+-                        (void)pw_wine_dmem_adopt(&dmem, cur, piece);
++                    if (pw_wine_dmem_split(&dmem, cur, end - cur, &piece) &&
++                        pw_wine_dmem_adopt(&dmem, cur, piece)) {
++                        /* Restore the reservation, including any earlier
++                         * caller-backed pieces already entered in the table. */
++                        uintptr_t undo;
++                        for (undo = at; undo < cur; undo += piece)
++                            if (pw_wine_dmem_split(&dmem, undo, cur - undo, &piece)) {
++                                (void)pw_wine_dmem_replace(&dmem, undo, piece, 0);
++                            } else {
++                                (void)unmap(NULL, undo, piece);
++                                (void)reserve(NULL, undo, piece);
++                            }
++                        (void)unmap(NULL, cur, end - cur);
++                        (void)reserve(NULL, cur, end - cur);
++                        errno = ENOMEM;
++                        return MAP_FAILED;
++                    }
+                 if (!logged++)
+                     fprintf(stderr, "wine-ps5: shared anonymous view mapped in direct memory (%zu bytes at %p)\n",
+                             span, address);
+                 return address;
+-            } else if ((flags & MAP_SHARED) && !(flags & MAP_FIXED)) {
++            } else if (kind == MAP_SHARED && !(flags & MAP_FIXED)) {
+                 void *mapped = NULL;
+                 int mrc = sceKernelMapDirectMemory(&mapped, span, map_protection, 0, hdr.phys_offset + offset, PAGE);
+                 if (mrc || !mapped) {
+@@ -513,8 +535,10 @@ void *__wine_ps5_mmap(void *address, size_t bytes, int protection, int flags, in
+                     return MAP_FAILED;
+                 }
+                 return mapped;
+-            } else if ((flags & MAP_FIXED) && (uintptr_t)address == at) {
+-                /* MAP_PRIVATE (copy-on-write) view of a direct-memory anonymous section. */
++            } else if (kind == MAP_PRIVATE && (flags & MAP_FIXED) && (uintptr_t)address == at) {
++                /* A second direct map would alias the server's physical pages.
++                 * Wine requests MAP_PRIVATE for PAGE_WRITECOPY. Take a private
++                 * snapshot before returning the view to the application. */
+                 void *tmp = NULL;
+                 int mrc = sceKernelMapDirectMemory(&tmp, span, map_protection, 0, hdr.phys_offset + offset, PAGE);
+                 if (mrc || !tmp) {
