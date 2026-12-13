@@ -1,0 +1,501 @@
+From eefb663cf63dcfc8105a710601b6e3ffbd042afb Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 20:40:03 +0700
+Subject: [PATCH] PC5: support real IPv4 echo requests in Wine titles without
+ nsiproxy
+
+---
+ .../1112-iphlpapi-ipv4-echo-without-nsi.patch | 484 ++++++++++++++++++
+ 1 file changed, 484 insertions(+)
+ create mode 100644 wine/patches/1112-iphlpapi-ipv4-echo-without-nsi.patch
+
+diff --git a/wine/patches/1112-iphlpapi-ipv4-echo-without-nsi.patch b/wine/patches/1112-iphlpapi-ipv4-echo-without-nsi.patch
+new file mode 100644
+index 0000000..1c5e5ef
+--- /dev/null
++++ b/wine/patches/1112-iphlpapi-ipv4-echo-without-nsi.patch
+@@ -0,0 +1,484 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sun, 13 Dec 2026 20:40:03 +0700
++Subject: [PATCH] iphlpapi: multiplex IPv4 echo via Winsock when the NSI device
++ is absent
++
++Without winedevice a title cannot open the NSI driver. Use one shared socket and an event-driven reader for synchronous, event and APC requests. Validate addresses, serials, payload and checksum before reporting a measured RTT. Keep the normal NSI and IPv6 paths intact.
++---
++ dlls/iphlpapi/iphlpapi_main.c | 412 +++++++++++++++++++++++++++++++++-
++ 1 file changed, 408 insertions(+), 4 deletions(-)
++
++diff --git a/dlls/iphlpapi/iphlpapi_main.c b/dlls/iphlpapi/iphlpapi_main.c
++index de359f5..071a659 100644
++--- a/dlls/iphlpapi/iphlpapi_main.c
+++++ b/dlls/iphlpapi/iphlpapi_main.c
++@@ -5134,6 +5134,387 @@ static void CALLBACK icmp_iocp_callback( DWORD error, DWORD count, OVERLAPPED *o
++     free( ctx );
++ }
++ 
+++/* A PS5 title runs without winedevice and its NSI driver. Keep a single
+++ * IPv4 listener for all handles. The sender never waits for a reply under
+++ * this lock. Each accepted operation owns its output until completion,
+++ * independently of IcmpCloseHandle, as it does with nsiproxy. */
+++struct local_echo
+++{
+++    ICMP_ECHO_REPLY *reply;
+++    DWORD capacity, serial, timeout;
+++    IPAddr src, dst;
+++    WORD size;
+++    LONGLONG sent;
+++    HANDLE event;
+++    struct icmp_apc_ctxt *apc;
+++};
+++
+++static SRWLOCK echo_lock = SRWLOCK_INIT;
+++static struct
+++{
+++    SOCKET socket;
+++    HANDLE wake, readable;
+++    unsigned int users, pending;
+++    DWORD serial;
+++    struct local_echo slots[256]; /* same outstanding limit as nsiproxy */
+++    BYTE tx[65536], rx[65536];
+++} echo;
+++
+++static LONGLONG echo_ticks(void)
+++{
+++    LARGE_INTEGER now;
+++    NtQueryPerformanceCounter( &now, NULL ); /* Wine uses 100 ns units */
+++    return now.QuadPart;
+++}
+++
+++static WORD echo_checksum( const BYTE *data, unsigned int size )
+++{
+++    unsigned int sum = 0;
+++    while (size >= 2)
+++    {
+++        sum += (data[0] << 8) | data[1];
+++        data += 2;
+++        size -= 2;
+++    }
+++    if (size) sum += data[0] << 8;
+++    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+++    return (WORD)~sum;
+++}
+++
+++/* Publish the reply before waking the caller. No accesses to its memory
+++ * are permitted after SetEvent or queuing the APC. */
+++static void echo_complete( struct local_echo *op, DWORD status, const BYTE *ip, DWORD elapsed )
+++{
+++    ICMP_ECHO_REPLY *out = op->reply;
+++    DWORD used = sizeof(*out), options = ip ? (ip[0] & 15) * 4 - 20 : 0;
+++    WORD size = status == IP_SUCCESS ? op->size : 0;
+++
+++    memset( out, 0, sizeof(*out) );
+++    if (used + options + size > op->capacity) status = IP_BUF_TOO_SMALL;
+++    else if (ip)
+++    {
+++        memcpy( &out->Address, ip + 12, sizeof(out->Address) );
+++        out->Options.Tos = ip[1];
+++        out->Options.Flags = ip[6] >> 5;
+++        out->Options.Ttl = ip[8];
+++        if (options)
+++        {
+++            out->Options.OptionsSize = options;
+++            out->Options.OptionsData = (BYTE *)(out + 1);
+++            memcpy( out + 1, ip + 20, options );
+++            used += options;
+++        }
+++        out->Data = (BYTE *)out + used;
+++        out->DataSize = size;
+++        if (size) memcpy( out->Data, ip + 20 + options + 8, size );
+++        used += size;
+++        out->RoundTripTime = elapsed;
+++        out->Reserved = 1;
+++    }
+++    out->Status = status;
+++    op->reply = NULL;
+++    --echo.pending;
+++    if (op->event) SetEvent( op->event );
+++    else
+++    {
+++        op->apc->iosb.Status = STATUS_SUCCESS;
+++        op->apc->iosb.Information = used;
+++        icmp_iocp_callback( 0, used, (OVERLAPPED *)op->apc );
+++    }
+++}
+++
+++/* Raw IPv4 sockets see unrelated traffic, including the requests on
+++ * loopback. For errors match the quoted destination and original header
+++ * instead of the router reporting the error. */
+++static void echo_receive( const BYTE *ip, unsigned int len, LONGLONG now )
+++{
+++    const BYTE *icmp;
+++    DWORD serial, status = IP_SUCCESS;
+++    unsigned int hlen, inner;
+++    IPAddr src, dst;
+++    struct local_echo *op;
+++
+++    if (len < 28 || ip[0] >> 4 != 4 || ip[9] != IPPROTO_ICMP) return;
+++    hlen = (ip[0] & 15) * 4;
+++    if (hlen < 20 || hlen + 8 > len) return;
+++    icmp = ip + hlen;
+++    len -= hlen;
+++    if (echo_checksum( icmp, len )) return;
+++    if (icmp[0] == ICMP4_ECHO_REPLY)
+++    {
+++        if (icmp[1]) return;
+++        memcpy( &dst, ip + 12, sizeof(dst) );
+++        memcpy( &src, ip + 16, sizeof(src) );
+++    }
+++    else
+++    {
+++        static const DWORD unreach[] =
+++        {
+++            IP_DEST_NET_UNREACHABLE, IP_DEST_HOST_UNREACHABLE, IP_DEST_PROT_UNREACHABLE,
+++            IP_DEST_PORT_UNREACHABLE, IP_PACKET_TOO_BIG, IP_BAD_ROUTE, IP_DEST_NET_UNREACHABLE
+++        };
+++        const BYTE *quoted = icmp + 8;
+++        if (len < 36 || quoted[0] >> 4 != 4 || quoted[9] != IPPROTO_ICMP) return;
+++        inner = (quoted[0] & 15) * 4;
+++        if (inner < 20 || inner + 16 > len) return;
+++        switch (icmp[0])
+++        {
+++        case ICMP4_DST_UNREACH:
+++            status = icmp[1] < ARRAY_SIZE(unreach) ? unreach[icmp[1]] : IP_DEST_HOST_UNREACHABLE;
+++            break;
+++        case ICMP4_TIME_EXCEEDED:
+++            status = icmp[1] == 1 ? IP_TTL_EXPIRED_REASSEM : IP_TTL_EXPIRED_TRANSIT;
+++            break;
+++        case ICMP4_PARAM_PROB: status = IP_PARAM_PROBLEM; break;
+++        case ICMP4_SOURCE_QUENCH: status = IP_SOURCE_QUENCH; break;
+++        default: return;
+++        }
+++        memcpy( &src, quoted + 12, sizeof(src) );
+++        memcpy( &dst, quoted + 16, sizeof(dst) );
+++        icmp = quoted + inner;
+++        if (icmp[0] != ICMP4_ECHO_REQUEST || icmp[1]) return;
+++    }
+++    memcpy( &serial, icmp + 4, sizeof(serial) );
+++    serial = ntohl( serial );
+++    op = &echo.slots[serial % ARRAY_SIZE(echo.slots)];
+++    if (!op->reply || serial != op->serial || op->dst != dst || (op->src && op->src != src)) return;
+++    if (status == IP_SUCCESS && (len != 8u + op->size || memcmp( op->reply + 1, icmp + 8, op->size ))) return;
+++    if (now - op->sent >= (LONGLONG)op->timeout * 10000)
+++        echo_complete( op, IP_REQ_TIMED_OUT, NULL, 0 );
+++    else
+++        echo_complete( op, status, ip, (now - op->sent) / 10000 );
+++}
+++
+++static void echo_stop(void)
+++{
+++    if (echo.socket != INVALID_SOCKET) closesocket( echo.socket );
+++    if (echo.readable) CloseHandle( echo.readable );
+++    if (echo.wake) CloseHandle( echo.wake );
+++    echo.wake = echo.readable = NULL;
+++    WSACleanup();
+++}
+++
+++static DWORD WINAPI echo_worker( void *module )
+++{
+++    HANDLE events[2] = {echo.readable, echo.wake};
+++    DWORD result = WAIT_OBJECT_0 + 1;
+++
+++    for (;;)
+++    {
+++        DWORD wait = INFINITE;
+++        unsigned int i;
+++        LONGLONG now;
+++        BOOL failed = result == WAIT_FAILED;
+++
+++        AcquireSRWLockExclusive( &echo_lock );
+++        if (result == WAIT_OBJECT_0)
+++        {
+++            WSANETWORKEVENTS mask;
+++            if (WSAEnumNetworkEvents( echo.socket, echo.readable, &mask )) failed = TRUE;
+++            else for (i = 0; i < 32; ++i)
+++            {
+++                int n = recvfrom( echo.socket, (char *)echo.rx, sizeof(echo.rx), 0, NULL, NULL );
+++                if (n == SOCKET_ERROR)
+++                {
+++                    if (WSAGetLastError() != WSAEWOULDBLOCK) failed = TRUE;
+++                    break;
+++                }
+++                echo_receive( echo.rx, n, echo_ticks() );
+++            }
+++        }
+++        now = echo_ticks();
+++        for (i = 0; echo.pending && i < ARRAY_SIZE(echo.slots); ++i)
+++        {
+++            struct local_echo *op = &echo.slots[i];
+++            LONGLONG left;
+++            if (!op->reply) continue;
+++            left = op->sent + (LONGLONG)op->timeout * 10000 - now;
+++            if (failed || left <= 0)
+++                echo_complete( op, failed ? IP_GENERAL_FAILURE : IP_REQ_TIMED_OUT, NULL, 0 );
+++            else
+++                wait = min( wait, min( INFINITE - 1, (ULONGLONG)(left + 9999) / 10000 ) );
+++        }
+++        if ((!echo.users && !echo.pending) || failed)
+++        {
+++            echo_stop();
+++            ReleaseSRWLockExclusive( &echo_lock );
+++            FreeLibraryAndExitThread( module, 0 );
+++        }
+++        ReleaseSRWLockExclusive( &echo_lock );
+++        result = WaitForMultipleObjects( ARRAY_SIZE(events), events, FALSE, wait );
+++    }
+++}
+++
+++static DWORD echo_start( HMODULE module )
+++{
+++    HANDLE thread;
+++    WSADATA wsa;
+++    DWORD error;
+++
+++    if ((error = WSAStartup( MAKEWORD(2,2), &wsa ))) return error;
+++    echo.socket = WSASocketW( AF_INET, SOCK_RAW, IPPROTO_ICMP, NULL, 0,
+++                              WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT );
+++    if (echo.socket == INVALID_SOCKET ||
+++        !(echo.wake = CreateEventW( NULL, FALSE, FALSE, NULL )) ||
+++        !(echo.readable = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
+++        WSAEventSelect( echo.socket, echo.readable, FD_READ ) ||
+++        !(thread = CreateThread( NULL, 0, echo_worker, module, 0, NULL )))
+++    {
+++        error = GetLastError();
+++        echo_stop();
+++        return error == WSAEACCES ? ERROR_ACCESS_DENIED : error;
+++    }
+++    if (!echo.serial) echo.serial = (GetCurrentProcessId() << 16) ^ (DWORD)echo_ticks();
+++    CloseHandle( thread );
+++    return ERROR_SUCCESS;
+++}
+++
+++static DWORD echo_open(void)
+++{
+++    DWORD error = ERROR_SUCCESS;
+++    HMODULE module;
+++
+++    /* Do not take the loader lock while holding echo_lock. */
+++    if (!GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (WCHAR *)echo_worker, &module ))
+++        return GetLastError();
+++    AcquireSRWLockExclusive( &echo_lock );
+++    if (!echo.wake && !(error = echo_start( module ))) module = NULL;
+++    if (!error) ++echo.users;
+++    ReleaseSRWLockExclusive( &echo_lock );
+++    if (module) FreeLibrary( module );
+++    return error;
+++}
+++
+++static void echo_close(void)
+++{
+++    AcquireSRWLockExclusive( &echo_lock );
+++    if (!--echo.users && echo.wake) SetEvent( echo.wake );
+++    ReleaseSRWLockExclusive( &echo_lock );
+++}
+++
+++/* Non-default IPv4 options belong to one send only. A transient sender
+++ * leaves the common listener's source, TTL and other options unchanged. */
+++static DWORD echo_send( struct local_echo *op, const void *request, const IP_OPTION_INFORMATION *opts )
+++{
+++    struct sockaddr_in addr = { .sin_family = AF_INET };
+++    SOCKET sock = echo.socket;
+++    BYTE *p = echo.tx;
+++    DWORD serial = htonl( op->serial ), error = ERROR_SUCCESS;
+++    WORD sum;
+++    int value;
+++
+++    if (op->src || (opts && (opts->Ttl || opts->Tos || opts->Flags || opts->OptionsSize)))
+++    {
+++        sock = WSASocketW( AF_INET, SOCK_RAW, IPPROTO_ICMP, NULL, 0,
+++                           WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT );
+++        if (sock == INVALID_SOCKET) return WSAGetLastError();
+++        addr.sin_addr.s_addr = op->src;
+++        if (op->src && bind( sock, (struct sockaddr *)&addr, sizeof(addr) ))
+++        {
+++            error = ERROR_INVALID_NETNAME;
+++            goto done;
+++        }
+++        if (opts)
+++        {
+++            if (((value = opts->Ttl) && setsockopt( sock, IPPROTO_IP, IP_TTL, (char *)&value, sizeof(value) )) ||
+++                ((value = opts->Tos) && setsockopt( sock, IPPROTO_IP, IP_TOS, (char *)&value, sizeof(value) )) ||
+++                ((value = opts->Flags & IP_FLAG_DF) && setsockopt( sock, IPPROTO_IP, IP_DONTFRAGMENT,
+++                                                                   (char *)&value, sizeof(value) )) ||
+++                (opts->OptionsSize && setsockopt( sock, IPPROTO_IP, IP_OPTIONS, (char *)opts->OptionsData,
+++                                                  opts->OptionsSize )))
+++            {
+++                error = IP_BAD_OPTION;
+++                goto done;
+++            }
+++        }
+++    }
+++    addr.sin_addr.s_addr = op->dst;
+++    p[0] = ICMP4_ECHO_REQUEST;
+++    p[1] = p[2] = p[3] = 0;
+++    memcpy( p + 4, &serial, sizeof(serial) );
+++    if (op->size) memcpy( p + 8, request, op->size );
+++    sum = echo_checksum( p, 8 + op->size );
+++    p[2] = sum >> 8;
+++    p[3] = sum;
+++    op->sent = echo_ticks();
+++    if (sendto( sock, (char *)p, 8 + op->size, 0, (struct sockaddr *)&addr, sizeof(addr) ) == SOCKET_ERROR)
+++    {
+++        switch ((error = WSAGetLastError()))
+++        {
+++        case WSAENETUNREACH: error = IP_DEST_NET_UNREACHABLE; break;
+++        case WSAEHOSTUNREACH: error = IP_DEST_HOST_UNREACHABLE; break;
+++        case WSAEMSGSIZE: error = IP_PACKET_TOO_BIG; break;
+++        case WSAEACCES: error = ERROR_ACCESS_DENIED; break;
+++        }
+++    }
+++    else if (op->size) memcpy( op->reply + 1, p + 8, op->size );
+++done:
+++    if (sock != echo.socket) closesocket( sock );
+++    return error;
+++}
+++
+++static DWORD local_echo_request( HANDLE event, PIO_APC_ROUTINE apc, void *context, IPAddr src, IPAddr dst,
+++                                 void *request, WORD size, IP_OPTION_INFORMATION *opts, ICMP_ECHO_REPLY *out,
+++                                 DWORD capacity, DWORD timeout )
+++{
+++    struct icmp_apc_ctxt *ctx = NULL;
+++    struct local_echo *op;
+++    HANDLE sync = NULL;
+++    DWORD error = ERROR_SUCCESS;
+++
+++    if (!dst) error = ERROR_INVALID_NETNAME;
+++    else if (!out || capacity < sizeof(*out) || (size && !request) || !timeout) error = ERROR_INVALID_PARAMETER;
+++    else if (capacity < sizeof(*out) + size) error = IP_GENERAL_FAILURE;
+++    else if (opts && (opts->OptionsSize > MAX_OPT_SIZE || (opts->OptionsSize && !opts->OptionsData))) error = IP_BAD_OPTION;
+++    else if (size > 65535 - 28 - (opts ? opts->OptionsSize : 0)) error = IP_PACKET_TOO_BIG;
+++    else if (event)
+++    {
+++        if (!ResetEvent( event )) error = GetLastError();
+++    }
+++    else if (apc)
+++    {
+++        if (!(ctx = calloc( 1, sizeof(*ctx) ))) error = ERROR_NOT_ENOUGH_MEMORY;
+++        else
+++        {
+++            ctx->apc_routine = apc;
+++            ctx->apc_ctxt = context;
+++            if (!DuplicateHandle( GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+++                                  &ctx->thread, 0, FALSE, DUPLICATE_SAME_ACCESS )) error = GetLastError();
+++        }
+++    }
+++    else if (!(sync = CreateEventW( NULL, FALSE, FALSE, NULL ))) error = GetLastError();
+++    if (!error)
+++    {
+++        AcquireSRWLockExclusive( &echo_lock );
+++        if (!echo.wake) error = IP_GENERAL_FAILURE;
+++        else if (echo.pending == ARRAY_SIZE(echo.slots)) error = IP_NO_RESOURCES;
+++        else
+++        {
+++            do op = &echo.slots[++echo.serial % ARRAY_SIZE(echo.slots)]; while (op->reply);
+++            *op = (struct local_echo){ .reply = out, .capacity = capacity, .serial = echo.serial,
+++                                      .timeout = timeout, .src = src, .dst = dst, .size = size,
+++                                      .event = event ? event : sync, .apc = ctx };
+++            if ((error = echo_send( op, request, opts ))) op->reply = NULL;
+++            else
+++            {
+++                ++echo.pending;
+++                SetEvent( echo.wake );
+++            }
+++        }
+++        ReleaseSRWLockExclusive( &echo_lock );
+++    }
+++    if (error)
+++    {
+++        if (ctx && ctx->thread) CloseHandle( ctx->thread );
+++        free( ctx );
+++    }
+++    else if (!sync) error = ERROR_IO_PENDING;
+++    else WaitForSingleObject( sync, INFINITE );
+++    if (sync) CloseHandle( sync );
+++    SetLastError( error );
+++    return error ? 0 : IcmpParseReplies( out, capacity );
+++}
+++
++ /***********************************************************************
++  *    IcmpCloseHandle (IPHLPAPI.@)
++  */
++@@ -5146,7 +5527,8 @@ BOOL WINAPI IcmpCloseHandle( HANDLE handle )
++ 
++     data = (struct icmp_handle_data *)handle;
++ 
++-    CloseHandle( data->nsi_device );
+++    if (data->nsi_device == INVALID_HANDLE_VALUE) echo_close();
+++    else CloseHandle( data->nsi_device );
++     HeapFree( GetProcessHeap(), 0, data );
++     return TRUE;
++ }
++@@ -5154,7 +5536,7 @@ BOOL WINAPI IcmpCloseHandle( HANDLE handle )
++ /***********************************************************************
++  *    IcmpCreateFile (IPHLPAPI.@)
++  */
++-HANDLE WINAPI IcmpCreateFile( void )
+++static HANDLE create_icmp_handle( BOOL ipv4 )
++ {
++     struct icmp_handle_data *data = HeapAlloc( GetProcessHeap(), 0, sizeof(*data) );
++ 
++@@ -5168,7 +5550,18 @@ HANDLE WINAPI IcmpCreateFile( void )
++                                     FILE_FLAG_OVERLAPPED, NULL );
++     if (data->nsi_device == INVALID_HANDLE_VALUE)
++     {
+++        DWORD error = GetLastError();
+++        if (ipv4 && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ||
+++                     error == ERROR_INVALID_NAME || error == ERROR_BAD_UNIT))
+++        {
+++            static LONG reported;
+++            error = echo_open();
+++            if (!error) return (HANDLE)data;
+++            if (!InterlockedExchange( &reported, 1 ))
+++                ERR( "Couldn't open the IPv4 echo socket without NSI, error %lu.\n", error );
+++        }
++         HeapFree( GetProcessHeap(), 0, data );
+++        SetLastError( error );
++         return INVALID_HANDLE_VALUE;
++     }
++     if (!BindIoCompletionCallback( data->nsi_device, icmp_iocp_callback, 0 ))
++@@ -5181,6 +5574,11 @@ HANDLE WINAPI IcmpCreateFile( void )
++     return (HANDLE)data;
++ }
++ 
+++HANDLE WINAPI IcmpCreateFile( void )
+++{
+++    return create_icmp_handle( TRUE );
+++}
+++
++ /******************************************************************
++  *    IcmpParseReplies (IPHLPAPI.@)
++  */
++@@ -5229,7 +5627,8 @@ static NTSTATUS icmp_send_echo( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc
++     HANDLE request_event = NULL;
++     NTSTATUS status;
++ 
++-    if (handle == INVALID_HANDLE_VALUE || !reply) return STATUS_INVALID_PARAMETER;
+++    if (!handle || handle == INVALID_HANDLE_VALUE || !reply || data->nsi_device == INVALID_HANDLE_VALUE)
+++        return STATUS_INVALID_PARAMETER;
++ 
++     opt_size = opts ? (opts->OptionsSize + 3) & ~3 : 0;
++     in_size = FIELD_OFFSET(struct nsiproxy_icmp_echo, data[opt_size + request_size]);
++@@ -5313,6 +5712,11 @@ DWORD WINAPI IcmpSendEcho2Ex( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_r
++     TRACE( "(%p %p %p %p %#lx %#lx %p %u %p %p %lu %lu).\n", handle, event, apc_routine, apc_ctxt, src, dst,
++            request, request_size, opts, reply, reply_size, timeout );
++ 
+++    if (handle && handle != INVALID_HANDLE_VALUE &&
+++        ((struct icmp_handle_data *)handle)->nsi_device == INVALID_HANDLE_VALUE)
+++        return local_echo_request( event, apc_routine, apc_ctxt, src, dst, request, request_size, opts,
+++                                   reply, reply_size, timeout );
+++
++     memset( &src_addr, 0, sizeof(src_addr) );
++     src_addr.Ipv4.sin_family = AF_INET;
++     src_addr.Ipv4.sin_addr.s_addr = src;
++@@ -5333,7 +5737,7 @@ HANDLE WINAPI Icmp6CreateFile( void )
++ {
++     TRACE( ".\n" );
++ 
++-    return IcmpCreateFile();
+++    return create_icmp_handle( FALSE );
++ }
++ 
++ /******************************************************************
