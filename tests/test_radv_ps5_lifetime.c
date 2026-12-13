@@ -120,7 +120,24 @@ static void radv_ps5_memory_unmap_at(void *p, uint64_t bytes, bool keep)
     assert(!locked && p && bytes == RADV_PS5_PAGE_BYTES && !keep);
     unmaps++;
 }
+#define PC5_TEST_STREAM_CLEAR
 #include "buffers.inc"
+
+static void page_clear(void)
+{
+    unsigned char *p = aligned_alloc(64, RADV_PS5_PAGE_BYTES + 128);
+    assert(p);
+    for (int offset = 64; offset <= 65; offset++) {
+        for (int trim = 0; trim <= 1; trim++) {
+            size_t bytes = RADV_PS5_PAGE_BYTES - trim;
+            memset(p, 0xa7, RADV_PS5_PAGE_BYTES + 128);
+            radv_ps5_clear_range(p + offset, bytes, true);
+            for (size_t i = 0; i < RADV_PS5_PAGE_BYTES + 128; i++)
+                assert(p[i] == (i >= (size_t)offset && i < offset + bytes ? 0 : 0xa7));
+        }
+    }
+    free(p);
+}
 
 static struct radeon_winsys_bo *create(unsigned flags)
 {
@@ -413,6 +430,7 @@ static void colors(void)
 int main(void)
 {
     lifetime();
+    page_clear();
     reuse();
     window_pages();
     window_working_set();

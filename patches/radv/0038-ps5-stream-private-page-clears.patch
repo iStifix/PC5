@@ -1,0 +1,132 @@
+From 9f329c6921f541c803ef0f7930d615a447d8365d Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 16:53:37 +0700
+Subject: [PATCH] radv/ps5: stream whole private page clears and avoid
+ redundant pressure locks
+
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_bo.c     | 56 ++++++++++++++++++---
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h |  1 +
+ 2 files changed, 51 insertions(+), 6 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 7f243c4..cf78152 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -22,6 +22,45 @@
+ 
+ uint64_t radv_ps5_allocated_bytes;
+ 
++#if defined(__SSE2__) && (defined(__PROSPERO__) || defined(PC5_TEST_STREAM_CLEAR))
++#include <emmintrin.h>
++#endif
++
++/* A private hardware page is completely overwritten. Stream all four
++ * vectors of each line together and drain write combining before exposing
++ * the address. Never touch alignment padding or a neighbour's cache line. */
++static void
++radv_ps5_clear_range(void *cpu, uint64_t size, bool private_page)
++{
++#if defined(__SSE2__) && (defined(__PROSPERO__) || defined(PC5_TEST_STREAM_CLEAR))
++   if (private_page && size == RADV_PS5_PAGE_BYTES && !((uintptr_t)cpu & 63)) {
++      const __m128i zero = _mm_setzero_si128();
++      __m128i *dst = (__m128i *)cpu;
++      for (unsigned i = 0; i < RADV_PS5_PAGE_BYTES / sizeof(*dst); i += 4) {
++         _mm_stream_si128(dst + i, zero);
++         _mm_stream_si128(dst + i + 1, zero);
++         _mm_stream_si128(dst + i + 2, zero);
++         _mm_stream_si128(dst + i + 3, zero);
++      }
++      _mm_mfence();
++      return;
++   }
++#else
++   (void)private_page;
++#endif
++   memset(cpu, 0, size);
++   radv_ps5_cpu_flush(cpu, size);
++}
++
++static uint64_t backing_ns, clearing_ns;
++
++void
++radv_ps5_buffer_times(uint64_t *backing_us, uint64_t *clear_us)
++{
++   *backing_us = p_atomic_read(&backing_ns) / 1000;
++   *clear_us = p_atomic_read(&clearing_ns) / 1000;
++}
++
+ /* Memory reports (VK_EXT_device_memory_report) name a buffer by an id that is
+  * never 0 and never reused. */
+ static uint64_t radv_ps5_next_obj_id;
+@@ -155,7 +194,7 @@ radv_ps5_trim_buffers(struct radv_ps5_queue *queue)
+    memcpy(lists, queue->ready, sizeof(lists));
+    memset(queue->ready, 0, sizeof(queue->ready));
+    queue->ready_bytes = queue->ready_large_bytes = queue->ready_limit = 0;
+-   queue->ready_check = os_time_get_nano() + RADV_PS5_READY_CHECK_NS;
++   p_atomic_set(&queue->ready_check, os_time_get_nano() + RADV_PS5_READY_CHECK_NS);
+    simple_mtx_unlock(&queue->reclaim_lock);
+    while (idle) {
+       struct radv_ps5_slab *next = idle->next;
+@@ -178,13 +217,15 @@ static void
+ radv_ps5_check_pressure(struct radv_ps5_queue *queue)
+ {
+    const uint64_t now = os_time_get_nano();
++   if (now < p_atomic_read(&queue->ready_check))
++      return;
+    simple_mtx_lock(&queue->reclaim_lock);
+-   if (now < queue->ready_check) {
++   if (now < p_atomic_read(&queue->ready_check)) {
+       simple_mtx_unlock(&queue->reclaim_lock);
+       return;
+    }
+    const uint64_t next = now + RADV_PS5_READY_CHECK_NS;
+-   queue->ready_check = next;
++   p_atomic_set(&queue->ready_check, next);
+    simple_mtx_unlock(&queue->reclaim_lock);
+ 
+    const uint64_t available = radv_ps5_memory_available_bytes();
+@@ -193,7 +234,7 @@ radv_ps5_check_pressure(struct radv_ps5_queue *queue)
+       return;
+    }
+    simple_mtx_lock(&queue->reclaim_lock);
+-   if (queue->ready_check == next)
++   if (p_atomic_read(&queue->ready_check) == next)
+       queue->ready_limit = MIN2(RADV_PS5_READY_CAP, queue->ready_bytes + available - RADV_PS5_READY_RESERVE);
+    simple_mtx_unlock(&queue->reclaim_lock);
+ }
+@@ -428,6 +469,7 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    const bool window32 = flags & RADEON_FLAG_32BIT;
+    const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
+ 
++   const uint64_t begin = os_time_get_nano();
+    const bool ordinary = !replayable && size && !p_atomic_read(&ws->queue->lost) &&
+                          !(alignment & (alignment - 1)) &&
+                          !(flags & (RADEON_FLAG_ENCRYPTED | RADEON_FLAG_IMPLICIT_SYNC |
+@@ -473,10 +515,12 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+     * both: an event's buffer is never written before its first status read
+     * (dEQP-VK.api.command_buffers.submit_count_equal_zero read a stale 1).
+     * The GPU reads through the CPU's writes only once they are in memory. */
++   const uint64_t backed = os_time_get_nano();
+    if ((flags & RADEON_FLAG_ZERO_VRAM) || (domain & RADEON_DOMAIN_GTT)) {
+-      memset(bo->memory.cpu, 0, size);
+-      radv_ps5_cpu_flush(bo->memory.cpu, size);
++      radv_ps5_clear_range(bo->memory.cpu, size, bo->slab != NULL);
++      p_atomic_add(&clearing_ns, os_time_get_nano() - backed);
+    }
++   p_atomic_add(&backing_ns, backed - begin);
+ 
+    if (!reused)
+       p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 1ada177..084aa8e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -229,6 +229,7 @@ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_cou
+ 
+ /* Direct memory held by every winsys in the process. */
+ extern uint64_t radv_ps5_allocated_bytes;
++void radv_ps5_buffer_times(uint64_t *backing_us, uint64_t *clear_us);
+ bool radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
+                             uint64_t *other, uint64_t *submits);
+ void radv_ps5_collect_buffers(struct radv_ps5_queue *queue);

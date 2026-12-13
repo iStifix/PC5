@@ -1,0 +1,41 @@
+From af91592342e59192fa7272b4ccfe5be20c749331 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 16:53:37 +0700
+Subject: [PATCH] PC5: sample buffer backing and initialization times from RADV
+
+---
+ wine/ps5/pw_vulkan_radv.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+index 7adfb93..9531891 100644
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -300,6 +300,7 @@ static struct {
+ /* The console GPU's time on the game's work (patches/radv 0002, the PS5 winsys):
+  * weak, so a RADV without it links and the GPU line is left out. */
+ extern bool radv_ps5_gpu_busy_ns(uint64_t *ns) __attribute__((weak));
++extern void radv_ps5_buffer_times(uint64_t *backing_us, uint64_t *clear_us) __attribute__((weak));
+ extern bool radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
+                                    uint64_t *other, uint64_t *submits) __attribute__((weak));
+ 
+@@ -529,12 +530,16 @@ void pw_pc5_hud_tick(void)
+     stats.gpu_percent = second ? pc5_gpu_percent(now, second == 2) : -1;
+     if (second == 1) {
+         uint64_t created, pages, maps, fallbacks, other, submits;
+-        char counters[224] = "";
++        uint64_t backing_us = 0, clear_us = 0;
++        if (radv_ps5_buffer_times) radv_ps5_buffer_times(&backing_us, &clear_us);
++        char counters[304] = "";
+         if (radv_ps5_buffer_counts && radv_ps5_buffer_counts(&created, &pages, &maps, &fallbacks, &other, &submits))
+             snprintf(counters, sizeof(counters),
+-                     " bo_created=%llu win_pages=%llu win_maps=%llu win_fallback=%llu win_other=%llu submits=%llu",
++                     " bo_created=%llu win_pages=%llu win_maps=%llu win_fallback=%llu win_other=%llu submits=%llu"
++                     " backing_us=%llu clear_us=%llu",
+                      (unsigned long long)created, (unsigned long long)pages, (unsigned long long)maps,
+-                     (unsigned long long)fallbacks, (unsigned long long)other, (unsigned long long)submits);
++                     (unsigned long long)fallbacks, (unsigned long long)other, (unsigned long long)submits,
++                     (unsigned long long)backing_us, (unsigned long long)clear_us);
+         fprintf(stderr, "pw_pc5_hud: second fps=%u frame_us=%u gpu=%d cpu=%d busiest_cpu=%d "
+                         "p50_ms=%u p95_ms=%u p99_ms=%u max_us=%u over25=%u over50=%u%s\n",
+                 stats.fps, (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent, stats.cpu_top_percent,
