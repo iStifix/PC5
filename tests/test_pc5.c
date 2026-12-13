@@ -5141,6 +5141,34 @@ static void test_logs(void)
     CHECK(CLASSIFY("launcher", crash) == PC5_LOG_FINE, "PC5's own session isn't a game's");
     CHECK(CLASSIFY("blur", played) == PC5_LOG_FINE, "a game played");
     CHECK(CLASSIFY("quick", quick) == PC5_LOG_NO_PICTURE, "closed before any picture");
+    {
+        /* Wine's activation result is evidence for this session, not a reason
+         * to say a game crashed. Some games play without this feature. */
+        static const char failed[] =
+            "REC seq=1 t=1.0 PC5 game direct_system_calls=1\n"
+            "REC seq=2 t=1.2 WINE wine-ps5: kstuff SUD enable rc=53 caps=0 allow=800000000+0x48000\n";
+        CHECK(CLASSIFY("early", failed) == PC5_LOG_NO_PICTURE && issue.cause == PC5_CAUSE_NONE &&
+              issue.sud == PC5_SUD_FAILED && issue.sud_rc == 53, "SUD failure recorded separately");
+        char url[PC5_REPORT_URL];
+        CHECK(!pc5_report_url(&issue, "Early", url, sizeof(url)) && strstr(url, "rc%3D53") &&
+              !strstr(url, "Likely%20cause"), "the report includes the actual return code");
+        CHECK(CLASSIFY("played", "REC seq=1 t=1.0 WINE wine-ps5: kstuff SUD enable rc=53 caps=0\n"
+                                 "REC seq=2 t=2.0 PW_WINE64 alive shown=1\n"
+                                 "REC seq=3 t=3.0 PW_WINE64 session_end reason=wine-exit\n") == PC5_LOG_FINE &&
+              issue.sud == PC5_SUD_FAILED && !issue.cause, "no false positive after drawing a frame");
+        CHECK(CLASSIFY("active", "REC seq=1 t=1.0 WINE wine-ps5: kstuff SUD enable rc=0 caps=0\n") ==
+              PC5_LOG_NO_PICTURE && issue.sud == PC5_SUD_ACTIVE && !issue.sud_rc, "zero capabilities, activated");
+        CHECK(CLASSIFY("off", "REC seq=1 t=1.0 WINE wine-ps5: kstuff SUD off: the game's Direct system calls option is off\n") ==
+              PC5_LOG_NO_PICTURE && issue.sud == PC5_SUD_OFF, "Wine confirmed off");
+        CHECK(CLASSIFY("unknown", "REC seq=1 t=1.0 PC5 game direct_system_calls=1\n"
+                                  "REC seq=2 t=1.1 WINE wine-ps5: kstuff SUD enable rc=0x\n"
+                                  "REC seq=3 t=1.2 WINE wine-ps5: kstuff SUD enable rc=") == PC5_LOG_NO_PICTURE &&
+              issue.sud == PC5_SUD_UNKNOWN, "request and malformed log entries do not confirm activation");
+        CHECK(CLASSIFY("negative", "REC seq=1 t=1.0 WINE wine-ps5: kstuff SUD enable rc=-1 caps=0\n"
+                                   "REC seq=2 t=2.0 WINE wine: Unhandled exception 0xc0000005\n") == PC5_LOG_GAME_CRASHED &&
+              issue.sud == PC5_SUD_FAILED && issue.sud_rc == -1 && strstr(issue.detail, "0xc0000005"),
+              "Wine's exception and signed SUD failure are independent");
+    }
     CHECK(CLASSIFY("wc3", "REC seq=1 t=2420.012 PW_WINE64 run status=0\nREC seq=2 t=2420.420 PW_WINE64 exit sink_calls=51\n"
                           "REC seq=3 t=2420.449 PW_WINE64 restart to=wc3 cycle=1 reason=handoff eboot=/app0/eboot.bin\n") ==
               PC5_LOG_FINE, "a launcher that handed off to the game it started");
@@ -5310,7 +5338,8 @@ static void test_logs(void)
     log_file(logs, "session-0.crash.log", "gtaiv", now - 600, crash);
     log_file(logs, "session-0.log", "gtaiv", now - 600, "REC seq=7 t=130.600 WINE its crash handler waits\n");
     log_file(logs, "session-0.previous.log", "gtaiv", now - 600, "REC seq=1 t=1.0 earlier\n");
-    log_file(logs, "session-0.start.log", "gtaiv", now - 600, "REC seq=1 t=1.0 how it began\n");
+    log_file(logs, "session-0.start.log", "gtaiv", now - 600,
+             "REC seq=1 t=1.0 how it began\nREC seq=2 t=1.1 WINE wine-ps5: kstuff SUD enable rc=53 caps=0\n");
     /* What GTA IV wrote while it ran (its session: now - 600 for 30 seconds), and what it didn't. */
     path(drive, sizeof(drive), "%s/prefixes/gtaiv/drive_c", root_dir);
     path(file, sizeof(file), "%s/users/prospero/Documents/Rockstar Games/GTA IV/log.txt", drive);
@@ -5405,6 +5434,8 @@ static void test_logs(void)
                                 "  App ID the emulator has: none (no steam_appid.txt in the game's folder)\n"),
               "about.txt says what PC5 saw of Steam: %s", about);
         CHECK(strstr(about, "\nLaunch options: "), "and the launch options it was given: %s", about);
+        CHECK(strstr(about, "Direct system calls (SUD) unavailable (rc=53)"),
+              "the report retains the activation result from the first log chunk");
         CHECK(strstr(about, "\nWhat the log shows:\n") && strstr(about, "  Its crash was a page fault near address 0: a null pointer.\n"),
               "and what its log shows: %s", about);
         CHECK(strstr(about, "Player.log (") && strstr(about, ", its first 256 KB and last 1.75 MB)\n"), "a big log's start and end: %s", about);

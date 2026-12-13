@@ -4,6 +4,7 @@
 #include "pc5_zip.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,7 +43,7 @@ static const char *after(const char *line, const char *end, const char *needle)
     const char *p = line;
     /* memchr finds the needle's first letter quickly: a session's log is read through for
      * a few dozen needles a line. */
-    while (n && p + n <= end && (p = memchr(p, needle[0], (size_t)(end - p) - n + 1))) {
+    while (n && n <= (size_t)(end - p) && (p = memchr(p, needle[0], (size_t)(end - p) - n + 1))) {
         if (!memcmp(p, needle, n)) return p + n;
         p++;
     }
@@ -71,7 +72,7 @@ static void word(const char *from, const char *end, char *out, size_t size)
 static int contains_ci_range(const char *line, const char *end, const char *needle)
 {
     size_t n = strlen(needle);
-    for (const char *p = line; p + n <= end; p++) {
+    for (const char *p = line; n <= (size_t)(end - p); p++) {
         size_t i = 0;
         while (i < n && pc5_lower((unsigned char)p[i]) == pc5_lower((unsigned char)needle[i])) i++;
         if (i == n) return 1;
@@ -113,6 +114,30 @@ static const struct { const char *needle, *what; int kind; } PROTECTIONS[] = {
     { "\\battle.net", "Battle.net", PROTECTION_STORE_APP },
     { "epicgameslauncher", "the Epic Games Launcher", PROTECTION_STORE_APP },
 };
+
+/* The launcher logs the player's request before Wine tries to enable SUD.
+ * Only Wine's result confirms activation. caps describes optional features
+ * and may be zero even on success. Keep the signed return code intact. */
+static void sud_result(const char *from, const char *end, Pc5LogIssue *issue)
+{
+    static const char prefix[] = "enable rc=";
+    if (end - from >= 4 && !memcmp(from, "off:", 4)) {
+        issue->sud = PC5_SUD_OFF;
+        return;
+    }
+    if ((size_t)(end - from) < sizeof(prefix) || memcmp(from, prefix, sizeof(prefix) - 1)) return;
+    from += sizeof(prefix) - 1;
+    const char *digits = from + (*from == '-'), *p = digits;
+    while (p < end && *p >= '0' && *p <= '9') p++;
+    char code[24], *tail;
+    if (p == digits || (size_t)(p - from) >= sizeof(code) || (p < end && *p != ' ' && *p != '\r')) return;
+    line_text(from, p, code, sizeof(code));
+    errno = 0;
+    long rc = strtol(code, &tail, 10);
+    if (errno == ERANGE || *tail) return;
+    issue->sud_rc = rc;
+    issue->sud = rc ? PC5_SUD_FAILED : PC5_SUD_ACTIVE;
+}
 
 Pc5LogProblem pc5_log_classify(const char *text, size_t length, Pc5LogIssue *issue)
 {
@@ -158,6 +183,8 @@ Pc5LogProblem pc5_log_classify(const char *text, size_t length, Pc5LogIssue *iss
             line_text(found, end, problem, sizeof(problem));
         }
         if (after(line, end, "display released to vulkan")) picture = 1;
+        if (issue->sud == PC5_SUD_UNKNOWN && (found = after(line, end, "WINE wine-ps5: kstuff SUD ")))
+            sud_result(found, end, issue);
         /* Causes a player can act on. A program the game tried to start that PC5 can't hand over to:
          * "wine-ps5: C:\\...\\vc_redist.x64.exe is a helper: not handed off". */
         if (!installer[0] && (found = after(line, end, " is a helper: not handed off"))) {
@@ -231,7 +258,7 @@ Pc5LogProblem pc5_log_classify(const char *text, size_t length, Pc5LogIssue *iss
             line_text(found, end, issue->arguments, sizeof(issue->arguments));
         if (!issue->firmware[0] && after(line, end, "PC5 system ") && (found = after(line, end, " firmware=")))
             word(found, end, issue->firmware, sizeof(issue->firmware));
-        line = end + 1;
+        line = end < end_of_text ? end + 1 : end;
     }
     if (missing_dll[0] && imports_failed) {
         issue->cause = PC5_CAUSE_MISSING_DLL;
@@ -357,6 +384,16 @@ void pc5_log_cause_text(const Pc5LogIssue *issue, char *out, size_t size)
     default:
         if (size) out[0] = 0;
         break;
+    }
+}
+
+void pc5_log_sud_text(const Pc5LogIssue *issue, char *out, size_t size)
+{
+    switch (issue->sud) {
+    case PC5_SUD_OFF: pc5_copy(out, size, "Direct system calls (SUD) off"); break;
+    case PC5_SUD_ACTIVE: pc5_copy(out, size, "Direct system calls (SUD) active (rc=0)"); break;
+    case PC5_SUD_FAILED: snprintf(out, size, "Direct system calls (SUD) unavailable (rc=%ld)", issue->sud_rc); break;
+    default: if (size) out[0] = 0;
     }
 }
 
@@ -622,7 +659,7 @@ void pc5_log_notes(const char *text, size_t length, Pc5Buf *out)
             note_error(errors, &errors_n, found - 4, end);
         else if ((found = after(line, end, "WINESERVER ")) && (after(found, end, "can't ") || after(found, end, "failed")))
             note_error(errors, &errors_n, found, end);
-        line = end + 1;
+        line = end < end_of_text ? end + 1 : end;
     }
 
     size_t before = out->len;
@@ -1089,7 +1126,9 @@ static void about_page(Pc5Buf *about, const Pc5LogIssue *issue, const char *when
     if (issue->firmware[0]) pc5_buf_printf(about, "Console firmware: %s\n", issue->firmware);
     pc5_buf_printf(about, "What PC5 saw: %s%s%s\n", pc5_log_problem_text(issue->problem), issue->detail[0] ? ": " : "",
                    issue->detail);
-    char cause[260];
+    char cause[260], sud[80];
+    pc5_log_sud_text(issue, sud, sizeof(sud));
+    if (sud[0]) pc5_buf_printf(about, "%s\n", sud);
     pc5_log_cause_text(issue, cause, sizeof(cause));
     if (cause[0]) pc5_buf_printf(about, "Likely cause: %s.\n", cause);
     if (!issue->closed)

@@ -3630,6 +3630,12 @@ static void issue_message(Pc5Ui *ui)
         break;
     case PC5_LOG_NO_PICTURE:
         pc5_tf(title, sizeof(title), "%s closed before showing anything", name);
+        if (issue->sud == PC5_SUD_FAILED && issue->cause == PC5_CAUSE_NONE && !issue->detail[0]) {
+            pc5_tf(why, sizeof(why), "Wine couldn't activate direct system calls (SUD code %ld). Games that need them may close before showing a picture.",
+                   issue->sud_rc);
+            pc5_tf(body, sizeof(body), "Its log is kept as %.120s in %.120s.", file, ui->root);
+            break;
+        }
         pc5_tf(body, sizeof(body), "If PC5 started the wrong program, choose Change program in the game's menu "
                  "(Triangle). Its log is kept as %.120s in %.120s.", file, ui->root);
         break;
@@ -8124,9 +8130,13 @@ static void game_row_text(Pc5Ui *ui, const Pc5Game *game, int kind, GameRow row,
         break;
     case GR_DIRECT_SYSCALLS:
         *label = T("Direct system calls");
-        *text = ui->controls.direct_syscalls ? T("Calls the game makes to the system reach Wine; the rest go slower")
-                                             : T("Off for most games; On for one that calls the system directly");
-        *value = ui->controls.direct_syscalls ? T("On") : T("Off");
+        *value = ui->controls.direct_syscalls ? T("Requested") : T("Off");
+        if (!ui->controls.direct_syscalls)
+            *text = T("Off for most games; On for one that calls the system directly");
+        else if (ui->issue.sud == PC5_SUD_FAILED && !strcmp(ui->issue.profile, game->id)) {
+            pc5_tf(about, about_size, "Wine couldn't activate SUD for this game (code %ld).", ui->issue.sud_rc);
+            *text = about;
+        } else *text = T("Requests direct system calls when SUD is available.");
         break;
     case GR_FILES:
         *label = T("Game files");

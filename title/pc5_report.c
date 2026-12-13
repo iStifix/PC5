@@ -61,10 +61,11 @@ int pc5_report_url_settings(const Pc5LogIssue *issue, const char *game, const ch
     int own = !(game && game[0]) && !strcmp(issue->profile, "launcher");   /* PC5's own session */
     const char *choice = own ? NULL : problem_choice(issue->problem), *file = pc5_report_file(issue);
     const char *name = game && game[0] ? game : own ? "PC5" : issue->profile;
-    char detail[161], cause[260];
+    char detail[161], cause[260], sud[80];
     int failed;
 
     pc5_log_cause_text(issue, cause, sizeof(cause));
+    pc5_log_sud_text(issue, sud, sizeof(sud));
 
     /* The crash's own line, shortened so the code stays easy to scan. */
     pc5_copy(detail, sizeof(detail), issue->detail);
@@ -77,6 +78,7 @@ int pc5_report_url_settings(const Pc5LogIssue *issue, const char *game, const ch
              pc5_buf_puts(&saw, pc5_log_problem_text(issue->problem)) ||
              (detail[0] && pc5_buf_printf(&saw, "\n`%s`", detail)) ||
              (cause[0] && pc5_buf_printf(&saw, "\nLikely cause: %s", cause)) ||
+             (!own && sud[0] && pc5_buf_printf(&saw, "\n%s", sud)) ||
              (file[0] && pc5_buf_printf(&saw, "\nLog: %s", file)) ||
              (settings && settings[0] && pc5_buf_printf(&saw, "\nSettings: %s", settings)) ||
              pc5_buf_terminate(&title) || pc5_buf_terminate(&saw) ||

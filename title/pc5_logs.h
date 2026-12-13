@@ -39,6 +39,12 @@ typedef enum Pc5LogCause {
     PC5_CAUSE_OUT_OF_MEMORY,  /* the console ran out of memory ("Internal Memory is running out", then bad_alloc) */
 } Pc5LogCause;
 
+/* Wine's actual dispatch result, independent of the requested profile
+ * setting and whether this particular program needed dispatch at all. */
+typedef enum Pc5SudStatus {
+    PC5_SUD_UNKNOWN, PC5_SUD_OFF, PC5_SUD_ACTIVE, PC5_SUD_FAILED
+} Pc5SudStatus;
+
 typedef struct Pc5LogIssue {
     Pc5LogProblem problem;
     char profile[PC5_ID];     /* the game's id, or "launcher" for PC5 */
@@ -54,6 +60,8 @@ typedef struct Pc5LogIssue {
     int files;                /* the game's own files kept with the log */
     Pc5LogCause cause;
     char cause_what[160];     /* the installer's or file's name, or the crash report's message */
+    Pc5SudStatus sud;
+    long sud_rc;              /* Wine's activation result when active or failed */
 } Pc5LogIssue;
 
 /* What a session's log says: the problem, if any. */
@@ -78,6 +86,8 @@ void pc5_log_notes(const char *text, size_t length, Pc5Buf *out);
 /* The likely cause in a sentence, for a report and about.txt ("the game tried to start
  * vc_redist.x64.exe, an installer, which can't run on the console"); "" for none. */
 void pc5_log_cause_text(const Pc5LogIssue *issue, char *out, size_t size);
+/* Session evidence for about.txt and the issue form. Empty if Wine didn't report it. */
+void pc5_log_sud_text(const Pc5LogIssue *issue, char *out, size_t size);
 
 /* Tidies root/logs as above, leaving the session now running alone. now is
  * the time in seconds since 1970 and offset_s the console's offset from UTC,
