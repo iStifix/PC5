@@ -1,0 +1,127 @@
+From db255c1b23a81a65d4d3c07bba8fa84ce97a8ff3 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 16:09:12 +0700
+Subject: [PATCH] PC5: let wineserver reclaim idle read handles under file slot
+ pressure
+
+---
+ ...111-server-ps5-reclaim-regular-reads.patch | 110 ++++++++++++++++++
+ 1 file changed, 110 insertions(+)
+ create mode 100644 wine/patches/1111-server-ps5-reclaim-regular-reads.patch
+
+diff --git a/wine/patches/1111-server-ps5-reclaim-regular-reads.patch b/wine/patches/1111-server-ps5-reclaim-regular-reads.patch
+new file mode 100644
+index 0000000..2266429
+--- /dev/null
++++ b/wine/patches/1111-server-ps5-reclaim-regular-reads.patch
+@@ -0,0 +1,110 @@
++From e99757990adc4d9b0f8864b6e2741dcd799d6fd0 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sun, 13 Dec 2026 16:09:12 +0700
++Subject: [PATCH] server: keep ordinary read-only files reclaimable and track
++ every descriptor loan
++
++---
++ server/fd.c | 56 +++++++++++++++++++++++++++++++++++++++--------------
++ 1 file changed, 41 insertions(+), 15 deletions(-)
++
++diff --git a/server/fd.c b/server/fd.c
++index 2db7506..fc2eb27 100644
++--- a/server/fd.c
+++++ b/server/fd.c
++@@ -2159,20 +2159,43 @@ struct ps5_loan
++ };
++ static struct list ps5_loans_out = LIST_INIT( ps5_loans_out );
++ 
++-/* the number the client gives the loan back with; when there is no memory
++- * for it, the loan is never given back and the file stays live */
++-static unsigned int ps5_lend_fd( struct fd *fd )
+++/* Reserve bookkeeping before sending. No successful transfer can leave
+++ * an untracked borrower. Reuse records on the serialized server thread. */
+++static struct list ps5_idle_loans = LIST_INIT( ps5_idle_loans );
+++static unsigned int ps5_idle_count;
+++
+++static struct ps5_loan *ps5_lend_fd( struct fd *fd )
++ {
++     static unsigned int last_id;
++     struct ps5_loan *loan;
++ 
+++    if (ps5_idle_count)
+++    {
+++        loan = LIST_ENTRY( list_head( &ps5_idle_loans ), struct ps5_loan, entry );
+++        list_remove( &loan->entry );
+++        ps5_idle_count--;
+++    }
+++    else if (!(loan = malloc( sizeof(*loan) ))) return NULL;
++     fd->ps5_loans++;
++-    if (!(loan = malloc( sizeof(*loan) ))) return 0;
++     if (!++last_id) ++last_id;  /* 0 is no loan */
++     loan->id = last_id;
++     loan->fd = (struct fd *)grab_object( fd );
++     list_add_head( &ps5_loans_out, &loan->entry );
++-    return loan->id;
+++    return loan;
+++}
+++
+++static void ps5_return_loan( struct ps5_loan *loan )
+++{
+++    list_remove( &loan->entry );
+++    loan->fd->ps5_loans--;
+++    release_object( loan->fd );
+++    if (ps5_idle_count < 64)
+++    {
+++        loan->fd = NULL;
+++        list_add_head( &ps5_idle_loans, &loan->entry );
+++        ps5_idle_count++;
+++    }
+++    else free( loan );
++ }
++ 
++ static int ps5_park_file( struct fd *fd, int force )
++@@ -2312,13 +2335,13 @@ static void ps5_track_file( struct fd *fd, int flags )
++     ps5_trim_live_files( limit, fd, 0 );
++ }
++ 
++-/* Read-only data sections outlive the handle used to map them. The client
++- * reads through a loan and owns any later pager descriptor separately.
++- * Keep these sections in the live LRU so they can be parked after use. */
+++/* A read-only file may outlive its section. Both stay on the live LRU
+++ * and can be parked once the last synchronous operation has returned.
+++ * Retain the pinned path for writable files, including gathered writes. */
++ static void ps5_set_file_cacheable( struct fd *fd )
++ {
++     if (!fd->ps5_file || fd->ps5_pinned || !fd->cacheable) return;
++-    if (!fd->ps5_dir && fd->access != FILE_MAPPING_ACCESS && ps5_pinned_count < ps5_cached_files_limit())
+++    if (ps5_file_writable( fd ) && fd->access != FILE_MAPPING_ACCESS && ps5_pinned_count < ps5_cached_files_limit())
++     {
++         fd->ps5_pinned = 1;
++         ps5_pinned_count++;
++@@ -4021,8 +4044,14 @@ DECL_HANDLER(get_handle_fd)
++             reply->options = fd->options;
++             reply->access = get_handle_access( current->process, req->handle );
++ #ifdef PS5_PARK_FILES
++-            if (!send_client_fd( current->process, unix_fd, req->handle ) && fd->ps5_file && !fd->cacheable)
++-                reply->loan = ps5_lend_fd( fd );
+++            if (fd->ps5_file && !fd->cacheable)
+++            {
+++                struct ps5_loan *loan = ps5_lend_fd( fd );
+++                if (!loan) set_error( STATUS_NO_MEMORY );
+++                else if (send_client_fd( current->process, unix_fd, req->handle )) ps5_return_loan( loan );
+++                else reply->loan = loan->id;
+++            }
+++            else send_client_fd( current->process, unix_fd, req->handle );
++ #else
++             send_client_fd( current->process, unix_fd, req->handle );
++ #endif
++@@ -4040,10 +4069,7 @@ DECL_HANDLER(release_fd_loan)
++     LIST_FOR_EACH_ENTRY( loan, &ps5_loans_out, struct ps5_loan, entry )
++     {
++         if (loan->id != req->loan) continue;
++-        list_remove( &loan->entry );
++-        loan->fd->ps5_loans--;
++-        release_object( loan->fd );
++-        free( loan );
+++        ps5_return_loan( loan );
++         return;
++     }
++ #endif

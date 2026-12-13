@@ -8,8 +8,9 @@
 #define FILE_MAPPING_IMAGE  0x80000000u
 
 struct fd {
-    unsigned int access, ps5_file, ps5_dir, ps5_pinned, cacheable, ps5_live;
+    unsigned int access, ps5_file, ps5_dir, ps5_pinned, cacheable, ps5_live, writable;
 };
+static int ps5_file_writable(struct fd *fd) { return !fd->ps5_dir && fd->writable; }
 static unsigned int ps5_pinned_count;
 static unsigned int ps5_cached_files_limit(void) { return 48; }
 static void ps5_remove_live_file(struct fd *fd)
@@ -28,11 +29,15 @@ int main(void)
         section.access = FILE_MAPPING_ACCESS;
         ps5_set_file_cacheable(&section);
         assert(section.ps5_live && !section.ps5_pinned && !section.cacheable && !ps5_pinned_count);
+        struct fd reader = file;
+        ps5_set_file_cacheable(&reader);
+        assert(reader.ps5_live && !reader.ps5_pinned && !reader.cacheable && !ps5_pinned_count);
     }
     struct fd image = {.access = FILE_MAPPING_ACCESS | FILE_MAPPING_IMAGE, .cacheable = 1};
     ps5_set_file_cacheable(&image);
     assert(image.cacheable && !image.ps5_pinned);
     struct fd writable = file;
+    writable.writable = 1;
     writable.access = FILE_MAPPING_ACCESS | FILE_MAPPING_WRITE;
     ps5_set_file_cacheable(&writable);
     assert(writable.cacheable && writable.ps5_pinned && !writable.ps5_live);
@@ -40,6 +45,7 @@ int main(void)
     assert(ps5_pinned_count == 1);
     for (unsigned i = 1; i <= ps5_cached_files_limit(); ++i) {
         struct fd ordinary = file;
+        ordinary.writable = 1;
         ps5_set_file_cacheable(&ordinary);
         assert(ordinary.ps5_pinned == (i < ps5_cached_files_limit()));
         assert(ordinary.ps5_live == !ordinary.ps5_pinned);
