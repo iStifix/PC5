@@ -1,0 +1,120 @@
+From dfed5f33fe2e2be4777a33df72fa22828667175a Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 18:09:52 +0700
+Subject: [PATCH] radv/ps5: sample queue phases and longest host submission gap
+ in trace builds
+
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c | 57 +++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index f2c31d5..fefcde8 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -17,6 +17,27 @@
+ #include "sid.h"
+ #include "radv_ps5_trace.h"
+ 
++#if PC5_TRACE
++/* Writers hold submit_lock. Publish totals without making the HUD wait
++ * for the driver. These are host durations, independent of GPU ticks. */
++enum { PS5_DEP, PS5_LOCK, PS5_PLAN, PS5_CLAIM, PS5_ASSEMBLE, PS5_AGC, PS5_PHASES };
++static uint64_t submit_ns[PS5_PHASES], submit_parts, submit_words;
++static uint64_t submit_gap_ns, last_submit_end;
++
++static void
++radv_ps5_report_phases(void)
++{
++   unsigned long long us[PS5_PHASES];
++   for (unsigned i = 0; i < PS5_PHASES; i++)
++      us[i] = p_atomic_read(&submit_ns[i]) / 1000;
++   fprintf(stderr, "radv/ps5: phases deps_us=%llu lock_us=%llu plan_us=%llu claim_us=%llu"
++           " assemble_us=%llu agc_us=%llu parts=%llu words=%llu gap_us=%llu\n",
++           us[PS5_DEP], us[PS5_LOCK], us[PS5_PLAN], us[PS5_CLAIM], us[PS5_ASSEMBLE], us[PS5_AGC],
++           (unsigned long long)p_atomic_read(&submit_parts), (unsigned long long)p_atomic_read(&submit_words),
++           (unsigned long long)(__atomic_exchange_n(&submit_gap_ns, 0, __ATOMIC_RELAXED) / 1000));
++}
++#endif
++
+ /* Command streams. The console faults a PM4 INDIRECT_BUFFER into title memory
+  * (PS5_Vulkan B8), so nothing is chained: a stream's words stay in CPU memory,
+  * in chunks that never move, and a submission copies every stream it carries
+@@ -856,12 +877,22 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    }
+ 
+    /* Waits need only their signals submitted: this queue runs in order. */
++#if PC5_TRACE
++   uint64_t t[PS5_PHASES + 1];
++   t[0] = os_time_get_nano();
++#endif
+    uint64_t depends = 0;
+    VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &depends);
+    if (result != VK_SUCCESS)
+       return result;
+ 
++#if PC5_TRACE
++   t[1] = os_time_get_nano();
++#endif
+    simple_mtx_lock(&queue->submit_lock);
++#if PC5_TRACE
++   t[2] = os_time_get_nano();
++#endif
+    if (p_atomic_read(&queue->lost)) {
+       simple_mtx_unlock(&queue->submit_lock);
+       return VK_ERROR_DEVICE_LOST;
+@@ -917,7 +948,13 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    struct radv_ps5_trace_slot *points =
+       queue->checkpoints ? radv_ps5_trace_plan(queue, submit, &layout, seq) : NULL;
+    const uint32_t count = layout.words;
++#if PC5_TRACE
++   t[3] = os_time_get_nano();
++#endif
+    uint32_t *const words = radv_ps5_queue_claim(queue, layout.claim, seq);
++#if PC5_TRACE
++   t[4] = os_time_get_nano();
++#endif
+    if (!words) {
+       if (points)
+          p_atomic_set(&points->busy, 0);
+@@ -986,6 +1023,9 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    const uint32_t *starts = words + count;
+    int submitted = 0;
+    uint32_t start = 0;
++#if PC5_TRACE
++   t[5] = os_time_get_nano();
++#endif
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t end = i + 1 < parts ? starts[i] : count;
+       submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
+@@ -995,6 +1035,19 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+     * marker and retire a possibly still-active prefix of this stream. */
+    if (submitted != 0)
+       p_atomic_set(&queue->lost, 1);
++#if PC5_TRACE
++   if (submitted == 0) {
++      t[6] = os_time_get_nano();
++      for (unsigned i = 0; i < PS5_PHASES; i++)
++         p_atomic_set(&submit_ns[i], p_atomic_read(&submit_ns[i]) + (t[i + 1] - t[i]));
++      p_atomic_set(&submit_parts, p_atomic_read(&submit_parts) + parts);
++      p_atomic_set(&submit_words, p_atomic_read(&submit_words) + count);
++      /* Only the HUD can lower this maximum. No extra lock on submit. */
++      if (last_submit_end && t[5] > last_submit_end && t[5] - last_submit_end > p_atomic_read(&submit_gap_ns))
++         p_atomic_set(&submit_gap_ns, t[5] - last_submit_end);
++      last_submit_end = t[6];
++   }
++#endif
+    simple_mtx_unlock(&queue->submit_lock);
+    radv_ps5_collect_buffers(queue);
+    if (submitted != 0) {
+@@ -1011,6 +1064,10 @@ bool
+ radv_ps5_gpu_busy_ns(uint64_t *ns)
+ {
+    struct radv_ps5_queue *const queue = radv_ps5_queue_peek();
++#if PC5_TRACE
++   if (queue)
++      radv_ps5_report_phases();
++#endif
+ #if defined(ENABLE_SHADER_CACHE) && defined(RADV_PS5)
+    if (queue && queue->checkpoints)
+       disk_cache_ps5_report();

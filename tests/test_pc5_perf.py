@@ -63,6 +63,29 @@ class PerfTests(unittest.TestCase):
                                "win_other_delta": 2, "submits_delta": 0}.items():
             self.assertEqual(float(burst[name]), expected, name)
 
+    def test_pager_and_submit_phases(self):
+        self.log.write_text(
+            "REC seq=1 t=1.1 PC5 pager open_us=1 read_us=5 calls=4 bytes=512 first=1\n"
+            "REC seq=2 t=1.2 WINESERVER radv/ps5: phases deps_us=2 lock_us=1 parts=9 gap_us=500\n"
+            "REC seq=3 t=2.1 PC5 pager open_us=4 read_us=9 calls=6 bytes=2048 first=2\n"
+            "REC seq=4 t=2.2 WINESERVER radv/ps5: phases deps_us=8 lock_us=1 parts=12 gap_us=120000\n"
+            "REC seq=5 t=3.1 PC5 pager open_us=0 read_us=0 calls=0 bytes=0 first=0\n"
+            "REC seq=6 t=3.2 WINESERVER radv/ps5: phases deps_us=1 lock_us=0 parts=2 gap_us=350\n"
+            "REC seq=7 t=4.2 " + HUD + "fps=52\n", encoding="utf-8")
+        output = self.folder / "phases.csv"
+        report = self.run_cli(self.log, "--csv", output).stdout
+        self.assertIn("Longest gap between submissions  120 ms", report)
+        initial, sample, reset, legacy = csv.DictReader(io.StringIO(output.read_text(encoding="utf-8")))
+        for row in (initial, reset, legacy):
+            self.assertEqual(row["pager_read_us_delta"], "")
+            self.assertEqual(row["submit_parts_delta"], "")
+        for key, value in {"pager_bytes_delta": 1536, "pager_read_us_delta": 4, "pager_calls_delta": 2,
+                           "submit_deps_us_delta": 6, "submit_lock_us_delta": 0, "submit_parts_delta": 3,
+                           "pager_interval_ms": 1000, "submit_interval_ms": 1000, "submit_gap_us": 120000}.items():
+            self.assertEqual(float(sample[key]), value)
+        self.assertEqual(sample["submit_agc_us_delta"], "")
+        self.assertEqual(reset["submit_gap_us"], "350")
+
     def test_shader_cache(self):
         self.log.write_text(
             "REC seq=1 t=901.8 WINESERVER radv/ps5: shader cache hits=4 misses=5 writes=6 failed=0\n"

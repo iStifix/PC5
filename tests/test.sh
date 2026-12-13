@@ -53,6 +53,11 @@ for case_name in test_wine_file_cache test_wine_growing_file test_wine_dmem_comp
         -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
     "$out/$case_name"
 done
+for trace in 0 1; do
+    cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -DPC5_TRACE="$trace" -I"$PW/wine/ps5" tests/test_wine_file_cache.c -o "$out/test_wine_file_cache_trace"
+    "$out/test_wine_file_cache_trace"
+done
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I"$PW/wine/ps5" tests/test_wine_fd_pressure.c -o "$out/test_wine_fd_pressure"
 (

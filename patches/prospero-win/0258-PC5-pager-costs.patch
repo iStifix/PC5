@@ -1,0 +1,171 @@
+From 902e24282e47b6706e75404d9445d6ad71001407 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 18:09:51 +0700
+Subject: [PATCH] PC5: separate immutable pager read, memory, open and
+ publication costs in trace builds
+
+---
+ native/wine64_main.c          | 10 +++++--
+ wine/ps5/pw_wine_dmem_ps5.c   | 20 ++++++++++++--
+ wine/ps5/pw_wine_file_cache.h | 52 ++++++++++++++++++++++++++++++++++-
+ 3 files changed, 77 insertions(+), 5 deletions(-)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 3dd48ff..60395a1 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -2663,10 +2663,16 @@ int main(int argc, char **argv)
+                            free_bytes >> 20, total >> 20, largest >> 20);
+             }
+             if (tick % 60 == 0) {
+-                uint64_t m[22] = { 0 };
++                uint64_t m[31] = { 0 };
+                 size_t flexible = 0;
+ 
+-                if (start.memory_stats) start.memory_stats(m, 22);
++                unsigned int counters = start.memory_stats ? start.memory_stats(m, 31) : 0;
++                if (counters >= 31 && (m[18] || m[17]))
++                    PS5LOG_LOG("PC5 pager open_us=%llu prepare_us=%llu read_us=%llu publish_us=%llu bytes=%llu first=%llu open_fail=%llu read_fail=%llu calls=%llu",
++                               (unsigned long long)m[22], (unsigned long long)m[23],
++                               (unsigned long long)m[24], (unsigned long long)m[25],
++                               (unsigned long long)m[26], (unsigned long long)m[27],
++                               (unsigned long long)m[28], (unsigned long long)m[29], (unsigned long long)m[30]);
+                 if (m[18] || m[17])
+                     PS5LOG_LOG("PC5 file cache views=%llu resident_kib=%llu reads=%llu refaults=%llu evictions=%llu errors=%llu fault_us=%llu worst_us=%llu slow=%llu",
+                                (unsigned long long)m[18], (unsigned long long)(m[13] >> 10),
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index c19d7c3..2d71e2e 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -667,7 +667,11 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count)
+ {
+     PwWineDmemStats dmem_stats = { 0 };
+     PwWineHeapStats heap_stats;
++#if PC5_TRACE
++    uint64_t values[31];
++#else
+     uint64_t values[22];
++#endif
+ 
+     if (state > 0) pw_wine_dmem_stats(&dmem, &dmem_stats);
+     pw_wine_heap_stats(&heap_stats);
+@@ -693,6 +697,18 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count)
+     values[19] = CACHE_GET(cache_time_us);
+     values[20] = count >= 22 ? __atomic_exchange_n(&cache_worst_us, 0, __ATOMIC_RELAXED) : 0;
+     values[21] = CACHE_GET(cache_slow);
+-    for (unsigned int i = 0; i < count && i < 22; i++) out[i] = values[i];
+-    return 22;
++#if PC5_TRACE
++    values[22] = CACHE_GET(pager_open_ns) / 1000;
++    values[23] = CACHE_GET(pager_prepare_ns) / 1000;
++    values[24] = CACHE_GET(pager_read_ns) / 1000;
++    values[25] = CACHE_GET(pager_publish_ns) / 1000;
++    values[26] = CACHE_GET(pager_bytes);
++    values[27] = CACHE_GET(pager_first);
++    values[28] = CACHE_GET(pager_open_fail);
++    values[29] = CACHE_GET(pager_read_fail);
++    values[30] = CACHE_GET(pager_calls);
++#endif
++    unsigned int total = sizeof(values) / sizeof(values[0]);
++    for (unsigned int i = 0; i < count && i < total; i++) out[i] = values[i];
++    return total;
+ }
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index ec6a058..7879105 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -59,6 +59,26 @@ static uint64_t cache_bytes, cache_misses, cache_refaults, cache_evictions, cach
+ #define CACHE_GET(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+ #define CACHE_ADD(x,n) ((void)__atomic_fetch_add(&(x), (uint64_t)(n), __ATOMIC_RELAXED))
+ 
++#if PC5_TRACE
++/* Count first-block reads too. Keep raw nanoseconds until the once-per-second
++ * sample. The pager may run in a fault handler, so no logging or allocation. */
++static uint64_t pager_open_ns, pager_prepare_ns, pager_read_ns, pager_publish_ns;
++static uint64_t pager_bytes, pager_first, pager_open_fail, pager_read_fail, pager_calls;
++static uint64_t pager_clock(void)
++{
++    struct timespec t;
++    if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
++    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
++}
++
++static void pager_elapsed(uint64_t *counter, uint64_t *start)
++{
++    uint64_t now = pager_clock();
++    if (*start && now > *start) CACHE_ADD(*counter, now - *start);
++    *start = now;
++}
++#endif
++
+ /* Files have already been resolved by wineserver. Bypass the per-module
+  * current directory wrappers (they lock, allocate and track open files). */
+ extern int __real_open(const char *, int, ...);
+@@ -307,6 +327,10 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     int64_t phys = -1;
+     int fd = supplied_fd;
+     if (file_slot_id(v, index)) return 0;
++#if PC5_TRACE
++    uint64_t tick = pager_clock();
++    if (supplied_fd >= 0) CACHE_ADD(pager_first, 1);
++#endif
+     /* Count intervening evictions, excluding the victim of this fault.
+      * Wrap can influence a hint but cannot turn a timestamp into a slot. */
+     uint32_t stamp = v->slots[index];
+@@ -316,9 +340,18 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+         recent = distance < FILE_SLOTS - file_limit;
+     }
+     if (wanted && fd < 0) {
+-        if (file_open(v)) return -1;
++        if (file_open(v)) {
++#if PC5_TRACE
++            pager_elapsed(&pager_open_ns, &tick);
++            CACHE_ADD(pager_open_fail, 1);
++#endif
++            return -1;
++        }
+         fd = v->fd;
+     }
++#if PC5_TRACE
++    pager_elapsed(&pager_open_ns, &tick);
++#endif
+     CACHE_ADD(cache_misses, 1);
+     file_pressure();
+     for (unsigned trim = 0; trim < 4 && file_used > file_limit; ++trim)
+@@ -332,12 +365,26 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+         if (tries == FILE_BLOCK / PAGE || !file_victim(bytes, &phys)) return -1;
+     }
+     if (sceKernelMapDirectMemory(&alias, bytes, map_protection, 0, phys, PAGE) || !alias) goto release_block;
++#if PC5_TRACE
++    pager_elapsed(&pager_prepare_ns, &tick);
++#endif
+     for (size_t done = 0; done < wanted;) {
+         ssize_t n = pread(fd, (char *)alias + done, wanted - done, v->offset + (off_t)(pos + done));
+         if (n == -1 && errno == EINTR) continue;
++#if PC5_TRACE
++        CACHE_ADD(pager_calls, 1);
++        if (n > 0) CACHE_ADD(pager_bytes, n);
++        else {
++            pager_elapsed(&pager_read_ns, &tick);
++            CACHE_ADD(pager_read_fail, 1);
++        }
++#endif
+         if (n <= 0) goto release_alias;
+         done += (size_t)n;
+     }
++#if PC5_TRACE
++    pager_elapsed(&pager_read_ns, &tick);
++#endif
+     if (wanted < bytes) memset((char *)alias + wanted, 0, bytes - wanted);
+     if (sceKernelMunmap(alias, bytes)) return -1;
+     if (sceKernelMapDirectMemory(&at, bytes, PROT_READ, KERNEL_FIXED, phys, PAGE)) goto release_block;
+@@ -357,6 +404,9 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     }
+     v->slots[index] = (uint16_t)(slot - file_slots + 1);
+     CACHE_ADD(cache_bytes, bytes);
++#if PC5_TRACE
++    pager_elapsed(&pager_publish_ns, &tick);
++#endif
+     return 0;
+ 
+ release_alias:

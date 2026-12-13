@@ -31,8 +31,8 @@ from statistics import median
 # Accept only named metrics. No paths, game names, identifiers, log payloads,
 # absolute clocks, or arbitrary key/value pairs enter the report or the CSV.
 RECORD = re.compile(rb"REC\s+seq=(\d{1,20})\s+t=(\d{1,15})(?:\.(\d{1,9}))?\s+")
-MESSAGE = re.compile(rb"(?:[A-Z][A-Z0-9_]*\s+)?(pw_pc5_hud: second|alive|memory|PC5 file cache|"
-                     rb"PC5 present|radv/ps5: (?:GPU (?:stall|lost)|stream|checkpoints|point|layout|interlock|shader cache))(?:\s+|$)")
+MESSAGE = re.compile(rb"(?:[A-Z][A-Z0-9_]*\s+)?(pw_pc5_hud: second|alive|memory|PC5 file cache|PC5 pager|"
+                     rb"PC5 present|radv/ps5: (?:GPU (?:stall|lost)|stream|checkpoints|point|layout|interlock|shader cache|phases))(?:\s+|$)")
 FIELD = re.compile(rb"(?:^|\s)([a-z][a-z0-9_]{0,23})=(-?\d{1,20})(?=\s|$)")
 OOM = re.compile(rb"\b(?:out of (?:device |host |video )?memory|outofmemory(?:error|exception)?|"
                  rb"(?:vk_error_)?out_of_(?:device|host)_memory|e_outofmemory|bad_alloc|enomem|"
@@ -42,15 +42,20 @@ OOM = re.compile(rb"\b(?:out of (?:device |host |video )?memory|outofmemory(?:er
 HUD = ("fps", "frame_us", "gpu", "cpu", "busiest_cpu", "p50_ms", "p95_ms", "p99_ms", "max_us", "over25", "over50")
 CACHE = ("views", "reads", "refaults", "evictions", "errors", "fault_us", "slow")
 SHADERS = ("hits", "misses", "writes", "failed")
+PAGER = ("open_us", "prepare_us", "read_us", "publish_us", "bytes", "first", "open_fail", "read_fail", "calls")
+PHASES = ("deps_us", "lock_us", "plan_us", "claim_us", "assemble_us", "agc_us", "parts", "words")
 BUFFERS = ("bo_created", "win_pages", "win_maps", "win_fallback", "win_other", "submits", "backing_us", "clear_us")
 COUNTERS = {b"alive": ("cpu", ("cpu_ms",)), b"memory": ("dmem", ("dmem_failures",)),
             b"pw_pc5_hud: second": ("buffers", BUFFERS),
+            b"PC5 pager": ("pager", PAGER), b"radv/ps5: phases": ("submit", PHASES),
             b"PC5 file cache": ("cache", CACHE), b"radv/ps5: shader cache": ("shader", SHADERS)}
 COLUMNS = ("input", "second", *HUD, "cpu_ms_delta", "cpu_interval_ms", "cpu_ms_per_s",
            "resident_kib", "cache_interval_ms", *("cache_" + k + "_delta" for k in CACHE), "cache_worst_us",
            "present_reports", "queue_us", "fence_us", "present_errors", "gpu_stalls", "gpu_lost",
            "gpu_wait_ms", "dmem_failures_delta", "oom_reports", *("shader_" + k + "_delta" for k in SHADERS),
-           *(k + "_delta" for k in BUFFERS), "buffers_interval_ms")
+           *(k + "_delta" for k in BUFFERS), "buffers_interval_ms",
+           *("pager_" + k + "_delta" for k in PAGER), "pager_interval_ms",
+           *("submit_" + k + "_delta" for k in PHASES), "submit_interval_ms", "submit_gap_us")
 NS = 1_000_000_000
 
 # RADV queue telemetry. A slot is reused every 64 submissions.
@@ -343,6 +348,8 @@ def summarize_records(source, events=None):
                     row[key] = value
         if tag in COUNTERS:
             prefix, counters = COUNTERS[tag]
+            if prefix == "submit" and fields.get("gap_us", -1) >= 0:
+                maximum(row, "submit_gap_us", fields["gap_us"])
             if prefix == "cache":
                 if fields.get("resident_kib", -1) >= 0:
                     row["resident_kib"] = fields["resident_kib"]
@@ -356,9 +363,9 @@ def summarize_records(source, events=None):
                 previous[prefix, key] = clock, value
                 if not old or clock <= old[0] or value < old[1]:
                     continue  # initial reading, counter reset or clock discontinuity
-                name = prefix + "_" + key if prefix in ("cache", "shader") else key
+                name = prefix + "_" + key if prefix in ("cache", "shader", "pager", "submit") else key
                 add(row, name + "_delta", value - old[1])
-                if key in ("reads", "cpu_ms", "bo_created"):
+                if key in ("reads", "cpu_ms", "bo_created", "calls", "parts"):
                     add(row, prefix + "_interval_ms", (clock - old[0]) / 1_000_000)
         elif tag == b"PC5 present":
             if fields.get("fence_us", -1) >= 0 or fields.get("queue_us", -1) >= 0:
@@ -392,7 +399,8 @@ def summarize_records(source, events=None):
         row = rows[second]
         if "cpu_interval_ms" in row:
             row["cpu_ms_per_s"] = row["cpu_ms_delta"] * 1000 / row["cpu_interval_ms"]
-        for k in ("cpu_interval_ms", "cache_interval_ms", "buffers_interval_ms", "cpu_ms_per_s"):
+        for k in ("cpu_interval_ms", "cache_interval_ms", "buffers_interval_ms", "cpu_ms_per_s",
+                  "pager_interval_ms", "submit_interval_ms"):
             if k in row:
                 row[k] = round(row[k], 3)
         row["second"] = second - min_second
@@ -449,6 +457,12 @@ def report(rows):
             yield f"Worst cache read  {worst['cache_worst_us']/1000:g} ms at second {worst['second']}"
         if any(samples("cache_slow_delta")) or max(samples("cache_worst_us"), default=0) >= 2000:
             yield "Hint  Cache reads of at least 2 ms were reported. Compare their intervals with slow flips."
+    for prefix, label, keys in (("pager", "Pager", PAGER), ("submit", "Host submission", PHASES)):
+        measured = [k for k in keys if samples(f"{prefix}_{k}_delta")]
+        if measured:
+            yield label + " deltas  " + "  ".join(f"{k}={total(f'{prefix}_{k}_delta')}" for k in measured)
+    if samples("submit_gap_us"):
+        yield f"Longest gap between submissions  {max(samples('submit_gap_us'))/1000:g} ms"
     if any(samples("shader_" + k + "_delta") for k in SHADERS):
         hits = sum(samples("shader_hits_delta"))
         reads = hits + sum(samples("shader_misses_delta"))

@@ -204,8 +204,16 @@ int main(void)
     fail_publication = 0;
     struct file_cache_view *view = __wine_ps5_file_begin(base, LENGTH, 0, fd, file);
     assert(view && *base == 1 && count == 16);
+#if PC5_TRACE
+    /* Both initial preads ran, even though publishing the first one failed. */
+    assert(pager_first == 2 && pager_calls == 2 && pager_bytes == 2 * FILE_BLOCK);
+    assert(!pager_open_fail && !pager_read_fail);
+#endif
     uint64_t reads = cache_misses;
     assert(!__wine_ps5_file_fault(view, base) && cache_misses == reads);
+#if PC5_TRACE
+    assert(pager_calls == 2 && pager_bytes == 2 * FILE_BLOCK);
+#endif
     for (int i = 1; i <= BLOCKS; ++i) {
         unsigned char *p = base + (size_t)i * FILE_BLOCK;
         assert(!__wine_ps5_file_fault(view, p) && p[0] == i + 1);
@@ -214,6 +222,10 @@ int main(void)
         if (i == BLOCKS) assert(!p[173] && !p[PAGE - 1]);
     }
     assert(cache_evictions && !file_slot_id(view, 0));
+#if PC5_TRACE
+    assert(pager_calls == BLOCKS + 2 && pager_bytes == LENGTH + FILE_BLOCK);
+    assert(pager_prepare_ns && pager_read_ns && pager_publish_ns);
+#endif
     assert(!__wine_ps5_file_fault(view, base) && *base == 1 && cache_refaults);
     assert(__wine_ps5_file_fault(view, base + LENGTH));
     available = 16u << 20;
@@ -314,6 +326,11 @@ int main(void)
     __wine_ps5_file_end(view);
     assert(!count && !file_used && !cache_bytes);
     check_clock();
+#if PC5_TRACE
+    assert(pager_open_fail == 2 && !pager_read_fail);
+#elif defined(PC5_TRACE)
+    assert(!cache_slow && !cache_time_us && !cache_worst_us);
+#endif
     close(phys);
     close(fd);
     close(replacement);

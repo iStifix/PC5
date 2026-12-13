@@ -84,6 +84,21 @@ The R12 counter reached 64 mappings before the first transition. During the seri
 
 The later R12 crash was an in-page error. The same thread reported too many open files 87 microseconds before Wine reported the exception. The exception log lacks the failing system call's errno. The fixed-size pager ring could fail an open when its next slot was empty even if other slots held idle files. R13 reclaims idle descriptors on EMFILE or ENFILE, inspecting at most one ring. Views of one immutable archive transfer ownership of an already open descriptor under the VM lock. Positional reads use each view's own offset. Device, inode, length and modification time checks remain in place. The pressure test checks data at multiple offsets, genuine exhaustion and successful recovery once a descriptor is available.
 
+## File slots and shader cache ownership
+
+After the read-only files in Wine became reclaimable, the R15 log still recorded EMFILE with 16 open server descriptors and 10 pins. The console had 50 application cache parts and 8 built-in shader parts. Each part could occupy four kernel opens, two working streams and two lock files. R16 ties the locks to the two working streams. Before compaction it prepares replacement streams on duplicate descriptors so the lock remains held across the stdio refresh. No file is reopened by path to reacquire a lock. The host test with all 58 parts and a 128-descriptor limit measured 119 descriptors including standard streams on both the initial pass and reopen.
+
+## Reading a trace
+
+Use `bash tools/build.sh pair` to produce `PPSA11018-Debug.zip` and `PPSA11018-Release.zip` with matching SHA-256 files. Both use optimized builds. Debug defaults to GPU checkpoints every 16 eligible packets. Release omits checkpoint activation and the periodic frame, submit and pager reports. The on-screen FPS display and failure reporting remain available. The two variants have different overhead and may warm different shader caches.
+
+Run `python3 tools/pc5-perf.py session.log --csv seconds.csv` or pass a PC5 report ZIP. Each input starts its own counter history. A blank delta is an absent counter, the initial reading or a reset. Use the interval column for each group. Counters reported in the same whole second can cover different time ranges.
+
+* `submit_deps_us_delta` covers waiting for prerequisite submissions. `submit_lock_us_delta` covers the queue mutex. `submit_plan_us_delta` includes ring configuration, sizing and checkpoint planning. `submit_claim_us_delta` covers buffer reservation, completed work and any wait to reuse ring space. `submit_assemble_us_delta` includes command assembly, stamps and audit data. `submit_agc_us_delta` covers the platform submit calls. Only successful, nonempty submissions contribute.
+* `submit_gap_us` is the maximum gap from the end of one platform submission to the start of the next, sampled when the next submission succeeds. The GPU can execute earlier work during that gap. Compare it with GPU busy time and the flip interval. The gap can overlap the other counters.
+* `pager_open_us_delta` includes descriptor lookup, reopening and validation. `pager_prepare_us_delta` includes eviction, memory allocation and writable mapping. `pager_read_us_delta` covers the read loop. `pager_publish_us_delta` covers tail clearing, remapping read-only and installing the page. The byte count is the amount returned by pread. It does not measure physical SSD traffic. Initial block loads are included, and the older fault timer overlaps these stages. Never add it to the stage totals.
+* `backing_us_delta` and `clear_us_delta` measure host work for buffer creation and initialization. Thread totals can overlap. Use the same build and repeat comparable cold and warm scenes before interpreting changes.
+
 ## Validation
 
 The Linux host suite exercises the production database and queue logic, plus file-backed aliases, sparse commits, failure paths, and page eviction. The database workload measured 50,000 versus zero stat calls for 1,000 repeated misses across 50 absent parts. For 512 hits the number of index fwrite calls including close fell from 512 to four. The warmed pager reused 92 full blocks without physical allocations or releases. These are operation counts on the host.
