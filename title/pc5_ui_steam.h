@@ -312,11 +312,8 @@ static void steam_typed(Pc5Ui *ui)
 static void steam_drive_label(Pc5Ui *ui)
 {
     SteamUi *steam = &ui->steam;
-    const char *space = ui->button ? ui->where_drive_free : ui->where_console_free;
-    if (ui->button) drive_name(ui->where_usb, ui->where_m2, steam->drive_label, sizeof(steam->drive_label));
-    else pc5_copy(steam->drive_label, sizeof(steam->drive_label), T("Console storage"));
-    if (!strcmp(space, "?")) pc5_copy(steam->drive_free, sizeof(steam->drive_free), "?");
-    else pc5_tf(steam->drive_free, sizeof(steam->drive_free), "%s free", space);
+    pc5_copy(steam->drive_label, sizeof(steam->drive_label), ui->where[ui->button].label);
+    pc5_copy(steam->drive_free, sizeof(steam->drive_free), ui->where[ui->button].space);
     ui->dirty = 1;
 }
 
@@ -355,7 +352,7 @@ static void steam_job_start(Pc5Ui *ui, const Pc5SteamGame *g, int update, int ca
     } else {
         char into[PC5_PATH], ready[PC5_PATH];
         uint64_t room;
-        const char *drive = ui->button ? ui->where_usb : "";
+        const char *drive = ui->where[ui->button].root;
         if (pc5_steam_destination(ui->root, ui->install_dir, drive, into, sizeof(into))) {
             pc5_copy(error, sizeof(error), T("The selected drive is unavailable. Check its connection and free space."));
         } else if (!pc5_free_bytes(ui->root, &room) && room < pc5_install_needs_usb(NULL)) {
@@ -453,8 +450,7 @@ static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
             ui->button = 0;
             ui->steam.update_state = 0;
             if (!ui->steam.library.games[ui->steam.menu].installed) {
-                ui->where_usb[0] = 0;
-                where_drives(ui);
+                where_drives(ui, NULL);
                 steam_drive_label(ui);
             }
             go(ui, S_STEAM_GAME);

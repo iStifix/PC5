@@ -673,15 +673,13 @@ struct Pc5Ui {
     int usb_m2[PC5_DRIVES];
     int usb_seen;
     uint64_t usb_looked;
-    /* S_INSTALL_WHERE: for the review's game (0) or the queue (1); the USB drive offered
-     * (where_usb, a USB root) and the one chosen (install_usb, "" for the console). Left and
-     * right go through the console and every drive a game can be installed on (where_drive:
-     * indexes in usb_roots, the one offered first, where_count of them). */
-    int where_for;
-    char where_usb[PC5_PATH], install_usb[PC5_PATH];
-    int where_drive[PC5_DRIVES], where_count;
-    int where_m2;
-    char where_console_free[32], where_drive_free[32];
+    /* Row zero is internal storage. Each other row holds a configured mount. */
+    int where_for, where_count;
+    struct {
+        const char *root;
+        char label[PC5_NAME], space[64];
+    } where[PC5_DRIVES + 1];
+    char install_usb[PC5_PATH];
     char pc5_folder[PC5_PATH];     /* PC5's own folder on the console's drives, "" when not found */
     int install_waiting, install_looked, install_scanned;
     /* The INSTALL folder's FTP server: why it didn't start, and the uploads already asked about. */
@@ -2049,68 +2047,6 @@ static void speed_reset(Pc5Ui *ui)
     ui->speed_phase = ui->install.phase;
 }
 
-/* The USB drive a game could be installed on: the one it is on, or else the one with the most
- * room, when it can be written to. 1 with its root in out, 0 for none. */
-static int usb_target(const Pc5Ui *ui, const char *source, char *out, size_t size)
-{
-    uint64_t best = 0, room;
-    out[0] = 0;
-    if (!ui->usb_roots) return 0;
-    if (source && !pc5_usb_install_root(source, out, size) && !access(out, W_OK)) return 1;
-    out[0] = 0;
-    for (int i = 0; ui->usb_roots[i]; i++)
-        if (pc5_is_dir(ui->usb_roots[i]) && !access(ui->usb_roots[i], W_OK) && !pc5_free_bytes(ui->usb_roots[i], &room) &&
-            room > best) {
-            best = room;
-            pc5_copy(out, size, ui->usb_roots[i]);
-        }
-    return out[0] != 0;
-}
-
-/* Refresh the destination information on selection changes, outside the draw loop. */
-static void where_refresh(Pc5Ui *ui)
-{
-    uint64_t room;
-    ui->where_m2 = pc5_drive_is_m2(ui->where_usb);
-    pc5_copy(ui->where_console_free, sizeof(ui->where_console_free), "?");
-    pc5_copy(ui->where_drive_free, sizeof(ui->where_drive_free), "?");
-    if (!pc5_free_bytes(ui->root, &room))
-        pc5_size_text(room, ui->where_console_free, sizeof(ui->where_console_free));
-    if (ui->where_usb[0] && !pc5_free_bytes(ui->where_usb, &room))
-        pc5_size_text(room, ui->where_drive_free, sizeof(ui->where_drive_free));
-}
-
-/* Every drive a game could be installed on, for S_INSTALL_WHERE's left and right: the one
- * usb_target offered (ui->where_usb) first, then the others in usb_roots' order. */
-static void where_drives(Pc5Ui *ui)
-{
-    uint64_t room;
-    ui->where_count = 0;
-    where_refresh(ui);
-    if (!ui->usb_roots) return;
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; ui->usb_roots[i] && ui->where_count < PC5_DRIVES; i++) {
-            int offered = !strcmp(ui->usb_roots[i], ui->where_usb);
-            if (offered != !pass) continue;
-            if (pc5_is_dir(ui->usb_roots[i]) && !access(ui->usb_roots[i], W_OK) && !pc5_free_bytes(ui->usb_roots[i], &room) && room)
-                ui->where_drive[ui->where_count++] = i;
-        }
-}
-
-/* S_INSTALL_WHERE: one step left (-1) or right (1) through the console and the drives. */
-static void where_step(Pc5Ui *ui, int step)
-{
-    int at = 0, places = ui->where_count + 1;
-    if (ui->button)
-        for (int i = 0; i < ui->where_count; i++)
-            if (!strcmp(ui->usb_roots[ui->where_drive[i]], ui->where_usb)) at = i + 1;
-    if (places < 2) return;
-    at = (at + step + places) % places;
-    ui->button = at > 0;
-    if (at) pc5_copy(ui->where_usb, sizeof(ui->where_usb), ui->usb_roots[ui->where_drive[at - 1]]);
-    where_refresh(ui);
-}
-
 /* A drive's name as PC5 shows it: USB drive 1, Extended storage 1, the console's storage. */
 static void drive_name(const char *root, int m2, char *out, size_t size)
 {
@@ -2125,6 +2061,47 @@ static void drive_name(const char *root, int m2, char *out, size_t size)
         pc5_copy(out, size, T("Console storage"));
     else
         pc5_copy(out, size, name);
+}
+
+static void where_space(Pc5Ui *ui, int row, uint64_t room)
+{
+    char amount[32];
+    pc5_size_text(room, amount, sizeof(amount));
+    pc5_tf(ui->where[row].space, sizeof(ui->where[row].space), "%s free", amount);
+}
+
+/* Snapshot paths and space outside the draw loop. Keep the source first
+ * after internal storage, even if enumerated after another writable disk. */
+static int where_drives(Pc5Ui *ui, const char *source)
+{
+    char preferred[PC5_PATH] = "";
+    uint64_t room;
+    ui->button = 0;
+    ui->where_count = 0;
+    ui->where[0].root = "";
+    pc5_copy(ui->where[0].label, sizeof(ui->where[0].label), T("Console storage"));
+    if (!pc5_free_bytes(ui->root, &room)) where_space(ui, 0, room);
+    else pc5_copy(ui->where[0].space, sizeof(ui->where[0].space), "?");
+    if (!ui->usb_roots) return 0;
+    if (source) pc5_usb_install_root(source, preferred, sizeof(preferred));
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; ui->usb_roots[i] && ui->where_count < PC5_DRIVES; ++i) {
+            const char *drive = ui->usb_roots[i];
+            if ((!strcmp(drive, preferred)) != (pass == 0)) continue;
+            if (pc5_install_drive_room(drive, &room)) continue;
+            int row = ++ui->where_count;
+            ui->where[row].root = drive;
+            drive_name(drive, pc5_drive_is_m2(drive), ui->where[row].label, sizeof(ui->where[row].label));
+            where_space(ui, row, room);
+        }
+    }
+    return ui->where_count;
+}
+
+static void where_step(Pc5Ui *ui, int step)
+{
+    int places = ui->where_count + 1;
+    ui->button = (ui->button + step + places) % places;
 }
 
 /* A new install's copy checked (read back and compared) or not, as Settings › Check copied
@@ -5725,10 +5702,8 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
             ui->ticked[ui->menu] = !ui->ticked[ui->menu];
             ui->dirty = 1;
         } else if ((k & PC5_KEY_OPTIONS) && ticked_count(ui)) {
-            if (usb_target(ui, NULL, ui->where_usb, sizeof(ui->where_usb))) {
+            if (where_drives(ui, NULL)) {
                 ui->where_for = 1;
-                ui->button = 0;   /* the console first */
-                where_drives(ui);
                 go(ui, S_INSTALL_WHERE);
             } else {
                 ui->install_usb[0] = 0;
@@ -5846,11 +5821,8 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
             } else if (steam_ready(ui)) {
                 pc5_copy(ui->install_usb, sizeof(ui->install_usb), ui->steam.job_drive);
                 review_install(ui);
-            } else if (usb_target(ui, ui->folder.path, ui->where_usb, sizeof(ui->where_usb))) {
-                /* A USB drive is plugged in: the console or that drive (left and right: another). */
+            } else if (where_drives(ui, ui->folder.path)) {
                 ui->where_for = 0;
-                ui->button = 0;   /* the console first */
-                where_drives(ui);
                 go(ui, S_INSTALL_WHERE);
             } else {
                 ui->install_usb[0] = 0;
@@ -5860,15 +5832,27 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
         break;
     }
     case S_INSTALL_WHERE:
-        if (k & (PC5_KEY_LEFT | PC5_KEY_RIGHT)) {
-            if (ui->where_count > 1) where_step(ui, (k & PC5_KEY_RIGHT) ? 1 : -1);
-            else ui->button = !ui->button;
+        if (k & PC5_KEY_TRIANGLE) {
+            where_drives(ui, ui->where_for ? NULL : ui->folder.path);
+            ui->dirty = 1;
+            break;
+        }
+        if (k & (PC5_KEY_LEFT | PC5_KEY_RIGHT | PC5_KEY_UP | PC5_KEY_DOWN)) {
+            where_step(ui, (k & (PC5_KEY_RIGHT | PC5_KEY_DOWN)) ? 1 : -1);
             ui->dirty = 1;
         }
         if (k & back) {
             go(ui, ui->where_for ? S_SOURCES : S_REVIEW);
         } else if ((k & accept) && ui->now - ui->entered > 300) {
-            pc5_copy(ui->install_usb, sizeof(ui->install_usb), ui->button ? ui->where_usb : "");
+            uint64_t room;
+            const char *drive = ui->where[ui->button].root;
+            if (*drive && pc5_install_drive_room(drive, &room)) {
+                message(ui, 0, T("Check that the selected drive is available."),
+                        T("The selected drive is unavailable. Check its connection and free space."),
+                        ui->where_for ? S_SOURCES : S_REVIEW);
+                break;
+            }
+            pc5_copy(ui->install_usb, sizeof(ui->install_usb), drive);
             say(ui, "PC5 install where=%s", ui->install_usb[0] ? ui->install_usb : "console");
             if (ui->where_for) {
                 if (!queue_begin(ui)) go(ui, S_QUEUE_READ);
@@ -8970,6 +8954,42 @@ static void confirm3_dialog(Pc5Ui *ui, Pc5Canvas *c, const char *title, const ch
     confirmation(ui, c, title, body, labels, 3, 2, thumb);
 }
 
+static void install_where_dialog(Pc5Ui *ui, Pc5Canvas *c, const char *title)
+{
+    const int w = 1248, x = (W - w) / 2, pad = 64, text_w = w - 2 * pad;
+    const int count = ui->where_count + 1, visible = count < 6 ? count : 6;
+    int first = ui->button < visible ? 0 : ui->button - visible + 1;
+    int lines = pc5_text_lines(&ui->fonts, PC5_FACE_HEAD, text_w, title) > 1 ? 2 : 1;
+    const int rows_y = 126 + 48 * (lines - 1), row_h = 102;
+    const int h = rows_y + visible * row_h + 112, y = (H - h) / 2;
+    dim(c, 170);
+    panel(c, x, y, w, h);
+    pc5_text_wrap(c, &ui->fonts, PC5_FACE_HEAD, x + pad, y + 84, text_w, lines, 48, C_TEXT, title, 0);
+    for (int i = first; i < first + visible; ++i) {
+        int top = y + rows_y + (i - first) * row_h;
+        char path[PC5_PATH + 8];
+        if (i == ui->button) selected_row(c, x + 40, top, w - 80, row_h - 8);
+        if (i) snprintf(path, sizeof(path), "%s/" PC5_USB_HOME, ui->where[i].root);
+        else pc5_copy(path, sizeof(path), ui->root);
+        int free_w = pc5_text_width(&ui->fonts, PC5_FACE_BODY, ui->where[i].space);
+        if (free_w > text_w / 2) free_w = text_w / 2;
+        pc5_text(c, &ui->fonts, PC5_FACE_LABEL, x + pad, top + 42, C_TEXT,
+                 ui->where[i].label, text_w - free_w - 32, 0);
+        pc5_text(c, &ui->fonts, PC5_FACE_SMALL, x + pad, top + 76, C_DIM, path, text_w, 0);
+        pc5_text(c, &ui->fonts, PC5_FACE_BODY, x + w - pad, top + 42, C_TEXT, ui->where[i].space, free_w, 2);
+    }
+    Hint list[] = { { accept_glyph(ui), T("Choose") }, { G_TRIANGLE, T("Look again") }, { back_glyph(ui), T("Back") } };
+    int width = text_w;
+    if (count > visible) {
+        char position[48];
+        pc5_tf(position, sizeof(position), "%d of %d", ui->button + 1, count);
+        pc5_text(c, &ui->fonts, PC5_FACE_SMALL, x + w - pad, y + h - 44, C_DIM, position, 0, 2);
+        width -= pc5_text_width(&ui->fonts, PC5_FACE_SMALL, position) + 32;
+    }
+    pc5_line(c, x + pad, y + h - 96, x + w - pad, y + h - 96, 1, 0x2eb4dfffu);
+    hints_fit(ui, c, x + pad, y + h - 40, width, list, 3, 0);
+}
+
 static void message_dialog(Pc5Ui *ui, Pc5Canvas *c)
 {
     float w = 1312, h, x = (W - w) / 2, y, body_y;
@@ -9764,32 +9784,15 @@ void pc5_ui_draw(Pc5Ui *ui, Pc5Canvas *c)
         break;
     }
     case S_INSTALL_WHERE: {
-        char title[300], body[600];
-        const char *console_free = ui->where_console_free, *usb_free = ui->where_drive_free;
-        const char *drive = strrchr(ui->where_usb, '/');
-        if (ui->where_for) pc5_tf(title, sizeof(title), "Where should the %d games go?", ticked_count(ui));
-        else pc5_tf(title, sizeof(title), "Where should %s go?", ui->folder.name);
-        if (ui->where_m2)
-            pc5_tf(body, sizeof(body),
-                     "The console has %s free. The M.2 SSD has %s free. Games on the SSD run from its PC5 folder. "
-                     "Saves stay on the console either way.", console_free, usb_free);
-        else
-            pc5_tf(body, sizeof(body),
-                     "The console has %s free. The USB drive (%.40s) has %s free: a game there plays from its PC5 folder, so "
-                     "keep the drive plugged into a fast port. Its saves stay on the console either way.",
-                     console_free, drive ? drive + 1 : ui->where_usb, usb_free);
-        /* With more than one drive, the second button names the drive left and right go through. */
-        char drive_label[64];
-        if (ui->where_count > 1) {
-            char more[200];
-            size_t n = strlen(body);
-            drive_name(ui->where_usb, ui->where_m2, drive_label, sizeof(drive_label));
-            pc5_tf(more, sizeof(more), "Left and right choose among the %d drives a game can go on.", ui->where_count);
-            snprintf(body + n, sizeof(body) - n, " %s", more);
-        } else pc5_copy(drive_label, sizeof(drive_label), ui->where_m2 ? T("M.2 SSD") : T("USB drive"));
-        if (ui->where_for) sources_screen(ui, c);
-        else review_screen(ui, c);
-        confirm_dialog(ui, c, title, body, T("Console"), drive_label, 0, NULL);
+        char title[300];
+        if (ui->where_for) {
+            pc5_tf(title, sizeof(title), "Where should the %d games go?", ticked_count(ui));
+            sources_screen(ui, c);
+        } else {
+            pc5_tf(title, sizeof(title), "Where should %s go?", ui->folder.name);
+            review_screen(ui, c);
+        }
+        install_where_dialog(ui, c, title);
         break;
     }
     case S_SAVES_ASK: {

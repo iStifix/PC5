@@ -2039,7 +2039,7 @@ static void test_uninstall(void)
 
     /* A PC5 game whose profile can't be read: uninstalling it deletes its folder too. */
     {
-        Pc5Info info = { "Broken Game", "Broken", "Broken.exe", 64, PC5_API_D3D11, 5, 1, "", "" };
+        Pc5Info info = { "Broken Game", "Broken", "Broken.exe", 64, PC5_API_D3D11, 5, 1, "", "", "" };
         char text[1024];
         path(file, sizeof(file), "%s/broken/system.reg", prefixes);
         write_text(file, "registry");
@@ -2575,6 +2575,61 @@ static void test_usb_play(void)
     pc5_install_end(&install);
     path(file, sizeof(file), "%s/PC5/NeonDrift", second);
     CHECK(!pc5_exists(file) && pc5_is_dir(dir), "no part-made copy on the other drive, the game where it was");
+
+    /* Two copies have the same relative path and program. The selected
+     * expansion slot must remain authoritative, including on removal. */
+    {
+        char ext[PC5_PATH], original[PC5_PATH], unplugged[PC5_PATH], target[PC5_PATH], duplicate[PC5_PATH];
+        path(ext, sizeof(ext), "%s/install-mounts/ext1", work);
+        path(original, sizeof(original), "%s/install-mounts/original_m2", work);
+        path(unplugged, sizeof(unplugged), "%s/install-mounts/unplugged", work);
+        const char *both[] = { usb, ext, NULL }, *ssd_only[] = { ext, NULL };
+        uint64_t room;
+        pc5_usb_roots(both);
+        CHECK(pc5_install_drive_room(ext, &room) && !pc5_exists(ext), "missing expansion stays absent");
+        CHECK(pc5_install_drive_room(second, &room), "an unregistered drive cannot be selected");
+        CHECK(!pc5_mkdirs(ext) && !symlink("ext1", original) && pc5_drive_is_m2(ext), "test expansion mount");
+        path(file, sizeof(file), "%s/PC5", ext);
+        CHECK(!pc5_install_drive_room(ext, &room) && room && !pc5_exists(file), "listing creates no game folder");
+        CHECK(!pc5_install_begin_on_usb(&install, root, template_prefix, &folder, 0, &cover, 0, "icon", ext),
+              "begin before unplug: %s", install.error);
+        CHECK(!rename(ext, unplugged), "remove the expansion before copying");
+        phase = install_run(&install, &copied);
+        CHECK(phase == PC5_INSTALL_FAILED && !pc5_exists(ext) && pc5_is_dir(dir),
+              "missing drive is never recreated: %d", (int)phase);
+        pc5_install_end(&install);
+        CHECK(!rename(unplugged, ext), "restore the expansion");
+        path(duplicate, sizeof(duplicate), "%s/PC5/NeonDrift/NeonDrift.exe", usb);
+        write_text(duplicate, "other copy");
+        CHECK(!pc5_install_begin_on_usb(&install, root, template_prefix, &folder, 0, &cover, 0, "icon", ext),
+              "USB to expansion: %s", install.error);
+        phase = install_run(&install, &copied);
+        CHECK(phase == PC5_INSTALL_DONE && copied && pc5_is_dir(dir), "copy to expansion: %s", install.error);
+        pc5_copy(id, sizeof(id), install.id);
+        pc5_install_end(&install);
+        path(target, sizeof(target), "%s/PC5/NeonDrift", ext);
+        path(file, sizeof(file), "%s/data/level1.pak", target);
+        CHECK(file_is(file, "level one data\n"), "data copied to the selected expansion");
+        CHECK(!pc5_info_read(root, id, &info) && !strcmp(info.mount, "ext1") && !strcmp(info.usb, "PC5/NeonDrift"),
+              "the expansion slot is recorded");
+        CHECK(!pc5_game_folder(root, id, file, sizeof(file)) && !strcmp(file, target), "SSD wins over USB: %s", file);
+        pc5_usb_roots(ssd_only);
+        CHECK(!pc5_profile_refresh(root, id, error, sizeof(error)), "launch without the original USB: %s", error);
+        pc5_usb_roots(both);
+        CHECK(!rename(ext, unplugged), "remove SSD after the install");
+        CHECK(pc5_game_folder(root, id, file, sizeof(file)) && pc5_profile_refresh(root, id, error, sizeof(error)),
+              "no fallback to another copy on USB");
+        CHECK(!rename(unplugged, ext), "reconnect SSD");
+        pc5_library_load(root, &library);
+        i = pc5_library_find(&library, id);
+        CHECK(i >= 0 && library.games[i].m2 && !pc5_remove_begin(&remove, root, &library.games[i], &library),
+              "uninstall the expansion copy");
+        while (pc5_remove_step(&remove, 1)) {}
+        pc5_remove_end(&remove);
+        CHECK(!pc5_exists(target) && file_is(duplicate, "other copy") && pc5_is_dir(dir),
+              "the source and the USB copy both survive");
+        pc5_usb_roots(roots);
+    }
 
     /* Left over on a drive (unplugged mid-delete): deleted when PC5 next opens. */
     path(file, sizeof(file), "%s/PC5/.removing-Old/data/a.pak", usb);
@@ -6721,7 +6776,7 @@ static void test_home(void)
 /* A PC5 game in root as an install leaves it, without its profile when profile is 0. */
 static void make_tile_game(const char *root, const char *id, const char *title, const char *program, int profile)
 {
-    Pc5Info info = { "", "", "", 64, PC5_API_D3D11, 5, 1, "", "" };
+    Pc5Info info = { "", "", "", 64, PC5_API_D3D11, 5, 1, "", "", "" };
     char file[PC5_PATH], from[PC5_PATH], text[2048], error[PC5_ERROR];
 
     pc5_copy(info.title, sizeof(info.title), title);
@@ -9971,6 +10026,52 @@ static void test_ftp_paths(void)
     CHECK(!strcmp(line, "drwxr-xr-x 1 pc5 pc5 4096 Feb 29  2000 old\r\n"), "older: %s", line);
 }
 
+static void test_expansion_screen(const char *fonts)
+{
+    FakeConsole console = { 0 };
+    FakeNet net = { 0 };
+    Pc5Platform platform = { &console, { &net, fake_get, NULL, fake_get_authorized, NULL }, fake_clock, fake_play, fake_log, fake_notify, fake_time, 0, NULL,
+                             NULL, fake_keyboard_open_text, fake_keyboard_state_text, fake_keyboard_close_text, NULL, NULL };
+    char data[PC5_PATH], drive[PC5_PATH], ext[PC5_PATH], m2[PC5_PATH], file[PC5_PATH], target[PC5_PATH];
+    path(data, sizeof(data), "%s/expansion-screen/data", work);
+    path(drive, sizeof(drive), "%s/expansion-screen/usb0", work);
+    path(ext, sizeof(ext), "%s/expansion-screen/ext1", work);
+    path(m2, sizeof(m2), "%s/expansion-screen/original_m2", work);
+    CHECK(!pc5_mkdirs(data) && !pc5_mkdirs(drive), "test console and USB drive");
+    path(file, sizeof(file), "cp -r '%s/NeonDrift' '%s/'", usb, drive);
+    run(file);
+    const char *roots[] = { drive, ext, NULL };
+    Pc5UiConfig config = { data, template_prefix, fonts, roots, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, "ru" };
+    Pc5Canvas canvas = { pc5_alloc(1920u * 1080u * 4u), 1920, 1080, 1920, 0, 0 };
+    Pc5Ui *ui = pc5_ui_create(&config, &platform);
+    until_screen(ui, "library", &canvas);
+    press(ui, PC5_KEY_OPTIONS, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    until_screen(ui, "sources", &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    until_screen(ui, "review", &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "install-where"), "choose the installation volume");
+    CHECK(!pc5_mkdirs(ext) && !symlink("ext1", m2), "connect expansion while choosing");
+    press(ui, PC5_KEY_TRIANGLE, &canvas);
+    press(ui, PC5_KEY_DOWN, &canvas);
+    press(ui, PC5_KEY_DOWN, &canvas);
+    frames(ui, 0, 0, 25, &canvas);
+    CHECK(!cuts_after(ui, 0, &canvas), "expansion destination text fits");
+    save_shot(&canvas, "install-where-ext1");
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    until_screen(ui, "message", &canvas);
+    path(target, sizeof(target), "%s/PC5/NeonDrift", ext);
+    CHECK(!pc5_game_folder(data, "neondrift", file, sizeof(file)) && !strcmp(file, target),
+          "controller chose the newly connected expansion: %s", file);
+    path(file, sizeof(file), "%s/NeonDrift/NeonDrift.exe", drive);
+    CHECK(pc5_is_file(file), "the ordinary USB source stays intact");
+    pc5_ui_destroy(ui);
+    pc5_usb_roots(NULL);
+    pc5_free(canvas.px);
+}
+
 static void test_install_folder_screens(const char *fonts)
 {
     FakeConsole console = { 0 };
@@ -12565,6 +12666,7 @@ int main(int argc, char **argv)
     test_textdoc();
     test_files_screens(fonts);
     test_install_folder_screens(fonts);
+    test_expansion_screen(fonts);
     test_language(fonts);
     test_language_screens(fonts);
     printf("test_pc5: %d checks, %d failed\n", checks, failures);

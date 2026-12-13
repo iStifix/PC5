@@ -33,6 +33,7 @@ typedef struct Pc5Info {
     /* Legacy "usb" key: the relative game folder on USB or an expansion SSD.
      * The current mount is resolved when the library loads. */
     char usb[PC5_PATH];
+    char mount[16];              /* fixed expansion slot, empty for legacy entries and removable USB */
 } Pc5Info;
 
 /* The PS5 can expose one volume through different mount IDs. Empty mount
@@ -238,6 +239,8 @@ typedef struct Pc5Install {
      * moved there from the drive's PC5/INSTALL folder (usb_move), and moved there now (usb_moved) */
     char usb_dest[PC5_PATH];
     int usb_move, usb_moved;
+    uint64_t usb_device, usb_home_inode, usb_inode;
+    int usb_owned;                /* only our own directory can be removed on failure */
     /* A game in PC5's INSTALL folder (pc5_install_take_from) on the drive the library is on: its
      * folder moved into the game's Windows, not copied (take); and moved there now (taken), so
      * a cleanup moves it back first. */
@@ -262,6 +265,9 @@ int pc5_install_begin_on_usb(Pc5Install *install, const char *root, const char *
 /* A USB drive's PC5 folder: the games installed on it, and its INSTALL folder (PC5/INSTALL),
  * whose games are offered as those in PC5's own INSTALL folder are, and installed from there. */
 #define PC5_USB_HOME "PC5"
+/* A registered drive with a writable PC5 directory (or room to create it).
+ * Returns 0 and the available bytes, -1 otherwise. Creates nothing. */
+int pc5_install_drive_room(const char *drive, uint64_t *bytes);
 /* The INSTALL folder of the USB drive at index (of pc5_usb_roots'): 0, or -1 past the last. */
 int pc5_usb_install_dir(int index, char *out, size_t size);
 /* The root of the USB drive path is on: 0, or -1 when it is on none. */

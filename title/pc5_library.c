@@ -61,10 +61,11 @@ void pc5_detail_text(int bits, Pc5Api api, uint64_t bytes, char *out, size_t siz
 int pc5_info_text(const Pc5Info *info, char *out, size_t size)
 {
     return pc5_format(out, size,
-                      "title = %s\nfolder = %s\nexe = %s\nbits = %d\napi = %s\nbytes = %llu\nfiles = %u\ncover = %s\n%s%s%s",
+                      "title = %s\nfolder = %s\nexe = %s\nbits = %d\napi = %s\nbytes = %llu\nfiles = %u\ncover = %s\n%s%s%s%s%s%s",
                       info->title, info->folder, info->exe, info->bits, api_key(info->api),
                       (unsigned long long)info->bytes, (unsigned)info->files, info->cover,
-                      info->usb[0] ? "usb = " : "", info->usb, info->usb[0] ? "\n" : "");
+                      info->usb[0] ? "usb = " : "", info->usb, info->usb[0] ? "\n" : "",
+                      info->mount[0] ? "mount = " : "", info->mount, info->mount[0] ? "\n" : "");
 }
 
 static void trim(char **begin, char **end)
@@ -104,6 +105,7 @@ static int info_read_file(const char *path, Pc5Info *info)
         else if (!strcmp(line, "files")) info->files = (uint32_t)strtoul(value, NULL, 10);
         else if (!strcmp(line, "cover")) pc5_copy(info->cover, sizeof(info->cover), value);
         else if (!strcmp(line, "usb") && !strstr(value, "..") && value[0] != '/') pc5_copy(info->usb, sizeof(info->usb), value);
+        else if (!strcmp(line, "mount")) pc5_copy(info->mount, sizeof(info->mount), value);
     }
     pc5_buf_free(&text);
     if (info->bits != 32 && info->bits != 64) info->bits = 32;
@@ -221,16 +223,24 @@ int pc5_usb_relative(const char *path, char *out, size_t size)
     return -1;
 }
 
+static const char *drive_leaf(const char *drive)
+{
+    const char *slash = strrchr(drive, '/');
+    return slash ? slash + 1 : drive;
+}
+
 int pc5_usb_game_dir(const Pc5Info *info, char *out, size_t size)
 {
     char program[PC5_PATH];
 
     out[0] = 0;
     if (!info->usb[0]) return -1;
-    for (int i = 0; usb_roots[i]; i++)
+    for (int i = 0; usb_roots[i]; i++) {
+        if (info->mount[0] && strcmp(info->mount, drive_leaf(usb_roots[i]))) continue;
         if (!pc5_format(out, size, "%s/%s", usb_roots[i], info->usb) && pc5_is_dir(out) &&
             !pc5_format(program, sizeof(program), "%s/%s", out, info->exe) && pc5_exists(program))
             return 0;
+    }
     out[0] = 0;
     return -1;
 }
@@ -3068,14 +3078,43 @@ static int same_drive(const char *a, const char *b)
     return !stat(a, &sa) && !stat(b, &sb) && sa.st_dev == sb.st_dev;
 }
 
+static int drive_room(const char *drive, uint64_t *bytes, struct stat *target, int create_home)
+{
+    char home[PC5_PATH];
+    struct stat root;
+    *bytes = 0;
+    if (!drive || !drive[0]) return -1;
+    int i = 0;
+    while (usb_roots[i] && strcmp(usb_roots[i], drive)) i++;
+    if (!usb_roots[i] || stat(drive, &root) || !S_ISDIR(root.st_mode) ||
+        pc5_join(home, sizeof(home), drive, PC5_USB_HOME)) return -1;
+    const char *path = home;
+    if (lstat(home, target)) {
+        if (errno != ENOENT) return -1;
+        if (create_home) {
+            if ((mkdir(home, 0777) && errno != EEXIST) || lstat(home, target)) return -1;
+        } else {
+            path = drive;
+            *target = root;
+        }
+    }
+    if (!S_ISDIR(target->st_mode) || target->st_dev != root.st_dev || access(path, W_OK | X_OK) ||
+        pc5_free_bytes(path, bytes) || !*bytes) return -1;
+    return 0;
+}
+
+int pc5_install_drive_room(const char *drive, uint64_t *bytes)
+{
+    struct stat target;
+    return bytes ? drive_room(drive, bytes, &target, 0) : -1;
+}
+
 int pc5_steam_destination(const char *root, const char *install_dir, const char *drive, char *out, size_t size)
 {
     uint64_t room = 0;
     if (drive && *drive) {
-        int i = 0;
-        while (usb_roots[i] && strcmp(usb_roots[i], drive)) ++i;
-        if (!usb_roots[i] || !pc5_is_dir(drive) || access(drive, W_OK) ||
-            pc5_free_bytes(drive, &room) || !room || pc5_usb_install_dir(i, out, size)) return -1;
+        if (pc5_install_drive_room(drive, &room) ||
+            pc5_format(out, size, "%s/" PC5_USB_HOME "/" PC5_INSTALL_FOLDER, drive)) return -1;
     } else {
         drive = root;
         if (install_dir && *install_dir && same_drive(root, install_dir) && !access(install_dir, W_OK)) {
@@ -3109,6 +3148,49 @@ void pc5_steam_mark_installed(Pc5SteamLibrary *library, const char *root)
         }
     }
     closedir(d);
+}
+
+static int drive_space(Pc5Install *install, uint64_t room)
+{
+    if (install->usb_move) return 0;
+    uint64_t bytes = install->info.bytes;
+    if (bytes <= room && room - bytes >= SPARE_ROOM / 4) return 0;
+    char need[32], have[32];
+    pc5_size_text(bytes <= UINT64_MAX - SPARE_ROOM / 4 ? bytes + SPARE_ROOM / 4 : UINT64_MAX, need, sizeof(need));
+    pc5_size_text(room, have, sizeof(have));
+    return fail(install, N_("Not enough space on the USB drive: the game needs %s and it has %s free."), need, have);
+}
+
+/* The template can take long enough for a drive to disappear or be replaced.
+ * A mount point must never be recreated by a recursive mkdir. */
+static int drive_ready(Pc5Install *install, int copying)
+{
+    char drive[PC5_PATH];
+    struct stat home;
+    uint64_t room;
+    if (pc5_usb_install_root(install->usb_dest, drive, sizeof(drive)) ||
+        drive_room(drive, &room, &home, 0) || (uint64_t)home.st_dev != install->usb_device ||
+        (uint64_t)home.st_ino != install->usb_home_inode)
+        return fail(install, N_("PC5 can't make the game's folder: %s."), strerror(ENODEV));
+    return copying ? drive_space(install, room) : 0;
+}
+
+static int drive_owned(const Pc5Install *install)
+{
+    struct stat st;
+    return install->usb_owned && !lstat(install->usb_dest, &st) && S_ISDIR(st.st_mode) &&
+           (uint64_t)st.st_dev == install->usb_device && (uint64_t)st.st_ino == install->usb_inode;
+}
+
+static int drive_create(Pc5Install *install)
+{
+    struct stat st;
+    if (drive_ready(install, 1) || mkdir(install->usb_dest, 0777) ||
+        lstat(install->usb_dest, &st) || !S_ISDIR(st.st_mode) || (uint64_t)st.st_dev != install->usb_device)
+        return -1;
+    install->usb_owned = 1;
+    install->usb_inode = st.st_ino;
+    return 0;
 }
 
 static int install_begin(Pc5Install *install, const char *root, const char *template_prefix, const Pc5Folder *folder,
@@ -3150,8 +3232,16 @@ static int install_begin(Pc5Install *install, const char *root, const char *temp
          * console; moved there at once from the drive's own PC5/INSTALL folder. */
         char home[PC5_PATH], leaf[PC5_PATH];
         uint64_t usb_free = 0;
-        if (pc5_format(home, sizeof(home), "%s/" PC5_USB_HOME, usb_root) || pc5_mkdirs(home))
+        struct stat target;
+        if (drive_room(usb_root, &usb_free, &target, 1))
+            return fail(install, N_("PC5 can't make the game's folder: %s."), strerror(ENODEV));
+        install->usb_device = target.st_dev;
+        if (pc5_format(home, sizeof(home), "%s/" PC5_USB_HOME, usb_root))
             return fail(install, N_("PC5 can't make its folder on the USB drive: %s."), strerror(errno));
+        install->usb_home_inode = target.st_ino;
+        int m2 = pc5_drive_is_m2(usb_root);
+        if (m2 || !strcmp(drive_leaf(usb_root), "ext1"))
+            pc5_copy(info->mount, sizeof(info->mount), drive_leaf(usb_root));
         if (free_name(home, folder->name, leaf, sizeof(leaf)) || pc5_join(install->usb_dest, sizeof(install->usb_dest), home, leaf) ||
             pc5_format(info->usb, sizeof(info->usb), PC5_USB_HOME "/%s", leaf))
             return fail(install, N_("PC5 can't name the game's folder on the USB drive."));
@@ -3168,7 +3258,7 @@ static int install_begin(Pc5Install *install, const char *root, const char *temp
                                 !pc5_usb_install_root(folder->path, from_root, sizeof(from_root)) &&
                                 !strcmp(from_root, usb_root);
         }
-        if (!pc5_drive_is_m2(usb_root) && same_drive(folder->path, home)) {
+        if (!info->mount[0] && same_drive(folder->path, home)) {
             /* A slow port (USB 2.0) can't keep a game fed: refused, with where to plug in instead. */
             double speed = pc5_usb_read_speed(folder->path);
             if (speed > 0 && speed < pc5_play_min_speed)
@@ -3176,12 +3266,7 @@ static int install_begin(Pc5Install *install, const char *root, const char *temp
                             "into a port on the back or the front USB-C port. Installing to the console still works."),
                             speed, pc5_play_min_speed);
         }
-        if (!install->usb_move && !pc5_free_bytes(home, &usb_free) && usb_free < folder->bytes + SPARE_ROOM / 4) {
-            char need[32], have[32];
-            pc5_size_text(folder->bytes + SPARE_ROOM / 4, need, sizeof(need));
-            pc5_size_text(usb_free, have, sizeof(have));
-            return fail(install, N_("Not enough space on the USB drive: the game needs %s and it has %s free."), need, have);
-        }
+        if (drive_space(install, usb_free)) return -1;
     }
     if (in_place && pc5_usb_relative(folder->path, info->usb, sizeof(info->usb)))
         return fail(install, N_("Only a game on a USB drive can play from it: this folder isn't on one."));
@@ -3694,7 +3779,7 @@ static void start_cleanup(Pc5Install *install, int cancelled)
         }
     }
     if (install->usb_moved) {
-        if (!rename(install->usb_dest, install->source)) {
+        if (drive_owned(install) && !rename(install->usb_dest, install->source)) {
             install->usb_moved = 0;
             install->usb_dest[0] = 0;
         } else {
@@ -3712,7 +3797,7 @@ static void start_cleanup(Pc5Install *install, int cancelled)
         memset(install->cleanup, 0, sizeof(*install->cleanup));
         pc5_tree_delete_begin(install->cleanup, install->staging);
         /* and what was copied to the USB drive */
-        if (install->usb_dest[0]) pc5_tree_delete_add(install->cleanup, install->usb_dest);
+        if (drive_owned(install)) pc5_tree_delete_add(install->cleanup, install->usb_dest);
     }
     install->phase = PC5_INSTALL_CLEANUP;
 }
@@ -3721,6 +3806,12 @@ static int finish(Pc5Install *install)
 {
     char path[PC5_PATH], target[PC5_PATH], text[2048], error[PC5_ERROR];
 
+    if (install->usb_dest[0]) {
+        if (drive_ready(install, 0)) return -1;
+        if (!drive_owned(install) || pc5_join(path, sizeof(path), install->usb_dest, install->info.exe) ||
+            !pc5_is_file(path))
+            return fail(install, N_("PC5 can't put the game in place: %s."), strerror(ENOENT));
+    }
     if (pc5_format(path, sizeof(path), "%s/pc5", install->staging) || pc5_mkdirs(path))
         return fail(install, N_("PC5 can't write its notes: %s."), strerror(errno));
     if (pc5_info_text(&install->info, text, sizeof(text)) ||
@@ -4162,7 +4253,8 @@ Pc5InstallPhase pc5_install_step(Pc5Install *install, int budget_ms)
             break;
         case PC5_INSTALL_LIST: {
             char games[PC5_PATH];
-            if (game_paths(install) || game_target(install, "", games, sizeof(games)) || pc5_mkdirs(games)) {
+            if (game_paths(install) || game_target(install, "", games, sizeof(games)) ||
+                (install->usb_dest[0] ? drive_create(install) : pc5_mkdirs(games))) {
                 if (!install->error[0]) fail(install, N_("PC5 can't make the game's folder: %s."), strerror(errno));
                 start_cleanup(install, 0);
                 break;
@@ -4180,7 +4272,10 @@ Pc5InstallPhase pc5_install_step(Pc5Install *install, int budget_ms)
                     start_cleanup(install, 0);
                     break;
                 }
-                if (install->usb_move && !rmdir(games) && !rename(install->source, games)) {
+                struct stat source_stat;
+                if (install->usb_move && drive_owned(install) && !stat(install->source, &source_stat) &&
+                    !rmdir(games) && !rename(install->source, games)) {
+                    install->usb_inode = source_stat.st_ino;
                     install->usb_moved = 1;
                     install->bytes_done = install->bytes_total;
                     install->files_done = install->files_total;
@@ -4192,12 +4287,15 @@ Pc5InstallPhase pc5_install_step(Pc5Install *install, int budget_ms)
                     start_cleanup(install, 0);
                     break;
                 }
-                if (install->usb_move && pc5_mkdirs(games)) {
-                    fail(install, N_("PC5 can't make the game's folder on the USB drive: %s."), strerror(errno));
-                    start_cleanup(install, 0);
-                    break;
+                if (install->usb_move) {
+                    install->usb_move = 0;
+                    if (drive_owned(install) ? drive_ready(install, 1) : drive_create(install)) {
+                        if (!install->error[0])
+                            fail(install, N_("PC5 can't make the game's folder on the USB drive: %s."), strerror(errno));
+                        start_cleanup(install, 0);
+                        break;
+                    }
                 }
-                install->usb_move = 0;   /* not moved: copied */
                 install->phase = PC5_INSTALL_COPY;
                 return install->phase;
             }

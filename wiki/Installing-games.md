@@ -37,7 +37,7 @@ Good to know:
 1. Open the **Install** tab (L1 / R1), or press **Options** and choose **Game maintenance**, then choose **Install games from USB**.
 2. PC5 lists the game folders it found on every USB drive plugged in. Choose one and press **✕**.
 3. PC5 reads the folder, finds its program and looks for its cover. The review screen opens.
-4. Check the review screen, then press **✕** to install. With a USB drive plugged in, PC5 asks where the game goes: **Console** (chosen first) or **USB drive**. See [Installing a game on a USB drive](#installing-a-game-on-a-usb-drive).
+4. Check the review screen, then press **✕**. Select **Console storage**, a USB drive or the **M.2 SSD** when available. Each row shows the destination and free space. See [Installing a game on a USB drive](#installing-a-game-on-a-usb-drive).
 
 ![The list of game folders on the USB drive](images/install-usb-folders.png)
 *Install games from USB: the game folders PC5 found. Two are ticked for installing in a row.*
@@ -109,17 +109,17 @@ PC5 needs the game's size plus about 1.5 GB of free space before it starts copyi
 
 ## Installing a game on a USB drive
 
-With a USB drive plugged in, PC5 asks where each game goes when you install it (one game, or the ticked ones together):
+PC5 lists the available destinations for a single game or a batch of selected games. Use the directional buttons to select a row and press **✕** to confirm. Press **△** to refresh the list after connecting a drive.
 
-- **Console**: copied to the console, as always. The drive isn't needed to play.
-- **USB drive**: put in the drive's `PC5` folder (`PC5/<game>`) and played from there. A game that's already anywhere on that drive is moved there at once, without copying (from 2.0.8; before, only from the drive's `PC5/INSTALL` folder); from anywhere else it's copied and checked. Only the game's Windows (its saves, settings and shader cache) is on the console.
+- **Console storage** is selected first. PC5 copies the game to the console.
+- **M.2 SSD** copies the game directly from USB to the expansion drive, for example `/mnt/ext1/PC5/<game>`. You can unplug the USB source when the installation finishes. The Windows prefix, saves, settings and shader cache stay on the console.
+- **USB drive** puts the game in the selected drive's `PC5/<game>` folder. A game already on that drive can be moved into place. Otherwise PC5 copies the files. Leave the destination drive connected to play.
 
 ![Where the game goes: the console or the USB drive](images/install-where.png)
 
 Good to know:
 
-- PC5 offers the drive the game is on, or else the one with the most free space.
-- From 2.0.9, extended storage works the same way: an M.2 drive, or a USB drive the PS5 formatted as extended storage. PC5 then offers **Console** or **Extended storage**, and the game plays from the drive's `PC5` folder. Its `PC5/INSTALL` folder is looked in for games to install (the drive's own top isn't listed: the console's folders are there).
+- PC5 checks the `PC5/INSTALL` folder on extended storage for games. The destination list includes writable drives with free space.
 - It needs a fast USB port. When the game is on that drive already, PC5 times a short read first: a drive in a USB 2.0 port (the front USB-A port on the original PS5) is too slow to play from, and PC5 says so. Plug it into a port on the back, or the front USB-C port. Installing to the console still works from any port.
 - Keep the drive plugged in to play. It can be in any USB port. With it unplugged, PC5 asks you to plug it in instead of starting the game.
 - Loading is as fast as the drive is: a USB hard drive is slower than the console.
