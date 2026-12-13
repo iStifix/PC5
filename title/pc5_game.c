@@ -2360,6 +2360,38 @@ void pc5_runtime_end(Pc5Runtime *runtime)
     pc5_buf_free(&runtime->list);
 }
 
+/* Keep Windows DLL caches beside RADV, even when a launcher changes cwd or
+ * the executable is on removable media. Wine maps the host root to Z:.
+ * A failure in one directory must not prevent the other DLL from caching. */
+int pc5_game_cache_paths(const char *root, const char *prefix)
+{
+    static const struct { const char *name, *folder; } caches[] = {
+        { "DXVK_STATE_CACHE_PATH", "dxvk" },
+        { "VKD3D_SHADER_CACHE_PATH", "vkd3d" }
+    };
+    char base[PC5_PATH], path[PC5_PATH];
+    int failed = 0;
+    if (!root || !*root || (prefix && (strpbrk(prefix, "/\\:") ||
+        !strcmp(prefix, ".") || !strcmp(prefix, "..")))) return -1;
+    if (!prefix || !*prefix || !strcmp(prefix, "default")) {
+        if (pc5_format(base, sizeof(base), "%s/prefix/pc5-cache", root)) return -1;
+    } else if (pc5_format(base, sizeof(base), "%s/prefixes/%s/pc5-cache", root, prefix)) return -1;
+
+    for (size_t i = 0; i < sizeof(caches) / sizeof(caches[0]); ++i) {
+        if (getenv(caches[i].name)) continue;
+        if (pc5_format(path, sizeof(path), "Z:%s/%s", base, caches[i].folder) ||
+            path[2] != '/' || strlen(path) + sizeof("\\vkd3d-proton..cache.write") >= 260 ||
+            (!pc5_is_dir(path + 2) && pc5_mkdirs(path + 2))) {
+            failed = -1;
+            continue;
+        }
+        for (char *p = path + 2; *p; ++p)
+            if (*p == '/') *p = '\\';
+        if (setenv(caches[i].name, path, 0)) failed = -1;
+    }
+    return failed;
+}
+
 int pc5_game_env(const char *root, const char *prefix, char *names, size_t size)
 {
     char path[PC5_PATH];
@@ -2754,6 +2786,8 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
         char names[512];
         int set = pc5_game_env(root, prefix, names, sizeof(names));
         if (set) say(game, "PC5 env.txt set=%d %s", set, names);
+        if (pc5_game_cache_paths(root, prefix))
+            say(game, "PC5 could not prepare all graphics cache folders");
         /* A per-frame profile writes so much that the log's usual chunk holds only its last
          * few seconds: larger chunks, so a slow stretch is in what's kept. */
         if (set && game->ops.log_chunk &&

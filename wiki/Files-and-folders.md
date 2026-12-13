@@ -8,7 +8,9 @@ PC5 keeps everything where prospero-win keeps it, in `/data/prospero-win` on the
   prefixes/<game>/                          the game's own Windows: registry, saves, settings
   prefixes/<game>/drive_c/Games/<folder>/   the one copy of the game
   prefixes/<game>/pc5/                      PC5's notes on the game, its controller, its cover and background
-  prefixes/<game>/pc5-cache/radv/           its shader cache
+  prefixes/<game>/pc5-cache/radv/           Mesa shader and built-in shader databases
+  prefixes/<game>/pc5-cache/dxvk/           DXVK state cache
+  prefixes/<game>/pc5-cache/vkd3d/          VKD3D-Proton pipeline libraries
   covers/<name>.jpg / .png                  your own covers (you make this folder)
   backgrounds/<name>.jpg / .png             your own backgrounds (you make this folder)
   loading/<name>.jpg / .png                 your own loading pictures (you make this folder)

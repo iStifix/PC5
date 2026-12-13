@@ -5818,6 +5818,39 @@ static void test_java(void)
     CHECK(!pc5_game_winepath(root, "pixel", winepath, sizeof(winepath)) &&
           !strcmp(winepath, "C:\\Games\\Pixel Dungeon\\app"), "jpackage's app folder: %s", winepath);
 
+    {
+        char absolute[PC5_PATH], expected[PC5_PATH];
+        const char *dx = "DXVK_STATE_CACHE_PATH", *vk = "VKD3D_SHADER_CACHE_PATH";
+        CHECK(pc5_is_dir(root), "game test root exists");
+        if (root[0] == '/') path(absolute, sizeof(absolute), "%s", root);
+        else {
+            char current[PC5_PATH];
+            CHECK(getcwd(current, sizeof(current)) != NULL, "cwd");
+            path(absolute, sizeof(absolute), "%s/%s", current, root);
+        }
+        unsetenv(dx);
+        unsetenv(vk);
+        CHECK(pc5_game_cache_paths(absolute, "../escape") < 0 && !getenv(dx) && !getenv(vk), "reject traversal");
+        CHECK(!pc5_game_cache_paths(absolute, "pixel"), "prepare Windows caches");
+        path(expected, sizeof(expected), "Z:%s/prefixes/pixel/pc5-cache/vkd3d", absolute);
+        CHECK(pc5_is_dir(expected + 2), "create VKD3D directory");
+        for (char *p = expected; *p; ++p) if (*p == '/') *p = '\\';
+        CHECK(getenv(vk) && !strcmp(getenv(vk), expected), "VKD3D uses a Windows path");
+        path(file, sizeof(file), "%s/prefixes/pixel/pc5-cache/dxvk/data", absolute);
+        write_text(file, "preserved");
+        unsetenv(dx);
+        setenv(vk, "0", 1);
+        CHECK(!pc5_game_cache_paths(absolute, "pixel") && pc5_is_file(file) &&
+              !strcmp(getenv(vk), "0") && getenv(dx), "reuse cache and keep explicit override");
+        unsetenv(dx);
+        unsetenv(vk);
+        path(file, sizeof(file), "%s/prefix/pc5-cache/dxvk", absolute);
+        write_text(file, "file");
+        CHECK(pc5_game_cache_paths(absolute, "default") < 0 && !getenv(dx) && getenv(vk),
+              "a file blocking DXVK does not affect VKD3D");
+        unsetenv(vk);
+    }
+
     /* env.txt: the game's own settings in its environment, never what Wine or PC5 set. */
     {
         char names[256];

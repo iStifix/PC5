@@ -301,6 +301,9 @@ int pc5_runtime_begin(Pc5Runtime *runtime, const char *root, const char *app, co
 /* Copies for about budget_ms: 1 when the copy is whole, 0 to go on, -1 on a failure. */
 int pc5_runtime_step(Pc5Runtime *runtime, int budget_ms);
 void pc5_runtime_end(Pc5Runtime *runtime);
+/* Set missing DXVK and VKD3D cache paths after loading game overrides. */
+int pc5_game_cache_paths(const char *root, const char *prefix);
+
 /* The game's own environment variables, from root/prefixes/<prefix>/pc5/env.txt: one
  * NAME=value a line ("#" for a comment), set before Wine starts, which passes them to the
  * game as Windows does its own. A game that reads a setting of its own from there (Yu-Gi-Oh!
