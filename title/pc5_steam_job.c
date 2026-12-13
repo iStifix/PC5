@@ -9,6 +9,7 @@
  * written again in C for PC5. */
 #include "pc5_net.h"
 #include "pc5_steam_base.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -69,6 +70,131 @@ int pc5_steam_library_cached(Pc5SteamLibrary *library)
     return 0;
 }
 
+static int by_appid(const void *a, const void *b)
+{
+    uint32_t x = ((const Pc5SteamGame *)a)->appid, y = ((const Pc5SteamGame *)b)->appid;
+    return (x > y) - (x < y);
+}
+
+static int by_number(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void clean_game_name(char *s)
+{
+    for (; *s; ++s) if ((unsigned char)*s < 0x20) *s = ' ';
+}
+
+enum { STORE_BATCH = 50 };
+typedef struct StoreBatch {
+    const uint32_t *ids;
+    int count;
+    Pc5SteamGame games[STORE_BATCH];
+} StoreBatch;
+
+/* StoreBrowse returns StoreItem objects in arbitrary order. Only accept
+ * successful game records whose ID came from this account's packages. */
+static int store_games(void *context, const uint8_t *body, size_t size)
+{
+    StoreBatch *batch = context;
+    PbReader r;
+    PbField f;
+    pb_reader(&r, body, size);
+    while (pb_next(&r, &f) > 0) {
+        if (f.field != 1 || f.wire != 2) continue;
+        PbReader item;
+        PbField field;
+        uint64_t kind = UINT64_MAX, type = 0, id = 0, app = 0, success = 0;
+        const uint8_t *name = NULL;
+        size_t length = 0;
+        int rc;
+        pb_reader(&item, f.data, f.size);
+        while ((rc = pb_next(&item, &field)) > 0) {
+            if (field.wire == 2 && field.field == 6) { name = field.data; length = field.size; }
+            if (field.wire != 0) continue;
+            if (field.field == 1) kind = field.value;
+            else if (field.field == 2) id = field.value;
+            else if (field.field == 3) success = field.value;
+            else if (field.field == 9) app = field.value;
+            else if (field.field == 10) type = field.value;
+        }
+        if (rc < 0 || kind != 0 || type != 0 || success != 1 || (app && id && app != id) ||
+            !name || !length || length >= PC5_NAME || memchr(name, 0, length)) continue;
+        if (!app) app = id;
+        for (int i = 0; i < batch->count; ++i) {
+            if (batch->ids[i] != app) continue;
+            Pc5SteamGame *game = &batch->games[i];
+            game->appid = (uint32_t)app;
+            memcpy(game->name, name, length);
+            game->name[length] = 0;
+            clean_game_name(game->name);
+            break;
+        }
+    }
+    return 1;
+}
+
+static int lookup_games(Cm *cm, StoreBatch *batch)
+{
+    Pc5Buf request = { 0 }, context = { 0 }, item = { 0 };
+    int result = -1, eresult = 0;
+    for (int i = 0; i < batch->count; ++i) {
+        item.len = 0;
+        if (pb_varint(&item, 1, batch->ids[i]) || pb_bytes(&request, 1, item.data, item.len)) goto out;
+    }
+    if (pb_string(&context, 1, "english") || pb_bytes(&request, 2, context.data, context.len)) goto out;
+    if (!cm_job(cm, EMSG_SERVICE_CALL, "StoreBrowse.GetItems#1", &request, store_games, batch, &eresult, 15000) &&
+        eresult == 1) result = 0;
+out:
+    pc5_buf_free(&item);
+    pc5_buf_free(&context);
+    pc5_buf_free(&request);
+    return result;
+}
+
+static int include_licensed_games(Cm *cm, Pc5SteamLibrary *library)
+{
+    char error[PC5_ERROR] = "";
+    uint32_t *apps = NULL;
+    int count = 0;
+    if (steam_library_appids(cm, &apps, &count, error, sizeof(error))) return -1;
+    qsort(apps, (size_t)count, sizeof(*apps), by_number);
+    int missing = 0, at = 0;
+    for (int i = 0; i < count; ++i) {
+        uint32_t id = apps[i];
+        if (!id || (i && apps[i - 1] == id)) continue;
+        while (at < library->count && library->games[at].appid < id) ++at;
+        if (at == library->count || library->games[at].appid != id) apps[missing++] = id;
+    }
+    int result = 0;
+    if (missing) {
+        StoreBatch *batch = pc5_alloc(sizeof(*batch));
+        int capacity = library->count;
+        if (!batch) result = -1;
+        for (int i = 0; !result && i < missing; i += STORE_BATCH) {
+            memset(batch, 0, sizeof(*batch));
+            batch->ids = apps + i;
+            batch->count = missing - i < STORE_BATCH ? missing - i : STORE_BATCH;
+            if (lookup_games(cm, batch)) { result = -1; break; }
+            for (int k = 0; k < batch->count; ++k) {
+                if (!batch->games[k].appid) continue;
+                if (library->count >= capacity) {
+                    capacity += capacity / 2 + STORE_BATCH;
+                    Pc5SteamGame *grown = pc5_realloc(library->games, (size_t)capacity * sizeof(*grown));
+                    if (!grown) { result = -1; break; }
+                    library->games = grown;
+                }
+                library->games[library->count++] = batch->games[k];
+            }
+        }
+        pc5_free(batch);
+    }
+    pc5_free(apps);
+    return result;
+}
+
 int pc5_steam_library_load(Pc5SteamLibrary *library, char *error, size_t size, int *signed_out)
 {
     char token[4200], url[4600], encoded[4400];
@@ -80,8 +206,7 @@ int pc5_steam_library_load(Pc5SteamLibrary *library, char *error, size_t size, i
     if (!cm) return -1;
     uint64_t steamid = cm_steamid(cm);
     int r = steam_access_token(cm, token, sizeof(token), error, size);
-    cm_close(cm);
-    if (r) return -1;
+    if (r) goto out;
     size_t at = 0;
     for (const char *p = token; *p && at + 4 < sizeof(encoded); p++) {
         int plain = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-' || *p == '.' ||
@@ -91,7 +216,7 @@ int pc5_steam_library_load(Pc5SteamLibrary *library, char *error, size_t size, i
     encoded[at] = 0;
     snprintf(url, sizeof(url),
              "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?access_token=%s&steamid=%llu&include_appinfo=true"
-             "&include_played_free_games=true&format=json",
+             "&include_played_free_games=true&include_free_sub=true&skip_unvetted_apps=false&format=json",
              encoded, (unsigned long long)steamid);
     memset(token, 0, sizeof(token));
     memset(encoded, 0, sizeof(encoded));
@@ -101,27 +226,50 @@ int pc5_steam_library_load(Pc5SteamLibrary *library, char *error, size_t size, i
         snprintf(error, size, "Steam didn't list the account's games (%d). Try again later.", status);
         goto out;
     }
-    uint32_t games = pc5_json_get(&json, pc5_json_get(&json, 0, "response"), "games");
+    uint32_t response = pc5_json_get(&json, 0, "response");
+    uint32_t games = response ? pc5_json_get(&json, response, "games") : 0;
+    if (!response || (games && json.tokens[games].type != PC5_JSON_ARRAY)) {
+        snprintf(error, size, "Steam didn't list the account's games (%d). Try again later.", status);
+        goto out;
+    }
     uint32_t n = games ? json.tokens[games].children : 0;
     if (!(library->games = pc5_alloc(sizeof(Pc5SteamGame) * (size_t)(n + 1)))) goto out;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t g = pc5_json_item(&json, games, i);
-        if (!g) break;
+    /* Walk the parsed array once. Re-indexing from zero for every item
+     * makes accounts with thousands of titles need quadratic work. */
+    for (uint32_t g = games + 1; n && g < json.tokens[games].next; g = json.tokens[g].next) {
         Pc5SteamGame *game = &library->games[library->count];
-        game->appid = (uint32_t)pc5_json_number(&json, pc5_json_get(&json, g, "appid"), 0);
+        double id = pc5_json_number(&json, pc5_json_get(&json, g, "appid"), 0);
+        if (!(id >= 1 && id <= UINT32_MAX) || id != (uint32_t)id) continue;
+        game->appid = (uint32_t)id;
         uint32_t name = pc5_json_get(&json, g, "name");
         if (!game->appid || !name || pc5_json_text(&json, name, game->name, sizeof(game->name))) continue;
-        for (char *c = game->name; *c; c++)
-            if ((unsigned char)*c < 0x20) *c = ' ';
+        if (!game->name[0]) continue;
+        clean_game_name(game->name);
         library->count++;
+    }
+    pc5_json_free(&json);
+    pc5_buf_free(&buf);
+    qsort(library->games, (size_t)library->count, sizeof(Pc5SteamGame), by_appid);
+    int unique = 0;
+    for (int i = 0; i < library->count; ++i)
+        if (!i || library->games[i].appid != library->games[i - 1].appid)
+            library->games[unique++] = library->games[i];
+    library->count = unique;
+    int partial = include_licensed_games(cm, library);
+    if (partial && !library->count) {
+        snprintf(error, size, "Steam didn't list the account's games (%d). Try again later.", status);
+        goto out;
     }
     qsort(library->games, (size_t)library->count, sizeof(Pc5SteamGame), by_name);
     for (int i = 0; i < library->count; i++)
-        pc5_buf_printf(&list, "%u\t%s\n", library->games[i].appid, library->games[i].name);
+        if (pc5_buf_printf(&list, "%u\t%s\n", library->games[i].appid, library->games[i].name)) goto out;
     char path[PC5_PATH];
-    if (!library_path(path, sizeof(path))) steam_write_whole(path, list.data ? list.data : (const uint8_t *)"", list.len);
+    if (!partial && !library_path(path, sizeof(path)))
+        steam_write_whole(path, list.data ? list.data : (const uint8_t *)"", list.len);
+    steam_say("PC5 Steam library games=%d package_games=%d partial=%d", library->count, library->count - unique, !!partial);
     result = 0;
 out:
+    cm_close(cm);
     if (result) pc5_steam_library_free(library);
     pc5_buf_free(&buf);
     pc5_buf_free(&list);
@@ -207,6 +355,7 @@ struct Pc5SteamJob {
     Pc5SteamPhase phase;
     uint64_t done, total, game_size;
     uint32_t files_done, files;
+    uint32_t depots_done, depots, entries_done, entries;
     int signed_out;
     char error[PC5_ERROR];
 };
@@ -238,23 +387,73 @@ static void folder_name(const char *text, char *out, size_t size)
     if (!out[0]) pc5_copy(out, size, "Steam game");
 }
 
-/* Merged: a later depot's file over an earlier one's at the same path (any case). */
-static void merge(SteamManifest *m)
+static void depot_progress(Pc5SteamJob *job, int done, int depots)
 {
+    pthread_mutex_lock(&job->lock);
+    job->depots_done = (uint32_t)done;
+    job->depots = (uint32_t)depots;
+    pthread_mutex_unlock(&job->lock);
+}
+
+/* One pass through the manifest for merging, one for checking installed files on
+ * updates, one for the fetch queue. Keep the UI lock out of the inner loops. */
+static void entry_progress(Pc5SteamJob *job, uint32_t count, uint32_t pass, uint32_t at)
+{
+    if (at != count && (at & 255)) return;
+    pthread_mutex_lock(&job->lock);
+    job->entries = count * (job->update ? 3u : 2u);
+    job->entries_done = pass * count + at;
+    pthread_mutex_unlock(&job->lock);
+}
+
+/* At most 2/3 full. An index stores a one-based file number or byte offset. */
+static size_t index_capacity(size_t count)
+{
+    size_t n = 8;
+    while (n < count + count / 2 + 1) n *= 2;
+    return n;
+}
+
+/* Preserve manifest order and chunk indexes. The last file wins, and two
+ * directory records retain the first spelling. Compare paths on collisions. */
+static int merge(Pc5SteamJob *job, SteamManifest *m, char *error, size_t size)
+{
+    uint64_t game_size = 0;
+    size_t capacity = index_capacity(m->file_count);
+    uint32_t *index = pc5_alloc(capacity * sizeof(*index));
+    if (!index) { snprintf(error, size, "Out of memory."); return -1; }
     for (uint32_t i = 0; i < m->file_count; i++) {
-        if (!m->files[i].path) continue;
-        for (uint32_t k = i + 1; k < m->file_count; k++)
-            if (m->files[k].path && !strcasecmp(m->files[i].path, m->files[k].path)) {
-                if (m->files[i].directory && m->files[k].directory) {
-                    pc5_free(m->files[k].path);
-                    m->files[k].path = NULL;
-                    continue;
-                }
-                pc5_free(m->files[i].path);
-                m->files[i].path = NULL;
+        SteamFile *file = &m->files[i];
+        entry_progress(job, m->file_count, 0, i);
+        if (job->cancel) break;
+        if (!file->path) continue;
+        uint32_t hash = 2166136261u;
+        for (const unsigned char *p = (const unsigned char *)file->path; *p; ++p)
+            hash = (hash ^ (unsigned)tolower(*p)) * 16777619u;
+        size_t slot = hash & (capacity - 1);
+        while (index[slot]) {
+            SteamFile *prev = &m->files[index[slot] - 1];
+            if (!strcasecmp(prev->path, file->path)) {
+                SteamFile *drop = prev->directory && file->directory ? file : prev;
+                if (!drop->directory) game_size -= drop->size;
+                pc5_free(drop->path);
+                drop->path = NULL;
                 break;
             }
+            slot = (slot + 1) & (capacity - 1);
+        }
+        if (file->path) {
+            index[slot] = i + 1;
+            if (!file->directory) game_size += file->size;
+        }
     }
+    pc5_free(index);
+    if (job->cancel) { snprintf(error, size, "Stopped."); return -1; }
+    pthread_mutex_lock(&job->lock);
+    job->game_size = game_size;
+    pthread_mutex_unlock(&job->lock);
+    entry_progress(job, m->file_count, 0, m->file_count);
+    return 0;
 }
 
 typedef struct Plan {
@@ -373,6 +572,8 @@ static int plan_make(Pc5SteamJob *job, Cm *cm, Plan *plan, char *error, size_t s
     else kept_drop(kept);   /* none of an earlier try's left */
     int taken = 0;
     for (int i = 0; i < plan->app.depot_count; i++) {
+        depot_progress(job, i, plan->app.depot_count);
+        if (job->cancel) return -1;
         SteamDepot *d = &plan->app.depots[i];
         uint64_t code = 0;
         int r = steam_depot_key(cm, d->app, d->id, plan->keys[taken], error, size);
@@ -389,8 +590,9 @@ static int plan_make(Pc5SteamJob *job, Cm *cm, Plan *plan, char *error, size_t s
         plan->app.depots[taken++] = *d;
         if (job->cancel) return -1;
     }
+    depot_progress(job, plan->app.depot_count, plan->app.depot_count);
     plan->app.depot_count = taken;
-    merge(&plan->manifest);
+    if (merge(job, &plan->manifest, error, size)) return -1;
     if (kept[0]) kept_save(kept, plan);   /* last: every list is there */
     return 0;
 }
@@ -430,6 +632,7 @@ static int plan_load(Pc5SteamJob *job, Cm *cm, const char *kept, Plan *plan, cha
     }
     pc5_free(depots);
     if (!plan->app.depot_count) return 1;
+    depot_progress(job, 0, plan->app.depot_count);
     for (int i = 0; i < plan->app.depot_count; i++) {
         const SteamDepot *d = &plan->app.depots[i];
         int r = job->cancel ? -1 : steam_depot_key(cm, d->app, d->id, plan->keys[i], error, size);
@@ -438,17 +641,18 @@ static int plan_load(Pc5SteamJob *job, Cm *cm, const char *kept, Plan *plan, cha
     }
     for (int i = 0; i < plan->app.depot_count; i++) {
         const SteamDepot *d = &plan->app.depots[i];
+        if (job->cancel) return -1;
         if (list_path(path, sizeof(path), kept, d->id, d->gid) ||
             steam_manifest_load(&plan->manifest, path, d->id, d->gid, plan->keys[i])) {
             steam_manifest_free(&plan->manifest);
             return 1;
         }
+        depot_progress(job, i + 1, plan->app.depot_count);
     }
     int count = steam_servers(plan->servers, STEAM_SERVERS, error, size);
     if (count <= 0) return -1;
     plan->server_count = count;
-    merge(&plan->manifest);
-    return 0;
+    return merge(job, &plan->manifest, error, size);
 }
 
 /* The job's plan: the one kept since its download began, else what Steam says now (*was_kept: which). */
@@ -481,11 +685,12 @@ static const uint8_t *key_of(const Plan *plan, uint32_t depot)
     return NULL;
 }
 
-/* A text's lines as a sorted set of their hashes: the journal's chunks written already, the
- * record's files, looked up once per chunk or file without going through the whole text. */
+/* Byte offsets into a record or journal. Keep the original text alive until
+ * comparison finishes, so a bucket collision can never skip a file or chunk. */
 typedef struct LineSet {
-    uint64_t *hashes;
-    size_t count;
+    const char *text;
+    uint32_t *slots;
+    size_t mask;
 } LineSet;
 
 static uint64_t line_hash(const char *text, size_t size)
@@ -495,33 +700,44 @@ static uint64_t line_hash(const char *text, size_t size)
     return h;
 }
 
-static int hash_order(const void *a, const void *b)
+static int lineset_load(LineSet *set, Pc5Buf *buf)
 {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return x < y ? -1 : x > y;
-}
-
-static int lineset_load(LineSet *set, const char *text, size_t size)
-{
-    size_t lines = 1;
+    size_t lines = 0;
     memset(set, 0, sizeof(*set));
-    if (!text || !size) return 0;
-    for (size_t i = 0; i < size; i++) lines += text[i] == '\n';
-    if (!(set->hashes = pc5_alloc(sizeof(uint64_t) * lines))) return -1;
-    for (size_t at = 0; at < size;) {
-        const char *end = memchr(text + at, '\n', size - at);
-        size_t n = end ? (size_t)(end - (text + at)) : size - at;
-        if (n) set->hashes[set->count++] = line_hash(text + at, n);
-        at += n + 1;
+    if (!buf->len) return 0;
+    if (buf->len > UINT32_MAX) return -1;
+    char *text = (char *)buf->data;
+    for (size_t i = 0; i < buf->len; i++) lines += text[i] == '\n';
+    if (!lines) return 0;
+    size_t capacity = index_capacity(lines);
+    if (!(set->slots = pc5_alloc(capacity * sizeof(*set->slots)))) return -1;
+    set->mask = capacity - 1;
+    set->text = text;
+    for (size_t at = 0; at < buf->len;) {
+        char *end = memchr(text + at, '\n', buf->len - at);
+        if (!end) break;  /* never trust a torn final record */
+        size_t len = (size_t)(end - (text + at));
+        *end = 0;
+        if (len && !memchr(text + at, 0, len)) {
+            size_t slot = line_hash(text + at, len) & set->mask;
+            while (set->slots[slot] && strcmp(text + set->slots[slot] - 1, text + at))
+                slot = (slot + 1) & set->mask;
+            set->slots[slot] = (uint32_t)at + 1;
+        }
+        at += len + 1;
     }
-    qsort(set->hashes, set->count, sizeof(uint64_t), hash_order);
     return 0;
 }
 
 static int lineset_has(const LineSet *set, const char *line)
 {
-    uint64_t h = line_hash(line, strlen(line));
-    return set->count && bsearch(&h, set->hashes, set->count, sizeof(uint64_t), hash_order) != NULL;
+    if (!set->slots) return 0;
+    size_t slot = line_hash(line, strlen(line)) & set->mask;
+    while (set->slots[slot]) {
+        if (!strcmp(set->text + set->slots[slot] - 1, line)) return 1;
+        slot = (slot + 1) & set->mask;
+    }
+    return 0;
 }
 
 /* ---- the chunks, several fetched at once ------------------------------------------------------ */
@@ -571,6 +787,15 @@ typedef struct Fetcher {
 static void chunk_line(char *line, size_t size, const SteamFile *f, const SteamChunk *c)
 {
     snprintf(line, size, "%u\t%llu\t%s", f->depot, (unsigned long long)c->offset, f->path);
+}
+
+/* Most directory entries in a large manifest share a parent that already
+ * exists. Walk the parent chain only if a directory really is missing. */
+static int prepare_directory(const char *path)
+{
+    if (!mkdir(path, 0777)) return 0;
+    if (errno == EEXIST) return pc5_is_dir(path) ? 0 : -1;
+    return errno == ENOENT ? pc5_mkdirs(path) : -1;
 }
 
 /* dir's file f made at its size, its folders too: its descriptor, or -1 with why. */
@@ -643,6 +868,7 @@ static int fetch_one(Download *d, const Want *want, int *server, uint8_t *buffer
     size_t written = 0;
     while (written < c->original) {
         ssize_t n = pwrite(fd, buffer + written, c->original - written, (off_t)(c->offset + written));
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         written += (size_t)n;
     }
@@ -791,6 +1017,45 @@ static int fetch_all(Download *d)
     return started;
 }
 
+/* Only on a resumed update whose staged file is gone. A same-sized old
+ * build is not proof that the rename succeeded. Check against the depot's
+ * chunk digests and stop on the first difference. */
+static int already_applied(const Pc5SteamJob *job, const Plan *plan, const SteamFile *file)
+{
+    char path[PC5_PATH];
+    struct stat st;
+    if (pc5_join(path, sizeof(path), job->folder, file->path)) return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    int valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == file->size;
+    uint8_t *buffer = NULL;
+    size_t cap = 0;
+    for (uint32_t k = 0; valid && k < file->chunks; k++) {
+        const SteamChunk *chunk = &plan->manifest.chunks[file->first_chunk + k];
+        if (job->cancel) { valid = 0; break; }
+        if (cap < chunk->original) {
+            pc5_free(buffer);
+            buffer = pc5_alloc(cap = chunk->original);
+            if (!buffer) { valid = 0; break; }
+        }
+        size_t got = 0;
+        while (got < chunk->original) {
+            ssize_t n = read(fd, buffer + got, chunk->original - got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { valid = 0; break; }
+            got += (size_t)n;
+        }
+        if (valid) {
+            uint8_t digest[20];
+            steam_sha1(buffer, got, digest);
+            valid = !memcmp(digest, chunk->sha, sizeof(digest));
+        }
+    }
+    pc5_free(buffer);
+    close(fd);
+    return valid;
+}
+
 /* Downloads plan's files (those marked in todo; NULL: all) into dir, its journal in journal_path:
  * 0, -1 with why, or DOWNLOAD_UNSERVED with why. */
 static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, const char *dir, const char *journal_path,
@@ -798,13 +1063,21 @@ static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, con
 {
     Pc5Buf journal = { 0 }, header = { 0 };
     LineSet written = { 0 };
-    for (int i = 0; i < plan->app.depot_count; i++)
-        pc5_buf_printf(&header, "%s%u:%llu", i ? "," : "#v1 ", plan->app.depots[i].id,
-                       (unsigned long long)plan->app.depots[i].gid);
-    pc5_buf_puts(&header, "\n");
-    pc5_buf_terminate(&header);
-    if (pc5_read_file(journal_path, &journal, 256u << 20) || pc5_buf_terminate(&journal) ||
-        strncmp((char *)journal.data, (char *)header.data, header.len)) {
+    const uint32_t count = plan->manifest.file_count;
+    uint64_t total = 0, left = 0, done = 0, free_bytes = 0;
+    uint32_t files = 0, whole = 0;
+    int failed = 0;
+    for (int i = 0; i < plan->app.depot_count && !failed; i++)
+        failed = pc5_buf_printf(&header, "%s%u:%llu", i ? "," : "#v1 ", plan->app.depots[i].id,
+                                (unsigned long long)plan->app.depots[i].gid);
+    if (failed || pc5_buf_puts(&header, "\n")) {
+        pc5_buf_free(&header);
+        snprintf(error, size, "Out of memory.");
+        return -1;
+    }
+    size_t trim = 0;
+    if (pc5_read_file(journal_path, &journal, 256u << 20) || journal.len < header.len ||
+        memcmp(journal.data, header.data, header.len)) {
         /* none, or another build's: begun again */
         if (steam_write_whole(journal_path, header.data, header.len)) {
             snprintf(error, size, "%s", "The console couldn't keep the download's progress. Is it full?");
@@ -812,47 +1085,25 @@ static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, con
             pc5_buf_free(&header);
             return -1;
         }
-    } else if (lineset_load(&written, (const char *)journal.data, journal.len)) {
-        snprintf(error, size, "%s", "Out of memory.");
-        pc5_buf_free(&journal);
-        pc5_buf_free(&header);
-        return -1;
-    }
-    pc5_buf_free(&journal);
-    pc5_buf_free(&header);
-    FILE *out = fopen(journal_path, "a");
-    if (!out) {
-        pc5_free(written.hashes);
-        snprintf(error, size, "%s", "The console couldn't keep the download's progress.");
-        return -1;
-    }
-    uint64_t total = 0, left = 0;
-    uint32_t files = 0, chunks = 0;
-    for (uint32_t i = 0; i < plan->manifest.file_count; i++) {
-        const SteamFile *f = &plan->manifest.files[i];
-        if (!f->path || f->directory || (todo && !todo[i])) continue;
-        files++;
-        chunks += f->chunks;
-        for (uint32_t k = 0; k < f->chunks; k++) {
-            const SteamChunk *c = &plan->manifest.chunks[f->first_chunk + k];
-            char line[PC5_PATH + 64];
-            chunk_line(line, sizeof(line), f, c);
-            total += c->compressed;
-            if (!lineset_has(&written, line)) left += c->original;
+    } else {
+        if (journal.data[journal.len - 1] != '\n') {
+            while (journal.len > header.len && journal.data[journal.len - 1] != '\n') journal.len--;
+            trim = journal.len;
+        }
+        if (journal.len > header.len && lineset_load(&written, &journal)) {
+            snprintf(error, size, "%s", "Out of memory.");
+            pc5_buf_free(&journal);
+            pc5_buf_free(&header);
+            return -1;
         }
     }
-    pthread_mutex_lock(&job->lock);
-    job->total = total;
-    job->files = files;
-    pthread_mutex_unlock(&job->lock);
-    uint64_t free_bytes = 0;
-    if (!pc5_free_bytes(dir, &free_bytes) && left + (64u << 20) > free_bytes) {
-        char need[32], have[32];
-        pc5_size_text(left + (64u << 20), need, sizeof(need));
-        pc5_size_text(free_bytes, have, sizeof(have));
-        snprintf(error, size, "The game needs %s more. The selected drive has %s free.", need, have);
-        fclose(out);
-        pc5_free(written.hashes);
+    pc5_buf_free(&header);
+    FILE *out = fopen(journal_path, "a");
+    if (!out || (trim && ftruncate(fileno(out), (off_t)trim))) {
+        if (out) fclose(out);
+        pc5_free(written.slots);
+        pc5_buf_free(&journal);
+        snprintf(error, size, "%s", "The console couldn't keep the download's progress.");
         return -1;
     }
     Download d;
@@ -863,40 +1114,63 @@ static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, con
     d.journal = out;
     pthread_mutex_init(&d.lock, NULL);
     pthread_mutex_init(&d.open_lock, NULL);
+    uint32_t chunks = plan->manifest.chunk_count;
+    if (todo) {
+        chunks = 0;
+        for (uint32_t i = 0; i < count; i++)
+            if (todo[i]) chunks += plan->manifest.files[i].chunks;
+    }
     Want *wants = pc5_alloc(sizeof(Want) * ((size_t)chunks + 1));
     d.left = pc5_alloc(sizeof(uint32_t) * ((size_t)plan->manifest.file_count + 1));
     d.fds = pc5_alloc(sizeof(atomic_int) * ((size_t)plan->manifest.file_count + 1));
     int result = -1;
     if (!wants || !d.left || !d.fds) { snprintf(error, size, "%s", "Out of memory."); goto out; }
-    for (uint32_t i = 0; i < plan->manifest.file_count; i++) atomic_init(&d.fds[i], -1);
     d.wants = wants;
     /* The folders, and the files with nothing to fetch (empty, or written before), made now; the
      * chunks still wanted listed. */
-    for (uint32_t i = 0; i < plan->manifest.file_count; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         const SteamFile *f = &plan->manifest.files[i];
-        if (!f->path || (todo && !todo[i])) continue;
+        atomic_init(&d.fds[i], -1);
+        entry_progress(job, count, job->update ? 2 : 1, i);
         if (job->cancel) { snprintf(error, size, "%s", "Stopped."); goto out; }
+        if (!f->path || (todo && !todo[i])) continue;
+        char there[PC5_PATH];
+        if (pc5_join(there, sizeof(there), dir, f->path)) {
+            snprintf(error, size, "A file's path is too long for the console.");
+            goto out;
+        }
         if (f->directory) {
-            char path[PC5_PATH];
-            if (pc5_format(path, sizeof(path), "%s/%s", dir, f->path)) {
-                snprintf(error, size, "%s", "A file's path is too long for the console.");
+            if (prepare_directory(there)) {
+                snprintf(error, size, "The console couldn't make a folder: %s.", strerror(errno));
                 goto out;
             }
-            pc5_mkdirs(path);
             continue;
         }
-        uint64_t had = 0;
-        /* A file noted as written: a new download's that has gone since is fetched again. An
-         * update's has been moved over the game's by one cut short, and mustn't be made here anew. */
-        char there[PC5_PATH];
-        struct stat st;
-        int gone = !todo && f->chunks && (pc5_format(there, sizeof(there), "%s/%s", dir, f->path) || stat(there, &st) ||
-                                          (uint64_t)st.st_size != f->size);
+        ++files;
+        /* A new plan has no saved chunks. On resume check an existing file
+         * only when its first journal hit is found, then reuse the result. */
+        int resume = written.slots ? -1 : 0;
         for (uint32_t k = 0; k < f->chunks; k++) {
             const SteamChunk *c = &plan->manifest.chunks[f->first_chunk + k];
-            char line[PC5_PATH + 64];
-            chunk_line(line, sizeof(line), f, c);
-            if (!gone && lineset_has(&written, line)) { had += c->compressed; continue; }
+            if (job->cancel) { snprintf(error, size, "Stopped."); goto out; }
+            total += c->compressed;
+            if (resume == 2) { done += c->compressed; continue; }
+            if (resume) {
+                char line[PC5_PATH + 64];
+                chunk_line(line, sizeof(line), f, c);
+                if (lineset_has(&written, line)) {
+                    if (resume < 0) {
+                        struct stat st;
+                        int missing = stat(there, &st);
+                        resume = !missing && S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size;
+                        /* An interrupted apply may already have moved this file. */
+                        if (missing && todo && k == 0 && errno == ENOENT && already_applied(job, plan, f))
+                            resume = 2;
+                    }
+                    if (resume) { done += c->compressed; continue; }
+                }
+            }
+            left += c->original;
             wants[d.count].file = i;
             wants[d.count].chunk = f->first_chunk + k;
             d.count++;
@@ -905,17 +1179,31 @@ static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, con
             size_t scratch = (size_t)c->compressed + STEAM_CHUNK_SLACK;
             if (scratch > d.scratch) d.scratch = (scratch + 15) & ~(size_t)15;
         }
-        int whole = !d.left[i];
-        if (whole && !f->chunks) {   /* an empty file; the other whole ones are written already */
+        if (!d.left[i]) whole++;
+        if (!f->chunks) {
             int fd = open_file(dir, f, error, size);
             if (fd < 0) goto out;
             close(fd);
         }
-        pthread_mutex_lock(&job->lock);
-        job->done += had;
-        job->files_done += (uint32_t)whole;
-        pthread_mutex_unlock(&job->lock);
     }
+    entry_progress(job, count, job->update ? 2 : 1, count);
+    pc5_buf_free(&journal);
+    pc5_free(written.slots);
+    written.slots = NULL;
+    if (left && !pc5_free_bytes(job->update ? job->folder : dir, &free_bytes) && left + (64u << 20) > free_bytes) {
+        char need[32], have[32];
+        pc5_size_text(left + (64u << 20), need, sizeof(need));
+        pc5_size_text(free_bytes, have, sizeof(have));
+        snprintf(error, size, "The game needs %s more. The selected drive has %s free.", need, have);
+        goto out;
+    }
+    pthread_mutex_lock(&job->lock);
+    job->total = total;
+    job->done = done;
+    job->files = files;
+    job->files_done = whole;
+    job->phase = PC5_STEAM_DOWNLOADING;
+    pthread_mutex_unlock(&job->lock);
     uint64_t began = steam_now_ms();
     int at_once = fetch_all(&d);
     uint64_t took = steam_now_ms() - began;
@@ -947,7 +1235,8 @@ out:
         snprintf(error, size, "%s", "The console couldn't keep the download's progress.");
         result = -1;
     }
-    pc5_free(written.hashes);
+    pc5_free(written.slots);
+    pc5_buf_free(&journal);
     return result;
 }
 
@@ -1004,7 +1293,9 @@ static void *install_main(void *arg)
     if (!plan) { fail(job, "Out of memory."); return NULL; }
     Cm *cm = steam_connect(&job->cancel, error, sizeof(error), &signed_out);
     if (!cm) {
+        pthread_mutex_lock(&job->lock);
         job->signed_out = signed_out;
+        pthread_mutex_unlock(&job->lock);
         fail(job, error);
         goto out;
     }
@@ -1015,11 +1306,6 @@ static void *install_main(void *arg)
         fail(job, error[0] ? error : "The game's download couldn't be worked out.");
         goto out;
     }
-    pthread_mutex_lock(&job->lock);
-    for (uint32_t i = 0; i < plan->manifest.file_count; i++)
-        if (plan->manifest.files[i].path && !plan->manifest.files[i].directory) job->game_size += plan->manifest.files[i].size;
-    job->phase = PC5_STEAM_DOWNLOADING;
-    pthread_mutex_unlock(&job->lock);
     if (!job->folder[0] || pc5_mkdirs(job->folder) ||
         pc5_format(journal, sizeof(journal), "%s/" META "/journal.txt", job->folder) || steam_parent_dirs(journal)) {
         fail(job, "PC5 couldn't make the game's folder in its INSTALL folder.");
@@ -1080,6 +1366,65 @@ Pc5SteamJob *pc5_steam_install_begin(uint32_t appid, const char *name, const cha
 
 /* ---- an update ------------------------------------------------------------------------------ */
 
+/* Read-only metadata probes are independent. Keep nearby files together,
+ * allow only two additional filesystem requests in flight and use the job
+ * thread for all remaining work if a helper cannot start. */
+typedef struct Compare {
+    Pc5SteamJob *job;
+    const SteamManifest *manifest;
+    const LineSet *records;
+    uint8_t *todo;
+    uint32_t next, changed;
+} Compare;
+
+static void *compare_files(void *arg)
+{
+    Compare *c = arg;
+    Pc5SteamJob *job = c->job;
+    const uint32_t count = c->manifest->file_count;
+    for (;;) {
+        pthread_mutex_lock(&job->lock);
+        uint32_t start = c->next, n = count - start;
+        if (n > 128) n = 128;
+        c->next += n;
+        pthread_mutex_unlock(&job->lock);
+        if (!n) break;
+        uint32_t changed = 0;
+        for (uint32_t i = start; i < start + n; i++) {
+            if (job->cancel) return NULL;
+            const SteamFile *f = &c->manifest->files[i];
+            if (!f->path || f->directory) continue;
+            if (c->records->slots) {
+                char hex[41], line[PC5_PATH + 80], path[PC5_PATH];
+                struct stat st;
+                steam_hex(f->sha, 20, hex);
+                if (!pc5_format(line, sizeof(line), "%s\t%llu\t%s", hex, (unsigned long long)f->size, f->path) &&
+                    lineset_has(c->records, line) && !pc5_join(path, sizeof(path), job->folder, f->path) &&
+                    !stat(path, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size) continue;
+            }
+            c->todo[i] = 1;
+            changed++;
+        }
+        pthread_mutex_lock(&job->lock);
+        c->changed += changed;
+        job->entries_done += n;
+        pthread_mutex_unlock(&job->lock);
+    }
+    return NULL;
+}
+
+static uint32_t compare_installed(Pc5SteamJob *job, const SteamManifest *manifest, const LineSet *records, uint8_t *todo)
+{
+    Compare compare = { job, manifest, records, todo, 0, 0 };
+    pthread_t workers[2];
+    int started = 0;
+    if (records->slots && manifest->file_count >= 4096)
+        while (started < 2 && !pc5_thread_start(&workers[started], compare_files, &compare, 0)) started++;
+    compare_files(&compare);
+    for (int i = 0; i < started; i++) pthread_join(workers[i], NULL);
+    return compare.changed;
+}
+
 /* The staged files moved over the game's: 0, or -1 with why (run again, the update finishes it). */
 static int apply_update(const Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, const char *staging,
                         const char *journal, char *error, size_t size)
@@ -1089,17 +1434,28 @@ static int apply_update(const Pc5SteamJob *job, const Plan *plan, const uint8_t 
         char from[PC5_PATH], to[PC5_PATH];
         struct stat st;
         if (!f->path) continue;
-        if (pc5_format(to, sizeof(to), "%s/%s", job->folder, f->path)) continue;
-        if (f->directory) { pc5_mkdirs(to); continue; }
+        if (pc5_join(to, sizeof(to), job->folder, f->path)) {
+            snprintf(error, size, "The game's folder's path is too long.");
+            return -1;
+        }
+        if (f->directory) {
+            if (prepare_directory(to)) {
+                snprintf(error, size, "The console couldn't make a folder: %s.", strerror(errno));
+                return -1;
+            }
+            continue;
+        }
         if (!todo[i]) continue;
-        if (pc5_format(from, sizeof(from), "%s/%s", staging, f->path) || steam_parent_dirs(to)) {
+        if (pc5_join(from, sizeof(from), staging, f->path)) {
             snprintf(error, size, "%s", "The game's folder's path is too long.");
             return -1;
         }
         if (!rename(from, to)) continue;
+        if (errno == ENOENT && !steam_parent_dirs(to) && !rename(from, to)) continue;
         int why = errno;
         /* moved already by an update cut short before */
-        if (why == ENOENT && !stat(to, &st) && (uint64_t)st.st_size == f->size) continue;
+        if (why == ENOENT && !stat(to, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size &&
+            already_applied(job, plan, f)) continue;
         steam_say("PC5 Steam update: %s not moved: %s", f->path, strerror(why));
         if (why == ENOENT) unlink(journal);   /* neither staged nor in place: fetched again next time */
         snprintf(error, size, "%s", "The console couldn't put an updated file in place. Update again to finish it.");
@@ -1120,7 +1476,9 @@ static void *update_main(void *arg)
     if (!plan) { fail(job, "Out of memory."); return NULL; }
     Cm *cm = steam_connect(&job->cancel, error, sizeof(error), &signed_out);
     if (!cm) {
+        pthread_mutex_lock(&job->lock);
         job->signed_out = signed_out;
+        pthread_mutex_unlock(&job->lock);
         fail(job, error);
         goto out;
     }
@@ -1137,26 +1495,18 @@ static void *update_main(void *arg)
         fail(job, "The game's folder's path is too long.");
         goto out;
     }
-    pc5_read_file(tree_path, &tree, 256u << 20);
-    if (lineset_load(&kept, (const char *)tree.data, tree.len)) { fail(job, "Out of memory."); goto out; }
+    if (pc5_read_file(tree_path, &tree, 256u << 20)) pc5_buf_free(&tree);
+    if (lineset_load(&kept, &tree)) { fail(job, "Out of memory."); goto out; }
+    if (!(todo = pc5_alloc((size_t)plan->manifest.file_count + 1))) { fail(job, "Out of memory."); goto out; }
+    uint64_t began = steam_now_ms();
+    uint32_t changed = compare_installed(job, &plan->manifest, &kept, todo);
+    if (job->cancel) { fail(job, "Stopped."); goto out; }
+    entry_progress(job, plan->manifest.file_count, changed ? 1 : 2, plan->manifest.file_count);
     pc5_buf_free(&tree);
-    if (!(todo = pc5_alloc(plan->manifest.file_count + 1))) { fail(job, "Out of memory."); goto out; }
-    uint32_t changed = 0;
-    for (uint32_t i = 0; i < plan->manifest.file_count; i++) {
-        const SteamFile *f = &plan->manifest.files[i];
-        char hex[41], line[PC5_PATH + 80], path[PC5_PATH];
-        struct stat st;
-        if (!f->path || f->directory) continue;
-        steam_hex(f->sha, 20, hex);
-        snprintf(line, sizeof(line), "%s\t%llu\t%s", hex, (unsigned long long)f->size, f->path);
-        int same = lineset_has(&kept, line) && !pc5_format(path, sizeof(path), "%s/%s", job->folder, f->path) &&
-                   !stat(path, &st) && (uint64_t)st.st_size == f->size;
-        if (!same) { todo[i] = 1; changed++; }
-    }
-    pthread_mutex_lock(&job->lock);
-    job->phase = PC5_STEAM_DOWNLOADING;
-    pthread_mutex_unlock(&job->lock);
-    steam_say("PC5 Steam update app %u: %u files changed", job->appid, changed);
+    pc5_free(kept.slots);
+    kept.slots = NULL;
+    steam_say("PC5 Steam update app %u: %u files changed among %u entries in %u ms", job->appid, changed,
+              plan->manifest.file_count, (unsigned)(steam_now_ms() - began));
     if (changed && (r = download(job, plan, todo, staging, journal, error, sizeof(error)))) {
         if (r == DOWNLOAD_UNSERVED && was_kept && !kept_dir(job, plan_dir, sizeof(plan_dir))) kept_drop(plan_dir);
         fail(job, error);
@@ -1170,7 +1520,7 @@ static void *update_main(void *arg)
     set_phase(job, PC5_STEAM_DONE);
 out:
     pc5_free(todo);
-    pc5_free(kept.hashes);
+    pc5_free(kept.slots);
     pc5_buf_free(&tree);
     steam_manifest_free(&plan->manifest);
     pc5_free(plan);
@@ -1204,29 +1554,15 @@ Pc5SteamJob *pc5_steam_update_begin(const char *game_dir, char *error, size_t si
 
 int pc5_steam_update_available(const char *game_dir, char *error, size_t size)
 {
-    char depots[2048], language[24];
-    int signed_out = 0;
     uint32_t appid = pc5_steam_installed_app(game_dir);
     if (!appid) {
         snprintf(error, size, "%s", "This game wasn't installed from Steam.");
         return -1;
     }
-    record_value(game_dir, "depots", depots, sizeof(depots));
-    record_value(game_dir, "language", language, sizeof(language));
-    Cm *cm = steam_connect(NULL, error, size, &signed_out);
-    if (!cm) return -1;
-    SteamApp *app = pc5_alloc(sizeof(SteamApp));
-    int result = -1;
-    if (app && !steam_app_plan(cm, appid, language[0] ? language : "english", app, error, size)) {
-        result = 0;
-        for (int i = 0; i < app->depot_count && !result; i++) {
-            char want[64];
-            snprintf(want, sizeof(want), "%u:%llu:", app->depots[i].id, (unsigned long long)app->depots[i].gid);
-            if (!strstr(depots, want)) result = 1;
-        }
-    }
-    pc5_free(app);
-    cm_close(cm);
+    Pc5SteamScan *scan = pc5_steam_scan_begin(NULL, error, size);
+    if (!scan) return -1;
+    int result = pc5_steam_scan_game(scan, game_dir, appid, error, size);
+    pc5_steam_scan_end(scan);
     return result;
 }
 
@@ -1241,6 +1577,10 @@ void pc5_steam_status(Pc5SteamJob *job, Pc5SteamStatus *status)
     status->game_size = job->game_size;
     status->files_done = job->files_done;
     status->files = job->files;
+    status->depots_done = job->depots_done;
+    status->depots = job->depots;
+    status->entries_done = job->entries_done;
+    status->entries = job->entries;
     status->signed_out = job->signed_out;
     pc5_copy(status->error, sizeof(status->error), job->error);
     pc5_copy(status->folder, sizeof(status->folder), job->folder);

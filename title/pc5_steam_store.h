@@ -102,6 +102,8 @@ typedef struct Pc5SteamStatus {
     Pc5SteamPhase phase;
     uint64_t done, total, game_size;
     uint32_t files_done, files;
+    uint32_t depots_done, depots;
+    uint32_t entries_done, entries;
     int signed_out;
     char error[PC5_ERROR];
     char folder[PC5_PATH];
@@ -122,6 +124,12 @@ void pc5_steam_cancel(Pc5SteamJob *job);
 void pc5_steam_end(Pc5SteamJob *job);
 /* 1 a newer build (its manifests differ from the record's), 0 not, -1 with why. */
 int pc5_steam_update_available(const char *game_dir, char *error, size_t size);
+
+/* A background pass shares one connection and license snapshot. */
+typedef struct Pc5SteamScan Pc5SteamScan;
+Pc5SteamScan *pc5_steam_scan_begin(volatile int *cancel, char *error, size_t size);
+int pc5_steam_scan_game(Pc5SteamScan *scan, const char *game_dir, uint32_t appid, char *error, size_t size);
+void pc5_steam_scan_end(Pc5SteamScan *scan);
 
 /* ---- an installed game ------------------------------------------------------------------- */
 

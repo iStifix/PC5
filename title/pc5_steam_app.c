@@ -91,8 +91,10 @@ static int info_answer(void *context, const uint8_t *body, size_t size)
                 /* u32 1, then binary KeyValues: <package> { appids {...} depotids {...} } */
                 int n = bkv_ids(buffer + 4, buffer_size - 4, "appids", in->apps + in->app_count, in->max - in->app_count);
                 if (n > 0) in->app_count += n;
-                n = bkv_ids(buffer + 4, buffer_size - 4, "depotids", in->depots + in->depot_count, in->max - in->depot_count);
-                if (n > 0) in->depot_count += n;
+                if (in->depots) {
+                    n = bkv_ids(buffer + 4, buffer_size - 4, "depotids", in->depots + in->depot_count, in->max - in->depot_count);
+                    if (n > 0) in->depot_count += n;
+                }
             }
         }
     }
@@ -166,8 +168,8 @@ static int owned(Cm *cm, uint32_t **apps, int *app_count, uint32_t **depots, int
     memset(&info, 0, sizeof(info));
     info.max = 200000;
     info.apps = pc5_alloc(sizeof(uint32_t) * (size_t)info.max);
-    info.depots = pc5_alloc(sizeof(uint32_t) * (size_t)info.max);
-    if (!info.apps || !info.depots) {
+    if (depots) info.depots = pc5_alloc(sizeof(uint32_t) * (size_t)info.max);
+    if (!info.apps || (depots && !info.depots)) {
         pc5_free(info.apps);
         pc5_free(info.depots);
         snprintf(error, size, "%s", "Out of memory.");
@@ -177,12 +179,15 @@ static int owned(Cm *cm, uint32_t **apps, int *app_count, uint32_t **depots, int
         Pc5Buf req = { 0 };
         int failed = 0, eresult = 0;
         for (int i = at; i < count && i < at + 50 && !failed; i++) {
+            /* Package zero is common to every client. It includes shared
+             * tools and is not evidence that a user added a game. */
+            if (!depots && !licenses[i].package) continue;
             Pc5Buf p = { 0 };
             failed = pb_varint(&p, 1, licenses[i].package) || pb_varint(&p, 2, licenses[i].token) ||
                      pb_bytes(&req, 1, p.data, p.len);
             pc5_buf_free(&p);
         }
-        if (!failed) failed = cm_job(cm, EMSG_PICS_INFO, NULL, &req, info_answer, &info, &eresult, 30000) || eresult != 1;
+        if (!failed && req.len) failed = cm_job(cm, EMSG_PICS_INFO, NULL, &req, info_answer, &info, &eresult, 30000) || eresult != 1;
         pc5_buf_free(&req);
         if (failed) {
             pc5_free(info.apps);
@@ -193,9 +198,16 @@ static int owned(Cm *cm, uint32_t **apps, int *app_count, uint32_t **depots, int
     }
     *apps = info.apps;
     *app_count = info.app_count;
-    *depots = info.depots;
-    *depot_count = info.depot_count;
+    if (depots) {
+        *depots = info.depots;
+        *depot_count = info.depot_count;
+    }
     return 0;
+}
+
+int steam_library_appids(Cm *cm, uint32_t **apps, int *count, char *error, size_t size)
+{
+    return owned(cm, apps, count, NULL, NULL, error, size);
 }
 
 static int in_list(const uint32_t *list, int count, uint32_t id)
@@ -361,12 +373,19 @@ static void launches(const Vdf *v, int root, SteamApp *app)
         }
 }
 
-int steam_app_plan(Cm *cm, uint32_t appid, const char *language, SteamApp *app, char *error, size_t size)
+struct Pc5SteamScan {
+    Cm *cm;
+    uint32_t *apps, *depots;
+    int app_count, depot_count;
+    SteamApp app;
+};
+
+static int plan_owned(Cm *cm, uint32_t appid, const char *language, SteamApp *app, char *error, size_t size,
+                      const uint32_t *apps, int app_count, const uint32_t *depots, int depot_count)
 {
     Pc5Buf text = { 0 };
     Vdf v;
-    uint32_t *apps = NULL, *depots = NULL;
-    int app_count = 0, depot_count = 0, result = -1;
+    int result = -1;
     Candidate *c = pc5_alloc(sizeof(Candidate) * 1024);
     memset(app, 0, sizeof(*app));
     memset(&v, 0, sizeof(v));
@@ -375,7 +394,6 @@ int steam_app_plan(Cm *cm, uint32_t appid, const char *language, SteamApp *app, 
         snprintf(error, size, "%s", "Out of memory.");
         return -1;
     }
-    if (owned(cm, &apps, &app_count, &depots, &depot_count, error, size)) goto out;
     /* old packages list depots among their apps */
     if (!in_list(apps, app_count, appid)) {
         snprintf(error, size, "%s", "Steam says this account doesn't own the game.");
@@ -451,9 +469,94 @@ int steam_app_plan(Cm *cm, uint32_t appid, const char *language, SteamApp *app, 
     result = 0;
 out:
     pc5_free(c);
-    pc5_free(apps);
-    pc5_free(depots);
     pc5_buf_free(&text);
     vdf_free(&v);
+    return result;
+}
+
+int steam_app_plan(Cm *cm, uint32_t appid, const char *language, SteamApp *app, char *error, size_t size)
+{
+    uint32_t *apps = NULL, *depots = NULL;
+    int app_count = 0, depot_count = 0;
+    if (owned(cm, &apps, &app_count, &depots, &depot_count, error, size)) return -1;
+    int result = plan_owned(cm, appid, language, app, error, size, apps, app_count, depots, depot_count);
+    pc5_free(apps);
+    pc5_free(depots);
+    return result;
+}
+
+void pc5_steam_scan_end(Pc5SteamScan *scan)
+{
+    if (!scan) return;
+    if (scan->cm) cm_close(scan->cm);
+    pc5_free(scan->apps);
+    pc5_free(scan->depots);
+    pc5_free(scan);
+}
+
+Pc5SteamScan *pc5_steam_scan_begin(volatile int *cancel, char *error, size_t size)
+{
+    Pc5SteamScan *scan = pc5_alloc(sizeof(*scan));
+    if (!scan) {
+        snprintf(error, size, "%s", "Out of memory.");
+        return NULL;
+    }
+    scan->cm = steam_connect(cancel, error, size, NULL);
+    if (!scan->cm || owned(scan->cm, &scan->apps, &scan->app_count, &scan->depots, &scan->depot_count, error, size)) {
+        pc5_steam_scan_end(scan);
+        return NULL;
+    }
+    return scan;
+}
+
+/* Match whole records, including the owning app. A depot ID may be a
+ * suffix of another ID and the order in Steam's response can change. */
+static int depot_changes(const SteamApp *app, const char *record)
+{
+    unsigned char seen[STEAM_DEPOTS] = { 0 };
+    int count = 0;
+    for (const char *p = record; *p;) {
+        unsigned id, owner;
+        unsigned long long gid;
+        int used = 0;
+        if (sscanf(p, "%u:%llu:%u%n", &id, &gid, &owner, &used) != 3 || !used || !id || !owner || !gid ||
+            (p[used] && p[used] != ',') || ++count > STEAM_DEPOTS) return -1;
+        for (int i = 0; i < app->depot_count; ++i) {
+            const SteamDepot *d = &app->depots[i];
+            if (d->id == id && d->app == owner && d->gid == gid) seen[i] = 1;
+        }
+        p += used;
+        if (*p && !*++p) return -1;
+    }
+    if (!count || !app->depot_count) return -1;
+    for (int i = 0; i < app->depot_count; ++i)
+        if (!seen[i]) return 1;
+    return 0;
+}
+
+int pc5_steam_scan_game(Pc5SteamScan *scan, const char *game_dir, uint32_t appid, char *error, size_t size)
+{
+    char path[PC5_PATH];
+    Pc5Buf buf = { 0 };
+    int result = -1;
+    const char *language = "english", *depots = NULL;
+    uint32_t recorded = 0;
+    if (!scan || !appid || pc5_format(path, sizeof(path), "%s/.pc5-steam/record.txt", game_dir) ||
+        pc5_read_file(path, &buf, 1u << 20) || pc5_buf_terminate(&buf)) goto out;
+    for (char *line = (char *)buf.data; line && *line;) {
+        char *end = strchr(line, '\n');
+        if (end) *end++ = 0;
+        if (!strncmp(line, "depots\t", 7)) depots = line + 7;
+        else if (!strncmp(line, "app\t", 4)) recorded = (uint32_t)strtoul(line + 4, NULL, 10);
+        else if (!strncmp(line, "language\t", 9) && line[9]) language = line + 9;
+        line = end;
+    }
+    if (recorded == appid && depots &&
+        !plan_owned(scan->cm, appid, language, &scan->app, error, size,
+                    scan->apps, scan->app_count, scan->depots, scan->depot_count))
+        result = depot_changes(&scan->app, depots);
+out:
+    if (result < 0 && size && !error[0]) snprintf(error, size, "%s", "This game wasn't installed from Steam.");
+    pc5_buf_free(&buf);
     return result;
 }

@@ -468,6 +468,17 @@ typedef struct EpicUi {
 } EpicUi;
 
 /* Steam (pc5_ui_steam.h): the account's games, the library's loader, the sign-in and a download. */
+typedef struct SteamCheck {
+    char root[PC5_PATH], ids[PC5_MAX_GAMES][PC5_ID];
+    uint32_t apps[PC5_MAX_GAMES];
+    int result[PC5_MAX_GAMES], index[PC5_MAX_GAMES];
+    int count, taken, generation, manual;
+    atomic_int published, done;
+    volatile int cancel;
+    pthread_t thread;
+    char error[PC5_ERROR];
+} SteamCheck;
+
 typedef struct SteamUi {
     int ready;
     pthread_mutex_t lock;
@@ -485,6 +496,12 @@ typedef struct SteamUi {
     char account[128], password[256];
     Pc5SteamJob *job;
     int job_update, job_handed;
+    char job_id[PC5_ID];
+    int from_card, scan_generation;
+    SteamCheck *check;
+    uint64_t next_scan;
+    uint32_t available[PC5_MAX_GAMES];
+    char requested[PC5_ID];
     uint32_t job_app;
     char job_drive[PC5_PATH], ready_folder[PC5_PATH], internal[PC5_PATH];
     char drive_label[PC5_NAME], drive_free[48];
@@ -993,6 +1010,10 @@ static float row_scroll(const Pc5Ui *ui)
 static void library_reload(Pc5Ui *ui, const char *select_id)
 {
     char keep[PC5_ID] = "";
+    ui->steam.scan_generation++;
+    if (ui->steam.check) __atomic_store_n(&ui->steam.check->cancel, 1, __ATOMIC_RELEASE);
+    memset(ui->steam.available, 0, sizeof(ui->steam.available));
+    ui->steam.next_scan = 0;
 
     if (select_id) pc5_copy(keep, sizeof(keep), select_id);
     else if (ui->selected >= 0 && ui->selected < ui->library.count)
@@ -5067,6 +5088,14 @@ static void known_answer(Pc5Ui *ui, int use)
  * Settings that worked for others are offered first, once for each report (known_find). */
 static void play(Pc5Ui *ui, Screen back)
 {
+    int launching = pc5_library_find(&ui->library, ui->launch_id);
+    if (ui->steam.job && ui->steam.job_update && launching >= 0 &&
+        !strcmp(ui->library.games[launching].prefix, ui->steam.job_id)) {
+        ui->steam.from_card = 1;
+        go(ui, S_STEAM_WORK);
+        return;
+    }
+    if (ui->steam.check) __atomic_store_n(&ui->steam.check->cancel, 1, __ATOMIC_RELEASE);
     if (ui->known_from_play != 2) {
         Pc5Controls current;
         char marker[PC5_PATH];
@@ -5145,6 +5174,15 @@ static void epic_draw(Pc5Ui *ui, Pc5Canvas *c);
 static void gog_destroy(Pc5Ui *ui);
 static void epic_destroy(Pc5Ui *ui);
 static void steam_open(Pc5Ui *ui);
+static void steam_cards_tick(Pc5Ui *ui);
+static void steam_card_begin(Pc5Ui *ui, const Pc5Game *game);
+static int steam_card_update(const Pc5Ui *ui, const Pc5Game *game)
+{
+    if (!game || !game->prefix[0]) return 0;
+    if (ui->steam.job && ui->steam.job_update && !strcmp(ui->steam.job_id, game->prefix)) return 2;
+    /* Every caller draws or activates an element of the current library. */
+    return ui->steam.available[game - ui->library.games] != 0;
+}
 static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back);
 static void steam_draw(Pc5Ui *ui, Pc5Canvas *c);
 static void unpack_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back);
@@ -5163,6 +5201,7 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
     if (dt > 0.1f) dt = 0.1f;
     ui->last_frame = now_ms;
     ui->now = now_ms;
+    steam_cards_tick(ui);
     k = keys(ui, input);
     if (right_to_left()) {
         uint32_t lr = k & (PC5_KEY_LEFT | PC5_KEY_RIGHT);
@@ -5361,6 +5400,12 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
         /* the tabs: Install and Settings open their pages */
         if (k & (PC5_KEY_L1 | PC5_KEY_R1)) {
             tab_move(ui, k & PC5_KEY_R1 ? 1 : -1);
+            break;
+        }
+        if ((k & PC5_KEY_R3) && count && !ui->focus &&
+            (ui->tab == TAB_HOME || (ui->tab == TAB_LIBRARY && ui->list_count[ui->list_at])) &&
+            steam_card_update(ui, &ui->library.games[ui->selected])) {
+            steam_card_begin(ui, &ui->library.games[ui->selected]);
             break;
         }
         if ((k & PC5_KEY_SQUARE) && count && !ui->focus &&
@@ -7300,6 +7345,21 @@ static void cover_at(Pc5Ui *ui, Pc5Canvas *c, int index, float x, float y, float
     }
     if (focused) home_ring(c, x, y, w, h);
     else pc5_round_frame(c, x, y, w, h, 12, 1, 0x30ffffffu);
+    /* Keep the download mark opposite the favourite, including in RTL layouts. */
+    int update = steam_card_update(ui, &ui->library.games[index]);
+    if (update) {
+        float cx = x + 30, cy = y + 30;
+        pc5_circle(c, cx, cy, 20, 0xf2081525u);
+        if (update == 2) {
+            spinner(c, cx, cy, 11, ui->now, 0xffb5ddffu);
+        } else {
+            pc5_ring(c, cx, cy, 19, 2, 0xffb5ddffu);
+            pc5_line(c, cx, cy - 10, cx, cy + 4, 3, C_TEXT);
+            pc5_line(c, cx - 6, cy - 2, cx, cy + 4, 3, C_TEXT);
+            pc5_line(c, cx + 6, cy - 2, cx, cy + 4, 3, C_TEXT);
+            pc5_line(c, cx - 8, cy + 10, cx + 8, cy + 10, 3, C_TEXT);
+        }
+    }
     /* a favourite's mark, in its top right corner */
     if (ui->favourite[index]) {
         const Pc5Image *star = &ui->art_icons[ICON_STAR];
@@ -7553,35 +7613,43 @@ static void library_screen(Pc5Ui *ui, Pc5Canvas *c)
         hints_right(ui, c, 1000, list, 2);
         return;
     }
+    Hint list[6];
+    int n = 0;
     if (ui->tab == TAB_LIBRARY) {
         pc5_round_rect(c, 0, 0, W, H, 0, 0xe4081222u);
         if (active) top_bar(ui, c);
         library_grid(ui, c);
         if (!active) return;
-        Hint list[] = { { G_L2R2, T("Filter") }, { accept_glyph(ui), T("Play") },
-                        { G_TRIANGLE, T("Game options") }, { G_SQUARE, T("Favourite") } };
-        hints_right(ui, c, 1000, list, ui->list_count[ui->list_at] ? 4 : 1);
-        return;
-    }
-    /* Shade the text side, leaving the opposite side of the artwork visible. */
-    pc5_round_rect(c, 0, 0, 320, H, 0, 0xb807101fu);
-    for (int x = 320; x < 1408; x += 16) {
-        uint32_t alpha = (uint32_t)((1408 - x) * 184 / 1088);
-        pc5_round_rect(c, x, 0, 16, H, 0, (alpha << 24) | 0x07101fu);
-    }
-    if (active) top_bar(ui, c);
-    hero(ui, c);
-    cover_row(ui, c);
-    if (!active) return;
-    if (ui->home_action != HOME_COVERS) {
-        Hint list[] = { { accept_glyph(ui), ui->home_action == HOME_PLAY ? T("Play") : T("Game options") },
-                        { back_glyph(ui), T("Back") } };
-        hints_right(ui, c, 1000, list, 2);
+        list[n++] = (Hint){ G_L2R2, T("Filter") };
+        if (!ui->list_count[ui->list_at]) {
+            hints_right(ui, c, 1000, list, n);
+            return;
+        }
     } else {
-        Hint list[] = { { G_UP_PAD, T("Actions") }, { accept_glyph(ui), T("Play") }, { G_TRIANGLE, T("Game options") },
-                        { G_SQUARE, T("Favourite") }, { G_OPTIONS, T("Settings") } };
-        hints_right(ui, c, 1000, list, 5);
+        /* Shade the text side, leaving the opposite side of the artwork visible. */
+        pc5_round_rect(c, 0, 0, 320, H, 0, 0xb807101fu);
+        for (int x = 320; x < 1408; x += 16) {
+            uint32_t alpha = (uint32_t)((1408 - x) * 184 / 1088);
+            pc5_round_rect(c, x, 0, 16, H, 0, (alpha << 24) | 0x07101fu);
+        }
+        if (active) top_bar(ui, c);
+        hero(ui, c);
+        cover_row(ui, c);
+        if (!active) return;
+        if (ui->home_action == HOME_COVERS) list[n++] = (Hint){ G_UP_PAD, T("Actions") };
     }
+    if (ui->tab == TAB_HOME && ui->home_action != HOME_COVERS) {
+        list[n++] = (Hint){ accept_glyph(ui), ui->home_action == HOME_PLAY ? T("Play") : T("Game options") };
+        list[n++] = (Hint){ back_glyph(ui), T("Back") };
+    } else {
+        list[n++] = (Hint){ accept_glyph(ui), T("Play") };
+        list[n++] = (Hint){ G_TRIANGLE, T("Game options") };
+        list[n++] = (Hint){ G_SQUARE, T("Favourite") };
+    }
+    int update = steam_card_update(ui, &ui->library.games[ui->selected]);
+    if (update) list[n++] = (Hint){ G_R3, update == 2 ? T("Update progress") : T("Update") };
+    if (ui->tab == TAB_HOME && ui->home_action == HOME_COVERS) list[n++] = (Hint){ G_OPTIONS, T("Settings") };
+    hints_right(ui, c, 1000, list, n);
 }
 
 /* ---- drawing: the other screens ---------------------------------------------------------- */

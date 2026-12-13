@@ -281,12 +281,20 @@ static const char *SERVERS_JSON =
     "\"allowed_app_ids\":[7]},"
     "{\"type\":\"CDN\",\"host\":\"plain.test\",\"load\":0,\"weighted_load\":1,\"https_support\":\"unavailable\"}]}}";
 
+static const char *owned_response;
+static int store_requests, store_unavailable, package_case;
+
 static int fake_get(void *context, const char *url, Pc5Buf *out, size_t max, int *status)
 {
     (void)context;
     (void)max;
     *status = 200;
     out->len = 0;
+    if (strstr(url, "GetOwnedGames")) {
+        CHECK(strstr(url, "include_free_sub=true") && strstr(url, "include_played_free_games=true") &&
+              strstr(url, "skip_unvetted_apps=false"), "Steam library requests free and unplayed games");
+        return pc5_buf_puts(out, owned_response);
+    }
     return pc5_buf_puts(out, strstr(url, "GetCMListForConnect")
                                  ? "{\"response\":{\"serverlist\":[{\"endpoint\":\"cm.test:443\"}]}}"
                                  : SERVERS_JSON);
@@ -332,13 +340,21 @@ static void app_info(Pc5Buf *body)
 /* The account's one package: the app and its two depots, as binary KeyValues. */
 static void package_info(Pc5Buf *body)
 {
+    static const uint8_t games[] = "\1\0\0\0"
+        "\0" "100\0" "\0" "appids\0"
+        "\2" "0\0" "\1\0\0\0" "\2" "1\0" "\2\0\0\0" "\2" "2\0" "\2\0\0\0"
+        "\2" "3\0" "\3\0\0\0" "\2" "4\0" "\4\0\0\0" "\10\10";
+    static const uint8_t dlc_only[] = "\1\0\0\0"
+        "\0" "101\0" "\0" "appids\0" "\2" "0\0" "\3\0\0\0" "\10\10";
     static const uint8_t kv[] = "\1\0\0\0"
         "\0" "100\0"
         "\0" "appids\0" "\2" "0\0" "\1\0\0\0" "\10"
         "\0" "depotids\0" "\2" "0\0" "\13\0\0\0" "\2" "1\0" "\26\0\0\0" "\10"
         "\10";
     Pc5Buf package = { 0 };
-    pb_bytes(&package, 5, kv, sizeof(kv) - 1);
+    if (package_case == 1) pb_bytes(&package, 5, games, sizeof(games) - 1);
+    else if (package_case == 2) pb_bytes(&package, 5, dlc_only, sizeof(dlc_only) - 1);
+    else pb_bytes(&package, 5, kv, sizeof(kv) - 1);
     pb_bytes(body, 3, package.data, package.len);
     pc5_buf_free(&package);
 }
@@ -357,6 +373,19 @@ static uint32_t le32(const uint8_t *p)
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+static void store_item(Pc5Buf *body, unsigned id, unsigned type, const char *name)
+{
+    Pc5Buf item = { 0 };
+    pb_varint(&item, 1, 0);
+    pb_varint(&item, 2, id);
+    pb_varint(&item, 3, 1);
+    pb_string(&item, 6, name);
+    pb_varint(&item, 9, id);
+    pb_varint(&item, 10, type);
+    pb_bytes(body, 1, item.data, item.len);
+    pc5_buf_free(&item);
+}
+
 static int fake_ws_send(void *ws, const void *data, size_t size)
 {
     (void)ws;
@@ -365,10 +394,17 @@ static int fake_ws_send(void *ws, const void *data, size_t size)
     PbReader r;
     PbField f;
     uint64_t job = 0, first = 0;
-    int apps = 0;
+    int apps = 0, library_call = 0;
     pb_reader(&r, p + 8, header);
-    while (pb_next(&r, &f) > 0)
+    while (pb_next(&r, &f) > 0) {
         if (f.field == 10 && f.wire == 1) job = f.value;
+        if (f.field == 12 && f.wire == 2) {
+            if (f.size == strlen("StoreBrowse.GetItems#1") && !memcmp(f.data, "StoreBrowse.GetItems#1", f.size))
+                library_call = 2;
+            if (f.size == strlen("Authentication.GenerateAccessTokenForApp#1") &&
+                !memcmp(f.data, "Authentication.GenerateAccessTokenForApp#1", f.size)) library_call = 1;
+        }
+    }
     pb_reader(&r, p + 8 + header, size - 8 - header);
     while (pb_next(&r, &f) > 0) {
         if (f.field == 1 && f.wire == 0) first = f.value;
@@ -406,6 +442,18 @@ static int fake_ws_send(void *ws, const void *data, size_t size)
         pb_varint(&body, 2, first);
         pb_bytes(&body, 3, key, 32);
         answer(EMSG_DEPOT_KEY_RESPONSE, job, &body);
+    } else if (emsg == EMSG_SERVICE_CALL && library_call) {
+        if (library_call == 1) pb_string(&body, 1, "local-fixture");
+        else {
+            store_requests++;
+            if (store_unavailable) return -1;
+            store_item(&body, 4, 13, "A tool");
+            store_item(&body, 3, 4, "Supporter pack");
+            store_item(&body, 2, 0, "Unplayed game");
+            store_item(&body, 99, 0, "Unrelated");
+            store_item(&body, 1, 0, "Base game");
+        }
+        answer(EMSG_SERVICE_RESPONSE, job, &body);
     } else if (emsg == EMSG_SERVICE_CALL) {
         code_requests++;
         pb_varint(&body, 1, 777);
@@ -595,6 +643,28 @@ static void whole_jobs(const char *work)
     CHECK(holds(folder, META "/record.txt", "depots\t11:1001:1,22:2002:1"), "the record is of the build downloaded");
     CHECK(!there(folder, META "/plan.txt") && !there(folder, META "/lists"), "nothing kept once the game is whole");
 
+    /* The badge scan must not prepare a download or confuse suffixes of
+     * depot IDs. Reuse one connection for both builds and a long record. */
+    served_reset();
+    error[0] = 0;
+    Pc5SteamScan *scan = pc5_steam_scan_begin(NULL, error, sizeof(error));
+    CHECK(scan && pc5_steam_scan_game(scan, folder, 1, error, sizeof(error)) == 1, "newer build: %s", error);
+    newest = 0;
+    CHECK(scan && !pc5_steam_scan_game(scan, folder, 1, error, sizeof(error)), "current build: %s", error);
+    pc5_format(path, sizeof(path), "%s/" META "/record.txt", folder);
+    static const char suffix[] = "app\t1\ndepots\t111:1001:1,22:2002:1\n";
+    CHECK(!pc5_write_file(path, suffix, sizeof(suffix) - 1), "write suffix fixture");
+    CHECK(scan && pc5_steam_scan_game(scan, folder, 1, error, sizeof(error)) == 1, "11 differs from 111");
+    Pc5Buf large = { 0 };
+    pc5_buf_puts(&large, "app\t1\ndepots\t");
+    for (int i = 0; i < 130; ++i) pc5_buf_printf(&large, "%u:1000000000000000000:1,", 90000u + i);
+    pc5_buf_puts(&large, "22:2002:1,11:1001:1\n");
+    CHECK(large.len > 2048 && !pc5_write_file(path, large.data, large.len), "long depot record");
+    pc5_buf_free(&large);
+    CHECK(scan && !pc5_steam_scan_game(scan, folder, 1, error, sizeof(error)), "untruncated record: %s", error);
+    pc5_steam_scan_end(scan);
+    CHECK(!manifest_requests && !requests && !code_requests && !key_requests, "metadata-only scan");
+
     /* an update cut short while putting its files in place, then run again */
     install_folder(work, "install-update", into, folder, sizeof(into));
     newest = 0;
@@ -651,6 +721,38 @@ static void whole_jobs(const char *work)
     phase = install(into, error, sizeof(error));
     CHECK(phase == PC5_STEAM_DONE && pics_requests, "asked again: %d '%s' %d", phase, error, pics_requests);
     check_build(folder, 0, "after a dropped plan");
+}
+
+static void test_library(void)
+{
+    Pc5SteamLibrary library;
+    char error[PC5_ERROR] = "";
+    int signed_out = 0;
+    owned_response = "{\"response\":{\"games\":[{\"appid\":1,\"name\":\"Base game\"},"
+                     "{\"appid\":1,\"name\":\"Base game\"}]}}";
+    package_case = 1;
+    served_reset();
+    CHECK(!pc5_steam_library_load(&library, error, sizeof(error), &signed_out), "library: %s", error);
+    CHECK(library.count == 2 && library.games[0].appid == 1 && library.games[1].appid == 2 &&
+          !strcmp(library.games[1].name, "Unplayed game"), "unplayed base license and duplicate-free library");
+    CHECK(store_requests == 1 && !key_requests && !code_requests && !manifest_requests, "one store metadata batch");
+    pc5_steam_library_free(&library);
+    store_unavailable = 1;
+    CHECK(!pc5_steam_library_load(&library, error, sizeof(error), &signed_out) && library.count == 1,
+          "preserve valid web response on store failure");
+    pc5_steam_library_free(&library);
+    CHECK(!pc5_steam_library_cached(&library) && library.count == 2, "partial refresh preserves last complete cache");
+    pc5_steam_library_free(&library);
+    store_unavailable = 0;
+    owned_response = "{\"response\":{\"game_count\":0}}";
+    CHECK(!pc5_steam_library_load(&library, error, sizeof(error), &signed_out) && library.count == 2,
+          "empty web list with active games");
+    pc5_steam_library_free(&library);
+    package_case = 2;
+    CHECK(!pc5_steam_library_load(&library, error, sizeof(error), &signed_out) && !library.count,
+          "a DLC alone does not add the base game");
+    pc5_steam_library_free(&library);
+    package_case = 0;
 }
 
 int main(int argc, char **argv)
@@ -838,6 +940,7 @@ int main(int argc, char **argv)
         make_manifest(build * 2 + 1, build, DLC_DEPOT, GIDS[build][1]);
     }
     whole_jobs(work);
+    test_library();
     free(plan);
     for (int i = 0; i < chunk_count; i++) free(bodies[i]);
     for (int i = 0; i < 4; i++) pc5_buf_free(&manifests[i].zip);

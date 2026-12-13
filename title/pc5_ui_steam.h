@@ -15,6 +15,136 @@ static void steam_setup(Pc5Ui *ui)
     ui->steam.ready = 1;
 }
 
+/* The worker owns immutable prefix names, never the changing UI library.
+ * Publish completed rows separately so a slow title cannot hide earlier results. */
+static void *steam_check_main(void *arg)
+{
+    SteamCheck *check = arg;
+    Pc5SteamScan *scan = NULL;
+    if (!pc5_steam_signed_in(NULL, 0)) {
+        pc5_copy(check->error, sizeof(check->error), "Sign in to Steam first.");
+        atomic_store(&check->done, 1);
+        return NULL;
+    }
+    for (int i = 0; i < check->count && !__atomic_load_n(&check->cancel, __ATOMIC_ACQUIRE); ++i) {
+        char dir[PC5_PATH], error[PC5_ERROR] = "";
+        if (pc5_game_folder(check->root, check->ids[i], dir, sizeof(dir))) continue;
+        uint32_t app = pc5_steam_installed_app(dir);
+        if (!app) continue;
+        if (!scan && !(scan = pc5_steam_scan_begin(&check->cancel, check->error, sizeof(check->error)))) break;
+        check->apps[i] = app;
+        check->result[i] = pc5_steam_scan_game(scan, dir, app, error, sizeof(error));
+        if (check->result[i] < 0) pc5_copy(check->error, sizeof(check->error), error);
+        atomic_store(&check->published, i + 1);
+    }
+    pc5_steam_scan_end(scan);
+    atomic_store(&check->done, 1);
+    return NULL;
+}
+
+static void steam_check_stop(Pc5Ui *ui, int forget)
+{
+    SteamUi *s = &ui->steam;
+    if (s->check) __atomic_store_n(&s->check->cancel, 1, __ATOMIC_RELEASE);
+    s->scan_generation++;
+    s->next_scan = 0;
+    s->requested[0] = 0;
+    if (forget) memset(s->available, 0, sizeof(s->available));
+}
+
+static void steam_cards_tick(Pc5Ui *ui)
+{
+    SteamUi *s = &ui->steam;
+    SteamCheck *check = s->check;
+    if (check) {
+        int finished = atomic_load(&check->done);
+        int valid = check->generation == s->scan_generation && !__atomic_load_n(&check->cancel, __ATOMIC_ACQUIRE);
+        if (valid) {
+            int end = atomic_load(&check->published);
+            while (check->taken < end) {
+                int i = check->taken++, index = check->index[i];
+                if (!check->apps[i] || check->result[i] < 0) continue;
+                if (index >= 0) s->available[index] = check->result[i] ? check->apps[i] : 0;
+                if (check->manual && ui->screen == S_STEAM_GAME && s->menu < s->library.count &&
+                    s->library.games[s->menu].appid == check->apps[i])
+                    s->update_state = check->result[i] ? 2 : 1;
+                ui->dirty = 1;
+            }
+        }
+        if (!finished) return;
+        pthread_join(check->thread, NULL);
+        if (valid && check->manual && ui->screen == S_STEAM_GAME && s->update_state == 3) {
+            s->update_state = -1;
+            pc5_copy(s->update_error, sizeof(s->update_error), check->error[0] ? check->error : "This game wasn't installed from Steam.");
+            ui->dirty = 1;
+        }
+        if (valid && !check->manual) s->next_scan = ui->now + (check->error[0] ? 60000u : 900000u);
+        pc5_free(check);
+        s->check = NULL;
+    }
+    if (s->job && s->job_update && ui->screen == S_LIBRARY) {
+        Pc5SteamStatus st;
+        pc5_steam_status(s->job, &st);
+        if (st.phase >= PC5_STEAM_DONE) {
+            if (st.phase == PC5_STEAM_DONE) {
+                for (int i = 0; i < ui->library.count; ++i)
+                    if (!strcmp(ui->library.games[i].prefix, s->job_id)) s->available[i] = 0;
+            } else if (st.phase == PC5_STEAM_FAILED) {
+                if (st.signed_out) {
+                    steam_check_stop(ui, 1);
+                    pc5_steam_sign_out();
+                }
+                message(ui, 0, T("The update can't start"), TX(st.error), S_LIBRARY);
+            }
+            pc5_steam_end(s->job);
+            s->job = NULL;
+            s->job_id[0] = 0;
+            s->next_scan = 0;
+            ui->dirty = 1;
+        }
+    }
+    int manual = s->requested[0] != 0;
+    if (s->job || s->signin || atomic_load(&s->loading) ||
+        (!manual && (ui->screen != S_LIBRARY || !ui->library.count || ui->now < s->next_scan))) return;
+    steam_setup(ui);
+    s->next_scan = ui->now + 60000u;
+    if (!(check = pc5_alloc(sizeof(*check)))) {
+        if (manual) {
+            s->requested[0] = 0;
+            s->update_state = -1;
+            pc5_copy(s->update_error, sizeof(s->update_error), "The update can't start");
+            ui->dirty = 1;
+        }
+        return;
+    }
+    check->generation = s->scan_generation;
+    check->manual = manual;
+    pc5_copy(check->root, sizeof(check->root), ui->root);
+    if (manual) {
+        check->index[0] = -1;
+        for (int i = 0; i < ui->library.count; ++i)
+            if (!strcmp(ui->library.games[i].prefix, s->requested)) check->index[0] = i;
+        pc5_copy(check->ids[0], PC5_ID, s->requested);
+        check->count = 1;
+        s->requested[0] = 0;
+    } else for (int n = 0; n < ui->library.count; ++n) {
+        int i = (n + ui->selected) % ui->library.count;
+        const Pc5Game *game = &ui->library.games[i];
+        if (!game->pc5 || !game->prefix[0]) continue;
+        check->index[check->count] = i;
+        pc5_copy(check->ids[check->count++], PC5_ID, game->prefix);
+    }
+    if (check->count && !pc5_thread_start(&check->thread, steam_check_main, check, 0)) s->check = check;
+    else {
+        pc5_free(check);
+        if (manual) {
+            s->update_state = -1;
+            pc5_copy(s->update_error, sizeof(s->update_error), "PC5 couldn't start the update.");
+            ui->dirty = 1;
+        }
+    }
+}
+
 static void *steam_load_main(void *arg)
 {
     Pc5Ui *ui = arg;
@@ -40,6 +170,7 @@ static void *steam_load_main(void *arg)
 
 static void steam_load(Pc5Ui *ui)
 {
+    steam_check_stop(ui, 0);
     if (atomic_load(&ui->steam.loading)) return;
     if (ui->steam.load_thread_started) {
         pthread_join(ui->steam.load_thread, NULL);
@@ -75,6 +206,7 @@ static void steam_take_loaded(Pc5Ui *ui)
         ui->steam.menu = i < ui->steam.library.count ? i : 0;
         ui->dirty = 1;
     } else if (ui->steam.load_result < 0 && ui->steam.load_signed_out) {
+        steam_check_stop(ui, 1);
         /* Steam refused the sign-in (changed password, revoked): signed out, to sign in again */
         ui->steam.load_signed_out = 0;
         pc5_steam_sign_out();
@@ -190,29 +322,35 @@ static void steam_drive_label(Pc5Ui *ui)
 
 static void steam_hand_to_install(Pc5Ui *ui, const char *folder);
 
-static void steam_job_begin(Pc5Ui *ui, int update)
+static void steam_job_start(Pc5Ui *ui, const Pc5SteamGame *g, int update, int card)
 {
     char error[PC5_ERROR] = "";
-    const Pc5SteamGame *g = ui->steam.menu < ui->steam.library.count ? &ui->steam.library.games[ui->steam.menu] : NULL;
+    Screen back = card ? S_LIBRARY : S_STEAM;
     if (!g) return;
     if (ui->steam.job) {
         Pc5SteamStatus st;
         pc5_steam_status(ui->steam.job, &st);
         if (ui->steam.job_app == g->appid || st.phase == PC5_STEAM_DONE) {
+            ui->steam.from_card = card;
             go(ui, S_STEAM_WORK);
             return;
         }
         if (st.phase < PC5_STEAM_DONE) {
             message(ui, 0, T("A Steam download is under way"), T("Wait for it to finish, or stop it, before starting another."),
-                    S_STEAM);
+                    back);
             return;
         }
         pc5_steam_end(ui->steam.job);
         ui->steam.job = NULL;
     }
+    steam_check_stop(ui, 0);
     if (update) {
         char dir[PC5_PATH];
-        if (!g->installed || pc5_game_folder(ui->root, g->installed_id, dir, sizeof(dir))) return;
+        if (!g->installed || pc5_game_folder(ui->root, g->installed_id, dir, sizeof(dir)) ||
+            pc5_steam_installed_app(dir) != g->appid) {
+            message(ui, 0, T("The update can't start"), T("Check that the selected drive is available."), back);
+            return;
+        }
         ui->steam.job = pc5_steam_update_begin(dir, error, sizeof(error));
     } else {
         char into[PC5_PATH], ready[PC5_PATH];
@@ -235,15 +373,32 @@ static void steam_job_begin(Pc5Ui *ui, int update)
         }
     }
     if (!ui->steam.job) {
-        message(ui, 0, update ? T("The update can't start") : T("The download can't start"), TX(error), S_STEAM);
+        message(ui, 0, update ? T("The update can't start") : T("The download can't start"), TX(error), back);
         return;
     }
     ui->steam.job_update = update;
+    ui->steam.from_card = card;
+    pc5_copy(ui->steam.job_id, sizeof(ui->steam.job_id), update ? g->installed_id : "");
     ui->steam.job_app = g->appid;
     ui->steam.job_handed = 0;
     store_speed_reset(&ui->steam.speed);
     say(ui, "PC5 Steam %s app=%u", update ? "update" : "download", g->appid);
     go(ui, S_STEAM_WORK);
+}
+
+static void steam_card_begin(Pc5Ui *ui, const Pc5Game *game)
+{
+    if (steam_card_update(ui, game) == 2) {
+        ui->steam.from_card = 1;
+        go(ui, S_STEAM_WORK);
+        return;
+    }
+    Pc5SteamGame target = { 0 };
+    target.installed = 1;
+    target.appid = ui->steam.available[ui->selected];
+    pc5_copy(target.installed_id, sizeof(target.installed_id), game->prefix);
+    pc5_copy(target.name, sizeof(target.name), game->title);
+    steam_job_start(ui, &target, 1, 1);
 }
 
 /* Use the exact verified folder even if there are more queued games than
@@ -312,6 +467,7 @@ static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
         if (k & back) go(ui, S_STEAM);
         else if (k & accept) {
             if (ui->button) {
+                steam_check_stop(ui, 1);
                 pc5_steam_sign_out();
                 pc5_steam_library_free(&ui->steam.library);
             }
@@ -363,20 +519,19 @@ static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
             steam_drive_label(ui);
             break;
         }
-        if (g->installed && (k & PC5_KEY_TRIANGLE) && !ui->steam.update_state) {
-            char dir[PC5_PATH], error[PC5_ERROR] = "";
-            int r = pc5_game_folder(ui->root, g->installed_id, dir, sizeof(dir)) ? -1
-                                                                                     : pc5_steam_update_available(dir, error, sizeof(error));
-            ui->steam.update_state = r > 0 ? 2 : r == 0 ? 1 : -1;
-            pc5_copy(ui->steam.update_error, sizeof(ui->steam.update_error), error);
+        if (g->installed && (k & PC5_KEY_TRIANGLE) && ui->steam.update_state != 3 && !ui->steam.job) {
+            steam_check_stop(ui, 0);
+            pc5_copy(ui->steam.requested, sizeof(ui->steam.requested), g->installed_id);
+            ui->steam.update_state = 3;
             ui->dirty = 1;
         } else if (k & accept) {
-            steam_job_begin(ui, g->installed);
+            steam_job_start(ui, g, g->installed, 0);
         }
         break;
     }
     case S_STEAM_WORK: {
         Pc5SteamStatus st;
+        Screen back_to = ui->steam.from_card ? S_LIBRARY : S_STEAM;
         if (!ui->steam.job) { go(ui, S_STEAM); break; }
         pc5_steam_status(ui->steam.job, &st);
         store_speed_update(&ui->steam.speed, ui->now, st.done, st.phase == PC5_STEAM_DOWNLOADING);
@@ -388,10 +543,13 @@ static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
             say(ui, "PC5 Steam %s done app=%u", ui->steam.job_update ? "update" : "download", ui->steam.job_app);
             if (ui->steam.job_update) {
                 char title[300];
+                for (int i = 0; i < ui->library.count; ++i)
+                    if (!strcmp(ui->library.games[i].prefix, ui->steam.job_id)) ui->steam.available[i] = 0;
+                ui->steam.next_scan = 0;
                 pc5_tf(title, sizeof(title), "%s is up to date", st.title);
                 pc5_steam_end(ui->steam.job);
                 ui->steam.job = NULL;
-                message(ui, 1, title, T("The new build's files are in place. Its saves and settings were kept."), S_STEAM);
+                message(ui, 1, title, T("The new build's files are in place. Its saves and settings were kept."), back_to);
             } else {
                 char folder[PC5_PATH];
                 pc5_copy(folder, sizeof(folder), st.folder);
@@ -406,12 +564,15 @@ static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
                 int signed_out = st.signed_out;
                 pc5_steam_end(ui->steam.job);
                 ui->steam.job = NULL;
-                if (signed_out) pc5_steam_sign_out();
-                go(ui, S_STEAM);
+                if (signed_out) {
+                    steam_check_stop(ui, 1);
+                    pc5_steam_sign_out();
+                }
+                go(ui, back_to);
             }
             break;
         }
-        if (k & back) go(ui, S_STEAM);   /* it goes on */
+        if (k & back) go(ui, back_to);
         else if (k & PC5_KEY_SQUARE) pc5_steam_cancel(ui->steam.job);
         break;
     }
@@ -422,21 +583,39 @@ static void steam_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
 
 /* ---- drawing ---- */
 
+/* Manifest retrieval and comparison have separate totals. The comparison
+ * counts work across several passes, so it is not a count of unique files. */
+static const char *steam_plan_progress(const Pc5SteamStatus *st, uint32_t *done, uint32_t *total)
+{
+    *total = st->entries ? st->entries : st->depots;
+    *done = st->entries ? st->entries_done : st->depots_done;
+    if (st->entries) return T("Checking game files");
+    if (st->depots) return T("Getting file lists from Steam");
+    return T("Asking Steam what the game is made of");
+}
+
 static void steam_row(Pc5Ui *ui, Pc5Canvas *c, int i, float x, float y, float w, int chosen)
 {
     const Pc5SteamGame *g = &ui->steam.library.games[i];
-    char line[80] = "";
+    char line[128] = "";
     (void)chosen;
     if (ui->steam.job && ui->steam.job_app == g->appid) {
         Pc5SteamStatus st;
         pc5_steam_status(ui->steam.job, &st);
-        if (st.phase == PC5_STEAM_PLANNING) pc5_copy(line, sizeof(line), T("Getting ready"));
-        else if (st.phase < PC5_STEAM_DONE && st.total)
+        if (st.phase == PC5_STEAM_PLANNING) {
+            uint32_t done, total;
+            steam_plan_progress(&st, &done, &total);
+            if (total)
+                snprintf(line, sizeof(line), "%s %u%%", T("Getting ready"), (unsigned)((uint64_t)done * 100 / total));
+            else
+                pc5_copy(line, sizeof(line), T("Getting ready"));
+        } else if (st.phase == PC5_STEAM_DOWNLOADING && st.total) {
             pc5_tf(line, sizeof(line), "Downloading %u%%", (unsigned)(st.done * 100 / st.total));
+        } else if (st.phase == PC5_STEAM_APPLYING) pc5_copy(line, sizeof(line), T("Finishing"));
     }
     if (!line[0] && g->installed) pc5_copy(line, sizeof(line), T("Installed"));
     pc5_text(c, &ui->fonts, PC5_FACE_LABEL, (int)x + 20, (int)y + 44, C_TEXT, g->name, (int)w - 300, 0);
-    if (line[0]) pc5_text(c, &ui->fonts, PC5_FACE_SMALL, (int)(x + w), (int)y + 44, C_DIM, line, 0, 2);
+    if (line[0]) pc5_text(c, &ui->fonts, PC5_FACE_SMALL, (int)(x + w), (int)y + 44, C_DIM, line, 264, 2);
 }
 
 static void steam_draw_list(Pc5Ui *ui, Pc5Canvas *c)
@@ -544,6 +723,8 @@ static void steam_draw_game(Pc5Ui *ui, Pc5Canvas *c)
     if (!g->installed)
         body = T("Steam downloads directly to the selected drive. Choose the same drive to resume. "
                  "Games that require the desktop Steam client may not start.");
+    else if (ui->steam.update_state == 3)
+        body = T("Getting ready");
     else if (ui->steam.update_state == 2)
         body = T("Steam has a newer build. Update downloads the files that changed and puts them over the game's; its saves "
                  "and settings stay.");
@@ -595,12 +776,19 @@ static void steam_draw_work(Pc5Ui *ui, Pc5Canvas *c)
         hints(ui, c, (int)x + 64, (int)(y + h - 50), list, 1);
         return;
     }
-    const char *step = st.phase == PC5_STEAM_PLANNING      ? T("Asking Steam what the game is made of")
+    uint32_t plan_done = 0, plan_total = 0;
+    const char *step = st.phase == PC5_STEAM_PLANNING      ? steam_plan_progress(&st, &plan_done, &plan_total)
                        : st.phase == PC5_STEAM_DOWNLOADING ? T("Downloading and checking each part")
                        : st.phase == PC5_STEAM_APPLYING    ? T("Putting the new files in place")
                                                            : T("Finishing");
-    pc5_text(c, &ui->fonts, PC5_FACE_LABEL, (int)x + 64, (int)y + 186, C_TEXT, step, (int)w - 128, 0);
-    if (st.phase == PC5_STEAM_DOWNLOADING && st.total) {
+    int downloading = st.phase == PC5_STEAM_DOWNLOADING && st.total;
+    int room = (int)w - (plan_total || downloading ? 128 : 208);
+    pc5_text(c, &ui->fonts, PC5_FACE_LABEL, (int)x + 64, (int)y + 186, C_TEXT, step, room, 0);
+    if (plan_total) {
+        progress_bar(c, x + 64, y + 236, w - 128, (double)plan_done / plan_total, pc5_mix(C_ACCENT, C_TEXT, 60));
+        pc5_tf(line, sizeof(line), "%u of %u", (unsigned)plan_done, (unsigned)plan_total);
+        pc5_text(c, &ui->fonts, PC5_FACE_BODY, (int)x + 64, (int)y + 306, C_DIM, line, (int)w - 128, 0);
+    } else if (downloading) {
         store_draw_progress(ui, c, x, y, w, st.done, st.total, st.files_done, st.files, &ui->steam.speed);
     } else {
         spinner(c, x + w - 100, y + 176, 22, ui->now, C_TEXT);
@@ -648,6 +836,12 @@ static void steam_draw(Pc5Ui *ui, Pc5Canvas *c)
 static void steam_destroy(Pc5Ui *ui)
 {
     if (!ui->steam.ready) return;
+    if (ui->steam.check) {
+        steam_check_stop(ui, 1);
+        pthread_join(ui->steam.check->thread, NULL);
+        pc5_free(ui->steam.check);
+        ui->steam.check = NULL;
+    }
     steam_signin_stop(ui);
     if (ui->steam.job) pc5_steam_end(ui->steam.job);
     ui->steam.job = NULL;

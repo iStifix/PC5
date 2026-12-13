@@ -160,6 +160,9 @@ typedef struct SteamApp {
 } SteamApp;
 /* The app's appinfo through PICS (text VDF): 0 into out, -1. */
 int steam_appinfo(Cm *cm, uint32_t appid, Pc5Buf *out, char *error, size_t size);
+/* Active packages' application IDs, including unplayed subscriptions.
+ * Caller releases *apps with pc5_free. Depot IDs are never game IDs. */
+int steam_library_appids(Cm *cm, uint32_t **apps, int *count, char *error, size_t size);
 /* What to install: the app's depots (and its owned DLC's), by license, language, OS. */
 int steam_app_plan(Cm *cm, uint32_t appid, const char *language, SteamApp *app, char *error, size_t size);
 

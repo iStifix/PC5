@@ -369,7 +369,7 @@ int cm_logon(Cm *cm, const char *account, const char *refresh, char *error, size
     uint64_t until = now_ms() + 20000;
     /* the logon's answer, then the licenses Steam sends right after it */
     while ((!cm->logon_done || (cm->logged_on && !cm->licenses_done)) && now_ms() < until) {
-        if (cm->cancel && *cm->cancel) return -1;
+        if (cm->cancel && __atomic_load_n(cm->cancel, __ATOMIC_ACQUIRE)) return -1;
         if (pump(cm, 250)) {
             snprintf(error, size, "%s", "Steam's server closed the connection.");
             return -1;
@@ -403,7 +403,7 @@ int cm_job(Cm *cm, int emsg, const char *target, const Pc5Buf *body, int (*on_an
     if (cm_send(cm, emsg, job, target, body)) return -1;
     uint64_t until = now_ms() + (uint64_t)timeout_ms;
     while (!cm->job_done && now_ms() < until) {
-        if (cm->cancel && *cm->cancel) break;
+        if (cm->cancel && __atomic_load_n(cm->cancel, __ATOMIC_ACQUIRE)) break;
         if (pump(cm, 250)) break;
     }
     cm->waiting_job = 0;
