@@ -195,6 +195,7 @@ static void points(void)
     assert(slot && slot->busy && writer.token != radv_ps5_trace_token(65));
     struct radv_ps5_walk walk = { .record = r, .limit = 32, .stride = 1 };
     assert(!radv_ps5_trace_chunk(&walk, waits, 6));
+    assert(!walk.bad_offset && walk.bad_op == PKT3_WAIT_REG_MEM && walk.bad_len == 7 && walk.bad_remaining == 6);
     assert(radv_ps5_trace_chunk(&walk, conditional, 5));
     assert(walk.guard == 3);
     const unsigned count_at_guard = r->count;
@@ -202,7 +203,9 @@ static void points(void)
     assert(walk.guard == 0 && r->count == count_at_guard + 1);
     assert(radv_ps5_trace_chunk(&walk, conditional, 5));
     assert(!radv_ps5_trace_chunk(&walk, tail, WORDS(tail)));
+    assert(walk.bad_offset == 13 && walk.bad_op == PKT3_DISPATCH_DIRECT && walk.bad_len == 5 && walk.bad_remaining == 5);
     assert(radv_ps5_trace_chunk(&walk, NULL, 0));
+    assert(walk.bad_offset == 13);
     puts("Packet boundaries, conditional spans, ME waits, writeback generations and trace round-trip passed");
 }
 

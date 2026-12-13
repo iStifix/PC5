@@ -1,0 +1,197 @@
+From 29a8e71bd2a72f82e9e5ce859daadd1d6bcfbdf8 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 20:38:31 +0700
+Subject: [PATCH] radv/ps5: keep packet errors off the fast path and time
+ checkpoint planning separately
+
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c    | 23 +++++++-----
+ src/amd/vulkan/winsys/ps5/radv_ps5_trace.h | 43 ++++++++++++++++------
+ 2 files changed, 44 insertions(+), 22 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index fefcde8..60e4ec1 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -20,7 +20,7 @@
+ #if PC5_TRACE
+ /* Writers hold submit_lock. Publish totals without making the HUD wait
+  * for the driver. These are host durations, independent of GPU ticks. */
+-enum { PS5_DEP, PS5_LOCK, PS5_PLAN, PS5_CLAIM, PS5_ASSEMBLE, PS5_AGC, PS5_PHASES };
++enum { PS5_DEP, PS5_LOCK, PS5_PLAN, PS5_TRACE_PLAN, PS5_CLAIM, PS5_ASSEMBLE, PS5_AGC, PS5_PHASES };
+ static uint64_t submit_ns[PS5_PHASES], submit_parts, submit_words;
+ static uint64_t submit_gap_ns, last_submit_end;
+ 
+@@ -30,9 +30,9 @@ radv_ps5_report_phases(void)
+    unsigned long long us[PS5_PHASES];
+    for (unsigned i = 0; i < PS5_PHASES; i++)
+       us[i] = p_atomic_read(&submit_ns[i]) / 1000;
+-   fprintf(stderr, "radv/ps5: phases deps_us=%llu lock_us=%llu plan_us=%llu claim_us=%llu"
++   fprintf(stderr, "radv/ps5: phases deps_us=%llu lock_us=%llu plan_us=%llu trace_us=%llu claim_us=%llu"
+            " assemble_us=%llu agc_us=%llu parts=%llu words=%llu gap_us=%llu\n",
+-           us[PS5_DEP], us[PS5_LOCK], us[PS5_PLAN], us[PS5_CLAIM], us[PS5_ASSEMBLE], us[PS5_AGC],
++           us[PS5_DEP], us[PS5_LOCK], us[PS5_PLAN], us[PS5_TRACE_PLAN], us[PS5_CLAIM], us[PS5_ASSEMBLE], us[PS5_AGC],
+            (unsigned long long)p_atomic_read(&submit_parts), (unsigned long long)p_atomic_read(&submit_words),
+            (unsigned long long)(__atomic_exchange_n(&submit_gap_ns, 0, __ATOMIC_RELAXED) / 1000));
+ }
+@@ -945,15 +945,18 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+       return VK_ERROR_DEVICE_LOST;
+    }
+    const uint64_t seq = queue->submitted_seq + 1;
++#if PC5_TRACE
++   t[PS5_TRACE_PLAN] = os_time_get_nano();
++#endif
+    struct radv_ps5_trace_slot *points =
+       queue->checkpoints ? radv_ps5_trace_plan(queue, submit, &layout, seq) : NULL;
+    const uint32_t count = layout.words;
+ #if PC5_TRACE
+-   t[3] = os_time_get_nano();
++   t[PS5_CLAIM] = os_time_get_nano();
+ #endif
+    uint32_t *const words = radv_ps5_queue_claim(queue, layout.claim, seq);
+ #if PC5_TRACE
+-   t[4] = os_time_get_nano();
++   t[PS5_ASSEMBLE] = os_time_get_nano();
+ #endif
+    if (!words) {
+       if (points)
+@@ -1024,7 +1027,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    int submitted = 0;
+    uint32_t start = 0;
+ #if PC5_TRACE
+-   t[5] = os_time_get_nano();
++   t[PS5_AGC] = os_time_get_nano();
+ #endif
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t end = i + 1 < parts ? starts[i] : count;
+@@ -1037,15 +1040,15 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+       p_atomic_set(&queue->lost, 1);
+ #if PC5_TRACE
+    if (submitted == 0) {
+-      t[6] = os_time_get_nano();
++      t[PS5_PHASES] = os_time_get_nano();
+       for (unsigned i = 0; i < PS5_PHASES; i++)
+          p_atomic_set(&submit_ns[i], p_atomic_read(&submit_ns[i]) + (t[i + 1] - t[i]));
+       p_atomic_set(&submit_parts, p_atomic_read(&submit_parts) + parts);
+       p_atomic_set(&submit_words, p_atomic_read(&submit_words) + count);
+       /* Only the HUD can lower this maximum. No extra lock on submit. */
+-      if (last_submit_end && t[5] > last_submit_end && t[5] - last_submit_end > p_atomic_read(&submit_gap_ns))
+-         p_atomic_set(&submit_gap_ns, t[5] - last_submit_end);
+-      last_submit_end = t[6];
++      if (last_submit_end && t[PS5_AGC] > last_submit_end && t[PS5_AGC] - last_submit_end > p_atomic_read(&submit_gap_ns))
++         p_atomic_set(&submit_gap_ns, t[PS5_AGC] - last_submit_end);
++      last_submit_end = t[PS5_PHASES];
+    }
+ #endif
+    simple_mtx_unlock(&queue->submit_lock);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+index a989861..d2235bd 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+@@ -260,13 +260,18 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+       const unsigned op = pad ? PKT3_NOP : PKT3_IT_OPCODE_G(header);
+       const uint32_t len = pad ? 1 : PKT_COUNT_G(header) + 2;
+       const uint32_t offset = walk->offset + i;
+-      walk->bad_offset = offset;
+-      walk->bad_op = op;
+-      walk->bad_len = len;
+-      walk->bad_remaining = count - i;
+       if ((!pad && PKT_TYPE_G(header) != 3) || len > count - i || op == PKT3_INDIRECT_BUFFER ||
+           op == PKT3_INDIRECT_BUFFER_CONST || op == PKT3_REWIND)
+-         return false;
++         goto rejected;
++
++      /* Keep the last packet for a guard or merged draw that may turn
++       * out to be incomplete at the end of this unit. */
++      if (i + len == count) {
++         walk->bad_offset = offset;
++         walk->bad_op = op;
++         walk->bad_len = len;
++         walk->bad_remaining = len;
++      }
+ 
+       /* COND_EXEC is used for hardware depth-clear metadata even when the
+        * application never enables conditional rendering. The encoded count
+@@ -277,7 +282,7 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+       if (walk->guard) {
+          if (len > walk->guard || op == PKT3_COND_EXEC || op == PKT3_PRED_EXEC ||
+              (op == PKT3_DRAW_INDEX_2 && (len != 6 || G_0287F0_NOT_EOP(p[5]))))
+-            return false;
++            goto rejected;
+          walk->guard -= len;
+          if (!walk->guard) {
+             walk->last_release = (struct radv_ps5_producer){0};
+@@ -289,7 +294,7 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+          continue;
+       if (op == PKT3_COND_EXEC || op == PKT3_PRED_EXEC) {
+          if (walk->merging || len != (op == PKT3_COND_EXEC ? 5u : 2u))
+-            return false;
++            goto rejected;
+          walk->guard = op == PKT3_COND_EXEC ? G_224_EXEC_COUNT(p[4]) : G_231_EXEC_COUNT(p[1]);
+          if (walk->guard) {
+             walk->regs = (struct radv_ps5_draw_regs){0};
+@@ -303,7 +308,7 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+       r->predicated += predicated;
+       if (op == PKT3_DRAW_INDEX_2) {
+          if (len != 6)
+-            return false;
++            goto rejected;
+          r->zero_index += p[1] == 0;
+          walk->merging = G_0287F0_NOT_EOP(p[5]);
+       } else if (op == PKT3_INDEX_BUFFER_SIZE && len == 2) {
+@@ -326,14 +331,20 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+       switch (op) {
+       case PKT3_RELEASE_MEM:
+          if (len != 8)
+-            return false;
++            goto rejected;
+          if (walk->barrier_va && radv_ps5_address_pair(p + 3) == walk->barrier_va) {
+             /* These two adjacent commands are one hardware interlock. Both
+              * ME samples sit outside it. The queue supplies the real value
+              * while copying. The marker is never a PFP progress assertion. */
+             if (count - i < 9 || p[8] != PKT3(PKT3_WAIT_REG_MEM64, 7, 0) ||
+                 radv_ps5_address_pair(p + 10) != walk->barrier_va || G_931_ENGINE_SEL(p[9]) != V_931_PREFETCH_PARSER)
+-               return false;
++               goto rejected;
++            if (i + 9 == count) {
++               walk->bad_offset = offset;
++               walk->bad_op = op;
++               walk->bad_len = len;
++               walk->bad_remaining = len + 9;
++            }
+             i += 9;
+             walk->ordinal++;
+             r->waits++;
+@@ -358,7 +369,7 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+          break;
+       case PKT3_WAIT_REG_MEM:
+          if (len != 7)
+-            return false;
++            goto rejected;
+          radv_ps5_trace_wait(walk, p, offset);
+          break;
+       case PKT3_DRAW_INDEX_2:
+@@ -384,7 +395,7 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+          break;
+       case PKT3_DMA_DATA:
+          if (len != 7)
+-            return false;
++            goto rejected;
+          if (G_501_DST_SEL(p[1]) != V_501_DST_NOWHERE) {
+             r->dma++;
+             sample = true;
+@@ -398,6 +409,14 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+             radv_ps5_add_point(walk, offset + len, op, RADV_PS5_WORK, 0, 0, 0, 0);
+          walk->prior = op;
+       }
++      continue;
++
++rejected:
++      walk->bad_offset = offset;
++      walk->bad_op = op;
++      walk->bad_len = len;
++      walk->bad_remaining = count - (offset - walk->offset);
++      return false;
+    }
+    walk->offset += count;
+    return true;
