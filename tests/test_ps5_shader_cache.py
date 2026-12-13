@@ -28,6 +28,7 @@ def main():
         subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Werror", "-Wno-unused-function",
                         *flags, "-UNDEBUG", "-ffunction-sections", "-Wl,--gc-sections", "-pthread",
                         "-Wl,--wrap=malloc", "-Wl,--wrap=stat", "-Wl,--wrap=fwrite", "-Wl,--wrap=fflush",
+                        "-Wl,--wrap=util_compress_deflate",
                         *(f"-D{macro}" for macro in defines),
                         "-I", mesa / "include", "-I", mesa / "src", "-I", util,
                         *(util / f"{name}.c" for name in sources), mesa / "src/c11/impl/time.c",
@@ -37,7 +38,7 @@ def main():
             sys.stderr.write(run.stderr)
             run.check_returncode()
         reports = [s for s in run.stderr.splitlines() if s.startswith("radv/ps5: shader cache ")]
-        if reports != ["radv/ps5: shader cache hits=4 misses=1 writes=4 failed=1"]:
+        if reports != ["radv/ps5: shader cache hits=4 misses=1 writes=4 failed=1 duplicates=129"]:
             raise RuntimeError(f"Unexpected shader cache reports {reports!r}")
 
 

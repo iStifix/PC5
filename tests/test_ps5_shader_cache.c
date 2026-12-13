@@ -16,6 +16,7 @@
 #include "u_debug.h"
 
 static atomic_uint probes, writes;
+static atomic_uint compressions;
 static atomic_bool fail_flush, fail_stat;
 static bool exclusive = true;
 static int parts = 50;
@@ -23,6 +24,13 @@ static int parts = 50;
 int __real_stat(const char *path, struct stat *info);
 size_t __real_fwrite(const void *buf, size_t size, size_t n, FILE *f);
 int __real_fflush(FILE *f);
+
+size_t __real_util_compress_deflate(const uint8_t *, size_t, uint8_t *, size_t);
+size_t __wrap_util_compress_deflate(const uint8_t *data, size_t n, uint8_t *out, size_t capacity)
+{
+    atomic_fetch_add(&compressions, 1);
+    return __real_util_compress_deflate(data, n, out, capacity);
+}
 
 int __wrap_stat(const char *path, struct stat *info)
 {
@@ -136,6 +144,8 @@ static void test_misses(void)
     expect(&a, 1, true);
     assert(put(&b, 2));
     expect(&a, 2, true);
+    key_for(key, 2);
+    assert(!mesa_cache_db_multipart_has_verified_key(&a, key));
     mesa_cache_db_multipart_close(&b);
     mesa_cache_db_multipart_close(&a);
     exclusive = true;
@@ -153,8 +163,14 @@ static void test_persistence(void)
 
     open_cache(&db, "persist", 65536);
     writes = 0;
+    cache_key key;
+    key_for(key, 1);
+    assert(!mesa_cache_db_multipart_has_verified_key(&db, key));
     for (unsigned n = 1; n <= 512; n++)
         expect(&db, n, true);
+    assert(mesa_cache_db_multipart_has_verified_key(&db, key));
+    key[CACHE_KEY_SIZE - 1] ^= 1; /* Same 64-bit hash and tag, different 160-bit key. */
+    assert(!mesa_cache_db_multipart_has_verified_key(&db, key));
     printf("Warm hits (512): %u writes in lookups", atomic_load(&writes));
     assert(!writes);
     mesa_cache_db_multipart_close(&db);
@@ -245,6 +261,9 @@ static void test_lru(void)
         assert(put(&db, n));
     expect(&db, 1, true);
     assert(put(&db, 9));
+    cache_key evicted;
+    key_for(evicted, 2);
+    assert(!mesa_cache_db_multipart_has_verified_key(&db, evicted));
     check_exclusive("small/part0/mesa_cache.db", true);
     check_exclusive("small/part0/mesa_cache.idx", true);
     expect(&db, 2, false);
@@ -252,7 +271,9 @@ static void test_lru(void)
     expect(&db, 9, true);
     cache_key key;
     key_for(key, 9);
+    assert(mesa_cache_db_multipart_has_verified_key(&db, key));
     mesa_cache_db_multipart_entry_remove(&db, key);
+    assert(!mesa_cache_db_multipart_has_verified_key(&db, key));
     mesa_cache_db_multipart_close(&db);
     check_exclusive("small/part0/mesa_cache.db", false);
     check_exclusive("small/part0/mesa_cache.idx", false);
@@ -375,8 +396,28 @@ static void test_disk_jobs(void)
         transferred = NULL;
         assert(submissions == n);
     }
-    disk_cache_put(&disk, key, data, sizeof(data), NULL); /* duplicate */
-    assert(submissions == 5);
+    /* Exact duplicates across both job ownership modes bypass compression,
+     * all directory probes and all writes, even with a full-size input. */
+    unsigned before = atomic_load(&compressions);
+    assert(before == 2);
+    writes = probes = 0;
+    disk.compression_disabled = false;
+    key_for(key, 2);
+    for (int i = 0; i < 128; i++)
+        disk_cache_put(&disk, key, data, sizeof(data), NULL);
+    transferred = malloc(sizeof(data));
+    assert(transferred);
+    memcpy(transferred, data, sizeof(data));
+    disk_cache_put_nocopy(&disk, key, transferred, sizeof(data), NULL);
+    transferred = NULL;
+    assert(submissions == 133 && compressions == before && !writes && !probes);
+    puts("129 duplicate jobs: zero deflates, file writes or stat calls");
+    /* A failed append remains a failure. Never publish its key as a hit. */
+    key_for(key, 5);
+    fail_flush = true;
+    disk_cache_put(&disk, key, data, sizeof(data), NULL);
+    assert(!fail_flush && compressions == before + 1);
+    assert(!mesa_cache_db_multipart_has_verified_key(&disk.cache_db, key));
     mesa_cache_db_multipart_close(&disk.cache_db);
 
     open_cache(&disk.cache_db, "jobs", 1024 * 1024);

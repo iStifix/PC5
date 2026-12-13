@@ -1,0 +1,364 @@
+From 8370f884e31afb68130c4a81ee11bc415f78cea5 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 20:36:44 +0700
+Subject: [PATCH] radv/ps5: skip compression for verified duplicate shader
+ records
+
+Keep a bounded per-handle part hint and verify the full 160-bit key against the live index on cache workers. Reloaded keys become trusted only after CRC validation. Distinguish duplicate jobs from failed appends. The disk layout stays unchanged.
+---
+ src/util/disk_cache.c              | 16 ++++---
+ src/util/disk_cache_os.c           | 13 +++---
+ src/util/disk_cache_os.h           |  2 +-
+ src/util/mesa_cache_db.c           | 43 +++++++++++++++++++
+ src/util/mesa_cache_db.h           |  4 ++
+ src/util/mesa_cache_db_multipart.c | 69 +++++++++++++++++++++++++-----
+ src/util/mesa_cache_db_multipart.h | 16 ++++++-
+ 7 files changed, 139 insertions(+), 24 deletions(-)
+
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 1df49df..926b810 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -55,9 +55,9 @@
+ #include "util/os_time.h"
+ 
+ /* Process totals include both the driver and built-in shader databases.
+- * Only count completed operations. A rejected write can also be a
+- * duplicate. Each total is monotonic, including across VkDevice changes. */
+-static uint64_t ps5_hits, ps5_misses, ps5_writes, ps5_rejected;
++ * Only count completed operations. Each total is monotonic, including
++ * across VkDevice changes. Only confirmed full keys count as duplicates. */
++static uint64_t ps5_hits, ps5_misses, ps5_writes, ps5_rejected, ps5_duplicates;
+ static unsigned ps5_stats_enabled;
+ 
+ void
+@@ -76,9 +76,10 @@ disk_cache_ps5_report(void)
+       return;
+ 
+    fprintf(stderr, "radv/ps5: shader cache hits=%" PRIu64 " misses=%" PRIu64
+-                   " writes=%" PRIu64 " failed=%" PRIu64 "\n",
++                   " writes=%" PRIu64 " failed=%" PRIu64 " duplicates=%" PRIu64 "\n",
+            p_atomic_read_relaxed(&ps5_hits), p_atomic_read_relaxed(&ps5_misses),
+-           p_atomic_read_relaxed(&ps5_writes), p_atomic_read_relaxed(&ps5_rejected));
++           p_atomic_read_relaxed(&ps5_writes), p_atomic_read_relaxed(&ps5_rejected),
++           p_atomic_read_relaxed(&ps5_duplicates));
+ }
+ #endif
+ 
+@@ -489,9 +490,10 @@ cache_put(void *job, void *gdata, int thread_index)
+       disk_cache_write_item_to_disk_foz(dc_job);
+    } else if (dc_job->cache->type == DISK_CACHE_DATABASE) {
+ #ifdef RADV_PS5
+-      bool written = disk_cache_db_write_item_to_disk(dc_job);
++      enum mesa_db_write_result result = disk_cache_db_write_item_to_disk(dc_job);
+       if (unlikely(p_atomic_read_relaxed(&ps5_stats_enabled)))
+-         p_atomic_inc(written ? &ps5_writes : &ps5_rejected);
++         p_atomic_inc(result == MESA_DB_WRITE_OK ? &ps5_writes :
++                      result == MESA_DB_WRITE_DUPLICATE ? &ps5_duplicates : &ps5_rejected);
+ #else
+       disk_cache_db_write_item_to_disk(dc_job);
+ #endif
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 902beaf..a694c06 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -1234,20 +1234,23 @@ disk_cache_db_load_item(struct disk_cache *cache, const cache_key key,
+    return uncompressed_data;
+ }
+ 
+-bool
++enum mesa_db_write_result
+ disk_cache_db_write_item_to_disk(struct disk_cache_put_job *dc_job)
+ {
++   struct mesa_cache_db_multipart *db = &dc_job->cache->cache_db;
++   if (mesa_cache_db_multipart_has_verified_key(db, dc_job->key))
++      return MESA_DB_WRITE_DUPLICATE;
++
+    struct blob cache_blob;
+    blob_init(&cache_blob);
+ 
+    if (!create_cache_item_header_and_blob(dc_job, &cache_blob)) {
+       blob_finish(&cache_blob);
+-      return false;
++      return MESA_DB_WRITE_FAILED;
+    }
+ 
+-   bool r = mesa_cache_db_multipart_entry_write(&dc_job->cache->cache_db,
+-                                                dc_job->key, cache_blob.data,
+-                                                cache_blob.size);
++   enum mesa_db_write_result r =
++      mesa_cache_db_multipart_write_result(db, dc_job->key, cache_blob.data, cache_blob.size);
+ 
+    blob_finish(&cache_blob);
+    return r;
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 8950839..07b4539 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -177,7 +177,7 @@ void *
+ disk_cache_db_load_item(struct disk_cache *cache, const cache_key key,
+                         size_t *size);
+ 
+-bool
++enum mesa_db_write_result
+ disk_cache_db_write_item_to_disk(struct disk_cache_put_job *dc_job);
+ 
+ bool
+diff --git a/src/util/mesa_cache_db.c b/src/util/mesa_cache_db.c
+index 83c6e04..4b158b0 100644
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -59,8 +59,26 @@ struct mesa_index_db_hash_entry {
+    bool evicted;
+    /* The access time in memory is newer than the index file's (owned). */
+    bool time_dirty;
++   /* Only a complete append or a CRC-checked read supplies the remaining
++    * 96 bits. Reloading the 64-bit index never implies a verified key. */
++   bool key_verified;
++   uint8_t suffix[CACHE_KEY_SIZE - sizeof(uint64_t)];
+ };
+ 
++static void
++mesa_db_verify_key(struct mesa_index_db_hash_entry *entry, const uint8_t *key)
++{
++   memcpy(entry->suffix, key + sizeof(uint64_t), sizeof(entry->suffix));
++   entry->key_verified = true;
++}
++
++static bool
++mesa_db_key_matches(const struct mesa_index_db_hash_entry *entry, const uint8_t *key)
++{
++   return entry && entry->key_verified &&
++          !memcmp(entry->suffix, key + sizeof(uint64_t), sizeof(entry->suffix));
++}
++
+ static inline bool mesa_db_seek_end(FILE *file)
+ {
+    return !fseek(file, 0, SEEK_END);
+@@ -991,6 +1009,8 @@ mesa_cache_db_read_entry(struct mesa_cache_db *db,
+ 
+    if (db->owned) {
+       /* Reader threads touch no index file, even at a batch boundary. */
++      if (!hash_entry->key_verified)
++         mesa_db_verify_key(hash_entry, cache_key_160bit);
+       hash_entry->last_access_time = os_time_get_nano();
+       if (!hash_entry->time_dirty) {
+          hash_entry->time_dirty = true;
+@@ -1035,6 +1055,20 @@ fail:
+    return NULL;
+ }
+ 
++/* Called on the cache worker. The database mutex protects the hash table
++ * through compaction, explicit removal and recovery after a torn write. */
++bool
++mesa_cache_db_has_verified_key(struct mesa_cache_db *db, const uint8_t *key)
++{
++   if (!db->owned)
++      return false;
++   uint64_t hash = to_mesa_cache_db_hash(key);
++   simple_mtx_lock(&db->flock_mtx);
++   bool found = db->alive && mesa_db_key_matches(_mesa_hash_table_u64_search(db->index_db, hash), key);
++   simple_mtx_unlock(&db->flock_mtx);
++   return found;
++}
++
+ static bool
+ mesa_cache_db_has_space_locked(struct mesa_cache_db *db, size_t blob_size)
+ {
+@@ -1075,6 +1109,13 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+    if (!db->owned && !mesa_db_seek_end(db->cache.file))
+       goto fail_fatal;
+ 
++   /* Another writer can win between the worker's probe and this lock.
++    * Check before trying the next part or compacting a full database. */
++   if (db->owned && mesa_db_key_matches(_mesa_hash_table_u64_search(db->index_db, hash), cache_key_160bit)) {
++      mesa_db_unlock(db);
++      return MESA_DB_WRITE_DUPLICATE;
++   }
++
+    if (!mesa_cache_db_has_space_locked(db, blob_size)) {
+       /* Other workers can fill the part before our turn. Only the
+        * selected victim may evict, after trying every other part. */
+@@ -1132,6 +1173,8 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+    if (db->cache.offset < 0 || db->index.offset < 0)
+       goto fail_append;
+ 
++   if (db->owned)
++      mesa_db_verify_key(hash_entry, cache_key_160bit);
+    _mesa_hash_table_u64_insert(db->index_db, hash, hash_entry);
+ 
+    mesa_db_unlock(db);
+diff --git a/src/util/mesa_cache_db.h b/src/util/mesa_cache_db.h
+index 26c0f0d..81caae8 100644
+--- a/src/util/mesa_cache_db.h
++++ b/src/util/mesa_cache_db.h
+@@ -48,9 +48,13 @@ enum mesa_db_write_result {
+    MESA_DB_WRITE_FAILED,
+    MESA_DB_WRITE_FULL,
+    MESA_DB_WRITE_OK,
++   MESA_DB_WRITE_DUPLICATE,
+ };
+ 
+ #if DETECT_OS_WINDOWS == 0
++bool
++mesa_cache_db_has_verified_key(struct mesa_cache_db *db, const uint8_t *key);
++
+ bool
+ mesa_cache_db_open(struct mesa_cache_db *db, const char *cache_path);
+ 
+diff --git a/src/util/mesa_cache_db_multipart.c b/src/util/mesa_cache_db_multipart.c
+index 08013f4..97a7477 100644
+--- a/src/util/mesa_cache_db_multipart.c
++++ b/src/util/mesa_cache_db_multipart.c
+@@ -113,6 +113,7 @@ mesa_cache_db_multipart_open(struct mesa_cache_db_multipart *db,
+    db->exclusive = debug_get_bool_option("MESA_DISK_CACHE_DATABASE_EXCLUSIVE", EXCLUSIVE_DEFAULT);
+    db->cache_path = cache_path;
+    db->last_read_part = db->last_written_part = 0;
++   memset(db->recent, 0, sizeof(db->recent));
+    db->max_cache_size = 0;
+    db->parts = calloc(db->num_parts, sizeof(*db->parts));
+    if (!db->parts)
+@@ -261,6 +262,47 @@ mesa_cache_db_multipart_set_size_limit(struct mesa_cache_db_multipart *db,
+    db->max_cache_size = max_cache_size;
+ }
+ 
++static uint64_t *
++recent_part(struct mesa_cache_db_multipart *db, const uint8_t *key)
++{
++   unsigned bucket = key[0] | ((unsigned)key[1] << 8);
++   return &db->recent[bucket % ARRAY_SIZE(db->recent)];
++}
++
++static uint64_t
++key_tag(const uint8_t *key)
++{
++   uint32_t tag;
++   memcpy(&tag, key + 4, sizeof(tag));
++   return (uint64_t)tag << 32;
++}
++
++static void
++remember_part(struct mesa_cache_db_multipart *db, const uint8_t *key, unsigned part)
++{
++   if (db->exclusive)
++      p_atomic_set(recent_part(db, key), key_tag(key) | (part + 1));
++}
++
++/* Avoid directory probes, lazy opening and walking other parts. A stale
++ * hint is harmless because only a current, verified full key can match. */
++bool
++mesa_cache_db_multipart_has_verified_key(struct mesa_cache_db_multipart *db,
++                                         const uint8_t *key)
++{
++#if !DETECT_OS_WINDOWS
++   if (db->exclusive) {
++      uint64_t hint = p_atomic_read_relaxed(recent_part(db, key));
++      unsigned slot = (uint32_t)hint;
++      if (slot && (hint >> 32) == (key_tag(key) >> 32)) {
++         struct mesa_cache_db *p = p_atomic_read(&db->parts[slot - 1].db);
++         return p && mesa_cache_db_has_verified_key(p, key);
++      }
++   }
++#endif
++   return false;
++}
++
+ void *
+ mesa_cache_db_multipart_read_entry(struct mesa_cache_db_multipart *db,
+                                    const uint8_t *cache_key_160bit,
+@@ -279,6 +321,7 @@ mesa_cache_db_multipart_read_entry(struct mesa_cache_db_multipart *db,
+       if (cache_item) {
+          /* Likely that the next entry lookup will hit the same DB part. */
+          p_atomic_set(&db->last_read_part, part);
++         remember_part(db, cache_key_160bit, part);
+          return cache_item;
+       }
+    }
+@@ -307,15 +350,15 @@ mesa_cache_db_multipart_select_victim_part(struct mesa_cache_db_multipart *db)
+    return victim;
+ }
+ 
+-bool
+-mesa_cache_db_multipart_entry_write(struct mesa_cache_db_multipart *db,
+-                                    const uint8_t *cache_key_160bit,
+-                                    const void *blob, size_t blob_size)
++enum mesa_db_write_result
++mesa_cache_db_multipart_write_result(struct mesa_cache_db_multipart *db,
++                                     const uint8_t *cache_key_160bit,
++                                     const void *blob, size_t blob_size)
+ {
+    unsigned last_written_part = p_atomic_read_relaxed(&db->last_written_part);
+    if (!blob_size || blob_size > UINT32_MAX - mesa_cache_db_file_entry_size() ||
+        blob_size + mesa_cache_db_file_entry_size() > db->max_cache_size / db->num_parts)
+-      return false;
++      return MESA_DB_WRITE_FAILED;
+ 
+    for (unsigned int i = 0; i < db->num_parts; i++) {
+       unsigned int part = (last_written_part + i) % db->num_parts;
+@@ -330,7 +373,9 @@ mesa_cache_db_multipart_entry_write(struct mesa_cache_db_multipart *db,
+          continue;
+       if (r == MESA_DB_WRITE_OK)
+          p_atomic_set(&db->last_written_part, part);
+-      return r == MESA_DB_WRITE_OK;
++      if (r == MESA_DB_WRITE_OK || r == MESA_DB_WRITE_DUPLICATE)
++         remember_part(db, cache_key_160bit, part);
++      return r;
+    }
+ 
+    /* All DB parts are full. Writing to a full DB part will auto-trigger
+@@ -341,11 +386,15 @@ mesa_cache_db_multipart_entry_write(struct mesa_cache_db_multipart *db,
+ 
+    struct mesa_cache_db *p = mesa_cache_db_multipart_part(db, wpart, true);
+    if (!p)
+-      return false;
++      return MESA_DB_WRITE_FAILED;
+ 
+-   p_atomic_set(&db->last_written_part, wpart);
+-
+-   return mesa_cache_db_entry_write(p, cache_key_160bit, blob, blob_size, true) == MESA_DB_WRITE_OK;
++   enum mesa_db_write_result result =
++      mesa_cache_db_entry_write(p, cache_key_160bit, blob, blob_size, true);
++   if (result == MESA_DB_WRITE_OK) {
++      p_atomic_set(&db->last_written_part, wpart);
++      remember_part(db, cache_key_160bit, wpart);
++   }
++   return result;
+ }
+ 
+ void
+diff --git a/src/util/mesa_cache_db_multipart.h b/src/util/mesa_cache_db_multipart.h
+index cd5ca83..27ba382 100644
+--- a/src/util/mesa_cache_db_multipart.h
++++ b/src/util/mesa_cache_db_multipart.h
+@@ -21,6 +21,8 @@ struct mesa_cache_db_multipart {
+    /* The parts are this process's alone (MESA_DISK_CACHE_DATABASE_EXCLUSIVE):
+     * opened once and shared by every cache of the process on the same path. */
+    bool exclusive;
++   /* Direct-mapped hints only. A hit must still verify the full live key. */
++   uint64_t recent[1024];
+ };
+ 
+ bool
+@@ -40,9 +42,21 @@ mesa_cache_db_multipart_read_entry(struct mesa_cache_db_multipart *db,
+                                    size_t *size);
+ 
+ bool
++mesa_cache_db_multipart_has_verified_key(struct mesa_cache_db_multipart *db,
++                                         const uint8_t *key);
++
++enum mesa_db_write_result
++mesa_cache_db_multipart_write_result(struct mesa_cache_db_multipart *db,
++                                     const uint8_t *cache_key_160bit,
++                                     const void *blob, size_t blob_size);
++
++static inline bool
+ mesa_cache_db_multipart_entry_write(struct mesa_cache_db_multipart *db,
+                                     const uint8_t *cache_key_160bit,
+-                                    const void *blob, size_t blob_size);
++                                    const void *blob, size_t blob_size)
++{
++   return mesa_cache_db_multipart_write_result(db, cache_key_160bit, blob, blob_size) == MESA_DB_WRITE_OK;
++}
+ 
+ void
+ mesa_cache_db_multipart_entry_remove(struct mesa_cache_db_multipart *db,
