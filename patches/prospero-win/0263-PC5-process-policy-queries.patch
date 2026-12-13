@@ -1,0 +1,107 @@
+From 6ada9e46adc6a78d988633e81a14e2994ed8dc98 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 14 Dec 2026 06:00:28 +0700
+Subject: [PATCH] Wine: stop exposing uninitialized process policy data at
+ startup
+
+---
+ ...15-kernelbase-process-policy-queries.patch | 90 +++++++++++++++++++
+ 1 file changed, 90 insertions(+)
+ create mode 100644 wine/patches/1115-kernelbase-process-policy-queries.patch
+
+diff --git a/wine/patches/1115-kernelbase-process-policy-queries.patch b/wine/patches/1115-kernelbase-process-policy-queries.patch
+new file mode 100644
+index 0000000..62e784c
+--- /dev/null
++++ b/wine/patches/1115-kernelbase-process-policy-queries.patch
+@@ -0,0 +1,90 @@
++From d030aad517454b4766d4e36abba632e0e7ca154d Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Mon, 14 Dec 2026 06:00:28 +0700
++Subject: [PATCH] kernelbase: return the actual DEP policy and reject
++ unsupported policy requests
++
++---
++ dlls/kernelbase/process.c | 55 ++++++++++++++++++++++++++++++++++++---
++ 1 file changed, 52 insertions(+), 3 deletions(-)
++
++diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
++index 315f3b0..bb346bf 100644
++--- a/dlls/kernelbase/process.c
+++++ b/dlls/kernelbase/process.c
++@@ -31,6 +31,7 @@
++
++ #include "kernelbase.h"
++ #include "wine/debug.h"
+++#include "wine/exception.h"
++ #include "wine/condrv.h"
++
++ WINE_DEFAULT_DEBUG_CHANNEL(process);
++@@ -952,7 +953,53 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetProcessId( HANDLE process )
++ BOOL WINAPI /* DECLSPEC_HOTPATCH */ GetProcessMitigationPolicy( HANDLE process, PROCESS_MITIGATION_POLICY policy,
++                                                           void *buffer, SIZE_T length )
++ {
++-    FIXME( "(%p, %u, %p, %Iu): stub\n", process, policy, buffer, length );
+++    /* ProcessExecuteFlags is local to the caller in this version of ntdll.
+++     * Never return the caller's policy for another process. */
+++    struct { DWORD flags; BOOLEAN permanent; BYTE reserved[3]; } dep = {0};
+++    ULONG flags;
+++    DWORD pid;
+++
+++    if (!buffer || !length)
+++    {
+++        SetLastError( ERROR_INVALID_PARAMETER );
+++        return FALSE;
+++    }
+++    if (process != GetCurrentProcess())
+++    {
+++        if (!(pid = GetProcessId( process ))) return FALSE;
+++        if (pid != GetCurrentProcessId())
+++        {
+++            SetLastError( ERROR_NOT_SUPPORTED );
+++            return FALSE;
+++        }
+++    }
+++    if (policy != ProcessDEPPolicy)
+++    {
+++        /* Do not let clients interpret an untouched output buffer as flags. */
+++        SetLastError( ERROR_NOT_SUPPORTED );
+++        return FALSE;
+++    }
+++    if (length != sizeof(dep))
+++    {
+++        SetLastError( ERROR_INVALID_PARAMETER );
+++        return FALSE;
+++    }
+++    if (!set_ntstatus( NtQueryInformationProcess( process, ProcessExecuteFlags,
+++                                                  &flags, sizeof(flags), NULL ))) return FALSE;
+++    if (flags & MEM_EXECUTE_OPTION_DISABLE) dep.flags |= PROCESS_DEP_ENABLE;
+++    if (flags & MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION)
+++        dep.flags |= PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION;
+++    dep.permanent = !!(flags & MEM_EXECUTE_OPTION_PERMANENT);
+++    __TRY
+++    {
+++        memcpy( buffer, &dep, sizeof(dep) );
+++    }
+++    __EXCEPT_PAGE_FAULT
+++    {
+++        SetLastError( ERROR_NOACCESS );
+++        return FALSE;
+++    }
+++    __ENDTRY
++     return TRUE;
++ }
++
++@@ -1296,8 +1343,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetProcessGroupAffinity( HANDLE process, const GRO
++ BOOL WINAPI /* DECLSPEC_HOTPATCH */ SetProcessMitigationPolicy( PROCESS_MITIGATION_POLICY policy,
++                                                           void *buffer, SIZE_T length )
++ {
++-    FIXME( "(%d, %p, %Iu): stub\n", policy, buffer, length );
++-    return TRUE;
+++    /* No policy was applied. A successful return here would tell the
+++     * program that protections it requested were in force. */
+++    SetLastError( !buffer || !length ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED );
+++    return FALSE;
++ }
++
++
