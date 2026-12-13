@@ -1,0 +1,83 @@
+From dae38aa177dad39a07e53f4f470cdf920ae2a8fa Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 15:37:49 +0700
+Subject: [PATCH] PC5: share immutable pager opens and reclaim idle descriptors
+ on pressure
+
+Use one owner per file identity and transfer it between pread users under virtual_mutex. On EMFILE or ENFILE evict idle owners within a single turn of the ring. Preserve metadata checks and propagate actual I/O failures.
+---
+ wine/ps5/pw_wine_file_cache.h | 56 ++++++++++++++++++++++++++++-------
+ 1 file changed, 45 insertions(+), 11 deletions(-)
+
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index 5c74601..b2d194e 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -64,22 +64,56 @@ static uint64_t cache_bytes, cache_misses, cache_refaults, cache_evictions, cach
+ extern int __real_open(const char *, int, ...);
+ extern int __real_close(int);
+ 
+-static int file_open(struct file_cache_view *view)
++static int file_matches(int fd, const struct file_cache_view *v)
+ {
+     struct stat st;
++    int ret;
++    do ret = fstat(fd, &st); while (ret && errno == EINTR);
++    return !ret && S_ISREG(st.st_mode) && st.st_dev == v->device &&
++           st.st_ino == v->inode && st.st_size == v->length &&
++           st.st_mtim.tv_sec == v->modified.tv_sec && st.st_mtim.tv_nsec == v->modified.tv_nsec;
++}
++
++static int file_open(struct file_cache_view *view)
++{
++    int fd;
+     if (view->fd >= 0) return 0;
+-    unsigned idx = handle_hand++ % FILE_HANDLES;
+-    struct file_cache_view *old = file_handles[idx];
+-    if (old) {
+-        __real_close(old->fd);
++    /* A file with several views needs just one open description. pread
++     * uses the view's offset and virtual_mutex covers the entire read.
++     * Transfer sole ownership, keeping each view's resident pages intact. */
++    for (unsigned i = 0; i < FILE_HANDLES; ++i) {
++        struct file_cache_view *old = file_handles[i];
++        if (!old || old->inode != view->inode || old->device != view->device ||
++            old->length != view->length || old->modified.tv_sec != view->modified.tv_sec ||
++            old->modified.tv_nsec != view->modified.tv_nsec || strcmp(old->path, view->path))
++            continue;
++        if (!file_matches(old->fd, view)) return -1;
++        view->fd = old->fd;
+         old->fd = -1;
+-        file_handles[idx] = NULL;
++        file_handles[i] = view;
++        return 0;
++    }
++    unsigned idx = handle_hand++ % FILE_HANDLES;
++    /* A hole in the ring does not imply a free kernel file slot. On
++     * pressure reclaim idle descriptors in FIFO order, bounded by this
++     * ring. The VM lock serializes both fills and descriptor ownership. */
++    for (unsigned left = FILE_HANDLES; ; ) {
++        struct file_cache_view *old = file_handles[idx];
++        if (old) {
++            __real_close(old->fd);
++            old->fd = -1;
++            file_handles[idx] = NULL;
++        }
++        do fd = __real_open(view->path, O_RDONLY);
++        while (fd < 0 && errno == EINTR);
++        if (fd >= 0) break;
++        if (errno != EMFILE && errno != ENFILE) return -1;
++        do {
++            if (!--left) return -1;
++            idx = handle_hand++ % FILE_HANDLES;
++        } while (!file_handles[idx]);
+     }
+-    int fd = __real_open(view->path, O_RDONLY);
+-    if (fd < 0) return -1;
+-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_dev != view->device ||
+-        st.st_ino != view->inode || st.st_size != view->length ||
+-        st.st_mtim.tv_sec != view->modified.tv_sec || st.st_mtim.tv_nsec != view->modified.tv_nsec) {
++    if (!file_matches(fd, view)) {
+         __real_close(fd);
+         return -1;
+     }

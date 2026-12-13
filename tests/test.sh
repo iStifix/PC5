@@ -52,6 +52,12 @@ for case_name in test_wine_file_cache test_wine_growing_file test_wine_dmem_comp
         -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
     "$out/$case_name"
 done
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$PW/wine/ps5" tests/test_wine_fd_pressure.c -o "$out/test_wine_fd_pressure"
+(
+    ulimit -n 64
+    "$out/test_wine_fd_pressure"
+)
 # The patched direct-memory allocator and its PS5 adapter, using a memfd for the physical pool.
 cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
