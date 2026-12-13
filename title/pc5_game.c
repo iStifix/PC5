@@ -1648,7 +1648,7 @@ int pc5_prefix_runtimes(const char *root, const char *prefix)
         "\"Major\"=dword:0000000b\n\"Minor\"=dword:00000000\n",
         "VisualStudio\\\\10.0\\\\VC\\\\VCRedist\\\\%s]\n\"Installed\"=dword:00000001\n\"Version\"=\"v10.0.30319\"\n",
     };
-    char system[PC5_PATH], user[PC5_PATH], text[4096];
+    char system[PC5_PATH], text[4096];
     size_t used = 0;
     int changed = 0;
 
@@ -1674,22 +1674,6 @@ int pc5_prefix_runtimes(const char *root, const char *prefix)
         if (append_text(system, text)) return -1;
         changed = 1;
     }
-    /* Visual C++ 2022 (14.51) runtime version keys + native,builtin DLL overrides so games
-     * checking for newer VC++ 14.51 (such as Phantom Blade Zero) find it recorded and pick up
-     * any native 14.51 DLLs placed in system32 while falling back to builtin otherwise. */
-    int held14 = file_holds(system, "\"Version\"=\"v14.51.36247.00\"");
-    if (held14 < 0) return -1;
-    if (!held14) {
-        static const char vc1451[] =
-            "\n[Software\\\\Microsoft\\\\VisualStudio\\\\14.0\\\\VC\\\\Runtimes\\\\x64]\n"
-            "\"Bld\"=dword:00008d97\n\"Installed\"=dword:00000001\n\"Major\"=dword:0000000e\n"
-            "\"Minor\"=dword:00000033\n\"Rbld\"=dword:00000000\n\"Version\"=\"v14.51.36247.00\"\n"
-            "\n[Software\\\\Wow6432Node\\\\Microsoft\\\\VisualStudio\\\\14.0\\\\VC\\\\Runtimes\\\\x64]\n"
-            "\"Bld\"=dword:00008d97\n\"Installed\"=dword:00000001\n\"Major\"=dword:0000000e\n"
-            "\"Minor\"=dword:00000033\n\"Rbld\"=dword:00000000\n\"Version\"=\"v14.51.36247.00\"\n";
-        if (append_text(system, vc1451)) return -1;
-        changed = 1;
-    }
     /* PlayFab Game Save (Forza Horizon 6 and other GDK titles): force the Win32 in-proc
      * save provider so games do not fail initialization (E:0-0-L-8) waiting on missing
      * Windows Gaming Services / GRTS COM objects. */
@@ -1701,29 +1685,6 @@ int pc5_prefix_runtimes(const char *root, const char *prefix)
             "\"ForceUseInprocGameSaves\"=dword:00000001\n";
         if (append_text(system, gaming_services)) return -1;
         changed = 1;
-    }
-    if (!(!prefix || !prefix[0] || !strcmp(prefix, "default")
-            ? pc5_format(user, sizeof(user), "%s/prefix/user.reg", root)
-            : pc5_format(user, sizeof(user), "%s/prefixes/%s/user.reg", root, prefix)) &&
-        pc5_is_file(user)) {
-        static const char *const vc_dlls[] = {
-            "concrt140", "msvcp140", "msvcp140_1", "msvcp140_2",
-            "msvcp140_atomic_wait", "msvcp140_codecvt_ids",
-            "vcamp140", "vccorlib140", "vcomp140",
-            "vcruntime140", "vcruntime140_1", "vcruntime140_threads",
-        };
-        for (size_t i = 0; i < sizeof(vc_dlls) / sizeof(vc_dlls[0]); i++) {
-            char needle[80], reg[160];
-            if (pc5_format(needle, sizeof(needle), "\"%s\"=", vc_dlls[i]) ||
-                pc5_format(reg, sizeof(reg), "\n[Software\\\\Wine\\\\DllOverrides]\n\"%s\"=\"native,builtin\"\n", vc_dlls[i]))
-                return -1;
-            int uheld = file_holds(user, needle);
-            if (uheld < 0) return -1;
-            if (!uheld) {
-                if (append_text(user, reg)) return -1;
-                changed = 1;
-            }
-        }
     }
     return changed;
 }

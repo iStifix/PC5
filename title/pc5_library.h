@@ -394,9 +394,10 @@ struct Pc5Remove {
 int pc5_remove_begin(Pc5Remove *remove, const char *root, const Pc5Game *game, const Pc5Library *library);
 /* The same, keeping the game's saves (pc5_saves_list): its Windows goes to saves/, the
  * game's folder is deleted. Only for a PC5 game with a Windows of its own
- * (pc5_remove_can_keep). */
+ * (pc5_private_prefix). */
 int pc5_remove_keep_saves(Pc5Remove *remove, const char *root, const Pc5Game *game, const Pc5Library *library);
-int pc5_remove_can_keep(const Pc5Game *game, const Pc5Library *library);
+/* Only PC5 games with a prefix that no other profile uses. */
+int pc5_private_prefix(const Pc5Game *game, const Pc5Library *library);
 /* Deletes for about budget_ms; 1 while there is more. */
 int pc5_remove_step(Pc5Remove *remove, int budget_ms);
 void pc5_remove_end(Pc5Remove *remove);

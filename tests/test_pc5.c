@@ -25,6 +25,8 @@ void pc5_web_host_init(void);   /* the same */
 #include "pc5_cab.h"
 #include "pc5_child_wire.h"
 #include "pc5_msi.h"
+#include "pc5_vcredist.h"
+#include "pc5_vc_package.h"
 #include "pc5_qr.h"
 #include "pc5_report.h"
 #include "pc5_pe.h"
@@ -2689,7 +2691,7 @@ static void test_keep_saves(void)
     write_text(file, "x");
     pc5_library_load(root, &library);
     i = pc5_library_find(&library, id);
-    CHECK(i >= 0 && pc5_remove_can_keep(&library.games[i], &library), "its saves can be kept");
+    CHECK(i >= 0 && pc5_private_prefix(&library.games[i], &library), "its saves can be kept");
     CHECK(i >= 0 && !pc5_remove_keep_saves(&remove, root, &library.games[i], &library), "keeping begins: %s", remove.error);
     path(file, sizeof(file), "%s/profiles/%s.profile", root, id);
     CHECK(!pc5_exists(file), "out of the library at once");
@@ -10072,6 +10074,129 @@ static void test_expansion_screen(const char *fonts)
     pc5_free(canvas.px);
 }
 
+static void test_vcredist_screens(const char *fonts)
+{
+    FakeConsole console = { 0 };
+    FakeNet net = { 0 };
+    Pc5Platform platform = { &console, { &net, fake_get, NULL, fake_get_authorized, NULL }, fake_clock, fake_play, fake_log, fake_notify, fake_time, 0, NULL,
+                             NULL, fake_keyboard_open_text, fake_keyboard_state_text, fake_keyboard_close_text, NULL, NULL };
+    char data[PC5_PATH], drive[PC5_PATH], file[PC5_PATH], from[PC5_PATH];
+    path(data, sizeof(data), "%s/vc-screen/data", work);
+    path(drive, sizeof(drive), "%s/vc-screen/usb0", work);
+    CHECK(!pc5_mkdirs(data), "Visual C++ test console");
+    path(from, sizeof(from), "%s/game64.exe", programs);
+    const char *games[] = { "NeonDrift", "Starfall" };
+    for (int i = 0; i < 2; i++) {
+        path(file, sizeof(file), "%s/%s/%s.exe", drive, games[i], games[i]);
+        copy_file(from, file);
+        /* Recognized size, wrong digest. Offering a choice must not imply trusting the file. */
+        path(file, sizeof(file), "%s/%s/_CommonRedist/vcredist/2022/VC_redist.x64.exe", drive, games[i]);
+        write_text(file, "");
+        CHECK(!truncate(file, 18731856), "sparse Visual C++ package for %s", games[i]);
+    }
+    const char *roots[] = { drive, NULL };
+    Pc5UiConfig config = { data, template_prefix, fonts, roots, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL };
+    Pc5Canvas canvas = { pc5_alloc(1920u * 1080u * 4u), 1920, 1080, 1920, 0, 0 };
+    Pc5Ui *ui = pc5_ui_create(&config, &platform);
+    until_screen(ui, "library", &canvas);
+    press(ui, PC5_KEY_OPTIONS, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    until_screen(ui, "sources", &canvas);
+    press(ui, PC5_KEY_SQUARE, &canvas);
+    press(ui, PC5_KEY_DOWN, &canvas);
+    press(ui, PC5_KEY_SQUARE, &canvas);
+    press(ui, PC5_KEY_OPTIONS, &canvas);
+    where_console(ui, &canvas);
+    until_screen(ui, "queue", &canvas);
+    press(ui, PC5_KEY_OPTIONS, &canvas);
+    until_screen(ui, "vc-ask", &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "vc-ask") && pc5_vc_state(data, "neondrift") == PC5_VC_ASK,
+          "first package offered during install: %s", pc5_ui_screen(ui));
+    press(ui, PC5_KEY_BACK, &canvas);
+    until_screen(ui, "vc-ask", &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "vc-ask") && pc5_vc_state(data, "starfall") == PC5_VC_ASK,
+          "second package offered after skipping the first: %s", pc5_ui_screen(ui));
+    frames(ui, 0, 0, 25, &canvas);
+    frames(ui, 0, PC5_KEY_ACCEPT, 1, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "vc-apply") && pc5_vc_state(data, "starfall") == PC5_VC_ASK,
+          "busy screen drawn before changing the game");
+    frames(ui, 0, 0, 3, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "message") && pc5_vc_state(data, "starfall") == PC5_VC_WINE &&
+          pc5_vc_state(data, "neondrift") == PC5_VC_ASK, "queue completed with Wine for Starfall alone");
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+
+    /* The first game has no decision, as with a game installed before the option existed. */
+    frames(ui, PC5_KEY_ACCEPT, PC5_KEY_ACCEPT, 30, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "vc-ask") && !console.plays, "holding Play cannot accept the prompt");
+    press(ui, PC5_KEY_BACK, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "library") && !console.plays && pc5_vc_state(data, "neondrift") == PC5_VC_ASK,
+          "back neither launches nor stores a decision");
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    frames(ui, 0, 0, 25, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    frames(ui, 0, 0, 34, &canvas);
+    CHECK(console.plays == 1 && !strcmp(console.played, "neondrift") && pc5_vc_state(data, "neondrift") == PC5_VC_WINE,
+          "Wine accepted, launch continued once");
+    press(ui, PC5_KEY_ACCEPT, &canvas);       /* fake_play returns to a message */
+    press(ui, PC5_KEY_TRIANGLE, &canvas);
+    for (int i = 0; i < 7; i++) press(ui, PC5_KEY_DOWN, &canvas);    /* Manage */
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    press(ui, PC5_KEY_DOWN, &canvas);         /* Visual C++ after Change program */
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "vc-ask"), "reopen the choice from Manage: %s", pc5_ui_screen(ui));
+    frames(ui, 0, 0, 25, &canvas);
+    press(ui, PC5_KEY_RIGHT, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);       /* Microsoft */
+    CHECK(!strcmp(pc5_ui_screen(ui), "message") && pc5_vc_state(data, "neondrift") == PC5_VC_WINE,
+          "invalid Microsoft package reported without replacing Wine");
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "vc-ask"), "return to the choice after the error");
+    press(ui, PC5_KEY_BACK, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "game-menu"), "back to Manage");
+    press(ui, PC5_KEY_TRIANGLE, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    frames(ui, 0, 0, 34, &canvas);
+    CHECK(console.plays == 2 && !strcmp(console.played, "neondrift"), "no new prompt on the next launch");
+    pc5_ui_destroy(ui);
+    /* A tile bypasses the UI. Exercise the game process with the same two
+     * profiles. Sparse files model an already extracted set, never executed. */
+    PwWineLibrary *profiles = pc5_alloc(sizeof(*profiles));
+    char dlls[PC5_PATH + 256], overrides[640] = "dxgi=n", error[PC5_ERROR];
+    CHECK(profiles && !pw_wine_library_load(profiles, data) && profiles->count == 2, "two game profiles");
+    path(file, sizeof(file), "%s/prefixes/neondrift/pc5/vc14-64.txt", data);
+    write_text(file, "14.51.36247 starfall 64\n");
+    CHECK(!pc5_vc_launch(data, "neondrift", profiles, overrides, sizeof(overrides), dlls, sizeof(dlls)) &&
+          !dlls[0] && !strcmp(overrides, "dxgi=n"), "copied consent ignored");
+    write_text(file, "14.51.36247 neondrift 64\n");
+    CHECK(pc5_vc_launch(data, "neondrift", profiles, overrides, sizeof(overrides), dlls, sizeof(dlls)) < 0 &&
+          !dlls[0] && !strcmp(overrides, "dxgi=n"), "no partial set at launch");
+    for (const Pc5VcDll *dll = pc5_vc_dlls; dll->name; dll++) {
+        path(file, sizeof(file), "%s/prefixes/neondrift/pc5/vc14-64/%s.dll", data, dll->name);
+        write_text(file, "");
+        CHECK(!truncate(file, dll->x64), "model a complete %s.dll", dll->name);
+    }
+    CHECK(pc5_vc_launch(data, "neondrift", profiles, overrides, sizeof(overrides), dlls, sizeof(dlls)) == 64 &&
+          strstr(dlls, "/prefixes/neondrift/pc5/vc14-64|,concrt140,") &&
+          strstr(overrides, "dxgi=n;concrt140,") && strstr(overrides, ",vcruntime140_1=n,b"),
+          "only the consenting game adds the runtime to graphics overrides");
+    strcpy(overrides, "dxgi=n");
+    CHECK(!pc5_vc_launch(data, "starfall", profiles, overrides, sizeof(overrides), dlls, sizeof(dlls)) &&
+          !dlls[0] && !strcmp(overrides, "dxgi=n"), "the other game's Wine selection stays independent");
+    if (profiles && profiles->count == 2) {
+        strcpy(profiles->entries[1].profile.app.prefix, "neondrift");
+        CHECK(!pc5_vc_launch(data, "neondrift", profiles, overrides, sizeof(overrides), dlls, sizeof(dlls)) &&
+              !dlls[0], "a second profile sharing the prefix prevents activation");
+    }
+    CHECK(pc5_vc_choose(data, "default", PC5_VC_MICROSOFT, error, sizeof(error)) < 0 &&
+          pc5_vc_choose(data, "../neondrift", PC5_VC_MICROSOFT, error, sizeof(error)) < 0, "reject unsafe prefix");
+    CHECK(!pc5_vc_choose(data, "neondrift", PC5_VC_WINE, error, sizeof(error)) && !pc5_exists(file) &&
+          pc5_vc_state(data, "neondrift") == PC5_VC_WINE, "returning to Wine removes only the managed set");
+    pc5_free(profiles);
+    pc5_usb_roots(NULL);
+    pc5_free(canvas.px);
+}
+
 static void test_install_folder_screens(const char *fonts)
 {
     FakeConsole console = { 0 };
@@ -12666,6 +12791,7 @@ int main(int argc, char **argv)
     test_textdoc();
     test_files_screens(fonts);
     test_install_folder_screens(fonts);
+    test_vcredist_screens(fonts);
     test_expansion_screen(fonts);
     test_language(fonts);
     test_language_screens(fonts);

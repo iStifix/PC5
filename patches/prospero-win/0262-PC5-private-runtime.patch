@@ -1,0 +1,192 @@
+From a68df903150b549fe47bc4e2a8eaaed7872a2930 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 14 Dec 2026 03:40:21 +0700
+Subject: [PATCH] PC5: bind optional system DLLs to one game process on PS5
+
+---
+ native/wine64_main.c                          |  18 ++-
+ .../1114-ntdll-ps5-private-runtime.patch      | 125 ++++++++++++++++++
+ 2 files changed, 142 insertions(+), 1 deletion(-)
+ create mode 100644 wine/patches/1114-ntdll-ps5-private-runtime.patch
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index a906dfd..4eaa0f8 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -48,6 +48,7 @@
+ #ifdef PW_PC5
+ #include "pc5_console.h"
+ #include "pc5_game.h"
++#include "pc5_vcredist.h"
+ #include "pc5_library.h"
+ #include "pc5_i18n.h"
+ #include "pc5_matrix.h"
+@@ -1830,7 +1831,10 @@ int main(int argc, char **argv)
+     /* wine, the executable, the profile's argument words, NULL */
+     static const char *wine_argv[2 + PW_WINE_LAUNCH_WORDS + 1] = { "wine" };
+     static char argument_words[PW_APP_ARGUMENTS_CAPACITY];
+-    static char effective_dll_overrides[PW_APP_DLL_OVERRIDES_CAPACITY + sizeof(";opengl32=n")];
++    static char effective_dll_overrides[PW_APP_DLL_OVERRIDES_CAPACITY + sizeof(";opengl32=n") + 256];
++#ifdef PW_PC5
++    static char private_dlls[PC5_PATH + 256];
++#endif
+     static char ntdll_dir[256], ntdll_path[288];
+     const char *runtime_root = NULL;
+     static const PwWineStartOps ops = {
+@@ -1946,6 +1950,13 @@ int main(int argc, char **argv)
+          * overrides such as DXVK when composing it. */
+         int overrides_status = pw_app_profile_effective_dll_overrides(
+             &game->app, effective_dll_overrides, sizeof(effective_dll_overrides));
++#ifdef PW_PC5
++        if (overrides_status == PW_OK) {
++            int vc = pc5_vc_launch(library_root, game->app.id, &library, effective_dll_overrides,
++                                    sizeof(effective_dll_overrides), private_dlls, sizeof(private_dlls));
++            if (vc) PS5LOG_LOG("PC5 Visual C++ profile=%s private_bits=%d", game->app.id, vc);
++        }
++#endif
+         if (overrides_status == PW_OK && effective_dll_overrides[0])
+             extra[config.extra_env_count++] = (PwWineStartEnv){ "WINEDLLOVERRIDES", effective_dll_overrides };
+         else if (overrides_status != PW_OK) {
+@@ -2196,6 +2207,11 @@ int main(int argc, char **argv)
+         }
+ #ifdef PW_PC5
+         pc5_game_start(game, launch.executable);
++        /* Bind the private system DLLs after env.txt, before starting Wine
++         * or its children. A new launch never inherits another game's choice. */
++        if (private_dlls[0]) {
++            if (setenv("WINE_PS5_PRIVATE_DLLS", private_dlls, 1)) return 1;
++        } else unsetenv("WINE_PS5_PRIVATE_DLLS");
+         {
+             /* The game's language is PC5's (its Language setting: PW_PC5_LOCALE, which
+              * pc5_game_start has just set), or the console's with System default. Read
+diff --git a/wine/patches/1114-ntdll-ps5-private-runtime.patch b/wine/patches/1114-ntdll-ps5-private-runtime.patch
+new file mode 100644
+index 0000000..ec800bb
+--- /dev/null
++++ b/wine/patches/1114-ntdll-ps5-private-runtime.patch
+@@ -0,0 +1,125 @@
++From 380cd437a8d88dfd5903da228b654fe5fd1b6818 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Mon, 14 Dec 2026 03:40:21 +0700
++Subject: [PATCH] ntdll: resolve a selected runtime only for this PS5 prefix
++ and machine
++
++---
++ dlls/ntdll/unix/file.c         | 60 ++++++++++++++++++++++++++++++++++
++ dlls/ntdll/unix/loader.c       |  3 ++
++ dlls/ntdll/unix/unix_private.h |  3 ++
++ 3 files changed, 66 insertions(+)
++
++diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
++index 8105f3e..5367152 100644
++--- a/dlls/ntdll/unix/file.c
+++++ b/dlls/ntdll/unix/file.c
++@@ -4075,6 +4075,46 @@ static void ps5_log_missing( const char *pe_dir, const char *lower )
++     pthread_mutex_unlock( &lock );
++ }
++
+++/* A launcher can select a complete private runtime for one prefix and
+++ * architecture. Bind it once, before threads start. An inherited selection
+++ * with a different WINEPREFIX must not participate in the lookup. */
+++static const char *private_names, *private_pe_dir;
+++static size_t private_dir_len;
+++static char *private_dir;
+++
+++void ps5_init_private_dlls( const char *selection )
+++{
+++    const char *suffix, *names;
+++    size_t len = strlen( config_dir );
+++
+++    if (!selection || strncmp( selection, config_dir, len )) return;
+++    suffix = selection + len;
+++    if (!(names = strchr( suffix, '|' )) || names[1] != ',') return;
+++    if (names - suffix != sizeof("/pc5/vc14-64") - 1) return;
+++    if (!strncmp( suffix, "/pc5/vc14-64", names - suffix )) private_pe_dir = "/x86_64-windows";
+++    else if (!strncmp( suffix, "/pc5/vc14-32", names - suffix )) private_pe_dir = "/i386-windows";
+++    else return;
+++    if (!(private_dir = strdup( selection ))) return;
+++    private_dir_len = names - selection;
+++    private_dir[private_dir_len] = 0;
+++    private_names = private_dir + private_dir_len + 1;
+++}
+++
+++/* Match whole module names. Keep this path off the filesystem for all other
+++ * DLLs. The caller has already tried the real Windows directory. */
+++static BOOL ps5_private_dll( const char *pe_dir, const char *lower, int length )
+++{
+++    char key[MAX_DIR_ENTRY_LEN + 1];
+++
+++    if (!private_names || strcmp( pe_dir, private_pe_dir ) || length <= 4 ||
+++        strcmp( lower + length - 4, ".dll" )) return FALSE;
+++    key[0] = ',';
+++    memcpy( key + 1, lower, length - 4 );
+++    key[length - 3] = ',';
+++    key[length - 2] = 0;
+++    return strstr( private_names, key ) != NULL;
+++}
+++
++ /* PC5 gives a game's Windows no copy of the DLLs Wine itself has (some 300 MB a game):
++  * a name missing from its system32 or syswow64 is Wine's own file of that name, as if
++  * linked there. Only for opening what is there; a game's own file of that name, once
++@@ -4113,6 +4153,22 @@ static NTSTATUS ps5_wine_system_file( char **buffer, int *unix_len, int pos, con
++     lower[length] = 0;
++     if (!strcmp( lower, "." ) || !strcmp( lower, ".." ) || (length > 2 && !strcmp( lower + length - 2, ".a" )))
++         return STATUS_OBJECT_NAME_NOT_FOUND;   /* Wine's import libraries are no Windows files */
+++    if (ps5_private_dll( pe_dir, lower, length ))
+++    {
+++        size_t needed = private_dir_len + 1 + length + 1;
+++        if ((size_t)*unix_len < needed)
+++        {
+++            char *bigger = realloc( *buffer, needed );
+++            if (!bigger) return STATUS_NO_MEMORY;
+++            *buffer = bigger;
+++            *unix_len = needed;
+++        }
+++        memcpy( *buffer, private_dir, private_dir_len );
+++        (*buffer)[private_dir_len] = '/';
+++        memcpy( *buffer + private_dir_len + 1, lower, length + 1 );
+++        TRACE( "%s: private runtime %s\n", debugstr_wn( name, length ), *buffer );
+++        return STATUS_SUCCESS;
+++    }
++     for (i = 0; dll_paths[i]; i++)
++     {
++         if (asprintf( &path, "%s%s/%s", dll_paths[i], pe_dir, lower ) == -1) return STATUS_NO_MEMORY;
++@@ -5295,6 +5351,10 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
++ static BOOL ps5_is_wine_own( const char *unix_name )
++ {
++     unsigned int i;
+++    /* Keep the selected runtime immutable too. Writes to the virtual
+++     * Windows directory use the same copy-on-write path as builtins. */
+++    if (private_names && !strncmp( unix_name, private_dir, private_dir_len ) &&
+++        unix_name[private_dir_len] == '/') return TRUE;
++     for (i = 0; dll_paths[i]; i++)
++     {
++         size_t len = strlen( dll_paths[i] );
++diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
++index c01184c..2980896 100644
++--- a/dlls/ntdll/unix/loader.c
+++++ b/dlls/ntdll/unix/loader.c
++@@ -410,6 +410,9 @@ static void init_paths(void)
++     set_system_dll_path();
++     set_home_dir();
++     set_config_dir();
+++#ifdef __PROSPERO__
+++    ps5_init_private_dlls( getenv( "WINE_PS5_PRIVATE_DLLS" ) );
+++#endif
++ }
++
++
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++index 7bbd402..463d835 100644
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -207,6 +207,9 @@ extern const char *home_dir;
++ extern const char *data_dir;
++ extern const char *build_dir;
++ extern const char *config_dir;
+++#ifdef __PROSPERO__
+++extern void ps5_init_private_dlls( const char *selection );
+++#endif
++ extern const char *wineloader;
++ extern const char *user_name;
++ extern const char **dll_paths;

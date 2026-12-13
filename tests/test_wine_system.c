@@ -162,6 +162,30 @@ int main(void)
         CHECK(!stat(dll64, &a) && !stat(copy, &b) && a.st_mtime == b.st_mtime);
         CHECK(ps5_copy_wine_own(dll64, copy) != STATUS_SUCCESS);   /* never over the game's own */
     }
+    /* A private runtime is visible only through its own prefix and machine.
+     * The returned path must get the same copy-on-write protection as Wine. */
+    {
+        char selected[512], expected[512];
+        snprintf(selected, sizeof(selected), "%s-two/pc5/vc14-64|,msvcp140,", prefix);
+        ps5_init_private_dlls(selected);
+        CHECK(served_from("/drive_c/windows/system32", "msvcp140.dll", NULL));
+        for (int bits = 32; bits <= 64; bits += 32) {
+            const char *system = "/dosdevices/c:/windows/system32", *wow = "/drive_c/windows/syswow64";
+            const char *dir = bits == 64 ? system : wow;
+            snprintf(selected, sizeof(selected), "%s/pc5/vc14-%d|,msvcp140,concrt140,vcruntime140,", prefix, bits);
+            ps5_init_private_dlls(selected);
+            snprintf(expected, sizeof(expected), "%s/pc5/vc14-%d/msvcp140.dll", prefix, bits);
+            CHECK(served_from(dir, "MSVCP140.DLL", expected));
+            CHECK(ps5_is_wine_own(expected));
+            CHECK(served_from(bits == 64 ? wow : system, "msvcp140.dll", NULL));
+            CHECK(served_from(dir, "msvcp140_1.dll", NULL));
+            CHECK(served_from(dir, "vcp140.dll", NULL));
+            CHECK(served_from(dir, "kernel32.dll", bits == 64 ? dll64 : dll32));
+            free(private_dir);
+            private_names = NULL;
+            private_dir = NULL;
+        }
+    }
     config_dir = "/elsewhere";
     {
         char *got;

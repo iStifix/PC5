@@ -1977,7 +1977,7 @@ static int saves_dir(const char *root, char *out, size_t size)
     return pc5_format(out, size, "%s/saves", root);
 }
 
-int pc5_remove_can_keep(const Pc5Game *game, const Pc5Library *library)
+int pc5_private_prefix(const Pc5Game *game, const Pc5Library *library)
 {
     if (!game->pc5 || !game->prefix[0] || strcmp(game->prefix, game->id) || !strcmp(game->prefix, "default")) return 0;
     for (int i = 0; library && i < library->count; i++)
@@ -2158,7 +2158,7 @@ int pc5_remove_keep_saves(Pc5Remove *remove, const char *root, const Pc5Game *ga
     memset(remove, 0, sizeof(*remove));
     pc5_copy(remove->root, sizeof(remove->root), root);
     remove->failed = 1;
-    if (!pc5_remove_can_keep(game, library)) {
+    if (!pc5_private_prefix(game, library)) {
         snprintf(remove->error, sizeof(remove->error), N_("This game's saves can't be kept apart from it."));
         return -1;
     }
@@ -4011,7 +4011,7 @@ int pc5_reset_begin(Pc5Install *install, const char *root, const char *template_
     pc5_copy(install->template_prefix, sizeof(install->template_prefix), template_prefix);
     pc5_copy(install->id, sizeof(install->id), game->prefix);
     /* A game of PC5's in a Windows of its own: one another game shares would be reset with it. */
-    if (!pc5_remove_can_keep(game, library) || pc5_info_read(root, game->prefix, &install->info))
+    if (!pc5_private_prefix(game, library) || pc5_info_read(root, game->prefix, &install->info))
         return fail(install, N_("PC5 didn't install this game in a Windows of its own, so its Windows can't be reset."));
     if (pc5_format(path, sizeof(path), "%s/prefixes/%s", root, game->prefix) || !pc5_is_dir(path))
         return fail(install, N_("The game's folder is missing: uninstall it and install it again."));

@@ -14,6 +14,7 @@
 #include "pc5_library.h"
 #include "pc5_logs.h"
 #include "pc5_msi.h"
+#include "pc5_vcredist.h"
 #include "pc5_qr.h"
 #include "pc5_report.h"
 #include "pc5_settings.h"
@@ -87,7 +88,8 @@ typedef enum Screen {
     S_MUSIC_IMPORT, S_VIDEO_IMPORT, S_PHONE_QR, S_COMPAT_SEARCH, S_COMPAT_REPORT, S_MEDIA_OPTIONS, S_LOOK_CONFIRM, S_LOOK_WORK,
     S_MEDIA_DELETE, S_COMPAT_SHARE, S_SETTING_ABOUT, S_RESET_CONFIRM, S_KNOWN_CONFIRM, S_CLEANUP_CONFIRM, S_CLEANING,
     S_GOG, S_GOG_SIGNIN, S_GOG_GAME, S_GOG_WORK, S_GOG_SIGNOUT, S_STEAM, S_STEAM_SIGNIN, S_STEAM_TYPING, S_STEAM_GAME,
-    S_STEAM_WORK, S_STEAM_SIGNOUT, S_EPIC, S_EPIC_SIGNIN, S_EPIC_GAME, S_EPIC_WORK, S_EPIC_SIGNOUT, S_UNPACK_READ, S_UNPACK_ASK, S_UNPACK
+    S_STEAM_WORK, S_STEAM_SIGNOUT, S_EPIC, S_EPIC_SIGNIN, S_EPIC_GAME, S_EPIC_WORK, S_EPIC_SIGNOUT, S_UNPACK_READ, S_UNPACK_ASK, S_UNPACK,
+    S_VC_ASK, S_VC_APPLY
 } Screen;
 
 static const char *const screen_names[] = { "start", "covers", "library", "settings", "about", "scan", "sources",
@@ -105,7 +107,8 @@ static const char *const screen_names[] = { "start", "covers", "library", "setti
                                             "cleanup-confirm", "cleaning", "gog", "gog-signin", "gog-game", "gog-work",
                                             "gog-signout", "steam", "steam-signin", "steam-typing", "steam-game",
                                             "steam-work", "steam-signout", "epic", "epic-signin", "epic-game", "epic-work",
-                                            "epic-signout", "unpack-read", "unpack-ask", "unpack" };
+                                            "epic-signout", "unpack-read", "unpack-ask", "unpack",
+                                            "vc-ask", "vc-apply" };
 
 /* One game of several being installed in a row. */
 typedef enum QueueState { Q_WAITING, Q_INSTALLED, Q_FAILED, Q_STOPPED, Q_SKIPPED } QueueState;
@@ -219,7 +222,7 @@ typedef enum GameRow {
     GR_KNOWN, GR_COVER, GR_BACKGROUND, GR_HOME, GR_ICON, GR_MUSIC, GR_MUSIC_CLEAR,
     GR_BACKGROUND_IMAGE, GR_BACKGROUND_VIDEO, GR_VIDEO_CLEAR, GR_MEDIA_OPTIONS, GR_MUSIC_FILE, GR_VIDEO_FILE,
     GR_MEDIA, GR_LOADING, GR_LOADING_FILE, GR_LOADING_BACKGROUND, GR_LOADING_CLEAR,
-    GR_PROGRAM, GR_STEAM, GR_STEAM_ONLINE, GR_DIRECT_SYSCALLS, GR_FILES, GR_UPDATE, GR_REPORT, GR_WORKS, GR_RESET, GR_UNINSTALL
+    GR_PROGRAM, GR_STEAM, GR_STEAM_ONLINE, GR_VC, GR_DIRECT_SYSCALLS, GR_FILES, GR_UPDATE, GR_REPORT, GR_WORKS, GR_RESET, GR_UNINSTALL
 } GameRow;
 enum { GAME_ROWS = 11, GAME_PAGES = 9, GP_MAIN = 0, GP_GRAPHICS = 1, GP_APPEARANCE = 2, GP_MANAGE = 3, GP_BACKGROUND = 4,
        GP_MUSIC = 5, GP_VIDEO = 6, GP_MEDIA = 7, GP_LOADING = 8 };
@@ -232,7 +235,7 @@ static const GameRow game_page_rows[GAME_PAGES] = { GR_PLAY, GR_GRAPHICS, GR_APP
                                                   GR_MUSIC, GR_BACKGROUND_VIDEO, GR_MEDIA, GR_LOADING };
 /* What a game is, for its menu's rows. */
 enum { GAME_32BIT = 1, GAME_VULKAN = 2, GAME_PC5 = 4, GAME_API = 8, GAME_STEAM = 16, GAME_DXGI = 32, GAME_MEDIA = 64,
-       GAME_KNOWN = 128 };
+       GAME_KNOWN = 128, GAME_VC = 256 };
 
 /* kind: GAME_32BIT for Memory, GAME_VULKAN for Resolution, GAME_PC5 (PC5 installed it) for Game files and Update,
  * GAME_API (it draws with DirectDraw or Direct3D) for Graphics API, GAME_STEAM (it has Steam's library) for
@@ -290,12 +293,13 @@ static int game_rows(const Pc5Controls *controls, int kind, int page, GameRow ro
         rows[n++] = GR_PROGRAM;
         if (kind & GAME_STEAM) rows[n++] = GR_STEAM;
         if ((kind & GAME_STEAM) && !controls->steam_off) rows[n++] = GR_STEAM_ONLINE;
+        if (kind & GAME_VC) rows[n++] = GR_VC;
         rows[n++] = GR_DIRECT_SYSCALLS;
         if (kind & GAME_PC5) rows[n++] = GR_FILES;
         if (kind & GAME_PC5) rows[n++] = GR_UPDATE;
         rows[n++] = GR_REPORT;
         rows[n++] = GR_WORKS;
-        /* Only a game PC5 installed has a Windows of its own to make new (9 rows at most). */
+        /* Only a game PC5 installed has a Windows of its own to make new. */
         if (kind & GAME_MEDIA) rows[n++] = GR_RESET;
         rows[n++] = GR_UNINSTALL;
         break;
@@ -550,6 +554,9 @@ struct Pc5Ui {
      * 1: installing them (the busy line names them), 2: nothing (more) to do. */
     int redist_state;
     char redist_name[PC5_NAME];
+    int vc_menu_state, vc_launch_checked;
+    Screen vc_from;
+    char vc_id[PC5_ID], vc_title[PC5_NAME];
     int steam_dlls;                /* the game whose menu is open: its steam_api DLLs (pc5_steam.h) */
     const char *const *usb_roots;
     Pc5Platform platform;
@@ -802,6 +809,7 @@ static int ui_game_kind(const Pc5Ui *ui)
            /* a game PC5 didn't install keeps its profile's graphics: its api is only "plain" */
            (ui->library.games[index].pc5 && pc5_graphics_choices(ui->library.games[index].api, choices) > 1 ? GAME_API : 0) |
            (ui->steam_dlls > 0 ? GAME_STEAM : 0) |
+           (ui->vc_menu_state != PC5_VC_NONE ? GAME_VC : 0) |
            (ui->library.games[index].bits != 32 && ui->library.games[index].api >= PC5_API_D3D10 &&
                     ui->library.games[index].api <= PC5_API_D3D12 ? GAME_DXGI : 0) |
            (ui->known && !strcmp(ui->known_id, ui->launch_id) ? GAME_KNOWN : 0);
@@ -854,7 +862,7 @@ static void go(Pc5Ui *ui, Screen screen)
     }
     if (ui->runtime_state == 1) pc5_runtime_end(&ui->runtime);
     if (screen == S_LAUNCH || ui->runtime_state == 1) ui->runtime_state = 0;
-    if (screen == S_LAUNCH) ui->redist_state = 0, ui->launch_ready = 0;
+    if (screen == S_LAUNCH) ui->redist_state = 0, ui->launch_ready = 0, ui->vc_launch_checked = 0;
     /* An install or update can return directly to Home from a Settings page. */
     if (screen == S_LIBRARY && ui->tab != TAB_LIBRARY) ui->tab = TAB_HOME;
     ui->screen = screen;
@@ -867,7 +875,7 @@ static void go(Pc5Ui *ui, Screen screen)
                  screen == S_UPGRADING || screen == S_GAME_UPDATE_ASK || screen == S_SAVES_ASK || screen == S_REPORT ||
                  screen == S_PICTURE_SEARCH || screen == S_PICTURE || screen == S_PICTURE_TYPING ||
                  screen == S_FILES_WORKING || screen == S_MUSIC_IMPORT || screen == S_VIDEO_IMPORT ||
-                 screen == S_STEAM_WORK);
+                 screen == S_STEAM_WORK || screen == S_VC_ASK || screen == S_VC_APPLY);
     ui->drawn = 0;
     ui->dirty = 1;
     say(ui, "PC5 screen=%s", screen_names[screen]);
@@ -2358,6 +2366,19 @@ static void progress_redraw(Pc5Ui *ui, int step, uint64_t bytes, uint32_t items)
     ui->dirty = 1;
 }
 
+/* Keep the pending game's identity separate from the highlighted library
+ * card. A queued installation has no library entry until the queue ends. */
+static void vc_ask(Pc5Ui *ui, Screen from, const char *id, const char *title, int current)
+{
+    ui->vc_from = from;
+    pc5_copy(ui->vc_id, sizeof(ui->vc_id), id);
+    pc5_copy(ui->vc_title, sizeof(ui->vc_title), title);
+    ui->button = current == PC5_VC_MICROSOFT;
+    go(ui, S_VC_ASK);
+}
+
+static void install_complete(Pc5Ui *ui, Pc5InstallPhase phase);
+
 static void install_progress(Pc5Ui *ui)
 {
     Pc5InstallPhase phase = pc5_install_step(&ui->install, 14);
@@ -2377,6 +2398,16 @@ static void install_progress(Pc5Ui *ui)
         ui->speed_bytes = ui->install.bytes_done;
     }
     if (phase != PC5_INSTALL_DONE && phase != PC5_INSTALL_FAILED && phase != PC5_INSTALL_CANCELLED) return;
+    if (phase == PC5_INSTALL_DONE && !ui->install.reset && !ui->install.update &&
+        pc5_vc_state(ui->root, ui->install.id) == PC5_VC_ASK) {
+        vc_ask(ui, S_INSTALL, ui->install.id, ui->install.info.title, PC5_VC_ASK);
+        return;
+    }
+    install_complete(ui, phase);
+}
+
+static void install_complete(Pc5Ui *ui, Pc5InstallPhase phase)
+{
     if (ui->queue_installing) {
         QueueGame *q = &ui->queue[ui->queue_at];
         q->state = phase == PC5_INSTALL_DONE ? Q_INSTALLED : phase == PC5_INSTALL_CANCELLED ? Q_STOPPED : Q_FAILED;
@@ -3306,9 +3337,12 @@ static void game_menu_open(Pc5Ui *ui, const char *id)
     if (!ui->config.tiles_root || !pc5_home_find(ui->config.tiles_root, id, ui->tile)) ui->tile[0] = 0;
     /* Steam's library in its folder: its Steam emulator row (looked for once, pc5_steam.h). */
     ui->steam_dlls = 0;
+    ui->vc_menu_state = PC5_VC_NONE;
     int index = pc5_library_find(&ui->library, id);
     char folder[PC5_PATH], program[PC5_PATH];
     if (index >= 0 && ui->library.games[index].pc5 && !pc5_game_folder(ui->root, id, folder, sizeof(folder))) {
+        if (pc5_private_prefix(&ui->library.games[index], &ui->library))
+            ui->vc_menu_state = pc5_vc_state(ui->root, id);
         char (*found)[PC5_PATH] = pc5_alloc(sizeof(*found) * PC5_STEAM_DLLS);
         if (found)
             ui->steam_dlls = pc5_steam_find(ui->root, id, folder,
@@ -6064,6 +6098,8 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
             ui->controls.steam_online = !ui->controls.steam_online;
             controls_changed(ui);
             ui->dirty = 1;
+        } else if ((k & accept) && row == GR_VC) {
+            vc_ask(ui, S_GAME_MENU, game->id, game->title, ui->vc_menu_state);
         } else if ((k & (PC5_KEY_LEFT | PC5_KEY_RIGHT | accept)) && row == GR_DIRECT_SYSCALLS) {
             ui->controls.direct_syscalls = !ui->controls.direct_syscalls;
             controls_changed(ui);
@@ -6312,6 +6348,39 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
             go(ui, S_PROGRAMS);
         }
         break;
+    case S_VC_ASK:
+        if (k & back) {
+            /* Back never records consent. The installed game stays in the library. */
+            if (ui->vc_from == S_INSTALL) install_complete(ui, PC5_INSTALL_DONE);
+            else go(ui, ui->vc_from == S_LAUNCH ? S_LIBRARY : S_GAME_MENU);
+        } else if (k & (PC5_KEY_LEFT | PC5_KEY_RIGHT)) {
+            ui->button = !ui->button;
+            ui->dirty = 1;
+        } else if ((k & accept) && ui->drawn && ui->now - ui->entered > 300) {
+            go(ui, S_VC_APPLY);
+        }
+        break;
+    case S_VC_APPLY: {
+        if (!ui->drawn) break;
+        int choice = ui->button ? PC5_VC_MICROSOFT : PC5_VC_WINE;
+        char error[PC5_ERROR] = "";
+        if (pc5_vc_choose(ui->root, ui->vc_id, choice, error, sizeof(error))) {
+            say(ui, "PC5 problem Visual C++ id=%s: %s", ui->vc_id, error);
+            ui->button = 0;
+            message(ui, 0, T("Couldn't change Visual C++ settings"), error, S_VC_ASK);
+            break;
+        }
+        say(ui, "PC5 Visual C++ id=%s choice=%s", ui->vc_id, ui->button ? "Microsoft" : "Wine");
+        if (ui->vc_from == S_INSTALL) install_complete(ui, PC5_INSTALL_DONE);
+        else if (ui->vc_from == S_LAUNCH) {
+            go(ui, S_LAUNCH);
+            ui->vc_launch_checked = 1;
+        } else {
+            ui->vc_menu_state = choice;
+            go(ui, S_GAME_MENU);
+        }
+        break;
+    }
     case S_INSTALL:
         if ((k & back) && ui->install.phase < PC5_INSTALL_FINISH) {
             ui->button = 0;
@@ -6369,7 +6438,7 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
         break;
     case S_UNINSTALL_CONFIRM: {
         /* Cancel, Uninstall; or Cancel, Keep saves, Delete all for a game whose saves can be kept. */
-        int keep = pc5_remove_can_keep(&ui->library.games[ui->menu], &ui->library), buttons = keep ? 3 : 2;
+        int keep = pc5_private_prefix(&ui->library.games[ui->menu], &ui->library), buttons = keep ? 3 : 2;
         if ((k & PC5_KEY_LEFT) && ui->button > 0) { ui->button--; ui->dirty = 1; }
         if ((k & PC5_KEY_RIGHT) && ui->button < buttons - 1) { ui->button++; ui->dirty = 1; }
         if (k & back) {
@@ -6659,6 +6728,14 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
         {
             int index = pc5_library_find(&ui->library, ui->launch_id);
             char error[PC5_ERROR] = "", title[200];
+            if (!ui->vc_launch_checked) {
+                ui->vc_launch_checked = 1;
+                if (index >= 0 && pc5_private_prefix(&ui->library.games[index], &ui->library) &&
+                    pc5_vc_state(ui->root, ui->launch_id) == PC5_VC_ASK) {
+                    vc_ask(ui, S_LAUNCH, ui->launch_id, ui->library.games[index].title, PC5_VC_ASK);
+                    break;
+                }
+            }
             /* A .NET game started the first time: Wine Mono's runtime is copied to the
              * console first, a step each frame, under "Starting". */
             if (ui->runtime_state == 0) {
@@ -8038,6 +8115,12 @@ static void game_row_text(Pc5Ui *ui, const Pc5Game *game, int kind, GameRow row,
         *text = ui->controls.steam_online ? T("Uses your signed-in Steam account for real Valve multiplayer tickets")
                                           : T("Offline Steam emulator only; turn On for online Steam multiplayer");
         *value = ui->controls.steam_online ? T("On") : T("Off");
+        break;
+    case GR_VC:
+        *label = T("Visual C++");
+        *text = T("Choose the Visual C++ libraries for this game only.");
+        *value = ui->vc_menu_state == PC5_VC_MICROSOFT ? T("Microsoft") :
+                 ui->vc_menu_state == PC5_VC_WINE ? T("Wine") : more;
         break;
     case GR_DIRECT_SYSCALLS:
         *label = T("Direct system calls");
@@ -9838,6 +9921,17 @@ void pc5_ui_draw(Pc5Ui *ui, Pc5Canvas *c)
         list_panel(ui, c, T("Which program?"), ui->play_count, play_row, "", "", list, 2, 104);
         break;
     }
+    case S_VC_ASK:
+        if (ui->vc_from == S_GAME_MENU) game_menu_screen(ui, c, ui->menu);
+        pc5_tf(line, sizeof(line), "Visual C++ for %s", ui->vc_title);
+        confirm_dialog(ui, c, line,
+                       T("Keep Wine's built-in libraries or use the Microsoft Visual C++ package included with this game. "
+                         "This choice affects only this game. You can change it in Manage."),
+                       T("Wine"), T("Microsoft"), 0, NULL);
+        break;
+    case S_VC_APPLY:
+        busy_dialog(ui, c, T("Applying Visual C++ settings"), ui->vc_title, 0);
+        break;
     case S_INSTALL: install_screen(ui, c); break;
     case S_STOP:
         install_screen(ui, c);
@@ -9877,7 +9971,7 @@ void pc5_ui_draw(Pc5Ui *ui, Pc5Canvas *c)
         if (ui->uninstall_back == S_GAME_MENU)
             game_menu_screen(ui, c, game_row_find(&ui->controls, ui_game_kind(ui), GR_UNINSTALL, NULL));
         pc5_tf(line, sizeof(line), "Uninstall %s?", game->title);
-        if (pc5_remove_can_keep(game, &ui->library))
+        if (pc5_private_prefix(game, &ui->library))
             confirm3_dialog(ui, c, line,
                             T("Keep saves: the game goes, its saves and settings stay, and installing it again puts them back. "
                             "Delete all: the game, its saves and settings go, with no backup and no undo."),

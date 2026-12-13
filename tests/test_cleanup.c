@@ -191,7 +191,7 @@ int main(int argc, char **argv)
     put("prefixes/keeper/drive_c/users/prospero/Documents/keeper.sav", "a save");
     put("covers/Keeper.png", "cover");
     put("loading/keeper.jpg", "loading");
-    CHECK(pc5_remove_can_keep(keeper, library), "its saves can be kept");
+    CHECK(pc5_private_prefix(keeper, library), "its saves can be kept");
     CHECK(!pc5_remove_keep_saves(&remove, root, keeper, library), "uninstall keeping saves begins: %s", remove.error);
     while (pc5_remove_step(&remove, 5)) {}
     pc5_remove_end(&remove);
