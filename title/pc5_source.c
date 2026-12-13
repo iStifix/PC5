@@ -441,9 +441,9 @@ int pc5_folder_inspect(const char *path, const char *name, Pc5Folder *folder)
                     if (depth <= PC5_DEPTH && !helper_folder(child) && batch_count < BATCHES)
                         memcpy(batches[batch_count++], child, PC5_PATH);
                 } else if (!relative[0] && !pc5_casecmp(entry->d_name, "steam_appid.txt")) {
-                    Pc5Buf text = { 0 };
-                    if (!pc5_read_file(entry_path, &text, 64)) folder->steam_appid = (uint32_t)strtoul((char *)text.data, NULL, 10);
-                    pc5_buf_free(&text);
+                    /* A second file with different casing can exist on a case-sensitive drive. */
+                    uint32_t appid = pc5_identity_appid_file(entry_path);
+                    if (appid) folder->steam_appid = appid;
                 } else if (!relative[0] && !folder->picture[0] &&
                            (!pc5_casecmp(entry->d_name, "cover.jpg") || !pc5_casecmp(entry->d_name, "cover.jpeg") ||
                             !pc5_casecmp(entry->d_name, "cover.png"))) {

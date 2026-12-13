@@ -3,7 +3,10 @@
 #include "pc5_identity.h"
 #include "pc5_json.h"
 
+#include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +30,45 @@ typedef struct Scan {
     int gog_root, gog_depth;     /* the base game's file (gameId == rootGameId) goes first */
     char gog_name[PC5_NAME];
 } Scan;
+
+/* A loose ID file can come from Windows. Never accept a numeric prefix of
+ * another value, including a second line or bytes after an embedded NUL. */
+static uint32_t decimal_appid(const unsigned char *text, size_t len)
+{
+    size_t i = len >= 3 && !memcmp(text, "\xef\xbb\xbf", 3) ? 3 : 0;
+    uint32_t id = 0;
+    while (i < len && isspace(text[i])) i++;
+    while (i < len && text[i] >= '0' && text[i] <= '9') {
+        unsigned digit = text[i++] - '0';
+        if (id > (UINT32_MAX - digit) / 10) return 0;
+        id = id * 10 + digit;
+    }
+    while (i < len && isspace(text[i])) i++;
+    return i == len ? id : 0;
+}
+
+uint32_t pc5_identity_appid_file(const char *path)
+{
+    /* One extra byte detects truncation without allocating on every scan. */
+    unsigned char text[65];
+    size_t len = 0;
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return 0;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size < sizeof(text)) {
+        while (len < sizeof(text)) {
+            ssize_t n = read(fd, text + len, sizeof(text) - len);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                close(fd);
+                return n == 0 ? decimal_appid(text, len) : 0;
+            }
+            len += (size_t)n;
+        }
+    }
+    close(fd);
+    return 0;
+}
 
 /* An app id Steam stand-ins use when they don't know the game's (Spacewar), and nothing. */
 static int real_appid(unsigned long id)
@@ -158,15 +200,7 @@ static void walk(Scan *s, const char *dir, int depth)
         }
         if (!S_ISREG(st.st_mode)) continue;
         if (!pc5_casecmp(name, "steam_appid.txt")) {
-            Pc5Buf text = { 0 };
-            if (!pc5_read_file(path, &text, 64) && !pc5_buf_terminate(&text)) {
-                const char *p = (const char *)text.data;
-                while (*p == ' ' || *p == '\t' || (unsigned char)*p == 0xef || (unsigned char)*p == 0xbb ||
-                       (unsigned char)*p == 0xbf)
-                    p++;
-                if (*p >= '0' && *p <= '9') steam_found(s, (uint32_t)strtoul(p, NULL, 10), KIND_TXT, depth, "steam_appid.txt");
-            }
-            pc5_buf_free(&text);
+            steam_found(s, pc5_identity_appid_file(path), KIND_TXT, depth, "steam_appid.txt");
         } else if (is_ini(name)) {
             steam_found(s, ini_appid(path), KIND_INI, depth, name);
         } else if ((!strncmp(name, "appmanifest_", 12) && pc5_ends_with_ci(name, ".acf")) ||
@@ -212,7 +246,8 @@ int pc5_identity_read(const char *root, const char *prefix, Pc5Identity *id)
     for (char *line = (char *)text.data, *next; line && *line; line = next) {
         next = strchr(line, '\n');
         if (next) *next++ = 0;
-        if (!strncmp(line, "steam_appid=", 12)) id->steam_appid = (uint32_t)strtoul(line + 12, NULL, 10);
+        if (!strncmp(line, "steam_appid=", 12))
+            id->steam_appid = decimal_appid((const unsigned char *)line + 12, strlen(line + 12));
         else if (!strncmp(line, "gog_id=", 7)) id->gog_id = strtoull(line + 7, NULL, 10);
         else if (!strncmp(line, "name=", 5)) pc5_copy(id->name, sizeof(id->name), line + 5);
         else if (!strncmp(line, "source=", 7)) pc5_copy(id->source, sizeof(id->source), line + 7);

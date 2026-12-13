@@ -36,15 +36,15 @@ static void game_ws_close(void *ws) { pc5_ws_close((Pc5Ws *)ws); }
 
 /* The Steam download's own record takes precedence over a loose steam_appid.txt.
  * The latter is all that may be present for an existing USB installation. */
-static uint32_t game_steam_appid(const char *folder)
+static uint32_t game_steam_appid(const char *folder, const char **source)
 {
     char path[PC5_PATH];
-    Pc5Buf b = { 0 };
     uint32_t id = pc5_steam_installed_app(folder);
-    if (id || pc5_join(path, sizeof(path), folder, "steam_appid.txt")) return id;
-    if (!pc5_read_file(path, &b, 64) && !pc5_buf_terminate(&b))
-        id = (uint32_t)strtoul((const char *)b.data, NULL, 10);
-    pc5_buf_free(&b);
+    if (id) *source = "download record";
+    else if (!pc5_join(path, sizeof(path), folder, "steam_appid.txt")) {
+        id = pc5_identity_appid_file(path);
+        if (id) *source = "steam_appid.txt";
+    }
     return id;
 }
 
@@ -2503,9 +2503,10 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     game->resistance = game->settings.triggers == PC5_TRIGGERS_RESISTANCE || game->settings.triggers == PC5_TRIGGERS_BOTH;
     char steam_folder[PC5_PATH];
     uint32_t steam_appid = 0;
+    const char *steam_source = "identity.txt";
     if (root && root[0] && prefix && prefix[0] && strcmp(prefix, "default") &&
         !pc5_game_folder(root, prefix, steam_folder, sizeof(steam_folder)))
-        steam_appid = game_steam_appid(steam_folder);
+        steam_appid = game_steam_appid(steam_folder, &steam_source);
     if (!steam_appid && root && *root && prefix && *prefix) {
         Pc5Identity identity;
         if (!pc5_identity_read(root, prefix, &identity)) steam_appid = identity.steam_appid;
@@ -2619,6 +2620,11 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
         surround = controls.surround;
         direct_syscalls = controls.direct_syscalls;
         steam_online = controls.steam_online && !controls.steam_off;
+        if (!steam_online && strcmp(prefix, "default"))
+            say(game, "PC5 Steam Online: disabled in Manage (Steam emulator=%s, Steam Online=%s, appid=%u)",
+                controls.steam_off ? "off" : "auto", controls.steam_online ? "on" : "off", (unsigned)steam_appid);
+        else if (steam_online && steam_appid)
+            say(game, "PC5 Steam Online: appid=%u from %s", (unsigned)steam_appid, steam_source);
         /* A two-finger click mapped to a key (Keyboard & mouse): the game's, not PC5's keyboard. */
         game->create_kept = controls.create_kept && controls.mode != PC5_PAD_KEYBOARD;
         game->two_finger_key = controls.mode == PC5_PAD_KEYBOARD &&
@@ -2838,7 +2844,11 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
                 } else {
                     say(game, "PC5 Steam Online: unavailable for appid=%u (%s)", steam_appid, err);
                 }
+            } else {
+                say(game, "PC5 Steam Online: not signed in for appid=%u. Sign in to Steam in PC5", (unsigned)steam_appid);
             }
+        } else {
+            say(game, "PC5 Steam Online: no valid App ID. Set it in PC5 or check steam_appid.txt in the game's folder");
         }
     }
 #endif

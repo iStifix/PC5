@@ -18,6 +18,10 @@ typedef struct Pc5Identity {
     char source[64];           /* the file it came from ("steam_appid.txt", "codex.ini"), or "you" */
 } Pc5Identity;
 
+/* One decimal App ID, allowing a UTF-8 BOM and surrounding whitespace. Returns
+ * zero if the file is missing, unreadable or malformed. */
+uint32_t pc5_identity_appid_file(const char *path);
+
 /* The game's folder walked (down to 3 folders deep, names in any case) for the files above.
  * A steam_appid.txt goes before an .ini, an .ini before Steam's own manifests, the one
  * nearest the top first. 0 when something was found, -1 when nothing was. */

@@ -209,22 +209,12 @@ static int same_file(const char *a, const char *b)
     return same;
 }
 
-/* The digits of a steam_appid.txt's first line, into out ("" when there are none). */
+/* Keep the same App ID as the folder scanner and the launch process. */
 static void app_id_from(const char *file, char *out, size_t size)
 {
-    Pc5Buf text = { 0 };
-    size_t n = 0;
+    uint32_t id = pc5_identity_appid_file(file);
     out[0] = 0;
-    if (!pc5_is_file(file) || pc5_read_file(file, &text, 4096) || pc5_buf_terminate(&text)) {
-        pc5_buf_free(&text);
-        return;
-    }
-    const char *at = (const char *)text.data;
-    while (*at == ' ' || *at == '\t' || *at == '\xef' || *at == '\xbb' || *at == '\xbf') at++;
-    while (at[n] >= '0' && at[n] <= '9' && n + 1 < size && n < 10) n++;
-    memcpy(out, at, n);
-    out[n] = 0;
-    pc5_buf_free(&text);
+    if (id) snprintf(out, size, "%u", (unsigned)id);
 }
 
 static int write_if_missing(const char *dir, const char *name, const void *data, size_t size)
