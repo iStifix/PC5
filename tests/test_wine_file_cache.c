@@ -16,6 +16,8 @@
 enum { PAGE = 16384, KERNEL_FIXED = 16, KERNEL_NO_OVERWRITE = 128, MEMORY_TYPE = 12, POOL = 1024 };
 static int phys, dmem, state = 1, map_protection = PROT_READ | PROT_WRITE;
 static int occupied[POOL], count, fail_publication, refuse_reservation;
+static int fail_maps, fail_fixed;
+static unsigned map_attempts;
 static unsigned allocation_calls, released;
 static size_t available;
 static int pw_wine_dmem_owns(int *d, uintptr_t base, size_t bytes)
@@ -63,6 +65,14 @@ static int sceKernelReleaseDirectMemory(int64_t phys_offset, size_t bytes)
 static int sceKernelMapDirectMemory(void **at, size_t n, int prot, int flags, int64_t off, size_t align)
 {
     assert(align == PAGE && !(off % PAGE));
+    if (!!flags == fail_fixed) {
+        map_attempts++;
+        if (fail_maps) {
+            fail_maps--;
+            *at = MAP_FAILED;
+            return (int)0x8002000c;
+        }
+    }
     if (flags) {
         assert(prot == PROT_READ && flags == KERNEL_FIXED);
         if (fail_publication) return -1;
@@ -176,6 +186,9 @@ static void test_budget(void)
 static void test_parked(unsigned char *base, int fd, const char *file)
 {
     unsigned char *dst = base + 2 * FILE_BLOCK;
+    /* Align the policy sample with the first fill, before overriding
+     * the parking limit. Prior test cases can finish on any miss. */
+    cache_misses = (cache_misses + FILE_WINDOW - 1) / FILE_WINDOW * FILE_WINDOW;
     available = 2u << 30;
     file_limit = FILE_NORMAL_SLOTS;
     file_park_limit = 2;
@@ -215,6 +228,53 @@ static void test_parked(unsigned char *base, int fd, const char *file)
     __wine_ps5_file_end(live);
     assert(!file_views && !file_used && !cache_bytes && !count && !parked_head && !parked_tail);
     for (unsigned i = 0; i < FILE_BUCKETS; ++i) assert(!parked_index[i]);
+    check_clock();
+}
+
+static void test_map_pressure(unsigned char *base, int fd, const char *file)
+{
+    available = 2u << 30;
+    file_limit = FILE_NORMAL_SLOTS;
+    struct file_cache_view *v = __wine_ps5_file_begin(base, 32 * FILE_BLOCK, 0, fd, file);
+    assert(v);
+    for (unsigned i = 1; i < 16; i++)
+        assert(!__wine_ps5_file_fault(v, base + i * FILE_BLOCK));
+    for (fail_fixed = 0; fail_fixed <= 1; fail_fixed++) {
+        unsigned i = 16 + fail_fixed;
+        unsigned char *at = base + i * FILE_BLOCK;
+        fail_maps = 1;
+        map_attempts = 0;
+        unsigned before = file_used;
+        uint64_t reads = cache_misses;
+#if PC5_TRACE
+        uint64_t calls = pager_calls;
+#endif
+        errno = EDOM;
+        assert(!__wine_ps5_file_fault(v, at));
+        assert(errno == EDOM && map_attempts == 2 && !fail_maps);
+        assert(cache_misses == reads + 1 && file_used == before);
+#if PC5_TRACE
+        assert(pager_calls == calls + 1);
+#endif
+        assert(at[0] == i + 1 && at[FILE_BLOCK - 1] == i + 1);
+        assert(file_slot_id(v, 15) && base[15 * FILE_BLOCK] == 16);
+        check_clock();
+    }
+    fail_fixed = 1;
+    fail_maps = 100;
+    map_attempts = 0;
+    assert(__wine_ps5_file_fault(v, base + 18 * FILE_BLOCK) == -ENOMEM);
+    assert(map_attempts == 4 && !file_slot_id(v, 18));
+#if PC5_TRACE
+    assert(pager_map_pressure == 3 && pager_map_recovered == 2 && pager_map_failed >= 1);
+#endif
+    assert(file_slot_id(v, 15) && base[15 * FILE_BLOCK] == 16);
+    assert((size_t)count * PAGE == cache_bytes);
+    fail_maps = 0;
+    assert(!__wine_ps5_file_fault(v, base + 18 * FILE_BLOCK) && base[18 * FILE_BLOCK] == 19);
+    assert(!__wine_ps5_file_fault(v, base) && base[0] == 1);
+    __wine_ps5_file_end(v);
+    assert(!file_used && !count && !cache_bytes);
     check_clock();
 }
 
@@ -350,6 +410,7 @@ int main(void)
     assert(!count && !file_used && !cache_bytes);
     check_clock();
 
+    test_map_pressure(base, fd, file);
     /* A same-size rewrite in the same second invalidates a parked fd. */
     test_parked(base, fd, file);
     struct timespec when[2] = {{.tv_sec = 100}, {.tv_sec = 100, .tv_nsec = 1}};
