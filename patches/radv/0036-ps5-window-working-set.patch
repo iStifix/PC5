@@ -1,0 +1,205 @@
+From e9b4b8dc530b31f261fbdcee15c95530df39ac3a Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 15:26:35 +0700
+Subject: [PATCH] radv/ps5: let active window blocks follow the working set
+
+Keep available pages on intrusive lists. Full slabs require no queue slot, so persistent command buffers cannot force later uploads onto the per-object VM path. Bound idle bytes within the existing shared cache and trim them outside the lock.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_bo.c     | 97 +++++++++++----------
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h |  8 +-
+ 2 files changed, 56 insertions(+), 49 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 9b03f48..7f243c4 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -73,12 +73,11 @@ radv_ps5_free_backing(struct radv_ps5_bo *bo)
+  * slab so a warm request needs no host or direct-memory allocation. Only
+  * wholly idle slabs count against the same byte limit as standalone BOs. */
+ #define RADV_PS5_SLAB_BYTES (64 * RADV_PS5_PAGE_BYTES)
+-#define RADV_PS5_IDLE_SLABS 16
+ 
+ struct radv_ps5_slab {
+    struct radv_ps5_memory backing;
+    uint64_t available;
+-   unsigned slot;
++   struct radv_ps5_slab *next, **prev;
+    struct radv_ps5_bo pages[64];
+ };
+ 
+@@ -90,28 +89,50 @@ radv_ps5_free_slab(struct radv_ps5_slab *slab)
+    free(slab);
+ }
+ 
+-/* Called only when the hardware marker covers the retired page. Keep
+- * partially occupied slabs ahead of idle ones so whole mappings can drain. */
++/* An intrusive list of partially occupied slabs can grow with the working
++ * set without resizing a table under the lock. Full slabs need no lookup.
++ * Idle slabs use only next and share the cache limit with standalone BOs. */
++static void
++radv_ps5_unlink_partial(struct radv_ps5_slab *slab)
++{
++   *slab->prev = slab->next;
++   if (slab->next)
++      slab->next->prev = slab->prev;
++   slab->prev = NULL;
++   slab->next = NULL;
++}
++
++static void
++radv_ps5_link_partial(struct radv_ps5_queue *queue, struct radv_ps5_slab *slab)
++{
++   slab->prev = &queue->window_partial;
++   slab->next = queue->window_partial;
++   if (slab->next)
++      slab->next->prev = &slab->next;
++   queue->window_partial = slab;
++}
++
++/* Called only when the hardware marker covers the retired page. */
+ static void
+ radv_ps5_return_page(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo)
+ {
+    struct radv_ps5_slab *slab = bo->slab;
+-   const uint64_t bit = UINT64_C(1) << slab->slot;
+    const uint64_t page = UINT64_C(1) << (bo - slab->pages);
+    simple_mtx_lock(&queue->reclaim_lock);
++   if (!slab->available)
++      radv_ps5_link_partial(queue, slab);
+    slab->available |= page;
+-   queue->window_nonfull |= bit;
+    if (slab->available == UINT64_MAX) {
++      radv_ps5_unlink_partial(slab);
+       if (queue->ready_bytes + RADV_PS5_SLAB_BYTES > queue->ready_limit ||
+-          __builtin_popcountll(queue->window_idle) >= RADV_PS5_IDLE_SLABS || p_atomic_read(&queue->lost)) {
+-         queue->window[slab->slot] = NULL;
+-         queue->window_reserved &= ~bit;
+-         queue->window_nonfull &= ~bit;
++          queue->window_idle_bytes + RADV_PS5_SLAB_BYTES > queue->ready_limit / 3 || p_atomic_read(&queue->lost)) {
+          simple_mtx_unlock(&queue->reclaim_lock);
+          radv_ps5_free_slab(slab);
+          return;
+       }
+-      queue->window_idle |= bit;
++      slab->next = queue->window_idle;
++      queue->window_idle = slab;
++      queue->window_idle_bytes += RADV_PS5_SLAB_BYTES;
+       queue->ready_bytes += RADV_PS5_SLAB_BYTES;
+    }
+    simple_mtx_unlock(&queue->reclaim_lock);
+@@ -127,24 +148,20 @@ void
+ radv_ps5_trim_buffers(struct radv_ps5_queue *queue)
+ {
+    struct radv_ps5_bo *lists[ARRAY_SIZE(queue->ready)];
+-   struct radv_ps5_slab *idle[RADV_PS5_IDLE_SLABS];
+-   unsigned count = 0;
+    simple_mtx_lock(&queue->reclaim_lock);
+-   queue->window_nonfull &= ~queue->window_idle;
+-   queue->window_reserved &= ~queue->window_idle;
+-   while (queue->window_idle) {
+-      const unsigned slot = __builtin_ctzll(queue->window_idle);
+-      queue->window_idle &= queue->window_idle - 1;
+-      idle[count++] = queue->window[slot];
+-      queue->window[slot] = NULL;
+-   }
++   struct radv_ps5_slab *idle = queue->window_idle;
++   queue->window_idle = NULL;
++   queue->window_idle_bytes = 0;
+    memcpy(lists, queue->ready, sizeof(lists));
+    memset(queue->ready, 0, sizeof(queue->ready));
+    queue->ready_bytes = queue->ready_large_bytes = queue->ready_limit = 0;
+    queue->ready_check = os_time_get_nano() + RADV_PS5_READY_CHECK_NS;
+    simple_mtx_unlock(&queue->reclaim_lock);
+-   for (unsigned i = 0; i < count; ++i)
+-      radv_ps5_free_slab(idle[i]);
++   while (idle) {
++      struct radv_ps5_slab *next = idle->next;
++      radv_ps5_free_slab(idle);
++      idle = next;
++   }
+    for (unsigned i = 0; i < ARRAY_SIZE(lists); ++i) {
+       while (lists[i]) {
+          struct radv_ps5_bo *bo = lists[i];
+@@ -186,50 +203,40 @@ radv_ps5_take_page(struct radv_ps5_queue *queue)
+ {
+    radv_ps5_check_pressure(queue);
+    simple_mtx_lock(&queue->reclaim_lock);
+-   struct radv_ps5_slab *slab;
+-   if (queue->window_nonfull) {
+-      const uint64_t partial = queue->window_nonfull & ~queue->window_idle;
+-      const unsigned slot = __builtin_ctzll(partial ? partial : queue->window_idle);
+-      const uint64_t bit = UINT64_C(1) << slot;
+-      slab = queue->window[slot];
+-      if (queue->window_idle & bit) {
+-         queue->window_idle &= ~bit;
+-         queue->ready_bytes -= RADV_PS5_SLAB_BYTES;
+-      }
+-   } else {
++   struct radv_ps5_slab *slab = queue->window_partial;
++   if (!slab && queue->window_idle) {
++      slab = queue->window_idle;
++      queue->window_idle = slab->next;
++      queue->window_idle_bytes -= RADV_PS5_SLAB_BYTES;
++      queue->ready_bytes -= RADV_PS5_SLAB_BYTES;
++      radv_ps5_link_partial(queue, slab);
++   }
++   if (!slab) {
+       /* A slow mapping must not block unrelated producers or retirement.
+        * Use the ordinary one-buffer path when the budget is exhausted. */
+-      if (queue->window_reserved == UINT64_MAX || queue->ready_limit < RADV_PS5_SLAB_BYTES) {
++      if (queue->ready_limit < RADV_PS5_SLAB_BYTES) {
+          p_atomic_inc(&queue->window_fallbacks);
+          simple_mtx_unlock(&queue->reclaim_lock);
+          return NULL;
+       }
+-      const unsigned slot = __builtin_ctzll(~queue->window_reserved);
+-      const uint64_t bit = UINT64_C(1) << slot;
+-      queue->window_reserved |= bit;
+       simple_mtx_unlock(&queue->reclaim_lock);
+ 
+       slab = calloc(1, sizeof(*slab));
+       if (!slab || !radv_ps5_memory_alloc(RADV_PS5_SLAB_BYTES, RADV_PS5_PAGE_BYTES, true, &slab->backing)) {
+          free(slab);
+-         simple_mtx_lock(&queue->reclaim_lock);
+-         queue->window_reserved &= ~bit;
+          p_atomic_inc(&queue->window_fallbacks);
+-         simple_mtx_unlock(&queue->reclaim_lock);
+          return NULL;
+       }
+-      slab->slot = slot;
+       slab->available = UINT64_MAX;
+       p_atomic_add(&radv_ps5_allocated_bytes, RADV_PS5_SLAB_BYTES);
+       simple_mtx_lock(&queue->reclaim_lock);
+-      queue->window[slot] = slab;
+-      queue->window_nonfull |= bit;
++      radv_ps5_link_partial(queue, slab);
+       p_atomic_inc(&queue->window_maps);
+    }
+    const unsigned page = __builtin_ctzll(slab->available);
+    slab->available &= slab->available - 1;
+    if (!slab->available)
+-      queue->window_nonfull &= ~(UINT64_C(1) << slab->slot);
++      radv_ps5_unlink_partial(slab);
+    /* Writers are serialized by reclaim_lock. A release store suffices. */
+    p_atomic_set(&queue->window_pages, p_atomic_read(&queue->window_pages) + 1);
+    simple_mtx_unlock(&queue->reclaim_lock);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 74d3036..1ada177 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -97,11 +97,11 @@ struct radv_ps5_queue {
+    uint64_t ready_bytes, ready_large_bytes, ready_limit, ready_check;
+    uint64_t ready_hits, ready_misses, ready_reused_bytes;
+ 
+-   /* Private 32-bit uploads and descriptors. One bit per slab, guarded
+-    * by reclaim_lock. Reserved includes slabs being mapped outside the lock. */
++   /* Full slabs are owned by their pages. Only blocks with free pages
++    * need list membership, protected by reclaim_lock. */
+    uint64_t window_pages, window_maps, window_fallbacks, window_other;
+-   uint64_t window_reserved, window_nonfull, window_idle;
+-   struct radv_ps5_slab *window[64];
++   struct radv_ps5_slab *window_partial, *window_idle;
++   uint64_t window_idle_bytes;
+ 
+    /* Waiters for a sync object to be submitted for signalling. */
+    mtx_t sync_lock;

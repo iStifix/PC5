@@ -35,8 +35,8 @@ struct radv_ps5_queue {
     struct radv_ps5_bo *ready[64];
     uint64_t ready_bytes, ready_large_bytes, ready_limit, ready_check, ready_hits, ready_misses, ready_reused_bytes;
     uint64_t window_pages, window_maps, window_fallbacks, window_other;
-    uint64_t window_reserved, window_nonfull, window_idle;
-    struct radv_ps5_slab *window[64];
+    struct radv_ps5_slab *window_partial, *window_idle;
+    uint64_t window_idle_bytes;
     bool lost;
 };
 struct radeon_winsys { int id; };
@@ -291,7 +291,7 @@ static void window_pages(void)
         q.completed_seq = q.submitted_seq;
         radv_ps5_collect_buffers(&q);
         assert(q.ready_bytes == M * RADV_PS5_SLAB_BYTES && q.ready_bytes == radv_ps5_allocated_bytes);
-        assert(!q.ready[0] && q.window_idle == q.window_reserved);
+        assert(!q.ready[0] && !q.window_partial && q.window_idle_bytes == q.ready_bytes);
     }
     assert(attempts - before == M && q.window_maps == M && q.window_pages == 6 * (N + 1));
     uint64_t created, pages, maps, fallbacks, other_count, submits;
@@ -303,23 +303,23 @@ static void window_pages(void)
     pthread_t workers[4];
     for (unsigned i = 0; i < 4; ++i) assert(!pthread_create(&workers[i], NULL, page_worker, NULL));
     for (unsigned i = 0; i < 4; ++i) assert(!pthread_join(workers[i], NULL));
-    assert(!ws.allocated_gtt && q.window_idle == q.window_reserved && attempts - before == M);
+    assert(!ws.allocated_gtt && !q.window_partial && q.window_idle_bytes == q.ready_bytes && attempts - before == M);
 
     assert(radv_ps5_buffer_create(&ws.base, 128, 32, RADEON_DOMAIN_VRAM, PRIVATE_WINDOW | RADEON_FLAG_ZERO_VRAM,
                                   RADV_BO_PRIORITY_DESCRIPTOR, 0, &other) == VK_SUCCESS);
     assert(radv_ps5_bo(other)->slab && !*(uint8_t *)radv_ps5_bo(other)->memory.cpu);
     assert(ws.allocated_vram == RADV_PS5_PAGE_BYTES);
     radv_ps5_trim_buffers(&q);
-    assert(!q.window_idle && q.window_reserved && radv_ps5_allocated_bytes == RADV_PS5_SLAB_BYTES);
+    assert(!q.window_idle && q.window_partial && radv_ps5_allocated_bytes == RADV_PS5_SLAB_BYTES);
     radv_ps5_buffer_destroy(&ws.base, other);
-    assert(!q.window_reserved && !q.window_nonfull && !radv_ps5_allocated_bytes && !ws.allocated_vram);
+    assert(!q.window_idle && !q.window_partial && !radv_ps5_allocated_bytes && !ws.allocated_vram);
     other = upload();
     assert(!radv_ps5_bo(other)->slab && q.window_fallbacks == 1);
     radv_ps5_buffer_destroy(&ws.base, other);
     now += RADV_PS5_READY_CHECK_NS;
     fail = 1;
     other = upload();
-    assert(!radv_ps5_bo(other)->slab && q.window_fallbacks == 2 && !q.window_reserved);
+    assert(!radv_ps5_bo(other)->slab && q.window_fallbacks == 2 && !q.window_partial);
     radv_ps5_buffer_destroy(&ws.base, other);
     for (unsigned i = 0; i < 6; ++i) {
         assert(radv_ps5_buffer_create(&ws.base, i == 0 ? 16385 : 64, i == 1 ? 65536 : 32, RADEON_DOMAIN_GTT,
@@ -334,11 +334,58 @@ static void window_pages(void)
     radv_ps5_buffer_destroy(&ws.base, other);
     q.lost = true;
     radv_ps5_trim_buffers(&q);
-    assert(q.window_reserved && q.window_nonfull && q.reclaim_first);
+    assert(q.window_partial && !q.window_idle && q.reclaim_first);
     q.completed_seq = q.submitted_seq;
     radv_ps5_collect_buffers(&q);
     q.lost = false;
-    assert(!q.window_reserved && !q.ready_bytes && !radv_ps5_allocated_bytes);
+    assert(!q.window_partial && !q.ready_bytes && !radv_ps5_allocated_bytes);
+}
+
+/* Reproduce the old saturation case. Command pools retain their 4096
+ * uploads while new command buffers are recorded in repeated bursts. */
+static void window_working_set(void)
+{
+    enum { PINNED = 4096, BURST = 2112, PASSES = 8 };
+    struct radeon_winsys_bo *held[PINNED], *batch[BURST];
+    now += RADV_PS5_READY_CHECK_NS;
+    unsigned before = attempts;
+    const uint64_t fallback = q.window_fallbacks;
+    for (unsigned i = 0; i < PINNED; ++i) {
+        held[i] = upload();
+        assert(radv_ps5_bo(held[i])->slab);
+        *(uint32_t *)radv_ps5_bo(held[i])->memory.cpu = i + 1;
+    }
+    assert(!q.window_partial && !q.window_idle && attempts - before == PINNED / 64);
+    before = attempts;
+    for (unsigned pass = 0; pass < PASSES; ++pass) {
+        ++q.submitted_seq;
+        for (unsigned i = 0; i < BURST; ++i) {
+            batch[i] = upload();
+            assert(radv_ps5_bo(batch[i])->slab);
+        }
+        assert(!q.window_partial && !q.window_idle && !q.ready_bytes);
+        /* Return one page to every slab before any of them can drain.
+         * This unlinks partial slabs from the tail and middle as well. */
+        for (unsigned j = 0; j < 64; ++j)
+            for (unsigned i = j; i < BURST; i += 64)
+                radv_ps5_buffer_destroy(&ws.base, batch[i]);
+        assert(!q.window_partial && !q.window_idle && q.reclaim_first);
+        q.completed_seq = q.submitted_seq;
+        radv_ps5_collect_buffers(&q);
+        assert(q.window_idle && !q.window_partial && q.ready_bytes == q.window_idle_bytes);
+        assert(q.window_idle_bytes == RADV_PS5_READY_CAP / 3);
+        assert(radv_ps5_allocated_bytes == PINNED * RADV_PS5_PAGE_BYTES + q.ready_bytes);
+    }
+    assert(attempts - before == BURST / 64 + PASSES - 1 && q.window_fallbacks == fallback);
+    printf("RADV window: %d held, %d additional creates, %u direct mappings, zero dedicated fallbacks\n",
+           PINNED, PASSES * BURST, attempts - before);
+    radv_ps5_trim_buffers(&q);
+    for (unsigned i = 0; i < PINNED; ++i) {
+        assert(*(uint32_t *)radv_ps5_bo(held[i])->memory.cpu == i + 1);
+        radv_ps5_buffer_destroy(&ws.base, held[i]);
+    }
+    assert(!q.window_partial && !q.window_idle && !q.ready_bytes && !q.window_idle_bytes);
+    assert(!radv_ps5_allocated_bytes && !ws.allocated_gtt && !q.reclaim_first);
 }
 
 enum { GFX9, GFX10, GFX10_3, GFX11, GFX12, MAX_DRAW_BUFFERS = 8 };
@@ -368,6 +415,7 @@ int main(void)
     lifetime();
     reuse();
     window_pages();
+    window_working_set();
     colors();
     struct program p = {0};
     assert(!select_mode(GFX10_3, GFX10, 2, &p) && p.gfx_level == GFX10_3 && p.dev.max_nsa_vgprs == 5);

@@ -67,6 +67,23 @@ The existing one-second HUD record carries optional cumulative counters. `tools/
 
 The repeated guest read at 0x130 during character loading has no confirmed cause. Separate host regressions reproduced a reset racing a pending signal transfer, tagged event handles missing local state and a wrapping semaphore limit check. Wine now transfers a pending signal before publishing the change of ownership. Private fixed mappings of direct-memory sections also used to alias the shared pages. They now take an eager private copy, which can cost memory and time proportional to the mapped range. Shared views continue to alias the original physical pages.
 
+## R12 hardware observations and R13 changes
+
+The first R12 visit to camp completed in 23.646 s. Both application databases opened. The following captures differ in duration, scene count and cache activity. A scene marker identifies an engine transition and does not timestamp the user's input or the first complete map frame.
+
+| Measurement | R11 | R12 |
+| --- | ---: | ---: |
+| Map entries | 18 | 29 |
+| Median time between scene markers | 2.7665 s | 1.878 s |
+| Maximum interval between frames | 3298.072 ms | 1329.725 ms |
+| HUD reports at 0 or 1 FPS | 31 of 174 | 17 of 238 |
+| Frames over 50 ms | 264 | 613 |
+| File cache reads | 4653 | 67168 |
+
+The R12 counter reached 64 mappings before the first transition. During the series 56,066 of 64,812 eligible window requests took the dedicated allocation path. All 17 HUD intervals at 0 or 1 FPS recorded zero slab grants. R13 uses intrusive lists for partial and idle blocks. Full blocks remain owned by their pages until retirement. The idle list can hold up to one third of the existing cache budget, at most 32 MiB. With 4,096 live pages, the host fixture mapped 40 more blocks for eight bursts of 2,112 requests, with zero dedicated allocations. The fixture measures allocation counts only.
+
+The later R12 crash was an in-page error. The same thread reported too many open files 87 microseconds before Wine reported the exception. The exception log lacks the failing system call's errno. The fixed-size pager ring could fail an open when its next slot was empty even if other slots held idle files. R13 reclaims idle descriptors on EMFILE or ENFILE, inspecting at most one ring. Views of one immutable archive transfer ownership of an already open descriptor under the VM lock. Positional reads use each view's own offset. Device, inode, length and modification time checks remain in place. The pressure test checks data at multiple offsets, genuine exhaustion and successful recovery once a descriptor is available.
+
 ## Validation
 
 The Linux host suite exercises the production database and queue logic, plus file-backed aliases, sparse commits, failure paths, and page eviction. The database workload measured 50,000 versus zero stat calls for 1,000 repeated misses across 50 absent parts. For 512 hits the number of index fwrite calls including close fell from 512 to four. The warmed pager reused 92 full blocks without physical allocations or releases. These are operation counts on the host.
