@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/resource.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -193,6 +196,45 @@ static void test_persistence(void)
     mesa_cache_db_multipart_close(&db);
 }
 
+static void check_exclusive(const char *path, bool held)
+{
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    int result = flock(fd, LOCK_EX | LOCK_NB);
+    if (held) assert(result < 0 && errno == EWOULDBLOCK);
+    else assert(!result);
+    assert(!close(fd));
+}
+
+static void test_file_slots(void)
+{
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE, &saved));
+    struct rlimit limit = saved;
+    if (limit.rlim_cur > 128) limit.rlim_cur = 128;
+    assert(!setrlimit(RLIMIT_NOFILE, &limit));
+    Cache db[2] = {0};
+    const unsigned bytes = mesa_cache_db_file_entry_size() + sizeof(unsigned);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < 2; ++i) {
+            parts = i ? 8 : 50;
+            open_cache(&db[i], i ? "builtins" : "app", bytes);
+            for (int j = 0; j < parts; ++j) {
+                if (!pass) assert(put(&db[i], 4000u + j));
+                expect(&db[i], 4000u + j, true);
+            }
+        }
+        unsigned open_count = 0;
+        for (unsigned fd = 0; fd < limit.rlim_cur; ++fd)
+            if (fcntl(fd, F_GETFD) >= 0) open_count++;
+        assert(open_count >= 116 && open_count < 128);
+        printf("58 exclusive cache parts: %u process descriptors including stdio, pass %d\n", open_count, pass);
+        for (int i = 0; i < 2; ++i) mesa_cache_db_multipart_close(&db[i]);
+    }
+    assert(!setrlimit(RLIMIT_NOFILE, &saved));
+    parts = 50;
+}
+
 static void test_lru(void)
 {
     Cache db = {0};
@@ -203,6 +245,8 @@ static void test_lru(void)
         assert(put(&db, n));
     expect(&db, 1, true);
     assert(put(&db, 9));
+    check_exclusive("small/part0/mesa_cache.db", true);
+    check_exclusive("small/part0/mesa_cache.idx", true);
     expect(&db, 2, false);
     expect(&db, 1, true);
     expect(&db, 9, true);
@@ -210,6 +254,8 @@ static void test_lru(void)
     key_for(key, 9);
     mesa_cache_db_multipart_entry_remove(&db, key);
     mesa_cache_db_multipart_close(&db);
+    check_exclusive("small/part0/mesa_cache.db", false);
+    check_exclusive("small/part0/mesa_cache.idx", false);
     open_cache(&db, "small", limit);
     expect(&db, 1, true);
     expect(&db, 9, false);
@@ -350,6 +396,7 @@ int main(void)
 {
     test_misses();
     test_persistence();
+    test_file_slots();
     test_lru();
     test_contention();
     test_disk_jobs();
