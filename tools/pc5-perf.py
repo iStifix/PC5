@@ -41,9 +41,10 @@ OOM = re.compile(rb"\b(?:out of (?:device |host |video )?memory|outofmemory(?:er
 
 HUD = ("fps", "frame_us", "gpu", "cpu", "busiest_cpu", "p50_ms", "p95_ms", "p99_ms", "max_us", "over25", "over50")
 CACHE = ("views", "reads", "refaults", "evictions", "errors", "fault_us", "slow")
-SHADERS = ("hits", "misses", "writes", "failed")
-PAGER = ("open_us", "prepare_us", "read_us", "publish_us", "bytes", "first", "open_fail", "read_fail", "calls")
-PHASES = ("deps_us", "lock_us", "plan_us", "claim_us", "assemble_us", "agc_us", "parts", "words")
+SHADERS = ("hits", "misses", "writes", "failed", "duplicates")
+PAGER = ("open_us", "prepare_us", "read_us", "publish_us", "bytes", "first", "open_fail", "read_fail", "calls",
+         "remaps", "recycled")
+PHASES = ("deps_us", "lock_us", "plan_us", "trace_us", "claim_us", "assemble_us", "agc_us", "parts", "words")
 BUFFERS = ("bo_created", "win_pages", "win_maps", "win_fallback", "win_other", "submits", "backing_us", "clear_us")
 COUNTERS = {b"alive": ("cpu", ("cpu_ms",)), b"memory": ("dmem", ("dmem_failures",)),
             b"pw_pc5_hud: second": ("buffers", BUFFERS),
@@ -467,9 +468,11 @@ def report(rows):
         hits = sum(samples("shader_hits_delta"))
         reads = hits + sum(samples("shader_misses_delta"))
         rate = f"{100 * hits / reads:.1f}%" if reads else "n/a"
+        split = bool(samples("shader_duplicates_delta"))
+        fields = SHADERS if split else SHADERS[:-1]
         yield ("RADV disk cache deltas  " +
-               "  ".join(f"{'rejected_or_duplicate' if k == 'failed' else k}={total('shader_' + k + '_delta')}"
-                         for k in SHADERS) + f"  read_hit_rate={rate}")
+               "  ".join(f"{'rejected_or_duplicate' if k == 'failed' and not split else k}={total('shader_' + k + '_delta')}"
+                         for k in fields) + f"  read_hit_rate={rate}")
     if samples("present_reports"):
         waits = [f"max_{k}={max(samples(k))}" for k in ("queue_us", "fence_us") if samples(k)]
         yield (f"Present reports  count={total('present_reports')}  errors={total('present_errors')}  "

@@ -65,10 +65,10 @@ class PerfTests(unittest.TestCase):
 
     def test_pager_and_submit_phases(self):
         self.log.write_text(
-            "REC seq=1 t=1.1 PC5 pager open_us=1 read_us=5 calls=4 bytes=512 first=1\n"
-            "REC seq=2 t=1.2 WINESERVER radv/ps5: phases deps_us=2 lock_us=1 parts=9 gap_us=500\n"
-            "REC seq=3 t=2.1 PC5 pager open_us=4 read_us=9 calls=6 bytes=2048 first=2\n"
-            "REC seq=4 t=2.2 WINESERVER radv/ps5: phases deps_us=8 lock_us=1 parts=12 gap_us=120000\n"
+            "REC seq=1 t=1.1 PC5 pager open_us=1 read_us=5 calls=4 bytes=512 first=1 remaps=1 recycled=2\n"
+            "REC seq=2 t=1.2 WINESERVER radv/ps5: phases deps_us=2 lock_us=1 parts=9 gap_us=500 trace_us=35\n"
+            "REC seq=3 t=2.1 PC5 pager open_us=4 read_us=9 calls=6 bytes=2048 first=2 remaps=6 recycled=9\n"
+            "REC seq=4 t=2.2 WINESERVER radv/ps5: phases deps_us=8 lock_us=1 parts=12 gap_us=120000 trace_us=77\n"
             "REC seq=5 t=3.1 PC5 pager open_us=0 read_us=0 calls=0 bytes=0 first=0\n"
             "REC seq=6 t=3.2 WINESERVER radv/ps5: phases deps_us=1 lock_us=0 parts=2 gap_us=350\n"
             "REC seq=7 t=4.2 " + HUD + "fps=52\n", encoding="utf-8")
@@ -80,6 +80,7 @@ class PerfTests(unittest.TestCase):
             self.assertEqual(row["pager_read_us_delta"], "")
             self.assertEqual(row["submit_parts_delta"], "")
         for key, value in {"pager_bytes_delta": 1536, "pager_read_us_delta": 4, "pager_calls_delta": 2,
+                           "pager_remaps_delta": 5, "pager_recycled_delta": 7, "submit_trace_us_delta": 42,
                            "submit_deps_us_delta": 6, "submit_lock_us_delta": 0, "submit_parts_delta": 3,
                            "pager_interval_ms": 1000, "submit_interval_ms": 1000, "submit_gap_us": 120000}.items():
             self.assertEqual(float(sample[key]), value)
@@ -98,6 +99,18 @@ class PerfTests(unittest.TestCase):
         self.assertIn("gpu_stalls=0", report)
         rows = list(csv.DictReader(io.StringIO(output.read_text(encoding="utf-8"))))
         self.assertEqual([r["shader_hits_delta"] for r in rows if r["shader_hits_delta"]], ["3"])
+        self.assertTrue(all(not r["shader_duplicates_delta"] for r in rows))
+
+    def test_shader_duplicates(self):
+        self.log.write_text(
+            "REC seq=1 t=901.8 WINESERVER radv/ps5: shader cache hits=4 misses=5 writes=6 failed=0 duplicates=6\n"
+            "REC seq=2 t=902.8 WINESERVER radv/ps5: shader cache hits=7 misses=6 writes=8 failed=1 duplicates=13\n",
+            encoding="utf-8")
+        output = self.folder / "shader.csv"
+        report = self.run_cli(self.log, "--csv", output).stdout
+        self.assertIn("writes=2  failed=1  duplicates=7  read_hit_rate=75.0%", report)
+        rows = list(csv.DictReader(io.StringIO(output.read_text(encoding="utf-8"))))
+        self.assertEqual([r["shader_duplicates_delta"] for r in rows if r["shader_duplicates_delta"]], ["7"])
 
     def test_full_trace(self):
         self.log.write_text(START + END, encoding="utf-8-sig")
