@@ -39,6 +39,8 @@ int main(void)
         fds[n++] = extra;
     }
     assert(n && n < 1024 && errno == EMFILE && b->fd >= 0);
+    unsigned warm_allocations = allocation_calls;
+    uint64_t warm_reads = cache_misses;
     /* Map-time reads must succeed with only the caller's open descriptor.
      * Cycle 700 views past the pager ring at a full process limit. */
     for (int i = 0; i < 700; ++i) {
@@ -51,6 +53,13 @@ int main(void)
         c = __wine_ps5_file_begin(dst, 3 * FILE_BLOCK, 0, fd2, second);
         assert(c && c->fd == -1 && *dst == 0);
     }
+    assert(cache_misses == warm_reads + 1 && allocation_calls == warm_allocations + 1);
+    assert(parked_count == 1 && cache_bytes == 4 * FILE_BLOCK);
+#if PC5_TRACE
+    assert(pager_remaps == 1399);
+#endif
+    printf("1400 reopened views: %llu reads and %u physical allocations\n",
+           (unsigned long long)(cache_misses - warm_reads), allocation_calls - warm_allocations);
     assert(!__wine_ps5_file_fault(a, base + FILE_BLOCK));
     assert(base[FILE_BLOCK] == 'a' && a->fd == shared && b->fd == -1);
     /* A different archive must reclaim an idle owner despite an empty ring slot. */

@@ -31,7 +31,7 @@ static size_t sceKernelGetDirectMemorySize(void) { return (size_t)12 << 30; }
 static size_t free_bytes_until(size_t pool, size_t threshold)
 {
     assert(pool >= available);
-    assert(threshold == (512u << 20) || threshold == (1024u << 20) + 1u ||
+    assert(threshold == (1024u << 20) || threshold == (1024u << 20) + 1u ||
            threshold == (1536u << 20) || threshold == (2056u << 20) ||
            threshold == (1608u << 20));
     return available > threshold ? threshold : available;
@@ -173,6 +173,51 @@ static void test_budget(void)
     cache_misses = cache_refaults = last_refaults = 0;
 }
 
+static void test_parked(unsigned char *base, int fd, const char *file)
+{
+    unsigned char *dst = base + 2 * FILE_BLOCK;
+    available = 2u << 30;
+    file_limit = FILE_NORMAL_SLOTS;
+    file_park_limit = 2;
+    struct file_cache_view *live = __wine_ps5_file_begin(base, 2 * FILE_BLOCK, 0, fd, file);
+    assert(live && *base == 1);
+    file_park_limit = 2;
+    for (unsigned i = 1; i <= 3; ++i) {
+        struct file_cache_view *part = __wine_ps5_file_begin(dst, 2 * FILE_BLOCK, i * FILE_BLOCK, fd, file);
+        assert(part && *dst == i + 1);
+        __wine_ps5_file_end(part);
+    }
+    assert(parked_count == 2 && cache_bytes == 3 * FILE_BLOCK);
+    assert(!file_find_parked(live, FILE_BLOCK));
+    assert(file_find_parked(live, 2 * FILE_BLOCK) && file_find_parked(live, 3 * FILE_BLOCK));
+    fail_publication = 1;
+    assert(!__wine_ps5_file_begin(dst, 2 * FILE_BLOCK, 2 * FILE_BLOCK, fd, file));
+    assert(parked_count == 1 && file_used == 1 && cache_bytes == 2 * FILE_BLOCK && count == 32);
+    fail_publication = 0;
+    uint64_t reads = cache_misses;
+    struct file_cache_view *part = __wine_ps5_file_begin(dst, 2 * FILE_BLOCK, 3 * FILE_BLOCK, fd, file);
+    assert(part && *dst == 4 && cache_misses == reads && !parked_count);
+    __wine_ps5_file_end(part);
+    struct stat st;
+    assert(!fstat(fd, &st));
+    struct timespec times[2] = {st.st_atim, st.st_mtim};
+    usleep(10000);
+    assert(pwrite(fd, "Z", 1, 3 * FILE_BLOCK) == 1 && !futimens(fd, times));
+    part = __wine_ps5_file_begin(dst, 2 * FILE_BLOCK, 3 * FILE_BLOCK, fd, file);
+    assert(part && *dst == 'Z' && cache_misses == reads + 1);
+    __wine_ps5_file_end(part);
+    assert(parked_count);
+    available = 128u << 20;
+    cache_misses = (cache_misses + FILE_WINDOW - 1) / FILE_WINDOW * FILE_WINDOW;
+    part = __wine_ps5_file_begin(dst, 2 * FILE_BLOCK, 5 * FILE_BLOCK, fd, file);
+    assert(part && *dst == 6 && !file_park_limit && !parked_count);
+    __wine_ps5_file_end(part);
+    __wine_ps5_file_end(live);
+    assert(!file_views && !file_used && !cache_bytes && !count && !parked_head && !parked_tail);
+    for (unsigned i = 0; i < FILE_BUCKETS; ++i) assert(!parked_index[i]);
+    check_clock();
+}
+
 int main(void)
 {
     test_budget();
@@ -306,6 +351,7 @@ int main(void)
     check_clock();
 
     /* A same-size rewrite in the same second invalidates a parked fd. */
+    test_parked(base, fd, file);
     struct timespec when[2] = {{.tv_sec = 100}, {.tv_sec = 100, .tv_nsec = 1}};
     assert(!futimens(fd, when));
     view = __wine_ps5_file_begin(base, LENGTH, 0, fd, file);

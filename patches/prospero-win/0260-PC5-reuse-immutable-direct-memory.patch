@@ -1,0 +1,331 @@
+From 3833446a50c3590bdae036ff0fcacedb71627239 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 20:35:03 +0700
+Subject: [PATCH] PC5: remap immutable data across views within the PS5 pager
+ budget
+
+---
+ native/wine64_main.c          |  11 +--
+ wine/ps5/pw_wine_dmem_ps5.c   |   4 +-
+ wine/ps5/pw_wine_file_cache.h | 150 ++++++++++++++++++++++++++++++++--
+ 3 files changed, 152 insertions(+), 13 deletions(-)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 60395a1..87f60c0 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -2663,16 +2663,17 @@ int main(int argc, char **argv)
+                            free_bytes >> 20, total >> 20, largest >> 20);
+             }
+             if (tick % 60 == 0) {
+-                uint64_t m[31] = { 0 };
++                uint64_t m[33] = { 0 };
+                 size_t flexible = 0;
+ 
+-                unsigned int counters = start.memory_stats ? start.memory_stats(m, 31) : 0;
+-                if (counters >= 31 && (m[18] || m[17]))
+-                    PS5LOG_LOG("PC5 pager open_us=%llu prepare_us=%llu read_us=%llu publish_us=%llu bytes=%llu first=%llu open_fail=%llu read_fail=%llu calls=%llu",
++                unsigned int counters = start.memory_stats ? start.memory_stats(m, 33) : 0;
++                if (counters >= 33 && (m[18] || m[17]))
++                    PS5LOG_LOG("PC5 pager open_us=%llu prepare_us=%llu read_us=%llu publish_us=%llu bytes=%llu first=%llu open_fail=%llu read_fail=%llu calls=%llu remaps=%llu recycled=%llu",
+                                (unsigned long long)m[22], (unsigned long long)m[23],
+                                (unsigned long long)m[24], (unsigned long long)m[25],
+                                (unsigned long long)m[26], (unsigned long long)m[27],
+-                               (unsigned long long)m[28], (unsigned long long)m[29], (unsigned long long)m[30]);
++                               (unsigned long long)m[28], (unsigned long long)m[29], (unsigned long long)m[30],
++                               (unsigned long long)m[31], (unsigned long long)m[32]);
+                 if (m[18] || m[17])
+                     PS5LOG_LOG("PC5 file cache views=%llu resident_kib=%llu reads=%llu refaults=%llu evictions=%llu errors=%llu fault_us=%llu worst_us=%llu slow=%llu",
+                                (unsigned long long)m[18], (unsigned long long)(m[13] >> 10),
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index 2d71e2e..b16c800 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -668,7 +668,7 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count)
+     PwWineDmemStats dmem_stats = { 0 };
+     PwWineHeapStats heap_stats;
+ #if PC5_TRACE
+-    uint64_t values[31];
++    uint64_t values[33];
+ #else
+     uint64_t values[22];
+ #endif
+@@ -707,6 +707,8 @@ unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count)
+     values[28] = CACHE_GET(pager_open_fail);
+     values[29] = CACHE_GET(pager_read_fail);
+     values[30] = CACHE_GET(pager_calls);
++    values[31] = CACHE_GET(pager_remaps);
++    values[32] = CACHE_GET(pager_recycled);
+ #endif
+     unsigned int total = sizeof(values) / sizeof(values[0]);
+     for (unsigned int i = 0; i < count && i < total; i++) out[i] = values[i];
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index 7879105..23c84f7 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -20,7 +20,9 @@ enum {
+     FILE_SLOTS = 2560,               /* 640 MiB only for a thrashing working set */
+     FILE_WINDOW = 32,                /* sample once per 8 MiB of full blocks */
+     FILE_WARM = 2,
+-    FILE_MIN_SLOTS = 128
++    FILE_MIN_SLOTS = 128,
++    FILE_PARKED = 256,               /* at most 64 MiB inside the current budget */
++    FILE_BUCKETS = 512
+ };
+ 
+ struct file_cache_view {
+@@ -30,7 +32,7 @@ struct file_cache_view {
+     size_t payload;                 /* actual bytes before EOF, excluding view padding */
+     dev_t device;
+     ino_t inode;
+-    struct timespec modified;
++    struct timespec modified, changed;
+     int fd;
+     /* Zero, a one-based resident slot, or an eviction timestamp. Only
+      * metadata survives eviction and it dies together with this view. */
+@@ -51,6 +53,7 @@ static struct file_cache_slot file_slots[FILE_SLOTS];
+ static struct file_cache_view *file_handles[FILE_HANDLES];
+ static unsigned handle_hand, file_used, file_limit = FILE_NORMAL_SLOTS;
+ static unsigned file_recent;
++static unsigned file_views, file_park_limit;
+ static uint16_t file_hand, file_free, file_initialized;
+ _Static_assert(FILE_SLOTS <= UINT16_MAX, "file slot links are one-based");
+ #define FILE_EVICTED UINT32_C(0x80000000)
+@@ -64,6 +67,7 @@ static uint64_t cache_bytes, cache_misses, cache_refaults, cache_evictions, cach
+  * sample. The pager may run in a fault handler, so no logging or allocation. */
+ static uint64_t pager_open_ns, pager_prepare_ns, pager_read_ns, pager_publish_ns;
+ static uint64_t pager_bytes, pager_first, pager_open_fail, pager_read_fail, pager_calls;
++static uint64_t pager_remaps, pager_recycled;
+ static uint64_t pager_clock(void)
+ {
+     struct timespec t;
+@@ -87,7 +91,7 @@ extern int __real_close(int);
+ extern int __real_stat(const char *, struct stat *);
+ #endif
+ 
+-static int file_matches(int fd, const struct file_cache_view *v)
++static int file_check(int fd, const struct file_cache_view *v, int check_change)
+ {
+     struct stat st;
+     int ret;
+@@ -103,7 +107,13 @@ static int file_matches(int fd, const struct file_cache_view *v)
+     } while (ret && errno == EINTR);
+     return !ret && S_ISREG(st.st_mode) && st.st_dev == v->device &&
+            st.st_ino == v->inode && st.st_size == v->length &&
+-           st.st_mtim.tv_sec == v->modified.tv_sec && st.st_mtim.tv_nsec == v->modified.tv_nsec;
++           st.st_mtim.tv_sec == v->modified.tv_sec && st.st_mtim.tv_nsec == v->modified.tv_nsec &&
++           (!check_change || (st.st_ctim.tv_sec == v->changed.tv_sec && st.st_ctim.tv_nsec == v->changed.tv_nsec));
++}
++
++static int file_matches(int fd, const struct file_cache_view *v)
++{
++    return file_check(fd, v, 0);
+ }
+ 
+ static int file_open(struct file_cache_view *view)
+@@ -211,6 +221,87 @@ static void file_unlink(struct file_cache_slot *s)
+     file_used--;
+ }
+ 
++/* An unmapped full block remains a direct-memory allocation. Keep no VA,
++ * view pointer, descriptor or path. The hash only locates candidates, every
++ * hit compares the entire identity and the absolute offset. A FIFO also
++ * lets a miss reclaim the oldest run before it displaces a live mapping.
++ * All links are one-based, protected by virtual_mutex like file_slots. */
++struct file_parked {
++    dev_t device;
++    ino_t inode;
++    off_t length, position;
++    struct timespec modified, changed;
++    int64_t physical;
++    uint16_t next, prev, chain, bucket;
++};
++static struct file_parked parked[FILE_PARKED];
++static uint16_t parked_index[FILE_BUCKETS], parked_head, parked_tail, parked_free, parked_init;
++static unsigned parked_count;
++
++static unsigned file_bucket(const struct file_cache_view *v, off_t position)
++{
++    uint64_t key = (uint64_t)v->inode ^ ((uint64_t)position >> 12);
++    return (unsigned)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 55);
++}
++_Static_assert(FILE_BUCKETS == 1 << 9, "file_bucket uses the high nine bits");
++
++static uint16_t file_find_parked(const struct file_cache_view *v, off_t position)
++{
++    uint16_t id = parked_index[file_bucket(v, position)];
++    while (id) {
++        const struct file_parked *p = &parked[id - 1];
++        if (p->position == position && p->device == v->device && p->inode == v->inode &&
++            p->length == v->length && p->modified.tv_sec == v->modified.tv_sec &&
++            p->modified.tv_nsec == v->modified.tv_nsec && p->changed.tv_sec == v->changed.tv_sec &&
++            p->changed.tv_nsec == v->changed.tv_nsec) return id;
++        id = p->chain;
++    }
++    return 0;
++}
++
++static int64_t file_take_parked(uint16_t id)
++{
++    struct file_parked *p = &parked[id - 1];
++    uint16_t *link = &parked_index[p->bucket];
++    while (*link != id) link = &parked[*link - 1].chain;
++    *link = p->chain;
++    if (p->prev) parked[p->prev - 1].next = p->next;
++    else parked_head = p->next;
++    if (p->next) parked[p->next - 1].prev = p->prev;
++    else parked_tail = p->prev;
++    p->next = parked_free;
++    parked_free = id;
++    parked_count--;
++    CACHE_ADD(cache_bytes, -FILE_BLOCK);
++    return p->physical;
++}
++
++static void file_release_parked(void)
++{
++    if (sceKernelReleaseDirectMemory(file_take_parked(parked_head), FILE_BLOCK))
++        CACHE_ADD(cache_errors, 1);
++}
++
++static void file_park(const struct file_cache_view *v, off_t position, int64_t phys)
++{
++    if (parked_count == file_park_limit) file_release_parked();
++    uint16_t id = parked_free;
++    if (id) parked_free = parked[id - 1].next;
++    else id = ++parked_init;
++    unsigned b = file_bucket(v, position);
++    parked[id - 1] = (struct file_parked){
++        .device = v->device, .inode = v->inode, .length = v->length, .position = position,
++        .modified = v->modified, .changed = v->changed, .physical = phys,
++        .prev = parked_tail, .bucket = (uint16_t)b, .chain = parked_index[b]
++    };
++    parked_index[b] = id;
++    if (parked_tail) parked[parked_tail - 1].next = id;
++    else parked_head = id;
++    parked_tail = id;
++    parked_count++;
++    CACHE_ADD(cache_bytes, FILE_BLOCK);
++}
++
+ /* Revoke the old address before allowing another block to use its pages.
+  * Nobody can observe a refill through the evicted address. A failed unmap
+  * leaves the mapping and its owner intact. */
+@@ -252,6 +343,11 @@ static int file_drop(struct file_cache_slot *slot, int evict, size_t reuse_bytes
+  * cost no software bookkeeping. */
+ static int file_victim(size_t bytes, int64_t *reused)
+ {
++    if (parked_head) {
++        if (bytes == FILE_BLOCK && reused) *reused = file_take_parked(parked_head);
++        else file_release_parked();
++        return 1;
++    }
+     /* Failures cannot be repaired by repeatedly unmapping the same victim.
+      * Retry only entries that still have second-chance credit. */
+     for (unsigned pass = 0; pass <= FILE_WARM; ++pass) {
+@@ -289,11 +385,15 @@ static void file_pressure(void)
+      * above the 1.5 GiB return threshold even after the entire loan. */
+     int lend = thrashing || (full && reuse && file_limit < FILE_REUSE_SLOTS);
+     size_t headroom = thrashing ? (1600u << 20) : (2048u << 20);
+-    size_t threshold = 512u << 20;
++    size_t threshold = 1024u << 20;
+     if (lend) threshold = headroom + FILE_WINDOW * FILE_BLOCK;
+     else if (file_limit > FILE_NORMAL_SLOTS) threshold = 1536u << 20;
+     else if (file_limit < FILE_NORMAL_SLOTS) threshold = (1024u << 20) + 1u;
+     size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), threshold);
++    /* Park only with headroom. Below the low watermark every refill
++     * drains cold runs before touching live data. */
++    if (avail < (768u << 20)) file_park_limit = 0;
++    else if (avail >= (1024u << 20)) file_park_limit = FILE_PARKED;
+     if (avail < (512u << 20) && file_limit > FILE_MIN_SLOTS) {
+         file_limit = file_limit > FILE_MIN_SLOTS + 128 ? file_limit - 128 : FILE_MIN_SLOTS;
+         /* Spread reclamation over subsequent misses to avoid a burst of
+@@ -352,11 +452,29 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+ #if PC5_TRACE
+     pager_elapsed(&pager_open_ns, &tick);
+ #endif
++    if (parked_count && wanted == FILE_BLOCK && file_park_limit) {
++        uint16_t id = file_find_parked(v, v->offset + (off_t)pos);
++        /* Reject cached bytes when even the metadata changed. A chmod
++         * alone does not invalidate the open descriptor for normal I/O. */
++        if (id && file_check(fd, v, 1)) {
++            phys = file_take_parked(id);
++            if (sceKernelMapDirectMemory(&at, bytes, PROT_READ, KERNEL_FIXED, phys, PAGE)) goto release_block;
++            goto published;
++        }
++    }
+     CACHE_ADD(cache_misses, 1);
+     file_pressure();
+-    for (unsigned trim = 0; trim < 4 && file_used > file_limit; ++trim)
++    for (unsigned trim = 0; trim < 4 &&
++         (parked_count > file_park_limit || file_used + parked_count > file_limit); ++trim)
+         if (!file_victim(0, NULL)) break;
+-    if (file_used >= file_limit && !file_victim(bytes, &phys)) return -1;
++    if (file_used + parked_count >= file_limit) {
++        if (!file_victim(bytes, &phys)) return -1;
++    } else if (bytes == FILE_BLOCK && parked_count && parked_count >= file_park_limit) {
++        phys = file_take_parked(parked_head);
++    }
++#if PC5_TRACE
++    if (phys >= 0) CACHE_ADD(pager_recycled, 1);
++#endif
+     /* A short last block may release less than a full block. Reclaim
+      * enough neighbours to coalesce a run without draining the whole cache. */
+     for (unsigned tries = 0; phys < 0; ++tries) {
+@@ -388,6 +506,7 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     if (wanted < bytes) memset((char *)alias + wanted, 0, bytes - wanted);
+     if (sceKernelMunmap(alias, bytes)) return -1;
+     if (sceKernelMapDirectMemory(&at, bytes, PROT_READ, KERNEL_FIXED, phys, PAGE)) goto release_block;
++published:
+     if (at != dst) {
+         if (sceKernelMunmap(at, bytes)) return -1;
+         goto release_block;
+@@ -405,6 +524,7 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     v->slots[index] = (uint16_t)(slot - file_slots + 1);
+     CACHE_ADD(cache_bytes, bytes);
+ #if PC5_TRACE
++    if (!alias) CACHE_ADD(pager_remaps, 1);
+     pager_elapsed(&pager_publish_ns, &tick);
+ #endif
+     return 0;
+@@ -442,6 +562,7 @@ void *__wine_ps5_file_begin(void *address, size_t bytes, off_t offset, int fd, c
+     v->device = st.st_dev;
+     v->inode = st.st_ino;
+     v->modified = st.st_mtim;
++    v->changed = st.st_ctim;
+     v->fd = -1;
+     memcpy(v->path, path, n + 1);
+     /* The server loan already covers the first pread. Pinning an extra
+@@ -452,6 +573,7 @@ void *__wine_ps5_file_begin(void *address, size_t bytes, off_t offset, int fd, c
+         CACHE_ADD(cache_errors, 1);
+         return NULL;
+     }
++    file_views++;
+     CACHE_ADD(cache_views, 1);
+     return v;
+ }
+@@ -485,10 +607,24 @@ void __wine_ps5_file_end(void *opaque)
+ {
+     struct file_cache_view *v = opaque;
+     file_close(v);
++    if (!--file_views)
++        while (parked_head) file_release_parked();
+     for (unsigned i = 0; (size_t)i * FILE_BLOCK < v->size; ++i) {
+         uint16_t id = file_slot_id(v, i);
+         if (!id) continue;
+         struct file_cache_slot *s = &file_slots[id - 1];
++        /* Never reuse padding as file data. A hit always has a full
++         * block from an immutable mapping with a known file identity. */
++        size_t pos = (size_t)i * FILE_BLOCK;
++        if (file_views && file_park_limit && v->inode && v->changed.tv_sec &&
++            pos + FILE_BLOCK <= v->payload && file_used + parked_count <= file_limit &&
++            !file_find_parked(v, v->offset + (off_t)pos)) {
++            int64_t phys = -1;
++            if (!file_drop(s, 0, FILE_BLOCK, &phys)) {
++                file_park(v, v->offset + (off_t)pos, phys);
++                continue;
++            }
++        }
+         if (file_drop(s, 0, 0, NULL)) {
+             /* Never retain a pointer into a destroyed view. */
+             file_unlink(s);
