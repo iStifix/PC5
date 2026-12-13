@@ -510,6 +510,38 @@ step_title() {
     [[ -z $bad ]] || { echo "the eboot imports what a title doesn't get: $(echo $bad)" >&2; return 1; }
 }
 
+# The build revision includes instrumentation. Shader compatibility uses the
+# same deterministic commit with the original tracing mode so existing Debug
+# caches remain readable. Both paths include every compiler and ABI change.
+radv_revision() {
+    local pin=$1 index=$2 trace=$3 tree blob hdr=src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+    blob=$({ printf '#define PC5_TRACE %s\n' "$trace"
+             GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" show ":$hdr"
+           } | git -C "$B/PS5_Mesa" hash-object -w --stdin)
+    GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" update-index --cacheinfo "100644,$blob,$hdr"
+    tree=$(GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" write-tree)
+    GIT_AUTHOR_NAME=PC5 GIT_AUTHOR_EMAIL=pc5@invalid GIT_AUTHOR_DATE=2026-10-25T00:00:00Z \
+    GIT_COMMITTER_NAME=PC5 GIT_COMMITTER_EMAIL=pc5@invalid GIT_COMMITTER_DATE=2026-10-25T00:00:00Z \
+        git -C "$B/PS5_Mesa" commit-tree "$tree" -p "$pin" -m "PC5's patches/radv"
+}
+
+radv_cache_revision() {
+    local pin=$1 index=$2 patch changed i
+    local -a patches=("$here"/patches/radv/*.patch)
+    # A compatible patch can touch only database internals. Keep the full
+    # revision if a later change overlaps it or adds another source file.
+    for ((i=${#patches[@]}-1; i>=0; i--)); do
+        patch=${patches[i]}
+        grep -qx 'PC5-Cache-Compatible: yes' "$patch" || continue
+        changed=$(git -C "$B/PS5_Mesa" apply --numstat "$patch" | cut -f3-)
+        if [[ -z $changed ]] || grep -qvE '^src/util/(crc32\.[ch]|mesa_cache_db\.c)$' <<<"$changed"; then
+            continue
+        fi
+        GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" apply --cached --reverse "$patch" || continue
+    done
+    radv_revision "$pin" "$index" 1
+}
+
 step_radv() {
     src_pw; src_vulkan; src_venv
     cd "$B/PS5_Vulkan"
@@ -526,26 +558,25 @@ step_radv() {
     # PC5's patches/radv on the pinned revision, as a commit with fixed names and a fixed
     # date, made without a checkout: the same patches always give the same revision, which
     # build-radv.sh (a copy naming it) builds incrementally.
-    local pin rev tree index=$B/radv-pc5.index
+    local pin rev cache index=$B/radv-pc5.index
     pin=$(pin tools/build-radv.sh mesa_revision)
     rm -f "$index"
     GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" read-tree "$pin"
     GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" apply --cached "$here"/patches/radv/*.patch
-    # Include the mode in the actual Mesa tree as well as the outer key.
-    # The incremental RADV builder only sees this tree's commit ID.
-    local hdr=src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h blob
-    blob=$({ printf '#define PC5_TRACE %s\n' "$PC5_TRACE"
-             GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" show ":$hdr"
-           } | git -C "$B/PS5_Mesa" hash-object -w --stdin)
-    GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" update-index --cacheinfo "100644,$blob,$hdr"
-    tree=$(GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" write-tree)
+    cp "$index" "$index.cache"
+    rev=$(radv_revision "$pin" "$index" "$PC5_TRACE")
+    cache=$(radv_cache_revision "$pin" "$index.cache")
+    rm -f "$index.cache"
     rm -f "$index"
-    rev=$(GIT_AUTHOR_NAME=PC5 GIT_AUTHOR_EMAIL=pc5@invalid GIT_AUTHOR_DATE=2026-10-25T00:00:00Z \
-          GIT_COMMITTER_NAME=PC5 GIT_COMMITTER_EMAIL=pc5@invalid GIT_COMMITTER_DATE=2026-10-25T00:00:00Z \
-          git -C "$B/PS5_Mesa" commit-tree "$tree" -p "$pin" -m "PC5's patches/radv")
-    sed "s/^mesa_revision=.*/mesa_revision=$rev/" tools/build-radv.sh > tools/build-radv-pc5.sh
-    echo "RADV: $pin with patches/radv is $rev"
+    [[ $rev =~ ^[0-9a-f]{40}$ && $cache =~ ^[0-9a-f]{40}$ ]] || return 1
+    sed -e "s/^mesa_revision=.*/mesa_revision=$rev/" \
+        -e "/radv-build-id/s/\$mesa_revision/$cache/g" \
+        -e "/^if .*PROVENANCE.txt/s/\]\] /\]\] \&\& grep -qx 'shader cache: $cache' \"\$install\/PROVENANCE.txt\" /" \
+        -e "/^revision: /a shader cache: $cache" tools/build-radv.sh > tools/build-radv-pc5.sh
+    echo "RADV: $pin with patches/radv is $rev (shader cache $cache)"
     MESON=$B/venv/bin/meson PATH="$B/venv/bin:$PATH" bash tools/build-radv-pc5.sh release
+    grep -qx "$cache" .deps/work/radv-build-ps5-release/.radv-build-id
+    grep -qx "shader cache: $cache" .deps/native/radv-release/PROVENANCE.txt
 }
 
 step_tools() {
@@ -957,7 +988,7 @@ key_of() { # piece
                   "$(find "$here/third_party/fribidi-1.0.18" -type f -print0 | sort -z | xargs -0 cat | sha256sum | cut -c1-64)" \
                   "$(sha256sum "$here/tools/build-fribidi.sh" | cut -c1-64)") ;;
     radv) hash=$(printf '%s\n' "trace=$PC5_TRACE" "$VULKAN_COMMIT" "$(patches_id radv)" "$(pwid tools/mesa_zink_requirements.txt)" \
-                 "$(commands step_radv)") ;;
+                 "$(commands step_radv radv_revision radv_cache_revision)") ;;
     tools) hash=$(printf '%s\n' "$WINE_URL" "$(pwid wine)" "$(pwid tools)" "$(commands step_tools)") ;;
     hostwine) hash=$(printf '%s\n' "$WINE_URL" "$(pwid wine)" "$(pwid tools)" "$(commands step_hostwine)") ;;
     wineps5) hash=$(printf '%s\n' "$WINE_URL" "$(pwid wine)" "$(pwid tools)" "$(key_of radv)" "$(key_of tools)" \
