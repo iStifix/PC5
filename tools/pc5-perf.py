@@ -42,12 +42,15 @@ OOM = re.compile(rb"\b(?:out of (?:device |host |video )?memory|outofmemory(?:er
 HUD = ("fps", "frame_us", "gpu", "cpu", "busiest_cpu", "p50_ms", "p95_ms", "p99_ms", "max_us", "over25", "over50")
 CACHE = ("views", "reads", "refaults", "evictions", "errors", "fault_us", "slow")
 SHADERS = ("hits", "misses", "writes", "failed")
+BUFFERS = ("bo_created", "win_pages", "win_maps", "win_fallback", "win_other", "submits")
 COUNTERS = {b"alive": ("cpu", ("cpu_ms",)), b"memory": ("dmem", ("dmem_failures",)),
+            b"pw_pc5_hud: second": ("buffers", BUFFERS),
             b"PC5 file cache": ("cache", CACHE), b"radv/ps5: shader cache": ("shader", SHADERS)}
 COLUMNS = ("input", "second", *HUD, "cpu_ms_delta", "cpu_interval_ms", "cpu_ms_per_s",
            "resident_kib", "cache_interval_ms", *("cache_" + k + "_delta" for k in CACHE), "cache_worst_us",
            "present_reports", "queue_us", "fence_us", "present_errors", "gpu_stalls", "gpu_lost",
-           "gpu_wait_ms", "dmem_failures_delta", "oom_reports", *("shader_" + k + "_delta" for k in SHADERS))
+           "gpu_wait_ms", "dmem_failures_delta", "oom_reports", *("shader_" + k + "_delta" for k in SHADERS),
+           *(k + "_delta" for k in BUFFERS), "buffers_interval_ms")
 NS = 1_000_000_000
 
 # RADV queue telemetry. A slot is reused every 64 submissions.
@@ -338,7 +341,7 @@ def summarize_records(source, events=None):
                     add(row, key, value)
                 else:
                     row[key] = value
-        elif tag in COUNTERS:
+        if tag in COUNTERS:
             prefix, counters = COUNTERS[tag]
             if prefix == "cache":
                 if fields.get("resident_kib", -1) >= 0:
@@ -355,7 +358,7 @@ def summarize_records(source, events=None):
                     continue  # initial reading, counter reset or clock discontinuity
                 name = prefix + "_" + key if prefix in ("cache", "shader") else key
                 add(row, name + "_delta", value - old[1])
-                if key in ("reads", "cpu_ms"):
+                if key in ("reads", "cpu_ms", "bo_created"):
                     add(row, prefix + "_interval_ms", (clock - old[0]) / 1_000_000)
         elif tag == b"PC5 present":
             if fields.get("fence_us", -1) >= 0 or fields.get("queue_us", -1) >= 0:
@@ -389,7 +392,7 @@ def summarize_records(source, events=None):
         row = rows[second]
         if "cpu_interval_ms" in row:
             row["cpu_ms_per_s"] = row["cpu_ms_delta"] * 1000 / row["cpu_interval_ms"]
-        for k in ("cpu_interval_ms", "cache_interval_ms", "cpu_ms_per_s"):
+        for k in ("cpu_interval_ms", "cache_interval_ms", "buffers_interval_ms", "cpu_ms_per_s"):
             if k in row:
                 row[k] = round(row[k], 3)
         row["second"] = second - min_second

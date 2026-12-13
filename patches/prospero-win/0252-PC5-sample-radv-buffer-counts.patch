@@ -1,0 +1,50 @@
+From 07fd46b4119fde2c4b928ae64fe79c5422278363 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 15:09:09 +0700
+Subject: [PATCH] PC5: include RADV window counters in existing HUD samples
+
+---
+ wine/ps5/pw_vulkan_radv.c | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+index 8e816ca..7adfb93 100644
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -300,6 +300,8 @@ static struct {
+ /* The console GPU's time on the game's work (patches/radv 0002, the PS5 winsys):
+  * weak, so a RADV without it links and the GPU line is left out. */
+ extern bool radv_ps5_gpu_busy_ns(uint64_t *ns) __attribute__((weak));
++extern bool radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
++                                   uint64_t *other, uint64_t *submits) __attribute__((weak));
+ 
+ static void pc5_lock(void)
+ {
+@@ -523,15 +525,22 @@ void pw_pc5_hud_tick(void)
+         }
+     }
+     pc5_unlock();
+-    /* The GPU's share, asked outside the lock: it takes the GPU queue's, which
+-     * a submission holds. */
++    /* Query the driver's cumulative counters once per second outside the lock. */
+     stats.gpu_percent = second ? pc5_gpu_percent(now, second == 2) : -1;
+-    if (second == 1)
++    if (second == 1) {
++        uint64_t created, pages, maps, fallbacks, other, submits;
++        char counters[224] = "";
++        if (radv_ps5_buffer_counts && radv_ps5_buffer_counts(&created, &pages, &maps, &fallbacks, &other, &submits))
++            snprintf(counters, sizeof(counters),
++                     " bo_created=%llu win_pages=%llu win_maps=%llu win_fallback=%llu win_other=%llu submits=%llu",
++                     (unsigned long long)created, (unsigned long long)pages, (unsigned long long)maps,
++                     (unsigned long long)fallbacks, (unsigned long long)other, (unsigned long long)submits);
+         fprintf(stderr, "pw_pc5_hud: second fps=%u frame_us=%u gpu=%d cpu=%d busiest_cpu=%d "
+-                        "p50_ms=%u p95_ms=%u p99_ms=%u max_us=%u over25=%u over50=%u\n",
++                        "p50_ms=%u p95_ms=%u p99_ms=%u max_us=%u over25=%u over50=%u%s\n",
+                 stats.fps, (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent, stats.cpu_top_percent,
+                 pw_pc5_pacing_percentile(&sample, 50), pw_pc5_pacing_percentile(&sample, 95),
+-                pw_pc5_pacing_percentile(&sample, 99), sample.max_us, sample.over25, sample.over50);
++                pw_pc5_pacing_percentile(&sample, 99), sample.max_us, sample.over25, sample.over50, counters);
++    }
+     if (show) {
+         cursor_lock();
+         pc5_hud_show_locked(handle, &stats);

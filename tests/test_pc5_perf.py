@@ -47,6 +47,22 @@ class PerfTests(unittest.TestCase):
         self.assertEqual(run.returncode, code, run.stdout + run.stderr)
         return run
 
+    def test_buffer_counts(self):
+        self.log.write_text(
+            "REC seq=1 t=11.1 " + HUD + "fps=60 bo_created=2 win_pages=1 win_maps=1 win_fallback=0 win_other=1 submits=4\n"
+            "REC seq=2 t=12.2 " + HUD + "fps=0 bo_created=657 win_pages=653 win_maps=11 win_fallback=1 win_other=3 submits=4\n"
+            "REC seq=3 t=13.2 " + HUD + "fps=54 bo_created=5 win_pages=3 win_maps=1 win_fallback=0 win_other=1 submits=2\n"
+            "REC seq=4 t=14.2 " + HUD + "fps=60\n", encoding="utf-8")
+        output = self.folder / "buffers.csv"
+        self.run_cli(self.log, "--csv", output)
+        initial, burst, reset, legacy = csv.DictReader(io.StringIO(output.read_text(encoding="utf-8")))
+        for row in (initial, reset, legacy):
+            self.assertEqual(row["bo_created_delta"], "")
+        for name, expected in {"fps": 0, "buffers_interval_ms": 1100, "bo_created_delta": 655,
+                               "win_pages_delta": 652, "win_maps_delta": 10, "win_fallback_delta": 1,
+                               "win_other_delta": 2, "submits_delta": 0}.items():
+            self.assertEqual(float(burst[name]), expected, name)
+
     def test_shader_cache(self):
         self.log.write_text(
             "REC seq=1 t=901.8 WINESERVER radv/ps5: shader cache hits=4 misses=5 writes=6 failed=0\n"

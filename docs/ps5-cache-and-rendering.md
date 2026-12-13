@@ -53,6 +53,20 @@ R11 stores completed, eligible buffers in exact page-count bins through 1 MiB. A
 
 For immutable file views, Wine now tracks how many blocks have been evicted between an eviction and a subsequent refault. With enough short-distance reuse and direct memory headroom, the pager may grow from its earlier 512 MiB limit to 640 MiB, in 8 MiB increments. A full scan of a 560 MiB synthetic working set repeated four times needed 2,464 fills compared with 8,960 in the prior implementation. These counts are from a host workload. Measure frame times separately on the console, with the same checkpoint configuration for both builds.
 
+## R11 scene changes and R12 window memory
+
+The R11 capture contained 2,098 driver samples and 18 changes to the map scene, each followed by a return. The median interval between the two scene markers was 2.766 s. The markers do not measure input-to-display latency. During 178.38 s of switching, the driver created 46,149 BOs. Intervals with no new submission, no increase in GPU busy time and an empty queue at both samples totalled 50.34 s. The worst gap between displayed frames was 3.298 s. In the following 121.39 s of stable gameplay the largest gap was 36.43 ms.
+
+One 2.29 s interval included 652 new BO IDs, zero submissions, no pool lookups and a net increase of exactly 652 hardware pages. R11 did not record individual flags. RADV command uploads request 16 KiB with a 4 KiB alignment and a 32-bit shader address. Such requests bypassed all R11 bins.
+
+R12 follows the [Vulkan memory allocation guidance](https://docs.vulkan.org/guide/latest/memory_allocation.html) and the pressure-sensitive object caching in [Bonwick, USENIX 1994](https://www.usenix.org/conference/usenix-summer-1994-technical-conference/slab-allocator-object-caching-kernel). Private, single-page uploads and descriptors share a mapping in the shader address window. A 64-bit bitmap tracks free pages per mapping. A second level selects partially used blocks first. A page becomes free only when its retirement sequence completes. Required zeroing and CPU cache flushes still run. A full block consumes 1 MiB, allocated on demand with a 64-block limit. Up to 16 idle blocks share the original 96 MiB cache budget. Allocation failure, excess alignment and special mappings keep the dedicated allocation path. The host fixture uses 11 mappings for six bursts of 652 allocations and one extra in-flight probe per burst.
+
+The existing one-second HUD record carries optional cumulative counters. `tools/pc5-perf.py` computes `bo_created_delta`, `win_pages_delta`, `win_maps_delta`, `win_fallback_delta`, `win_other_delta` and `submits_delta`. Compare page grants with successful new block mappings, then compare frame gaps at similar creation counts and sample durations. Fallbacks count eligible requests sent to the ordinary path. Other window requests include larger buffers, over-aligned allocations and replay requests. Samples are independent atomic reads, so counts can cross a sample boundary. No PM4 checkpoints are required.
+
+## R12 Wine correctness
+
+The repeated guest read at 0x130 during character loading has no confirmed cause. Separate host regressions reproduced a reset racing a pending signal transfer, tagged event handles missing local state and a wrapping semaphore limit check. Wine now transfers a pending signal before publishing the change of ownership. Private fixed mappings of direct-memory sections also used to alias the shared pages. They now take an eager private copy, which can cost memory and time proportional to the mapped range. Shared views continue to alias the original physical pages.
+
 ## Validation
 
 The Linux host suite exercises the production database and queue logic, plus file-backed aliases, sparse commits, failure paths, and page eviction. The database workload measured 50,000 versus zero stat calls for 1,000 repeated misses across 50 absent parts. For 512 hits the number of index fwrite calls including close fell from 512 to four. The warmed pager reused 92 full blocks without physical allocations or releases. These are operation counts on the host.

@@ -1,0 +1,273 @@
+From e19f053e4bf20fa310ce95a919cbf67c4ccfa11d Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 14:56:56 +0700
+Subject: [PATCH] radv/ps5: suballocate private window uploads after GPU
+ retirement
+
+Use two level bitmaps for 16 KiB pages of a shared direct-memory mapping. Retire each buffer by queue sequence, bound idle storage by the existing budget, and keep special memory on its dedicated path.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_bo.c     | 161 +++++++++++++++++++-
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h |   9 ++
+ 2 files changed, 166 insertions(+), 4 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index f576ee4..9b03f48 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -14,7 +14,7 @@
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ 
+-/* A buffer is one direct-memory allocation, mapped for the CPU and the GPU at
++/* A buffer is a direct-memory range, mapped for the CPU and the GPU at
+  * the same address for as long as it lives, so it is always resident, its GPU
+  * address is its CPU address, and mapping it is a view of it (PS5_Vulkan B3). A
+  * 32-bit buffer lies in the shaders' address window; any other anywhere below
+@@ -26,6 +26,24 @@ uint64_t radv_ps5_allocated_bytes;
+  * never 0 and never reused. */
+ static uint64_t radv_ps5_next_obj_id;
+ 
++/* One snapshot per HUD sample. Each counter is monotone, but adjacent
++ * counters may straddle a creation or submission. No polling or waiting. */
++bool
++radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
++                       uint64_t *other, uint64_t *submits)
++{
++   struct radv_ps5_queue *queue = radv_ps5_queue_peek();
++   if (!queue)
++      return false;
++   *created = p_atomic_read(&radv_ps5_next_obj_id);
++   *pages = p_atomic_read(&queue->window_pages);
++   *maps = p_atomic_read(&queue->window_maps);
++   *fallbacks = p_atomic_read(&queue->window_fallbacks);
++   *other = p_atomic_read(&queue->window_other);
++   *submits = p_atomic_read(&queue->submitted_seq);
++   return true;
++}
++
+ /* Lifetime rule from Mihawk PS5_Mesa f5610fe27090. Keep the original BO
+  * as its own FIFO node. The submit path already samples the hardware
+  * marker. Only allocation pressure needs another poll or a blocking wait.
+@@ -50,6 +68,55 @@ radv_ps5_free_backing(struct radv_ps5_bo *bo)
+ #define RADV_PS5_READY_RESERVE (UINT64_C(1024) << 20)
+ #define RADV_PS5_READY_CHECK_NS UINT64_C(250000000)
+ 
++/* Small private uploads and descriptor pools use 32-bit shader addresses.
++ * Keep one mapping per 64 hardware pages, including the BO records in the
++ * slab so a warm request needs no host or direct-memory allocation. Only
++ * wholly idle slabs count against the same byte limit as standalone BOs. */
++#define RADV_PS5_SLAB_BYTES (64 * RADV_PS5_PAGE_BYTES)
++#define RADV_PS5_IDLE_SLABS 16
++
++struct radv_ps5_slab {
++   struct radv_ps5_memory backing;
++   uint64_t available;
++   unsigned slot;
++   struct radv_ps5_bo pages[64];
++};
++
++static void
++radv_ps5_free_slab(struct radv_ps5_slab *slab)
++{
++   radv_ps5_memory_free(&slab->backing);
++   p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)RADV_PS5_SLAB_BYTES);
++   free(slab);
++}
++
++/* Called only when the hardware marker covers the retired page. Keep
++ * partially occupied slabs ahead of idle ones so whole mappings can drain. */
++static void
++radv_ps5_return_page(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo)
++{
++   struct radv_ps5_slab *slab = bo->slab;
++   const uint64_t bit = UINT64_C(1) << slab->slot;
++   const uint64_t page = UINT64_C(1) << (bo - slab->pages);
++   simple_mtx_lock(&queue->reclaim_lock);
++   slab->available |= page;
++   queue->window_nonfull |= bit;
++   if (slab->available == UINT64_MAX) {
++      if (queue->ready_bytes + RADV_PS5_SLAB_BYTES > queue->ready_limit ||
++          __builtin_popcountll(queue->window_idle) >= RADV_PS5_IDLE_SLABS || p_atomic_read(&queue->lost)) {
++         queue->window[slab->slot] = NULL;
++         queue->window_reserved &= ~bit;
++         queue->window_nonfull &= ~bit;
++         simple_mtx_unlock(&queue->reclaim_lock);
++         radv_ps5_free_slab(slab);
++         return;
++      }
++      queue->window_idle |= bit;
++      queue->ready_bytes += RADV_PS5_SLAB_BYTES;
++   }
++   simple_mtx_unlock(&queue->reclaim_lock);
++}
++
+ static unsigned
+ radv_ps5_ready_bin(uint64_t size)
+ {
+@@ -60,12 +127,24 @@ void
+ radv_ps5_trim_buffers(struct radv_ps5_queue *queue)
+ {
+    struct radv_ps5_bo *lists[ARRAY_SIZE(queue->ready)];
++   struct radv_ps5_slab *idle[RADV_PS5_IDLE_SLABS];
++   unsigned count = 0;
+    simple_mtx_lock(&queue->reclaim_lock);
++   queue->window_nonfull &= ~queue->window_idle;
++   queue->window_reserved &= ~queue->window_idle;
++   while (queue->window_idle) {
++      const unsigned slot = __builtin_ctzll(queue->window_idle);
++      queue->window_idle &= queue->window_idle - 1;
++      idle[count++] = queue->window[slot];
++      queue->window[slot] = NULL;
++   }
+    memcpy(lists, queue->ready, sizeof(lists));
+    memset(queue->ready, 0, sizeof(queue->ready));
+    queue->ready_bytes = queue->ready_large_bytes = queue->ready_limit = 0;
+    queue->ready_check = os_time_get_nano() + RADV_PS5_READY_CHECK_NS;
+    simple_mtx_unlock(&queue->reclaim_lock);
++   for (unsigned i = 0; i < count; ++i)
++      radv_ps5_free_slab(idle[i]);
+    for (unsigned i = 0; i < ARRAY_SIZE(lists); ++i) {
+       while (lists[i]) {
+          struct radv_ps5_bo *bo = lists[i];
+@@ -102,9 +181,76 @@ radv_ps5_check_pressure(struct radv_ps5_queue *queue)
+    simple_mtx_unlock(&queue->reclaim_lock);
+ }
+ 
++static struct radv_ps5_bo *
++radv_ps5_take_page(struct radv_ps5_queue *queue)
++{
++   radv_ps5_check_pressure(queue);
++   simple_mtx_lock(&queue->reclaim_lock);
++   struct radv_ps5_slab *slab;
++   if (queue->window_nonfull) {
++      const uint64_t partial = queue->window_nonfull & ~queue->window_idle;
++      const unsigned slot = __builtin_ctzll(partial ? partial : queue->window_idle);
++      const uint64_t bit = UINT64_C(1) << slot;
++      slab = queue->window[slot];
++      if (queue->window_idle & bit) {
++         queue->window_idle &= ~bit;
++         queue->ready_bytes -= RADV_PS5_SLAB_BYTES;
++      }
++   } else {
++      /* A slow mapping must not block unrelated producers or retirement.
++       * Use the ordinary one-buffer path when the budget is exhausted. */
++      if (queue->window_reserved == UINT64_MAX || queue->ready_limit < RADV_PS5_SLAB_BYTES) {
++         p_atomic_inc(&queue->window_fallbacks);
++         simple_mtx_unlock(&queue->reclaim_lock);
++         return NULL;
++      }
++      const unsigned slot = __builtin_ctzll(~queue->window_reserved);
++      const uint64_t bit = UINT64_C(1) << slot;
++      queue->window_reserved |= bit;
++      simple_mtx_unlock(&queue->reclaim_lock);
++
++      slab = calloc(1, sizeof(*slab));
++      if (!slab || !radv_ps5_memory_alloc(RADV_PS5_SLAB_BYTES, RADV_PS5_PAGE_BYTES, true, &slab->backing)) {
++         free(slab);
++         simple_mtx_lock(&queue->reclaim_lock);
++         queue->window_reserved &= ~bit;
++         p_atomic_inc(&queue->window_fallbacks);
++         simple_mtx_unlock(&queue->reclaim_lock);
++         return NULL;
++      }
++      slab->slot = slot;
++      slab->available = UINT64_MAX;
++      p_atomic_add(&radv_ps5_allocated_bytes, RADV_PS5_SLAB_BYTES);
++      simple_mtx_lock(&queue->reclaim_lock);
++      queue->window[slot] = slab;
++      queue->window_nonfull |= bit;
++      p_atomic_inc(&queue->window_maps);
++   }
++   const unsigned page = __builtin_ctzll(slab->available);
++   slab->available &= slab->available - 1;
++   if (!slab->available)
++      queue->window_nonfull &= ~(UINT64_C(1) << slab->slot);
++   /* Writers are serialized by reclaim_lock. A release store suffices. */
++   p_atomic_set(&queue->window_pages, p_atomic_read(&queue->window_pages) + 1);
++   simple_mtx_unlock(&queue->reclaim_lock);
++
++   const int64_t offset = page * RADV_PS5_PAGE_BYTES;
++   struct radv_ps5_bo *bo = &slab->pages[page];
++   memset(bo, 0, sizeof(*bo));
++   bo->slab = slab;
++   bo->memory.cpu = (uint8_t *)slab->backing.cpu + offset;
++   bo->memory.physical = slab->backing.physical < 0 ? -1 : slab->backing.physical + offset;
++   bo->memory.bytes = RADV_PS5_PAGE_BYTES;
++   return bo;
++}
++
+ static void
+ radv_ps5_release_buffer(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo)
+ {
++   if (bo->slab) {
++      radv_ps5_return_page(queue, bo);
++      return;
++   }
+    if (bo->reusable && !p_atomic_read(&queue->lost)) {
+       const unsigned bin = radv_ps5_ready_bin(bo->memory.bytes);
+       simple_mtx_lock(&queue->reclaim_lock);
+@@ -239,7 +385,6 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+                        enum radeon_bo_flag flags, unsigned priority, uint64_t replay_address,
+                        struct radeon_winsys_bo **out_bo)
+ {
+-   (void)priority;
+    struct radv_ps5_winsys *const ws = radv_ps5_winsys(rws);
+    *out_bo = NULL;
+    radv_ps5_collect_buffers(ws->queue);
+@@ -276,12 +421,20 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    const bool window32 = flags & RADEON_FLAG_32BIT;
+    const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
+ 
+-   const bool reusable = !window32 && !replayable && size && !p_atomic_read(&ws->queue->lost) &&
+-                         size <= ARRAY_SIZE(ws->queue->ready) * RADV_PS5_PAGE_BYTES &&
++   const bool ordinary = !replayable && size && !p_atomic_read(&ws->queue->lost) &&
+                          !(alignment & (alignment - 1)) &&
+                          !(flags & (RADEON_FLAG_ENCRYPTED | RADEON_FLAG_IMPLICIT_SYNC |
+                                     RADEON_FLAG_VM_PAD_1PAGE | RADEON_FLAG_EMULATE_SPARSE_RESIDENCY));
++   const bool reusable = ordinary && !window32 && size <= ARRAY_SIZE(ws->queue->ready) * RADV_PS5_PAGE_BYTES;
+    struct radv_ps5_bo *bo = reusable ? radv_ps5_take_buffer(ws->queue, size, alignment) : NULL;
++   if (window32) {
++      if (ordinary && size <= RADV_PS5_PAGE_BYTES && alignment <= RADV_PS5_PAGE_BYTES &&
++          (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) &&
++          (priority == RADV_BO_PRIORITY_UPLOAD_BUFFER || priority == RADV_BO_PRIORITY_DESCRIPTOR))
++         bo = radv_ps5_take_page(ws->queue);
++      else
++         p_atomic_inc(&ws->queue->window_other);
++   }
+    const bool reused = bo != NULL;
+    if (!bo)
+       bo = calloc(1, sizeof(*bo));
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index c3c19b4..74d3036 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -97,6 +97,12 @@ struct radv_ps5_queue {
+    uint64_t ready_bytes, ready_large_bytes, ready_limit, ready_check;
+    uint64_t ready_hits, ready_misses, ready_reused_bytes;
+ 
++   /* Private 32-bit uploads and descriptors. One bit per slab, guarded
++    * by reclaim_lock. Reserved includes slabs being mapped outside the lock. */
++   uint64_t window_pages, window_maps, window_fallbacks, window_other;
++   uint64_t window_reserved, window_nonfull, window_idle;
++   struct radv_ps5_slab *window[64];
++
+    /* Waiters for a sync object to be submitted for signalling. */
+    mtx_t sync_lock;
+    struct u_cnd_monotonic sync_cond;
+@@ -143,6 +149,7 @@ struct radv_ps5_bo {
+     * does not free. */
+    bool imported;
+    bool reusable;
++   struct radv_ps5_slab *slab;
+    struct radv_ps5_bo *reclaim_next;
+    uint64_t reclaim_seq;
+ };
+@@ -222,6 +229,8 @@ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_cou
+ 
+ /* Direct memory held by every winsys in the process. */
+ extern uint64_t radv_ps5_allocated_bytes;
++bool radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
++                            uint64_t *other, uint64_t *submits);
+ void radv_ps5_collect_buffers(struct radv_ps5_queue *queue);
+ void radv_ps5_trim_buffers(struct radv_ps5_queue *queue);
+ 
