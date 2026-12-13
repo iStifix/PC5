@@ -1,0 +1,182 @@
+diff --git a/src/amd/common/nir/ac_nir_lower_ngg.c b/src/amd/common/nir/ac_nir_lower_ngg.c
+index ecc1b1f..67ded2b 100644
+--- a/src/amd/common/nir/ac_nir_lower_ngg.c
++++ b/src/amd/common/nir/ac_nir_lower_ngg.c
+@@ -870,9 +870,19 @@ cull_primitive_accepted(nir_builder *b, void *state)
+ 
+    nir_store_var(b, s->gs_accepted_var, nir_imm_true(b), 0x1u);
+ 
+-   /* Store the accepted state to LDS for ES threads */
+-   for (unsigned vtx = 0; vtx < s->options->num_vertices_per_primitive; ++vtx)
+-      nir_store_shared(b, nir_imm_intN_t(b, 1, 8), s->vtx_addr[vtx], .base = lds_es_vertex_accepted);
++   /* Several primitive lanes can accept the same vertex. Use the GFX10
++    * LDS protocol even on hybrid chips with a newer shader ISA. As in
++    * Mesa 26.3 (mesa/mesa#15926), DS_OR_B32 sets only bit 0, preserving
++    * the other three packed bytes. The two workgroup barriers still
++    * separate initialization, acceptance and repacking. */
++   STATIC_ASSERT(lds_es_vertex_accepted % 4 == 0);
++   for (unsigned vtx = 0; vtx < s->options->num_vertices_per_primitive; ++vtx) {
++      if (s->ac->has_ngg_fully_culled_bug)
++         nir_shared_atomic(b, 32, s->vtx_addr[vtx], nir_imm_int(b, 1),
++                           .base = lds_es_vertex_accepted, .atomic_op = nir_atomic_op_ior);
++      else
++         nir_store_shared(b, nir_imm_intN_t(b, 1, 8), s->vtx_addr[vtx], .base = lds_es_vertex_accepted);
++   }
+ }
+ 
+ static void
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 4832a7c..f4dc626 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -468,7 +468,10 @@ radv_ps5_stamp_count(struct radv_ps5_queue *queue, uint64_t seq)
+ static void
+ radv_ps5_queue_retire(struct radv_ps5_queue *queue)
+ {
+-   const uint64_t completed = radv_ps5_queue_poll(queue);
++   if (!queue->in_flight_count)
++      return;
++   const uint64_t known = p_atomic_read(&queue->completed_seq);
++   const uint64_t completed = known == p_atomic_read(&queue->submitted_seq) ? known : radv_ps5_queue_poll(queue);
+    while (queue->in_flight_count) {
+       struct radv_ps5_in_flight *const oldest = &queue->in_flight[queue->in_flight_first];
+       if (oldest->seq > completed)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 44e5718..eaa8319 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -15,6 +15,7 @@
+ #include <time.h>
+ 
+ #include "c11/threads.h"
++#include "util/cache_ops.h"
+ #include "util/macros.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_math.h"
+@@ -175,12 +176,14 @@ radv_ps5_cpu_flush(const void *address, size_t bytes)
+ {
+    if (bytes == 0)
+       return;
+-   const uintptr_t line = 64;
+-   uintptr_t at = (uintptr_t)address & ~(line - 1);
+-   const uintptr_t end = (uintptr_t)address + bytes;
++   /* Keep marker polls to a single eviction. For command buffers and
++    * checkpoint ranges let Mesa pipeline writebacks with CLFLUSHOPT
++    * when CPUID permits it. AGC still sees both ordering fences. */
+    __builtin_ia32_mfence();
+-   for (; at < end; at += line)
+-      __builtin_ia32_clflush((const void *)at);
++   if (bytes <= 64 - ((uintptr_t)address & 63))
++      __builtin_ia32_clflush(address);
++   else
++      util_flush_range_no_fence((void *)address, bytes);
+    __builtin_ia32_mfence();
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+index c7b6fc3..5e2db09 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -128,7 +128,7 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
+       /* All submissions use the same ordered queue. One marker sample
+        * suffices for every pending sync, even for a wait-any set. */
+       uint32_t ready = 0;
+-      uint64_t need = 0, completed = 0;
++      uint64_t need = 0, completed = p_atomic_read(&queue->completed_seq);
+       bool sampled = false, all_pending = true;
+       for (uint32_t i = 0; i < wait_count; i++) {
+          const struct radv_ps5_sync *const sync = radv_ps5_sync(waits[i].sync);
+@@ -137,7 +137,7 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
+             continue;
+          }
+          if (sync->seq && !(flags & VK_SYNC_WAIT_PENDING)) {
+-            if (!sampled) {
++            if (!sampled && sync->seq > completed) {
+                completed = radv_ps5_queue_poll(queue);
+                sampled = true;
+             }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 2fb461a..d084345 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -190,9 +190,12 @@ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
+  * means the GPU is not running it: the device is lost (ps5vk gives up after 2 s;
+  * a conformance run's heaviest cases need more). */
+ #define RADV_PS5_STALL_NS (UINT64_C(10) * 1000000000)
+-/* Before sleeping, the marker is checked in a loop for this long: most waits
+- * end well inside a millisecond (PS5_Vulkan R36). */
+-#define RADV_PS5_SPIN_NS UINT64_C(1500000)
++/* Spin only for very short dependencies. Back off as the queue stays
++ * busy and start small again on progress. Sleep in microseconds, always
++ * rounding down so that a finite deadline never requests a longer nap. */
++#define RADV_PS5_SPIN_NS UINT64_C(64000)
++#define RADV_PS5_FIRST_SLEEP_US 64u
++#define RADV_PS5_MAX_SLEEP_US 1000u
+ 
+ /* Stall diagnostics use the existing per-submission timestamps. No new
+  * GPU packets, allocations or submit-lock acquisition on the wait path.
+@@ -258,11 +261,13 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
+ {
+    if (p_atomic_read(&queue->lost))
+       return false;
++   if (p_atomic_read(&queue->completed_seq) >= seq)
++      return true;
+    uint64_t completed = radv_ps5_queue_poll(queue);
+    if (completed >= seq)
+       return true;
+    uint64_t now = os_time_get_nano();
+-   const uint64_t spin_until = now + RADV_PS5_SPIN_NS;
++   unsigned delay_us = RADV_PS5_FIRST_SLEEP_US;
+    struct radv_ps5_progress progress = {.completed = completed, .since = now};
+    for (;;) {
+       if (p_atomic_read(&queue->lost))
+@@ -273,12 +278,17 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
+       now = os_time_get_nano();
+       if (now >= abs_timeout_ns)
+          return false;
++      if (completed != progress.completed)
++         delay_us = RADV_PS5_FIRST_SLEEP_US;
+       if (radv_ps5_queue_stalled(queue, &progress, seq, completed, now))
+          return false;
+-      if (now < spin_until)
++      const uint64_t remaining_us = (abs_timeout_ns - now) / 1000;
++      if (now - progress.since < RADV_PS5_SPIN_NS || !remaining_us) {
+          __builtin_ia32_pause();
+-      else
+-         radv_ps5_sleep_us(1000);
++      } else {
++         radv_ps5_sleep_us((unsigned)MIN2(remaining_us, delay_us));
++         delay_us = MIN2(2 * delay_us, RADV_PS5_MAX_SLEEP_US);
++      }
+    }
+ }
+ 
+@@ -438,8 +448,8 @@ radv_ps5_fill_info(struct radeon_info *info, bool compiler_compat_mode, uint32_t
+  *   while the depth block wrote level 0 into a fourth
+  *   (dEQP-VK.glsl.texture_functions.texture.sampler2dshadow_*).
+  *
+- * GFX1013's model differs from GFX10.3 in more than these; the rest is not
+- * taken until measured here (the audit lists them). */
++ * Keep the ISA, wave limits, registers and scratch model independent of
++ * the fixed-function restrictions below. */
+ static void
+ radv_ps5_take_gc_10_1_3_traits(struct radeon_info *info, bool compiler_compat_mode)
+ {
+@@ -450,6 +460,17 @@ radv_ps5_take_gc_10_1_3_traits(struct radeon_info *info, bool compiler_compat_mo
+    info->compiler_info.has_accelerated_dot_product = model.compiler_info.has_accelerated_dot_product;
+    info->compiler_info.has_cs_wave_id = model.compiler_info.has_cs_wave_id;
+    info->compiler_info.has_ngg_per_prim_params = model.compiler_info.has_ngg_per_prim_params;
++   /* The geometry front end consumes GFX10 allocation requests. Select
++    * the GFX10 culling protocol in the compiler key. This keeps culling
++    * enabled and also covers dynamic GS groups with no surviving geometry.
++    * Do not infer a successful draw from a parser checkpoint. */
++   info->compiler_info.has_ngg_fully_culled_bug = model.compiler_info.has_ngg_fully_culled_bug;
++   /* Constrain the index fetch and depth decompressor only for the
++    * affected zero-length IBO and 4x ITERATE_256 depth/stencil cases. */
++   info->has_zero_index_buffer_bug = model.has_zero_index_buffer_bug;
++   info->has_two_planes_iterate256_bug = model.has_two_planes_iterate256_bug;
++   assert(info->compiler_info.has_ngg_fully_culled_bug && info->has_zero_index_buffer_bug &&
++          info->has_two_planes_iterate256_bug);
+    info->has_ps_strict_vertex_order = model.has_ps_strict_vertex_order;
+    info->has_vrs = model.has_vrs;
+    info->rbplus_allowed = model.rbplus_allowed;

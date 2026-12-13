@@ -1,0 +1,263 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define p_atomic_read(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define p_atomic_set(p,v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define p_atomic_add(p,v) ((void)__atomic_fetch_add((p), (v), __ATOMIC_ACQ_REL))
+#define p_atomic_inc_return(p) __atomic_add_fetch((p), 1, __ATOMIC_ACQ_REL)
+#define OS_TIMEOUT_INFINITE UINT64_MAX
+#define RADV_PS5_PAGE_BYTES UINT64_C(16384)
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define MIN2(x,y) ((x)<(y)?(x):(y))
+static uint64_t now, available;
+static uint64_t os_time_get_nano(void) { return now; }
+static uint64_t radv_ps5_memory_available_bytes(void) { return available; }
+enum radeon_bo_domain { RADEON_DOMAIN_VRAM = 1, RADEON_DOMAIN_GTT = 2 };
+enum radeon_bo_flag { RADEON_FLAG_VIRTUAL = 1, RADEON_FLAG_REPLAYABLE = 2,
+                      RADEON_FLAG_32BIT = 4, RADEON_FLAG_ZERO_VRAM = 8,
+                      RADEON_FLAG_ENCRYPTED = 16, RADEON_FLAG_IMPLICIT_SYNC = 32,
+                      RADEON_FLAG_VM_PAD_1PAGE = 64, RADEON_FLAG_EMULATE_SPARSE_RESIDENCY = 128 };
+typedef enum { VK_SUCCESS, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+               VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS } VkResult;
+struct radv_ps5_queue {
+    pthread_mutex_t reclaim_lock;
+    struct radv_ps5_bo *reclaim_head, *reclaim_tail;
+    uint64_t reclaim_first, completed_seq, submitted_seq;
+    struct radv_ps5_bo *ready[64];
+    uint64_t ready_bytes, ready_large_bytes, ready_limit, ready_check, ready_hits, ready_misses, ready_reused_bytes;
+    bool lost;
+};
+struct radeon_winsys { int id; };
+struct radv_ps5_winsys {
+    struct radeon_winsys base;
+    struct radv_ps5_queue *queue;
+    uint64_t allocated_vram, allocated_gtt;
+};
+struct radeon_winsys_bo {
+    uint64_t va, size, obj_id;
+    bool is_local, use_global_list;
+    enum radeon_bo_domain initial_domain;
+};
+struct radv_ps5_memory { void *cpu; uint64_t bytes; int64_t physical; void *blocks; };
+struct radv_ps5_bo {
+    struct radeon_winsys_bo base;
+    struct radv_ps5_winsys *ws;
+    struct radv_ps5_memory memory;
+    enum radeon_bo_flag flags;
+    void *placed;
+    bool sparse, imported, reusable;
+    struct radv_ps5_bo *reclaim_next;
+    uint64_t reclaim_seq;
+};
+#define radv_ps5_bo(p) ((struct radv_ps5_bo *)(p))
+#define radv_ps5_winsys(p) ((struct radv_ps5_winsys *)(p))
+static struct radv_ps5_queue q = {.reclaim_lock = PTHREAD_MUTEX_INITIALIZER};
+static struct radv_ps5_winsys ws = {.queue = &q};
+static _Thread_local unsigned locked;
+static unsigned fail, attempts, released, sparse, waits, unmaps;
+static void simple_mtx_lock(pthread_mutex_t *m) { assert(!locked && !pthread_mutex_lock(m)); locked++; }
+static void simple_mtx_unlock(pthread_mutex_t *m) { assert(locked && !pthread_mutex_unlock(m)); locked--; }
+static bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t timeout)
+{
+    assert(!locked && timeout == UINT64_MAX && seq <= queue->submitted_seq);
+    waits++;
+    if (queue->lost) return false;
+    queue->completed_seq = seq;
+    return true;
+}
+static bool radv_ps5_memory_alloc(uint64_t size, unsigned align, bool window, struct radv_ps5_memory *mem)
+{
+    (void)align; (void)window;
+    assert(!locked);
+    p_atomic_add(&attempts, 1);
+    if (fail) { fail--; return false; }
+    mem->bytes = (size + RADV_PS5_PAGE_BYTES - 1) & ~(RADV_PS5_PAGE_BYTES - 1);
+    mem->cpu = aligned_alloc(64, mem->bytes);
+    return !!mem->cpu;
+}
+static bool radv_ps5_memory_alloc_replayable(uint64_t size, unsigned align, bool window,
+                                            uint64_t va, struct radv_ps5_memory *mem)
+{
+    (void)va;
+    return radv_ps5_memory_alloc(size, align, window, mem);
+}
+static bool radv_ps5_vrange_reserve(uint64_t size, bool window, bool replayable, uint64_t va,
+                                   struct radv_ps5_memory *mem)
+{
+    (void)replayable;
+    return radv_ps5_memory_alloc_replayable(size, 0, window, va, mem);
+}
+static void radv_ps5_memory_free(struct radv_ps5_memory *mem)
+{
+    assert(!locked && mem->cpu);
+    free(mem->cpu);
+    p_atomic_add(&released, 1);
+}
+static void radv_ps5_vrange_release(struct radv_ps5_memory *mem)
+{
+    assert(!locked);
+    free(mem->cpu);
+    p_atomic_add(&sparse, 1);
+}
+static void radv_ps5_cpu_flush(void *p, uint64_t size) { assert(p && size); }
+static void radv_ps5_memory_unmap_at(void *p, uint64_t bytes, bool keep)
+{
+    assert(!locked && p && bytes == RADV_PS5_PAGE_BYTES && !keep);
+    unmaps++;
+}
+#include "buffers.inc"
+
+static struct radeon_winsys_bo *create(unsigned flags)
+{
+    struct radeon_winsys_bo *obj;
+    assert(radv_ps5_buffer_create(&ws.base, 64, 64, RADEON_DOMAIN_GTT, flags, 0, 0, &obj) == VK_SUCCESS);
+    return obj;
+}
+static void *producer(void *unused)
+{
+    for (unsigned i = 0; i < 4096; i++)
+        radv_ps5_buffer_destroy(&ws.base, create(0));
+    return unused;
+}
+static void *collector(void *unused)
+{
+    for (unsigned i = 0; i < 4096; i++) radv_ps5_collect_buffers(&q);
+    return unused;
+}
+static void lifetime(void)
+{
+    q.completed_seq = UINT32_MAX - 1;
+    q.submitted_seq = UINT32_MAX;
+    struct radeon_winsys_bo *a = create(0);
+    radv_ps5_bo(a)->placed = &q;
+    radv_ps5_buffer_destroy(&ws.base, a);
+    ++q.submitted_seq;
+    radv_ps5_buffer_destroy(&ws.base, create(RADEON_FLAG_VIRTUAL));
+    assert(!released && !sparse && unmaps == 1 && !ws.allocated_gtt && radv_ps5_allocated_bytes == RADV_PS5_PAGE_BYTES);
+    ++q.completed_seq;
+    radv_ps5_collect_buffers(&q);
+    assert(released == 1 && !sparse && !radv_ps5_allocated_bytes && q.reclaim_first == q.submitted_seq);
+    fail = 1;
+    struct radeon_winsys_bo *b = create(RADEON_FLAG_REPLAYABLE);
+    assert(attempts == 4 && waits == 1 && sparse == 1 && !q.reclaim_head && !q.reclaim_tail);
+    ++q.submitted_seq;
+    radv_ps5_buffer_destroy(&ws.base, b);
+    q.lost = true;
+    fail = 1;
+    assert(radv_ps5_buffer_create(&ws.base, 64, 64, RADEON_DOMAIN_GTT, 0, 0, 0, &b) ==
+           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!b && waits == 2 && released == 1 && q.reclaim_head && radv_ps5_allocated_bytes == RADV_PS5_PAGE_BYTES);
+    /* A lost queue is not evidence of completion. Advance the simulated marker separately. */
+    q.completed_seq = q.submitted_seq;
+    radv_ps5_collect_buffers(&q);
+    q.lost = false;
+    assert(released == 2 && !q.reclaim_first);
+    struct radv_ps5_bo *host = calloc(1, sizeof(*host));
+    host->imported = true;
+    host->memory.cpu = &q;
+    radv_ps5_buffer_destroy(&ws.base, &host->base);
+    assert(released == 2);
+    ++q.submitted_seq;
+    pthread_t t[4];
+    for (unsigned i = 0; i < 4; ++i) assert(!pthread_create(&t[i], NULL, producer, NULL));
+    for (unsigned i = 0; i < 4; ++i) assert(!pthread_join(t[i], NULL));
+    assert(released == 2 && radv_ps5_allocated_bytes == 4 * 4096 * RADV_PS5_PAGE_BYTES);
+    q.completed_seq = q.submitted_seq;
+    for (unsigned i = 0; i < 4; ++i) assert(!pthread_create(&t[i], NULL, collector, NULL));
+    for (unsigned i = 0; i < 4; ++i) assert(!pthread_join(t[i], NULL));
+    assert(released == 2 + 4 * 4096 && !radv_ps5_allocated_bytes && !q.reclaim_first);
+    assert(!q.reclaim_head && !q.reclaim_tail && !ws.allocated_gtt);
+}
+
+static void reuse(void)
+{
+    enum { N = 800 };
+    struct radeon_winsys_bo *batch[N];
+    available = UINT64_C(1800) << 20;
+    now += RADV_PS5_READY_CHECK_NS;
+    const unsigned before = attempts;
+    for (unsigned pass = 0; pass < 6; ++pass) {
+        ++q.submitted_seq;
+        for (unsigned i = 0; i < N; ++i) {
+            batch[i] = create(0);
+            unsigned char *p = radv_ps5_bo(batch[i])->memory.cpu;
+            assert(!p[0] && !p[63]);
+            p[0] = p[63] = 99;
+        }
+        for (unsigned i = 0; i < N; ++i) radv_ps5_buffer_destroy(&ws.base, batch[i]);
+        assert(!q.ready_bytes && q.reclaim_first && !ws.allocated_gtt);
+        q.completed_seq = q.submitted_seq;
+        radv_ps5_collect_buffers(&q);
+        assert(q.ready_bytes == N * RADV_PS5_PAGE_BYTES && radv_ps5_allocated_bytes == q.ready_bytes);
+    }
+    assert(attempts - before == N && q.ready_hits == 5 * N);
+    printf("RADV reuse: %d creates, %u backing allocations, %llu hits\n", N * 6,
+           attempts - before, (unsigned long long)q.ready_hits);
+    uint64_t kept = q.ready_bytes;
+    unsigned excluded[] = {RADEON_FLAG_VIRTUAL, RADEON_FLAG_32BIT, RADEON_FLAG_REPLAYABLE,
+                           RADEON_FLAG_ENCRYPTED, RADEON_FLAG_IMPLICIT_SYNC, RADEON_FLAG_VM_PAD_1PAGE};
+    for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
+        radv_ps5_buffer_destroy(&ws.base, create(excluded[i]));
+        assert(q.ready_bytes == kept);
+    }
+    /* Incompatible alignment and size require new backing. */
+    for (unsigned i = 0; i < 4; ++i) {
+        struct radv_ps5_bo *p = q.ready[0];
+        for (unsigned j = 0; j < i; ++j) p = p->reclaim_next;
+        p->memory.physical = 64;
+    }
+    assert(!radv_ps5_take_buffer(&q, 64, 4096));
+    assert(!radv_ps5_take_buffer(&q, RADV_PS5_PAGE_BYTES + 1, 64));
+    fail = 1;
+    radv_ps5_buffer_destroy(&ws.base, create(RADEON_FLAG_REPLAYABLE));
+    assert(!q.ready_bytes && !radv_ps5_allocated_bytes);
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_buffer_destroy(&ws.base, create(0));
+    assert(q.ready_bytes == RADV_PS5_PAGE_BYTES);
+    available = 128 << 20;
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_buffer_destroy(&ws.base, create(0));
+    assert(!q.ready_limit && !q.ready_bytes && !radv_ps5_allocated_bytes);
+}
+
+enum { GFX9, GFX10, GFX10_3, GFX11, GFX12, MAX_DRAW_BUFFERS = 8 };
+struct program { int gfx_level; struct { bool gfx101_hazards; unsigned max_nsa_vgprs; } dev; };
+static bool select_mode(int level, int hazard, unsigned loop_num_cl, struct program *program)
+{
+    struct caps { int hazard_level; } caps = {hazard};
+    struct options { int gfx_level; struct caps *compiler_info; } args = {level, &caps}, *options = &args;
+    struct { struct program *program; } ctx = {program};
+#include "hazards.inc"
+}
+static void colors(void)
+{
+    struct info { uint8_t color_map[8]; uint16_t color_types; struct { bool used; } colors[8]; };
+    struct info data = {.color_map = {255, 7, 1, 0, 8, 127, 255, 255}, .color_types = 0xc002};
+    struct info *einfo = &data;
+    data.colors[7].used = data.colors[0].used = true;
+    unsigned result[8] = {0};
+    for (unsigned i = 0; i < 8; ++i) {
+#include "color.inc"
+    }
+    assert(result[1] == 3 && result[3] == 2);
+    for (unsigned i = 0; i < 8; ++i) if (i != 1 && i != 3) assert(!result[i]);
+}
+int main(void)
+{
+    lifetime();
+    reuse();
+    colors();
+    struct program p = {0};
+    assert(!select_mode(GFX10_3, GFX10, 2, &p) && p.gfx_level == GFX10_3 && p.dev.max_nsa_vgprs == 5);
+    assert(select_mode(GFX10_3, GFX10_3, 2, &p) && p.dev.max_nsa_vgprs == 13);
+    assert(!select_mode(GFX10, GFX10, 3, &p) && p.dev.max_nsa_vgprs == 5);
+    assert(select_mode(GFX11, GFX11, 3, &p) && p.dev.max_nsa_vgprs == 4);
+    assert(!select_mode(GFX12, GFX12, 2, &p) && p.dev.max_nsa_vgprs == 3);
+    puts("PS5 BO lifetime, concurrent retirement, loss, retries, ACO hazards and MRT mapping passed");
+}

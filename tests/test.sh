@@ -47,7 +47,7 @@ upstream=("$PW/src/pw_game_profile.c" "$PW/src/pw_app_profile.c" "$PW/src/pw_pro
 common=(-std=c11 -Wall -Wextra -Wpedantic -Werror -D_DEFAULT_SOURCE -Ititle -I"$PW/src" -I"$PW/native" -I"$PW/include"
         -I"$PW/wine/ps5" -DFRIBIDI_LIB_STATIC -Ithird_party/fribidi-1.0.18/lib -Ithird_party/fribidi-1.0.18/pc5-config)
 bash tools/build-fribidi.sh "$out/fribidi" cc ar
-for case_name in test_wine_file_cache test_wine_dmem_compact test_pc5_pacing; do
+for case_name in test_wine_file_cache test_wine_growing_file test_wine_dmem_compact test_pc5_pacing; do
     cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
     "$out/$case_name"
@@ -69,6 +69,19 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
       -f $amd_work/radv-build-ps5-release/src/amd/common/amdgfxregs.h ]]; then
     python3 tests/test_radv_ps5_wait.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_submit.py "$amd_work/radv-src"
+    python3 tests/test_radv_ps5_draw.py "$amd_work/radv-src"
+    python3 tests/test_radv_ps5_lifetime.py "$amd_work/radv-src"
+    python3 tests/test_radv_ps5_cache.py "$amd_work/radv-src"
+    python3 tests/test_radv_ps5_geometry.py "$amd_work/radv-src"
+    python3 tests/test_ps5_shader_cache.py "$amd_work/radv-src"
+fi
+if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
+    python3 tests/test_wine_va.py "$PW/.deps/wine-ps5/source"
+    python3 tests/test_wine_private.py "$PW/.deps/wine-ps5/source"
+    python3 tests/test_wine_page_edges.py "$PW/.deps/wine-ps5/source"
+fi
+if [[ -f $PW/.deps/wine-host/source/dlls/kernelbase/debug.c ]]; then
+    python3 tests/test_wine_counters.py "$PW/.deps/wine-host/source"
 fi
 # All programs that draw text use the exact same joining and bidi implementation.
 text_sources=(title/pc5_bidi.c "$out/fribidi/libfribidi-pc5.a")

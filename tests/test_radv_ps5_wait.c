@@ -45,7 +45,8 @@ static struct radv_ps5_sync syncs[2];
 static const struct vk_sync_wait waits[2] = { { &syncs[0] }, { &syncs[1] } };
 static uint64_t radv_ps5_allocated_bytes = UINT64_C(321) << 20;
 static uint64_t now, finish_at, signal_at, timestamps[2 * RADV_PS5_MAX_IN_FLIGHT];
-static unsigned polls, releases;
+static unsigned polls, releases, naps, first_nap;
+static uint64_t sleep_deadline;
 static uint32_t marker, finish_marker;
 static bool race, fail_wait;
 static struct radv_ps5_queue *radv_ps5_sync_queue(void) { return &q; }
@@ -53,7 +54,13 @@ static struct radv_ps5_sync *radv_ps5_sync(struct radv_ps5_sync *sync) { return 
 static void mtx_lock(int *lock) { assert(!*lock); *lock = 1; }
 static void mtx_unlock(int *lock) { assert(*lock); *lock = 0; }
 static uint64_t os_time_get_nano(void) { return now += 50000; }
-static void radv_ps5_sleep_us(unsigned us) { now += us * UINT64_C(1000); }
+static void radv_ps5_sleep_us(unsigned us)
+{
+    assert(us && us <= 1000);
+    if (!naps++) first_nap = us;
+    now += us * UINT64_C(1000);
+    assert(now <= sleep_deadline);
+}
 static int u_cnd_monotonic_timedwait(int *cond, int *lock, const struct timespec *until)
 {
     assert(cond == &q.sync_cond && *lock);
@@ -100,6 +107,8 @@ static void reset(uint64_t completed, uint64_t submitted)
 {
     now = MS;
     finish_at = signal_at = polls = releases = 0;
+    sleep_deadline = UINT64_MAX;
+    naps = first_nap = 0;
     marker = (uint32_t)completed;
     q = (struct radv_ps5_queue){ .marker = &marker, .completed_seq = completed, .submitted_seq = submitted };
     device.lost = false;
@@ -116,6 +125,10 @@ static VkResult wait_for(unsigned count, enum vk_sync_wait_flags flags, uint64_t
 int main(void)
 {
     reset(8, 8);
+    assert(wait_for(1, 0, 0) == VK_SUCCESS && !polls);
+    assert(radv_ps5_queue_wait_seq(&q, 8, 0) && !polls);
+    radv_ps5_queue_retire(&q);
+    assert(!polls);
     race = true;
     assert(radv_ps5_queue_poll(&q) == 9 && q.completed_seq <= q.submitted_seq);
     marker = 10; /* Impossible future value must never retire unsubmitted work. */
@@ -127,6 +140,12 @@ int main(void)
     assert(radv_ps5_queue_poll(&q) == UINT32_MAX);
     marker = 0;
     assert(radv_ps5_queue_poll(&q) == (UINT64_C(1) << 32));
+
+    reset(6, 7);
+    sleep_deadline = now + 491123;
+    assert(!radv_ps5_queue_wait_seq(&q, 7, sleep_deadline));
+    assert(naps >= 2 && first_nap == 64 && !q.lost);
+    assert(now >= sleep_deadline && now - sleep_deadline <= 50000);
 
     reset(11, 13);
     syncs[1] = (struct radv_ps5_sync){ true, 12 };

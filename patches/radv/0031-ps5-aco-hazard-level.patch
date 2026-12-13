@@ -1,0 +1,222 @@
+From feecf613698dd9ef9b769c47c1c9a66e13087d2a Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 12:33:51 +0700
+Subject: [PATCH] aco: split instruction hazard selection from ISA encoding on
+ PS5 and validate color slots
+
+---
+ src/amd/common/ac_gpu_info.c                               | 3 ++-
+ src/amd/common/ac_gpu_info.h                               | 3 +++
+ src/amd/compiler/aco_assembler.cpp                         | 6 +++---
+ src/amd/compiler/aco_form_hard_clauses.cpp                 | 2 +-
+ src/amd/compiler/aco_insert_NOPs.cpp                       | 4 ++--
+ src/amd/compiler/aco_ir.cpp                                | 5 ++++-
+ src/amd/compiler/aco_ir.h                                  | 1 +
+ src/amd/compiler/instruction_selection/aco_select_nir.cpp  | 2 +-
+ .../instruction_selection/aco_select_nir_intrinsics.cpp    | 5 +++--
+ .../instruction_selection/aco_select_ps_epilog.cpp         | 7 ++++---
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c                | 3 +++
+ 11 files changed, 27 insertions(+), 14 deletions(-)
+
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 0a8471b..6fe6085 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -244,11 +244,12 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
+ {
+    /* We use ac_compiler_info for shader cache keys, so make sure there is no padding. */
+    STATIC_ASSERT(sizeof(enum amd_gfx_level) == 4);
+-   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 60);
++   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 64);
+ 
+    struct ac_compiler_info *out = &info->compiler_info;
+ 
+    out->gfx_level = info->gfx_level;
++   out->hazard_level = info->gfx_level;
+ 
+    if (info->gfx_level >= GFX10_3)
+       out->max_waves_per_simd = 16;
+diff --git a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
+index 3887ad1..c0701c1 100644
+--- a/src/amd/common/ac_gpu_info.h
++++ b/src/amd/common/ac_gpu_info.h
+@@ -106,6 +106,9 @@ struct amd_ip_info {
+ 
+ struct ac_compiler_info {
+    enum amd_gfx_level gfx_level;
++   /* Instruction dependencies can follow an earlier generation than
++    * opcode encoding. Keep this in the shader cache key. */
++   enum amd_gfx_level hazard_level;
+    uint32_t max_waves_per_simd;
+    uint32_t num_physical_sgprs_per_simd;
+    uint32_t num_physical_wave64_vgprs_per_simd;
+diff --git a/src/amd/compiler/aco_assembler.cpp b/src/amd/compiler/aco_assembler.cpp
+index 5f53145..4ce69bf 100644
+--- a/src/amd/compiler/aco_assembler.cpp
++++ b/src/amd/compiler/aco_assembler.cpp
+@@ -1654,7 +1654,7 @@ chain_branches(asm_context& ctx, std::vector<uint32_t>& out, branch_info& branch
+       }
+ 
+       /* Since we insert a branch into existing code, mitigate LdsBranchVmemWARHazard on GFX10. */
+-      if (ctx.program->gfx_level == GFX10) {
++      if (ctx.program->dev.gfx101_hazards) {
+          emit_sopk_instruction(
+             ctx, code, bld.sopk(aco_opcode::s_waitcnt_vscnt, Operand(sgpr_null, s1), 0).instr);
+       }
+@@ -1687,7 +1687,7 @@ fix_branches(asm_context& ctx, std::vector<uint32_t>& out)
+    do {
+       repeat = false;
+ 
+-      if (ctx.gfx_level == GFX10)
++      if (ctx.program->dev.gfx101_hazards)
+          fix_branches_gfx10(ctx, out);
+ 
+       for (branch_info& branch : ctx.branches) {
+@@ -1746,7 +1746,7 @@ align_block(asm_context& ctx, std::vector<uint32_t>& code, Block& block)
+       /* On GFX10.3+, change the prefetch mode if the loop fits into 2 or 3 cache lines.
+        * Don't use the s_inst_prefetch instruction on GFX10 as it might cause hangs.
+        */
+-      const bool change_prefetch = ctx.program->gfx_level >= GFX10_3 &&
++      const bool change_prefetch = !ctx.program->dev.gfx101_hazards && ctx.program->gfx_level >= GFX10_3 &&
+                                    ctx.program->gfx_level <= GFX11 && loop_num_cl > 1 &&
+                                    loop_num_cl <= 3;
+ 
+diff --git a/src/amd/compiler/aco_form_hard_clauses.cpp b/src/amd/compiler/aco_form_hard_clauses.cpp
+index 39ae7fd..e97463b 100644
+--- a/src/amd/compiler/aco_form_hard_clauses.cpp
++++ b/src/amd/compiler/aco_form_hard_clauses.cpp
+@@ -85,7 +85,7 @@ get_type(Program* program, aco_ptr<Instruction>& instr)
+          return clause_other;
+ 
+       if (instr->isVMEM() && !instr->operands.empty()) {
+-         if (program->gfx_level == GFX10 && instr->isMIMG() && get_mimg_nsa_dwords(instr.get()) > 0)
++         if (program->dev.gfx101_hazards && instr->isMIMG() && get_mimg_nsa_dwords(instr.get()) > 0)
+             return clause_other;
+          else
+             return clause_vmem;
+diff --git a/src/amd/compiler/aco_insert_NOPs.cpp b/src/amd/compiler/aco_insert_NOPs.cpp
+index c9911bd..3df9a7c 100644
+--- a/src/amd/compiler/aco_insert_NOPs.cpp
++++ b/src/amd/compiler/aco_insert_NOPs.cpp
+@@ -922,7 +922,7 @@ handle_instruction_gfx10(State& state, NOP_ctx_gfx10& ctx, aco_ptr<Instruction>&
+          bld.sopp(aco_opcode::s_nop, 0);
+    }
+ 
+-   if (state.program->gfx_level != GFX10)
++   if (!state.program->dev.gfx101_hazards)
+       return; /* no other hazards/bugs to mitigate */
+ 
+    /* VMEMtoScalarWriteHazard
+@@ -1095,7 +1095,7 @@ resolve_all_gfx10(State& state, NOP_ctx_gfx10& ctx,
+    if (ctx.waits_since_fp_atomic < 3)
+       bld.sopp(aco_opcode::s_nop, 3 - ctx.waits_since_fp_atomic - 1);
+ 
+-   if (state.program->gfx_level != GFX10)
++   if (!state.program->dev.gfx101_hazards)
+       return; /* no other hazards/bugs to mitigate */
+ 
+    /* VcmpxPermlaneHazard */
+diff --git a/src/amd/compiler/aco_ir.cpp b/src/amd/compiler/aco_ir.cpp
+index 8754997..ae7fe31 100644
+--- a/src/amd/compiler/aco_ir.cpp
++++ b/src/amd/compiler/aco_ir.cpp
+@@ -70,6 +70,9 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
+    program->config = config;
+    program->info = *info;
+    program->gfx_level = options->gfx_level;
++   program->dev.gfx101_hazards =
++      program->gfx_level == GFX10 ||
++      (program->gfx_level == GFX10_3 && options->compiler_info->hazard_level == GFX10);
+    program->wave_size = info->wave_size;
+    program->lane_mask = program->wave_size == 32 ? s1 : s2;
+    program->preserve_s2 = info->vs.preserve_s2;
+@@ -162,7 +165,7 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
+        * rest of the address.
+        */
+       program->dev.max_nsa_vgprs = 4;
+-   } else if (program->gfx_level >= GFX10_3) {
++   } else if (program->gfx_level >= GFX10_3 && !program->dev.gfx101_hazards) {
+       /* GFX10.3 can have up to 3 NSA dwords. */
+       program->dev.max_nsa_vgprs = 13;
+    } else if (program->gfx_level >= GFX10) {
+diff --git a/src/amd/compiler/aco_ir.h b/src/amd/compiler/aco_ir.h
+index 73ee256..2217c22 100644
+--- a/src/amd/compiler/aco_ir.h
++++ b/src/amd/compiler/aco_ir.h
+@@ -2307,6 +2307,7 @@ struct DeviceInfo {
+     * and GFX9-GFX10.3 where a shader cannot set FLAT_SCRATCH), not scratch_*. */
+    bool mubuf_scratch = false;
+    bool has_gfx6_mrt_export_bug = false;
++   bool gfx101_hazards = false;
+    bool has_desc_resource_level = false;
+ 
+    int32_t scratch_global_offset_min;
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir.cpp b/src/amd/compiler/instruction_selection/aco_select_nir.cpp
+index bf1f757..f1b5467 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_nir.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir.cpp
+@@ -1501,7 +1501,7 @@ select_shader(isel_context& ctx, nir_shader* nir, const bool need_startpgm, cons
+       split_arguments(&ctx, startpgm);
+    }
+ 
+-   if (program->gfx_level == GFX10 && program->stage.hw == AC_HW_NEXT_GEN_GEOMETRY_SHADER &&
++   if (program->dev.gfx101_hazards && program->stage.hw == AC_HW_NEXT_GEN_GEOMETRY_SHADER &&
+        !program->stage.has(SWStage::GS)) {
+       /* Workaround for Navi1x HW bug to ensure that all NGG waves launch before
+        * s_sendmsg(GS_ALLOC_REQ).
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+index feb6db5..e6f99e1 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+@@ -1572,14 +1572,15 @@ visit_bvh64_intersect_ray_amd(isel_context* ctx, nir_intrinsic_instr* instr)
+     * when creating vectors.
+     */
+    std::vector<Operand> scalar_args;
++   const bool contiguous = bld.program->gfx_level < GFX10_3 || bld.program->dev.gfx101_hazards;
+    for (Temp tmp : args) {
+       for (unsigned i = 0; i < tmp.size(); i++) {
+          scalar_args.push_back(Operand(emit_extract_vector(ctx, tmp, i, v1)));
+-         if (bld.program->gfx_level >= GFX11 || bld.program->gfx_level < GFX10_3)
++         if (bld.program->gfx_level >= GFX11 || contiguous)
+             scalar_args.back().setVectorAligned(true);
+       }
+       /* GFX10: cannot use NSA and must treat all Operands as one large vector. */
+-      scalar_args.back().setVectorAligned(bld.program->gfx_level < GFX10_3);
++      scalar_args.back().setVectorAligned(contiguous);
+    }
+    scalar_args.back().setVectorAligned(false);
+ 
+diff --git a/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp b/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp
+index 5848173..da31b5e 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp
+@@ -437,11 +437,12 @@ select_ps_epilog(Program* program, void* pinfo, ac_shader_config* config,
+       for (unsigned i = 0; i < MAX_DRAW_BUFFERS; i++) {
+          struct aco_export_mrt* mrt = &mrts[mrt_num];
+          const uint8_t cb_idx = einfo->color_map[i];
+-         unsigned col_type = (einfo->color_types >> (cb_idx * 2)) & 0x3;
+-
+-         if (cb_idx == 0xff || !einfo->colors[cb_idx].used)
++         /* Unmapped locations carry 0xff. Validate before indexing or
++          * computing the shift of the packed two-bit type. */
++         if (cb_idx >= MAX_DRAW_BUFFERS || !einfo->colors[cb_idx].used)
+             continue;
+ 
++         const unsigned col_type = (einfo->color_types >> (cb_idx * 2)) & 0x3;
+          if (export_fs_mrt_color(&ctx, einfo, colors[cb_idx], i, col_type, mrt)) {
+             mrt->target += mrt_num++;
+          }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index fc66b42..4d7a360 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -465,6 +465,9 @@ radv_ps5_take_gc_10_1_3_traits(struct radeon_info *info, bool compiler_compat_mo
+    /* Keep one whole WGP available for pixel progress when geometry uses
+     * late allocation. The shader ISA still selects GFX10.3 encodings. */
+    info->has_gfx10_geometry_scheduler = model.gfx_level == GFX10;
++   /* GC 10.1.3 uses the gfx101x dependency rules in LLVM GCNFeatures.
++    * Do not change the GFX10.3 opcode tables or resource accounting. */
++   info->compiler_info.hazard_level = model.compiler_info.hazard_level;
+ 
+    info->compiler_info.has_accelerated_dot_product = model.compiler_info.has_accelerated_dot_product;
+    info->compiler_info.has_cs_wave_id = model.compiler_info.has_cs_wave_id;

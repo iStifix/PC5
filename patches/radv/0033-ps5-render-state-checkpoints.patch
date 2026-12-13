@@ -1,0 +1,207 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index c831e64..33e6b87 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -729,6 +729,9 @@ radv_ps5_trace_plan(struct radv_ps5_queue *queue, const struct radv_winsys_submi
+       walk.bad_offset = start;
+       walk.bad_op = walk.bad_len = walk.bad_remaining = 0;
+       walk.prior = 0;
++      /* Each unit can begin with a fresh hardware preamble. */
++      walk.regs = (struct radv_ps5_draw_regs){0};
++      walk.draw = (struct radv_ps5_draw){0};
+       walk.last_release = (struct radv_ps5_producer){0};
+       if (unit.words)
+          radv_ps5_add_point(&walk, start, 0, RADV_PS5_ENTER, 0, 0, 0, 0);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+index 1832fa1..a989861 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+@@ -50,6 +50,17 @@ struct radv_ps5_point {
+    uint8_t prior, event;
+ };
+ 
++/* Only explicitly assigned GFX10 registers. The bit order matches the
++ * numeric fields in the draw report. A zero value can be fully known. */
++struct radv_ps5_draw_regs {
++   uint32_t known, target, shader, z, color, eqaa, cb, db, onchip, ge;
++};
++
++struct radv_ps5_draw {
++   struct radv_ps5_draw_regs regs;
++   uint32_t draws, ordinal, opcode, elements;
++};
++
+ struct radv_ps5_record {
+    uint64_t seq;
+    uint32_t count, waits, draws, dispatches, dma, predicated, zero_index, skipped, sample_stride;
+@@ -57,6 +68,9 @@ struct radv_ps5_record {
+    uint32_t ring_dw, part_words, preamble_dw, first_dw;
+    uint32_t previous_barrier, final_barrier;
+    struct radv_ps5_point points[RADV_PS5_TRACE_POINTS];
++   /* A queue release always consumes two adjacent checkpoints. Index by
++    * the BEFORE point divided by two. No two live pairs can alias. */
++   struct radv_ps5_draw releases[RADV_PS5_TRACE_POINTS / 2];
+ };
+ 
+ struct radv_ps5_trace_slot {
+@@ -111,6 +125,8 @@ struct radv_ps5_walk {
+    uint8_t prior;
+    uint64_t barrier_va;
+    struct radv_ps5_producer last_release;
++   struct radv_ps5_draw_regs regs;
++   struct radv_ps5_draw draw;
+ };
+ 
+ static inline void
+@@ -171,6 +187,68 @@ radv_ps5_trace_wait(struct radv_ps5_walk *walk, const uint32_t *packet, uint32_t
+    radv_ps5_add_point(walk, offset + 7, PKT3_WAIT_REG_MEM, RADV_PS5_AFTER, source, function, ref, event);
+ }
+ 
++/* Decode only the packets in RADV's PS5 stream that can update these
++ * registers. Register offsets in PM4 are dwords relative to their bank.
++ * Unknown writes discard knowledge without following a memory operand. */
++static inline void
++radv_ps5_trace_regs(struct radv_ps5_walk *walk, unsigned op, const uint32_t *p, uint32_t len)
++{
++   struct radv_ps5_draw_regs *r = &walk->regs;
++   switch (op) {
++   case PKT3_SET_CONTEXT_REG: {
++      const unsigned start = G_691_REG_OFFSET(p[1]);
++      if (len < 3 || start + len - 2 > SI_CONTEXT_REG_SPACE_SIZE / 4)
++         break;
++      for (unsigned j = 2; j < len; ++j) {
++         switch (SI_CONTEXT_REG_OFFSET + (start + j - 2) * 4) {
++         case R_028238_CB_TARGET_MASK:      r->target = p[j]; r->known |= 1u << 0; break;
++         case R_02823C_CB_SHADER_MASK:      r->shader = p[j]; r->known |= 1u << 1; break;
++         case R_028710_SPI_SHADER_Z_FORMAT: r->z = p[j];      r->known |= 1u << 2; break;
++         case R_028714_SPI_SHADER_COL_FORMAT: r->color = p[j]; r->known |= 1u << 3; break;
++         case R_028804_DB_EQAA:             r->eqaa = p[j];   r->known |= 1u << 4; break;
++         case R_028808_CB_COLOR_CONTROL:    r->cb = p[j];     r->known |= 1u << 5; break;
++         case R_02880C_DB_SHADER_CONTROL:   r->db = p[j];     r->known |= 1u << 6; break;
++         case R_028A44_VGT_GS_ONCHIP_CNTL: r->onchip = p[j]; r->known |= 1u << 7; break;
++         }
++      }
++      return;
++   }
++   case PKT3_SET_UCONFIG_REG:
++   case PKT3_SET_UCONFIG_REG_INDEX: {
++      const unsigned start = G_791_REG_OFFSET(p[1]);
++      if (len < 3 || start + len - 2 > SI_UCONFIG_REG_SPACE_SIZE / 4)
++         break;
++      const unsigned idx = (R_03096C_GE_CNTL - CIK_UCONFIG_REG_OFFSET) / 4 - start;
++      if (idx < len - 2) {
++         r->ge = p[idx + 2];
++         r->known |= 1u << 8;
++      }
++      return;
++   }
++   case PKT3_COPY_DATA:
++      if (G_401_DST_SEL(p[1]) != V_401_MEM_MAPPED_REGISTER)
++         return;
++      break;
++   case PKT3_WRITE_DATA:
++      if (G_371_DST_SEL(p[1]) != V_371_MEM_MAPPED_REGISTER)
++         return;
++      break;
++   case PKT3_DMA_DATA:
++      if (len == 7 && (G_501_DST_SEL(p[1]) != V_501_DST_ADDR_USING_DAS || G_506_DAS(p[6]) != V_506_REGISTER))
++         return;
++      break;
++   case PKT3_CLEAR_STATE:
++   case PKT3_CONTEXT_REG_RMW:
++   case PKT3_LOAD_CONTEXT_REG:
++   case PKT3_LOAD_CONTEXT_REG_INDEX:
++   case PKT3_LOAD_UCONFIG_REG:
++      break;
++   default:
++      return;
++   }
++   *r = (struct radv_ps5_draw_regs){0};
++}
++
+ static inline bool
+ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t count)
+ {
+@@ -213,6 +291,10 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+          if (walk->merging || len != (op == PKT3_COND_EXEC ? 5u : 2u))
+             return false;
+          walk->guard = op == PKT3_COND_EXEC ? G_224_EXEC_COUNT(p[4]) : G_231_EXEC_COUNT(p[1]);
++         if (walk->guard) {
++            walk->regs = (struct radv_ps5_draw_regs){0};
++            walk->draw = (struct radv_ps5_draw){0};
++         }
+          r->conditions++;
+          radv_ps5_add_point(walk, offset, op, RADV_PS5_CONDITION, 0, 0, walk->guard, 0);
+          continue;
+@@ -227,8 +309,19 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+       } else if (op == PKT3_INDEX_BUFFER_SIZE && len == 2) {
+          r->zero_index += p[1] == 0;
+       }
+-      if (walk->merging || predicated)
++      if (predicated) {
++         walk->regs = (struct radv_ps5_draw_regs){0};
++         walk->draw = (struct radv_ps5_draw){0};
+          continue;
++      }
++      radv_ps5_trace_regs(walk, op, p, len);
++      if (walk->merging) {
++         /* NOT_EOP packets cannot carry an extra checkpoint, but still
++          * count towards the work submitted to the next render barrier. */
++         if (op == PKT3_DRAW_INDEX_2)
++            walk->draw.draws++;
++         continue;
++      }
+       bool sample = false;
+       switch (op) {
+       case PKT3_RELEASE_MEM:
+@@ -245,6 +338,7 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+             walk->ordinal++;
+             r->waits++;
+             if (r->count + 2 <= walk->limit) {
++               r->releases[r->count / 2] = walk->draw;
+                const uint8_t event = G_491_EVENT_TYPE(p[1]);
+                radv_ps5_add_point(walk, offset, PKT3_WAIT_REG_MEM64, RADV_PS5_BEFORE, RADV_PS5_QUEUE_RELEASE,
+                                   WAIT_REG_MEM_EQUAL, 0, event);
+@@ -253,6 +347,7 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+             } else {
+                r->skipped++;
+             }
++            walk->draw = (struct radv_ps5_draw){0};
+             walk->last_release = (struct radv_ps5_producer){0};
+             break;
+          }
+@@ -272,6 +367,13 @@ radv_ps5_trace_chunk(struct radv_ps5_walk *walk, const uint32_t *words, uint32_t
+       case PKT3_DRAW_INDEX_INDIRECT:
+       case PKT3_DRAW_INDIRECT_MULTI:
+       case PKT3_DRAW_INDEX_INDIRECT_MULTI:
++         /* Snapshot now. Later state changes before the release apply to
++          * subsequent draws only. Never read an indirect argument buffer. */
++         walk->draw.regs = walk->regs;
++         walk->draw.draws++;
++         walk->draw.ordinal = walk->ordinal;
++         walk->draw.opcode = op;
++         walk->draw.elements = op == PKT3_DRAW_INDEX_2 ? p[4] : op == PKT3_DRAW_INDEX_AUTO && len == 3 ? p[1] : 0;
+          r->draws++;
+          sample = true;
+          break;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 44eb367..fc07dee 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -147,6 +147,16 @@ radv_ps5_trace_report(struct radv_ps5_queue *queue, uint64_t seq)
+                          " paired=%u released=%u\n",
+                  seq, r->previous_barrier, r->final_barrier, actual, pair ? edge->ref : 0,
+                  (unsigned)pair, (unsigned)(pair && actual == edge->ref));
++         /* Only identify a frontier when all earlier samples arrived.
++          * The snapshot belongs to this locked slot, never to the ring. */
++         if (pair && observed == last) {
++            const struct radv_ps5_draw *d = &r->releases[(last - 1) / 2];
++            const struct radv_ps5_draw_regs *s = &d->regs;
++            fprintf(stderr, "radv/ps5: draw seq=%" PRIu64 " index=%u draws=%u packet=%u op=%u elements=%u"
++                            " known=%x target=%x shader=%x z=%x color=%x eqaa=%x cb=%x db=%x onchip=%x ge=%x\n",
++                    seq, last, d->draws, d->ordinal, d->opcode, d->elements, s->known, s->target, s->shader, s->z,
++                    s->color, s->eqaa, s->cb, s->db, s->onchip, s->ge);
++         }
+       }
+       const unsigned first = last > 6 ? last - 6 : 0;
+       for (unsigned i = first; i < r->count && i < last + 5; i++) {

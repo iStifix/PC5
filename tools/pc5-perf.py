@@ -32,7 +32,7 @@ from statistics import median
 # absolute clocks, or arbitrary key/value pairs enter the report or the CSV.
 RECORD = re.compile(rb"REC\s+seq=(\d{1,20})\s+t=(\d{1,15})(?:\.(\d{1,9}))?\s+")
 MESSAGE = re.compile(rb"(?:[A-Z][A-Z0-9_]*\s+)?(pw_pc5_hud: second|alive|memory|PC5 file cache|"
-                     rb"PC5 present|radv/ps5: (?:GPU (?:stall|lost)|stream|checkpoints|point|layout|interlock))(?:\s+|$)")
+                     rb"PC5 present|radv/ps5: (?:GPU (?:stall|lost)|stream|checkpoints|point|layout|interlock|shader cache))(?:\s+|$)")
 FIELD = re.compile(rb"(?:^|\s)([a-z][a-z0-9_]{0,23})=(-?\d{1,20})(?=\s|$)")
 OOM = re.compile(rb"\b(?:out of (?:device |host |video )?memory|outofmemory(?:error|exception)?|"
                  rb"(?:vk_error_)?out_of_(?:device|host)_memory|e_outofmemory|bad_alloc|enomem|"
@@ -41,12 +41,13 @@ OOM = re.compile(rb"\b(?:out of (?:device |host |video )?memory|outofmemory(?:er
 
 HUD = ("fps", "frame_us", "gpu", "cpu", "busiest_cpu", "p50_ms", "p95_ms", "p99_ms", "max_us", "over25", "over50")
 CACHE = ("views", "reads", "refaults", "evictions", "errors", "fault_us", "slow")
+SHADERS = ("hits", "misses", "writes", "failed")
 COUNTERS = {b"alive": ("cpu", ("cpu_ms",)), b"memory": ("dmem", ("dmem_failures",)),
-            b"PC5 file cache": ("cache", CACHE)}
+            b"PC5 file cache": ("cache", CACHE), b"radv/ps5: shader cache": ("shader", SHADERS)}
 COLUMNS = ("input", "second", *HUD, "cpu_ms_delta", "cpu_interval_ms", "cpu_ms_per_s",
            "resident_kib", "cache_interval_ms", *("cache_" + k + "_delta" for k in CACHE), "cache_worst_us",
            "present_reports", "queue_us", "fence_us", "present_errors", "gpu_stalls", "gpu_lost",
-           "gpu_wait_ms", "dmem_failures_delta", "oom_reports")
+           "gpu_wait_ms", "dmem_failures_delta", "oom_reports", *("shader_" + k + "_delta" for k in SHADERS))
 NS = 1_000_000_000
 
 # RADV queue telemetry. A slot is reused every 64 submissions.
@@ -348,11 +349,11 @@ def summarize_records(source, events=None):
                 value = fields.get(key, -1)
                 if value < 0:
                     continue
-                old = previous.get(key)
-                previous[key] = clock, value
+                old = previous.get((prefix, key))
+                previous[prefix, key] = clock, value
                 if not old or clock <= old[0] or value < old[1]:
                     continue  # initial reading, counter reset or clock discontinuity
-                name = "cache_" + key if prefix == "cache" else key
+                name = prefix + "_" + key if prefix in ("cache", "shader") else key
                 add(row, name + "_delta", value - old[1])
                 if key in ("reads", "cpu_ms"):
                     add(row, prefix + "_interval_ms", (clock - old[0]) / 1_000_000)
@@ -445,6 +446,13 @@ def report(rows):
             yield f"Worst cache read  {worst['cache_worst_us']/1000:g} ms at second {worst['second']}"
         if any(samples("cache_slow_delta")) or max(samples("cache_worst_us"), default=0) >= 2000:
             yield "Hint  Cache reads of at least 2 ms were reported. Compare their intervals with slow flips."
+    if any(samples("shader_" + k + "_delta") for k in SHADERS):
+        hits = sum(samples("shader_hits_delta"))
+        reads = hits + sum(samples("shader_misses_delta"))
+        rate = f"{100 * hits / reads:.1f}%" if reads else "n/a"
+        yield ("RADV disk cache deltas  " +
+               "  ".join(f"{'rejected_or_duplicate' if k == 'failed' else k}={total('shader_' + k + '_delta')}"
+                         for k in SHADERS) + f"  read_hit_rate={rate}")
     if samples("present_reports"):
         waits = [f"max_{k}={max(samples(k))}" for k in ("queue_us", "fence_us") if samples(k)]
         yield (f"Present reports  count={total('present_reports')}  errors={total('present_errors')}  "

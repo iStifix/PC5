@@ -1,0 +1,89 @@
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index c8f032c..0a8471b 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -2615,6 +2615,11 @@ uint32_t ac_memory_ops_per_clock(uint32_t vram_type)
+ 
+ uint32_t ac_gfx103_get_cu_mask_ps(const struct radeon_info *info)
+ {
++   /* The GFX10 scheduler handles physical harvest masks itself. It must
++    * be able to use both CUs that late geometry allocation leaves free. */
++   if (info->has_gfx10_geometry_scheduler)
++      return UINT32_MAX;
++
+    /* It's wasteful to enable all CUs for PS if shader arrays have a different
+     * number of CUs. The reason is that the hardware sends the same number of PS
+     * waves to each shader array, so the slowest shader array limits the performance.
+diff --git a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
+index 50f0a34..3887ad1 100644
+--- a/src/amd/common/ac_gpu_info.h
++++ b/src/amd/common/ac_gpu_info.h
+@@ -264,6 +264,8 @@ struct radeon_info {
+ 
+    /* Flags. */
+    bool has_graphics; /* false if the chip is compute-only */
++   /* GFX10 geometry scheduling on a part with a later shader ISA. */
++   bool has_gfx10_geometry_scheduler;
+    bool has_clear_state;
+    bool has_distributed_tess;
+    bool has_dcc_constant_encode;
+diff --git a/src/amd/common/ac_shader_util.c b/src/amd/common/ac_shader_util.c
+index 1d86e1a..ab7219c 100644
+--- a/src/amd/common/ac_shader_util.c
++++ b/src/amd/common/ac_shader_util.c
+@@ -807,6 +807,7 @@ void ac_compute_late_alloc(const struct radeon_info *info, bool ngg, bool ngg_cu
+       return;
+ 
+    if (info->gfx_level >= GFX10) {
++      const bool gfx10_scheduler = info->gfx_level == GFX10 || info->has_gfx10_geometry_scheduler;
+       /* For Wave32, the hw will launch twice the number of late alloc waves, so 1 == 2x wave32.
+        * These limits are estimated because they are all safe but they vary in performance.
+        */
+@@ -818,7 +819,7 @@ void ac_compute_late_alloc(const struct radeon_info *info, bool ngg, bool ngg_cu
+          *late_alloc_wave64 = info->min_good_cu_per_sa * 4;
+ 
+       /* Limit LATE_ALLOC_GS to prevent a hang (hw bug) on gfx10. */
+-      if (info->gfx_level == GFX10 && ngg)
++      if (gfx10_scheduler && ngg)
+          *late_alloc_wave64 = MIN2(*late_alloc_wave64, 64);
+ 
+       /* Gfx10: CU2 & CU3 must be disabled to prevent a hw deadlock.
+@@ -826,8 +827,7 @@ void ac_compute_late_alloc(const struct radeon_info *info, bool ngg, bool ngg_cu
+        *
+        * The deadlock is caused by late alloc, which usually increases performance.
+        */
+-      *cu_mask &= info->gfx_level == GFX10 ? ~BITFIELD_RANGE(2, 2) :
+-                                              ~BITFIELD_RANGE(1, 1);
++      *cu_mask &= gfx10_scheduler ? ~BITFIELD_RANGE(2, 2) : ~BITFIELD_RANGE(1, 1);
+    } else {
+       if (info->min_good_cu_per_sa <= 4) {
+          /* Too few available compute units per SA. Disallowing VS to run on one CU could hurt us
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 227a4fe..44eb367 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -461,6 +461,10 @@ radv_ps5_take_gc_10_1_3_traits(struct radeon_info *info, bool compiler_compat_mo
+    radv_ps5_fill_info(&model, compiler_compat_mode, 1, 0xa0103, RADV_PS5_GFX1013_REV);
+    assert(model.family == CHIP_GFX1013);
+ 
++   /* Keep one whole WGP available for pixel progress when geometry uses
++    * late allocation. The shader ISA still selects GFX10.3 encodings. */
++   info->has_gfx10_geometry_scheduler = model.gfx_level == GFX10;
++
+    info->compiler_info.has_accelerated_dot_product = model.compiler_info.has_accelerated_dot_product;
+    info->compiler_info.has_cs_wave_id = model.compiler_info.has_cs_wave_id;
+    info->compiler_info.has_ngg_per_prim_params = model.compiler_info.has_ngg_per_prim_params;
+@@ -496,6 +500,13 @@ radv_ps5_describe_gpu(struct radeon_info *info, bool compiler_compat_mode)
+    snprintf(info->marketing_name, sizeof(info->marketing_name), "PlayStation 5 GPU");
+    radv_ps5_take_gc_10_1_3_traits(info, compiler_compat_mode);
+ 
++   /* ac_query_gpu_info normally initializes this AND mask through
++    * set_custom_cu_en_mask. The console calls ac_fill_* directly, so a
++    * zero-initialized mask otherwise erases every per-stage CU selection,
++    * including the geometry/pixel partition. The platform owns harvesting. */
++   info->spi_cu_en = UINT32_MAX;
++   info->spi_cu_en_has_effect = false;
++
+    /* What the platform, not the chip, rules out. */
+    /* Every wave of a shader using scratch_* instructions faulted (MEMVIOL) a
+     * few instructions in, where it had set FLAT_SCRATCH with s_setreg; the

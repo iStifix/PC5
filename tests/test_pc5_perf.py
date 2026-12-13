@@ -47,6 +47,19 @@ class PerfTests(unittest.TestCase):
         self.assertEqual(run.returncode, code, run.stdout + run.stderr)
         return run
 
+    def test_shader_cache(self):
+        self.log.write_text(
+            "REC seq=1 t=901.8 WINESERVER radv/ps5: shader cache hits=4 misses=5 writes=6 failed=0\n"
+            "REC seq=2 t=902.8 WINESERVER radv/ps5: shader cache hits=7 misses=6 writes=8 failed=1\n"
+            "REC seq=3 t=903.8 WINESERVER radv/ps5: shader cache hits=0 misses=0 writes=0 failed=0\n",
+            encoding="utf-8")
+        output = self.folder / "shader.csv"
+        report = self.run_cli(self.log, "--csv", output).stdout
+        self.assertIn("hits=3  misses=1  writes=2  rejected_or_duplicate=1  read_hit_rate=75.0%", report)
+        self.assertIn("gpu_stalls=0", report)
+        rows = list(csv.DictReader(io.StringIO(output.read_text(encoding="utf-8"))))
+        self.assertEqual([r["shader_hits_delta"] for r in rows if r["shader_hits_delta"]], ["3"])
+
     def test_full_trace(self):
         self.log.write_text(START + END, encoding="utf-8-sig")
         output = self.folder / "seconds.csv"

@@ -285,4 +285,5 @@ int main(void)
     bounds();
     points();
     render_barriers();
+    return 0;
 }

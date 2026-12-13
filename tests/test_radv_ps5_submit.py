@@ -17,7 +17,7 @@ def section(src, start, end):
     return src[at:src.index(end, at)]
 
 
-def main():
+def run_fixtures(targets, report=None):
     mesa = Path(sys.argv[1]).resolve()
     vulkan = mesa / "src/amd/vulkan"
     ps5 = vulkan / "winsys/ps5"
@@ -58,15 +58,15 @@ def main():
         (out / "submit.inc").write_text("\n".join(submit))
         (out / "dma.inc").write_text("\n".join(dma))
         flags = shlex.split(os.getenv("CFLAGS", "-O2"))
-        for name in ("submit", "dma"):
+        for name in targets:
             binary = out / name
             source = Path(__file__).with_name(f"test_radv_ps5_{name}.c")
             subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                             "-DUSE_GCC_ATOMIC_BUILTINS", *flags, "-I", work, "-I", str(ps5),
                             "-I", str(mesa / "include"), "-I", str(mesa / "src"), "-I", str(mesa / "src/amd/common"),
                             "-I", str(generated), str(source), "-o", binary], check=True)
-            subprocess.run([binary], timeout=45, check=True)
+            subprocess.run([binary], timeout=45, check=True, stderr=report)
 
 
 if __name__ == "__main__":
-    main()
+    run_fixtures(("submit", "dma"))

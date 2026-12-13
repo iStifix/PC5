@@ -1,0 +1,247 @@
+From 9535d0b8d3f9918558933a8b30022e7b4454864f Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 12:28:52 +0700
+Subject: [PATCH] radv/ps5: retire BOs and sparse mappings on actual queue
+ completion
+
+Based on Mihawk PS5_Mesa f5610fe27090. Intrusive queue nodes live in their original BO and are detached before unmapping. No retirement allocation or compaction. Keep physical usage accounted until reclamation, bound allocation-pressure waits to one snapshot, and never confuse a lost queue with a retired one.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_bo.c     | 113 ++++++++++++++++++--
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c     |   1 +
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c |   4 +
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h |   9 ++
+ 4 files changed, 117 insertions(+), 10 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 084c8bb..8250156 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -26,6 +26,93 @@ uint64_t radv_ps5_allocated_bytes;
+  * never 0 and never reused. */
+ static uint64_t radv_ps5_next_obj_id;
+ 
++/* Lifetime rule from Mihawk PS5_Mesa f5610fe27090. Keep the original BO
++ * as its own FIFO node. The submit path already samples the hardware
++ * marker. Only allocation pressure needs another poll or a blocking wait.
++ * Imported memory belongs to the caller and never enters the FIFO. */
++static void
++radv_ps5_release_buffer(struct radv_ps5_bo *bo)
++{
++   if (bo->sparse) {
++      radv_ps5_vrange_release(&bo->memory);
++   } else {
++      const uint64_t bytes = bo->memory.bytes;
++      radv_ps5_memory_free(&bo->memory);
++      p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bytes);
++   }
++   free(bo);
++}
++
++void
++radv_ps5_collect_buffers(struct radv_ps5_queue *queue)
++{
++   const uint64_t first = p_atomic_read(&queue->reclaim_first);
++   if (!first || first > p_atomic_read(&queue->completed_seq))
++      return;
++
++   simple_mtx_lock(&queue->reclaim_lock);
++   struct radv_ps5_bo *bo = queue->reclaim_head;
++   struct radv_ps5_bo *last = NULL;
++   const uint64_t done = p_atomic_read(&queue->completed_seq);
++   for (struct radv_ps5_bo *p = bo; p && p->reclaim_seq <= done; p = p->reclaim_next)
++      last = p;
++   if (!last) {
++      simple_mtx_unlock(&queue->reclaim_lock);
++      return;
++   }
++   queue->reclaim_head = last->reclaim_next;
++   last->reclaim_next = NULL;
++   if (!queue->reclaim_head)
++      queue->reclaim_tail = NULL;
++   p_atomic_set(&queue->reclaim_first, queue->reclaim_head ? queue->reclaim_head->reclaim_seq : 0);
++   simple_mtx_unlock(&queue->reclaim_lock);
++
++   /* Never call the VM or allocator with the queue lock held. */
++   while (bo) {
++      struct radv_ps5_bo *next = bo->reclaim_next;
++      radv_ps5_release_buffer(bo);
++      bo = next;
++   }
++}
++
++static void
++radv_ps5_retire_buffer(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo)
++{
++   bo->ws = NULL;
++   simple_mtx_lock(&queue->reclaim_lock);
++   /* Sampling inside the lock makes concurrent enqueues monotonic. */
++   bo->reclaim_seq = p_atomic_read(&queue->submitted_seq);
++   if (bo->reclaim_seq <= p_atomic_read(&queue->completed_seq)) {
++      simple_mtx_unlock(&queue->reclaim_lock);
++      radv_ps5_release_buffer(bo);
++   } else {
++      bo->reclaim_next = NULL;
++      if (queue->reclaim_tail)
++         queue->reclaim_tail->reclaim_next = bo;
++      else {
++         queue->reclaim_head = bo;
++         p_atomic_set(&queue->reclaim_first, bo->reclaim_seq);
++      }
++      queue->reclaim_tail = bo;
++      simple_mtx_unlock(&queue->reclaim_lock);
++   }
++   radv_ps5_collect_buffers(queue);
++}
++
++/* Bound the retry to a snapshot. New producers cannot extend the wait.
++ * A failed wait never authorizes releasing an outstanding allocation. */
++static bool
++radv_ps5_reclaim_for_allocation(struct radv_ps5_queue *queue)
++{
++   simple_mtx_lock(&queue->reclaim_lock);
++   const uint64_t target = queue->reclaim_tail ? queue->reclaim_tail->reclaim_seq : 0;
++   simple_mtx_unlock(&queue->reclaim_lock);
++   if (!target || !radv_ps5_queue_wait_seq(queue, target, OS_TIMEOUT_INFINITE))
++      return false;
++   radv_ps5_collect_buffers(queue);
++   return true;
++}
++
+ static VkResult
+ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
+                        enum radeon_bo_flag flags, unsigned priority, uint64_t replay_address,
+@@ -34,6 +121,7 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    (void)priority;
+    struct radv_ps5_winsys *const ws = radv_ps5_winsys(rws);
+    *out_bo = NULL;
++   radv_ps5_collect_buffers(ws->queue);
+ 
+    /* A sparse resource: a range with nothing bound yet (radv_ps5_vrange_*),
+     * placed for capture and replay as any other buffer is. */
+@@ -41,9 +129,11 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+       struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
+       if (!bo)
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+-      if (!radv_ps5_vrange_reserve(size, flags & RADEON_FLAG_32BIT,
+-                                   (flags & RADEON_FLAG_REPLAYABLE) || replay_address, replay_address,
+-                                   &bo->memory)) {
++      const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
++      const bool window32 = flags & RADEON_FLAG_32BIT;
++      if (!radv_ps5_vrange_reserve(size, window32, replayable, replay_address, &bo->memory) &&
++          (!radv_ps5_reclaim_for_allocation(ws->queue) ||
++           !radv_ps5_vrange_reserve(size, window32, replayable, replay_address, &bo->memory))) {
+          free(bo);
+          return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       }
+@@ -68,8 +158,14 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
+    if (!bo)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
+-                  : !radv_ps5_memory_alloc(size, alignment, window32, &bo->memory)) {
++   bool allocated;
++   for (unsigned attempt = 0;; attempt++) {
++      allocated = replayable ? radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
++                             : radv_ps5_memory_alloc(size, alignment, window32, &bo->memory);
++      if (allocated || attempt || !radv_ps5_reclaim_for_allocation(ws->queue))
++         break;
++   }
++   if (!allocated) {
+       free(bo);
+       return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+@@ -110,8 +206,7 @@ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base
+    if (!bo)
+       return;
+    if (bo->sparse) {
+-      radv_ps5_vrange_release(&bo->memory);
+-      free(bo);
++      radv_ps5_retire_buffer(ws->queue, bo);
+       return;
+    }
+    /* The application's memory stays its own. */
+@@ -119,15 +214,13 @@ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base
+       free(bo);
+       return;
+    }
+-   p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bo->memory.bytes);
+    if (bo->base.initial_domain & RADEON_DOMAIN_VRAM)
+       p_atomic_add(&ws->allocated_vram, -(int64_t)bo->memory.bytes);
+    else
+       p_atomic_add(&ws->allocated_gtt, -(int64_t)bo->memory.bytes);
+    if (bo->placed)
+       radv_ps5_memory_unmap_at(bo->placed, bo->memory.bytes, false);
+-   radv_ps5_memory_free(&bo->memory);
+-   free(bo);
++   radv_ps5_retire_buffer(ws->queue, bo);
+ }
+ 
+ static void *
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index c831e64..8cf7030 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -991,6 +991,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    if (submitted != 0)
+       p_atomic_set(&queue->lost, 1);
+    simple_mtx_unlock(&queue->submit_lock);
++   radv_ps5_collect_buffers(queue);
+    if (submitted != 0) {
+       fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
+       return VK_ERROR_DEVICE_LOST;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 44eb367..fc66b42 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -69,6 +69,7 @@ radv_ps5_queue_create(void)
+       radv_ps5_memory_free(&queue->ring);
+       return;
+    }
++   simple_mtx_init(&queue->reclaim_lock, mtx_plain);
+    const char *mode = getenv("RADV_PS5_CHECKPOINTS");
+    if (mode && (!strcmp(mode, "1") || !strcmp(mode, "dense"))) {
+       const uint64_t bytes = (uint64_t)RADV_PS5_TRACE_SLOTS * RADV_PS5_TRACE_POINTS * sizeof(uint32_t);
+@@ -709,6 +710,9 @@ radv_ps5_ctx_set_pstate(struct radeon_winsys_ctx *rctx, uint32_t pstate)
+ static void
+ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+ {
++   struct radv_ps5_queue *queue = radv_ps5_winsys(rws)->queue;
++   radv_ps5_queue_poll(queue);
++   radv_ps5_collect_buffers(queue);
+    free(rws);
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 99728fd..bf9139c 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -85,6 +85,12 @@ struct radv_ps5_queue {
+    uint64_t busy_ticks;
+    uint64_t stamp_last_end;
+ 
++   /* Freed BOs stay on this process-wide queue until their last
++    * submission retires. No array growth, and no pointer to a VkDevice. */
++   simple_mtx_t reclaim_lock;
++   struct radv_ps5_bo *reclaim_head, *reclaim_tail;
++   uint64_t reclaim_first;
++
+    /* Waiters for a sync object to be submitted for signalling. */
+    mtx_t sync_lock;
+    struct u_cnd_monotonic sync_cond;
+@@ -130,6 +136,8 @@ struct radv_ps5_bo {
+    /* Host memory the application owns (buffer_from_ptr), which the buffer
+     * does not free. */
+    bool imported;
++   struct radv_ps5_bo *reclaim_next;
++   uint64_t reclaim_seq;
+ };
+ 
+ static inline struct radv_ps5_bo *
+@@ -207,6 +215,7 @@ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_cou
+ 
+ /* Direct memory held by every winsys in the process. */
+ extern uint64_t radv_ps5_allocated_bytes;
++void radv_ps5_collect_buffers(struct radv_ps5_queue *queue);
+ 
+ void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
+ void radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws);

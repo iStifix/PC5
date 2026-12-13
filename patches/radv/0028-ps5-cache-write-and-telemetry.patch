@@ -1,0 +1,319 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index f4dc626..c831e64 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -10,6 +10,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "util/disk_cache.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+@@ -1004,6 +1005,10 @@ bool
+ radv_ps5_gpu_busy_ns(uint64_t *ns)
+ {
+    struct radv_ps5_queue *const queue = radv_ps5_queue_peek();
++#if defined(ENABLE_SHADER_CACHE) && defined(RADV_PS5)
++   if (queue && queue->checkpoints)
++      disk_cache_ps5_report();
++#endif
+    if (!radv_ps5_platform_runs_gpu() || !queue || !queue->stamps.cpu)
+       return false;
+    /* The submission thread already retires records on every claim.
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index d084345..227a4fe 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -14,6 +14,7 @@
+ #include "addrlib/inc/addrtypes.h"
+ #include "addrlib/src/amdgpu_asic_addr.h"
+ #include "tools/radv_debug.h"
++#include "util/disk_cache.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+@@ -75,6 +76,9 @@ radv_ps5_queue_create(void)
+       if (trace && radv_ps5_memory_alloc(bytes, RADV_PS5_PAGE_BYTES, true, &queue->point_memory)) {
+          trace->stride = !strcmp(mode, "dense") ? 1 : 16;
+          queue->checkpoints = trace;
++#if defined(ENABLE_SHADER_CACHE) && defined(RADV_PS5)
++         disk_cache_ps5_enable_stats();
++#endif
+          fprintf(stderr, "radv/ps5: checkpoints enabled stride=%u slots=%u points=%u\n",
+                  trace->stride, RADV_PS5_TRACE_SLOTS, RADV_PS5_TRACE_POINTS);
+       } else {
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 1f43388..1df49df 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -51,6 +51,37 @@
+ #include "disk_cache.h"
+ #include "disk_cache_os.h"
+ 
++#ifdef RADV_PS5
++#include "util/os_time.h"
++
++/* Process totals include both the driver and built-in shader databases.
++ * Only count completed operations. A rejected write can also be a
++ * duplicate. Each total is monotonic, including across VkDevice changes. */
++static uint64_t ps5_hits, ps5_misses, ps5_writes, ps5_rejected;
++static unsigned ps5_stats_enabled;
++
++void
++disk_cache_ps5_enable_stats(void)
++{
++   p_atomic_set(&ps5_stats_enabled, 1);
++}
++
++void
++disk_cache_ps5_report(void)
++{
++   static int64_t next;
++   const int64_t due = p_atomic_read_relaxed(&next);
++   const int64_t now = os_time_get_nano();
++   if (now < due || p_atomic_cmpxchg(&next, due, now + INT64_C(1000000000)) != due)
++      return;
++
++   fprintf(stderr, "radv/ps5: shader cache hits=%" PRIu64 " misses=%" PRIu64
++                   " writes=%" PRIu64 " failed=%" PRIu64 "\n",
++           p_atomic_read_relaxed(&ps5_hits), p_atomic_read_relaxed(&ps5_misses),
++           p_atomic_read_relaxed(&ps5_writes), p_atomic_read_relaxed(&ps5_rejected));
++}
++#endif
++
+ /* The cache version should be bumped whenever a change is made to the
+  * structure of cache entries or the index. This will give any 3rd party
+  * applications reading the cache entries a chance to adjust to the changes.
+@@ -391,6 +422,7 @@ create_put_job(struct disk_cache *cache, const cache_key key,
+       }
+       dc_job->size = size;
+ 
++      dc_job->cache_item_metadata.keys = NULL;
+       /* Copy the cache item metadata */
+       if (cache_item_metadata) {
+          dc_job->cache_item_metadata.type = cache_item_metadata->type;
+@@ -409,7 +441,6 @@ create_put_job(struct disk_cache *cache, const cache_key key,
+          }
+       } else {
+          dc_job->cache_item_metadata.type = CACHE_ITEM_TYPE_UNKNOWN;
+-         dc_job->cache_item_metadata.keys = NULL;
+       }
+    }
+ 
+@@ -457,7 +488,13 @@ cache_put(void *job, void *gdata, int thread_index)
+    } else if (dc_job->cache->type == DISK_CACHE_SINGLE_FILE) {
+       disk_cache_write_item_to_disk_foz(dc_job);
+    } else if (dc_job->cache->type == DISK_CACHE_DATABASE) {
++#ifdef RADV_PS5
++      bool written = disk_cache_db_write_item_to_disk(dc_job);
++      if (unlikely(p_atomic_read_relaxed(&ps5_stats_enabled)))
++         p_atomic_inc(written ? &ps5_writes : &ps5_rejected);
++#else
+       disk_cache_db_write_item_to_disk(dc_job);
++#endif
+    } else if (dc_job->cache->type == DISK_CACHE_MULTI_FILE) {
+       filename = disk_cache_get_cache_filename(dc_job->cache, dc_job->key);
+       if (filename == NULL)
+@@ -595,6 +632,9 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
+       util_queue_fence_init(&dc_job->fence);
+       util_queue_add_job(&cache->cache_queue, dc_job, &dc_job->fence,
+                          cache_put, destroy_put_job_nocopy, dc_job->size);
++   } else {
++      /* Ownership transferred at entry, including metadata allocation failures. */
++      free(data);
+    }
+ }
+ 
+@@ -616,6 +656,10 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
+          buf = disk_cache_load_item_foz(cache, key, size);
+       } else if (cache->type == DISK_CACHE_DATABASE) {
+          buf = disk_cache_db_load_item(cache, key, size);
++#ifdef RADV_PS5
++         if (unlikely(p_atomic_read_relaxed(&ps5_stats_enabled)))
++            p_atomic_inc(buf ? &ps5_hits : &ps5_misses);
++#endif
+       } else if (cache->type == DISK_CACHE_MULTI_FILE) {
+          char *filename = disk_cache_get_cache_filename(cache, key);
+          if (filename)
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index 94681b7..c31364e 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -135,6 +135,11 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ 
+ #ifdef ENABLE_SHADER_CACHE
+ 
++#ifdef RADV_PS5
++void disk_cache_ps5_enable_stats(void);
++void disk_cache_ps5_report(void);
++#endif
++
+ /**
+  * Create a new cache object.
+  *
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 3bdb516..902beaf 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -724,24 +724,21 @@ create_cache_item_header_and_blob(struct disk_cache_put_job *dc_job,
+                                   struct blob *cache_blob)
+ {
+ 
+-   /* Compress the cache item data */
+-   size_t max_buf = util_compress_max_compressed_len(dc_job->size);
+-   size_t compressed_size;
+-   void *compressed_data;
+-
+-   if (dc_job->cache->compression_disabled) {
+-      compressed_size = dc_job->size;
+-      compressed_data = dc_job->data;
+-   } else {
+-      compressed_data = malloc(max_buf);
+-      if (compressed_data == NULL)
+-         return false;
+-      compressed_size =
+-         util_compress_deflate(dc_job->data, dc_job->size,
+-                              compressed_data, max_buf);
+-      if (compressed_size == 0)
+-         goto fail;
+-   }
++   /* A database entry has 32-bit lengths. Reserve the complete worst-case
++    * record once. The blob helpers still own metadata layout and alignment.
++    * Leave room for zlib's empty stream as well as nonempty input. */
++   const struct cache_item_metadata *md = &dc_job->cache_item_metadata;
++   if (dc_job->size > UINT32_MAX || dc_job->cache->driver_keys_blob_size > UINT32_MAX)
++      return false;
++   const size_t capacity = dc_job->cache->compression_disabled ? dc_job->size :
++                           MAX2(util_compress_max_compressed_len(dc_job->size), 16u);
++   const uint64_t metadata = md->type == CACHE_ITEM_TYPE_GLSL ?
++      sizeof(uint32_t) + (uint64_t)md->num_keys * sizeof(cache_key) : 0;
++   const uint64_t bound = (uint64_t)dc_job->cache->driver_keys_blob_size +
++      3 + sizeof(uint32_t) + metadata + sizeof(struct cache_entry_file_data) + capacity;
++   if (capacity > UINT32_MAX || bound > INTPTR_MAX || blob_reserve_bytes(cache_blob, bound) < 0)
++      return false;
++   cache_blob->size = 0;
+ 
+    /* Copy the driver_keys_blob, this can be used find information about the
+     * mesa version that produced the entry or deal with hash collisions,
+@@ -749,50 +746,49 @@ create_cache_item_header_and_blob(struct disk_cache_put_job *dc_job,
+     */
+    if (!blob_write_bytes(cache_blob, dc_job->cache->driver_keys_blob,
+                          dc_job->cache->driver_keys_blob_size))
+-      goto fail;
++      return false;
+ 
+    /* Write the cache item metadata. This data can be used to deal with
+     * hash collisions, as well as providing useful information to 3rd party
+     * tools reading the cache files.
+     */
+    if (!blob_write_uint32(cache_blob, dc_job->cache_item_metadata.type))
+-      goto fail;
++      return false;
+ 
+    if (dc_job->cache_item_metadata.type == CACHE_ITEM_TYPE_GLSL) {
+       if (!blob_write_uint32(cache_blob, dc_job->cache_item_metadata.num_keys))
+-         goto fail;
++         return false;
+ 
+       size_t metadata_keys_size =
+          dc_job->cache_item_metadata.num_keys * sizeof(cache_key);
+-      if (!blob_write_bytes(cache_blob, dc_job->cache_item_metadata.keys[0],
++      if (!blob_write_bytes(cache_blob, md->keys,
+                             metadata_keys_size))
+-         goto fail;
++         return false;
+    }
+ 
+-   /* Create CRC of the compressed data. We will read this when restoring the
+-    * cache and use it to check for corruption.
+-    */
+-   struct cache_entry_file_data cf_data;
+-   cf_data.crc32 = util_hash_crc32(compressed_data, compressed_size);
+-   cf_data.uncompressed_size = dc_job->size;
+-
+-   if (!blob_write_bytes(cache_blob, &cf_data, sizeof(cf_data)))
+-      goto fail;
+-
+-   /* Finally copy the compressed cache blob */
+-   if (!blob_write_bytes(cache_blob, compressed_data, compressed_size))
+-      goto fail;
+-
+-   if (!dc_job->cache->compression_disabled)
+-      free(compressed_data);
+-
+-   return true;
+-
+- fail:
+-   if (!dc_job->cache->compression_disabled)
+-      free(compressed_data);
++   /* Deflate directly behind the header, then publish only the bytes
++    * written. The CRC and the disk layout are unchanged. */
++   const intptr_t header = blob_reserve_bytes(cache_blob, sizeof(struct cache_entry_file_data));
++   if (header < 0)
++      return false;
++   uint8_t *payload = cache_blob->data + cache_blob->size;
++   size_t written;
++   if (dc_job->cache->compression_disabled) {
++      written = dc_job->size;
++      if (written)
++         memcpy(payload, dc_job->data, written);
++   } else {
++      written = util_compress_deflate(dc_job->data, dc_job->size, payload, capacity);
++      if (!written || written > capacity)
++         return false;
++   }
+ 
+-   return false;
++   const struct cache_entry_file_data cf_data = {
++      .crc32 = util_hash_crc32(payload, written),
++      .uncompressed_size = dc_job->size,
++   };
++   cache_blob->size += written;
++   return blob_overwrite_bytes(cache_blob, header, &cf_data, sizeof(cf_data));
+ }
+ 
+ void
+@@ -1095,8 +1091,10 @@ disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job)
+    struct blob cache_blob;
+    blob_init(&cache_blob);
+ 
+-   if (!create_cache_item_header_and_blob(dc_job, &cache_blob))
++   if (!create_cache_item_header_and_blob(dc_job, &cache_blob)) {
++      blob_finish(&cache_blob);
+       return false;
++   }
+ 
+    bool r = foz_write_entry(&dc_job->cache->foz_db, dc_job->key,
+                             cache_blob.data, cache_blob.size);
+@@ -1242,8 +1240,10 @@ disk_cache_db_write_item_to_disk(struct disk_cache_put_job *dc_job)
+    struct blob cache_blob;
+    blob_init(&cache_blob);
+ 
+-   if (!create_cache_item_header_and_blob(dc_job, &cache_blob))
++   if (!create_cache_item_header_and_blob(dc_job, &cache_blob)) {
++      blob_finish(&cache_blob);
+       return false;
++   }
+ 
+    bool r = mesa_cache_db_multipart_entry_write(&dc_job->cache->cache_db,
+                                                 dc_job->key, cache_blob.data,
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index 97f184c..c54c8b4 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -444,7 +444,14 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
+             disk_cache_compute_key(disk_cache, object->key_data,
+                                    object->key_size, cache_key);
+ 
++#if defined(RADV_PS5) && defined(ENABLE_SHADER_CACHE)
++            /* This serialization has no further readers. Let the worker
++             * free it, without trimming or copying the allocation. */
++            disk_cache_put_nocopy(disk_cache, cache_key, blob.data, blob.size, NULL);
++            blob.data = NULL;
++#else
+             disk_cache_put(disk_cache, cache_key, blob.data, blob.size, NULL);
++#endif
+          }
+ 
+          blob_finish(&blob);
