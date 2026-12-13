@@ -34,6 +34,7 @@ python3 tools/update-po.py --check
 # The issue Actions' scripts (.github/scripts).
 python3 tests/test_github_scripts.py >/dev/null
 python3 tests/test_pc5_perf.py
+python3 -B tests/test_build_pair.py
 cjk=()
 [[ -f $B/downloads/DroidSansFallbackFull.ttf ]] && cjk+=(--cjk "$B/downloads/DroidSansFallbackFull.ttf")
 [[ -f $B/downloads/NotoSansKR-Regular.otf && -f $B/downloads/NotoSansKR-Bold.otf ]] &&
@@ -192,6 +193,10 @@ cc "${common[@]}" -I"$mbedtls/include" "$config" -O1 -g -fsanitize=address,undef
     tests/test_steam_download.c title/pc5_base.c title/pc5_json.c title/pc5_lzma.c title/pc5_zstd.c title/pc5_cab.c title/pc5_zip.c title/pc5_stb.c title/pc5_net.c title/pc5_steam_wire.c title/pc5_steam_crypto.c title/pc5_steam_cm.c title/pc5_steam_auth.c title/pc5_steam_app.c title/pc5_steam_depot.c "$out/libmbedtls-pc5.a" -lm -lpthread \
     -o "$out/test_steam_download"
 "$out/test_steam_download" "$out/steam-download"
+cc "${common[@]}" -I"$mbedtls/include" "$config" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -DPC5_HEAP_ONLY -ffunction-sections -fdata-sections -Wl,--gc-sections tests/test_steam_plan.c title/pc5_base.c \
+    title/pc5_steam_wire.c "$out/libmbedtls-pc5.a" -lm -lpthread -o "$out/test_steam_plan"
+"$out/test_steam_plan"
 
 # PC5's Steam Online bridge: the tickets it gives the steam_api64.dll proxy, with Steam made up.
 cc "${common[@]}" -I"$mbedtls/include" "$config" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DPC5_HEAP_ONLY \

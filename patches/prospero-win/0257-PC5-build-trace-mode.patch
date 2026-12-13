@@ -1,0 +1,167 @@
+From 311f63be4193b6e204384e02c5727f5939e4240b Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 17:28:22 +0700
+Subject: [PATCH] PC5: gate performance samples and Wine startup diagnostics at
+ compile time
+
+---
+ native/wine64_main.c          | 13 +++++++++++--
+ tools/build_wine_ps5.sh       |  2 +-
+ tools/link_radv_prx.sh        |  2 +-
+ wine/ps5/pw_vulkan_radv.c     |  8 ++++++++
+ wine/ps5/pw_wine_file_cache.h |  4 ++++
+ 5 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+index 920bfbe..3dd48ff 100644
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -206,10 +206,17 @@ static void find_title_id(void)
+ #define PW_WINE64_ROOT_DATA "/data/prospero-win"            /* when /data is granted */
+ #endif
+ #define PW_WINE64_ROOT_SANDBOX "/download0/prospero-win"    /* sandbox fallback */
++#ifndef PC5_TRACE
++#define PC5_TRACE 0
++#endif
+ #ifndef PW_WINE64_DEBUG
+ /* No +seh: WoW64 callback returns unwind with 80000026 many times a second
+  * and would flood the sink. */
++#if PC5_TRACE
+ #define PW_WINE64_DEBUG "err+all,+loaddll,+process"
++#else
++#define PW_WINE64_DEBUG "-all,err+all"
++#endif
+ #endif
+ #ifndef PW_WINE64_SECONDS
+ /* A game closes itself this long after it started; 0 lets it run until it
+@@ -1784,7 +1791,7 @@ int main(int argc, char **argv)
+     static char radv_cache[PW_WINE_LIBRARY_PATH + 16];
+     enum { PC5_FIXED_ENV = 0 };
+ #endif
+-    enum { WINE64_FIXED_ENV_COUNT = 7 + PC5_FIXED_ENV,
++    enum { WINE64_FIXED_ENV_COUNT = 6 + PC5_FIXED_ENV + PC5_TRACE,
+            WINE64_PROFILE_ENV_CAPACITY = 5 + PW_GAME_GRAPHICS_ENV_MAX + PW_GAME_RUNTIME_ENV_MAX + PW_GAME_CPU_ENV_MAX +
+                                          PW_GAME_CLOCK_ENV_MAX + PW_GAME_DEBUG_ENV_MAX };
+     static PwWineStartEnv extra[WINE64_FIXED_ENV_COUNT + WINE64_PROFILE_ENV_CAPACITY] = {
+@@ -1794,7 +1801,9 @@ int main(int argc, char **argv)
+         { "WINEARCH", "wow64" },
+         { "HOME", prefix },
+         { "USER", "prospero" },
++#if PC5_TRACE
+         { "WINE_PS5_TRACE_STARTUP", "1" },  /* patch 0560: name startup steps */
++#endif
+         { "WINE_PS5_VIEW", view },          /* patch 0430: the game's windows, or the desktop */
+         /* RADV's shader cache. The driver's PS5 layer would put it under
+          * /app0, which this title cannot write, and then run without one:
+@@ -2592,7 +2601,7 @@ int main(int argc, char **argv)
+             restart_title(NULL, launch.cycle + 1u, "close-timeout");
+             break;
+         }
+-        if (tick % 60 == 0) {
++        if (PC5_TRACE && tick % 60 == 0) {
+             uint64_t v[16] = { 0 };
+             long blocks_in, blocks_out;
+ 
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+index 652173e..5f5e8aa 100644
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -347,7 +347,7 @@ done
+ # ntdll's anonymous memory comes from direct memory (patch 0600).
+ dmem=""
+ for unit in pw_wine_dmem pw_wine_dmem_ps5; do
+-    "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
++    "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -DPC5_TRACE="${PC5_TRACE:-0}" \
+         -c "$root/wine/ps5/$unit.c" -o "$work/heap/$unit.o" || fail "cannot compile $unit.c"
+     dmem="$dmem $work/heap/$unit.o"
+ done
+diff --git a/tools/link_radv_prx.sh b/tools/link_radv_prx.sh
+index 5708c21..b2ef0c6 100644
+--- a/tools/link_radv_prx.sh
++++ b/tools/link_radv_prx.sh
+@@ -59,7 +59,7 @@ for name in libSceAgc libSceAgcDriver; do
+     "$sdk/bin/prospero-lld" --shared -soname "$name.prx" -o "$work/stubs/$name.so" "$work/obj/${name}_stub.o"
+ done
+ "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$install/include" -I"$root/wine/ps5" \
+-    -c "$root/wine/ps5/pw_vulkan_radv.c" -o "$work/obj/pw_vulkan_radv.o"
++    -DPC5_TRACE="${PC5_TRACE:-0}" -c "$root/wine/ps5/pw_vulkan_radv.c" -o "$work/obj/pw_vulkan_radv.o"
+ # The entry-point profile behind the shim (wine/ps5/pw_vk_radv_profile.h).
+ for unit in pw_vk_radv_profile pw_vk_radv_profile_wrap; do
+     "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$install/include" -I"$root/wine/ps5" \
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+index 9531891..e621594 100644
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -421,10 +421,12 @@ int __wrap_sceVideoOutSubmitFlip(int32_t handle, int32_t buffer_index, uint32_t
+ 
+     if (result == 0) {
+         pc5_lock();
++#if PC5_TRACE
+         const uint64_t now = pc5_now_ns();
+         if (pc5.last_flip && now > pc5.last_flip)
+             pw_pc5_pacing_note(&pc5.pacing, now - pc5.last_flip);
+         pc5.last_flip = now;
++#endif
+         pc5.shown = buffer_index;
+         pc5.flips++;
+         pc5_unlock();
+@@ -497,7 +499,9 @@ void pw_pc5_hud_tick(void)
+ {
+     int handle = __atomic_load_n(&videoout_handle, __ATOMIC_ACQUIRE), show = 0, second = 0;
+     PwPc5HudStats stats;
++#if PC5_TRACE
+     PwPc5Pacing sample;
++#endif
+     uint64_t now = pc5_now_ns();
+ 
+     if (handle < 0) return;
+@@ -521,13 +525,16 @@ void pw_pc5_hud_tick(void)
+             stats.seconds = ++pc5.hud_seconds;
+             show = pc5.hud_lines != 0;
+             second = 1;
++#if PC5_TRACE
+             sample = pc5.pacing;
+             memset(&pc5.pacing, 0, sizeof(pc5.pacing));
++#endif
+         }
+     }
+     pc5_unlock();
+     /* Query the driver's cumulative counters once per second outside the lock. */
+     stats.gpu_percent = second ? pc5_gpu_percent(now, second == 2) : -1;
++#if PC5_TRACE
+     if (second == 1) {
+         uint64_t created, pages, maps, fallbacks, other, submits;
+         uint64_t backing_us = 0, clear_us = 0;
+@@ -546,6 +553,7 @@ void pw_pc5_hud_tick(void)
+                 pw_pc5_pacing_percentile(&sample, 50), pw_pc5_pacing_percentile(&sample, 95),
+                 pw_pc5_pacing_percentile(&sample, 99), sample.max_us, sample.over25, sample.over50, counters);
+     }
++#endif
+     if (show) {
+         cursor_lock();
+         pc5_hud_show_locked(handle, &stats);
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index 364c577..ec6a058 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -412,9 +412,12 @@ int __wine_ps5_file_fault(void *opaque, const void *address)
+     size_t delta = (uintptr_t)address - v->base;
+     int saved = errno;
+     if (delta < v->size && file_slot_id(v, (unsigned)(delta / FILE_BLOCK))) return 0;
++#if !defined(PC5_TRACE) || PC5_TRACE
+     struct timespec start, end;
+     clock_gettime(CLOCK_MONOTONIC, &start);
++#endif
+     int ret = delta < v->size ? file_fill(v, (unsigned)(delta / FILE_BLOCK), -1) : -1;
++#if !defined(PC5_TRACE) || PC5_TRACE
+     clock_gettime(CLOCK_MONOTONIC, &end);
+     uint64_t us = ((end.tv_sec - start.tv_sec) * INT64_C(1000000000) + end.tv_nsec - start.tv_nsec) / 1000;
+     CACHE_ADD(cache_time_us, us);
+@@ -422,6 +425,7 @@ int __wine_ps5_file_fault(void *opaque, const void *address)
+     uint64_t worst = CACHE_GET(cache_worst_us);
+     while (us > worst && !__atomic_compare_exchange_n(&cache_worst_us, &worst, us, 0,
+                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
++#endif
+     if (ret) CACHE_ADD(cache_errors, 1);
+     errno = saved;
+     return ret;

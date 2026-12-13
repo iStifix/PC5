@@ -1,0 +1,140 @@
+From 1320d4a499b078d4c989c28bae25e6aa9bf17c0a Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 17:28:22 +0700
+Subject: [PATCH] radv/ps5: select checkpoint and timing instrumentation at
+ build time
+
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_bo.c     | 24 +++++++++++++--------
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c     |  2 ++
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c |  4 ++++
+ 3 files changed, 21 insertions(+), 9 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index cf78152..ec2ffac 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -22,6 +22,11 @@
+ 
+ uint64_t radv_ps5_allocated_bytes;
+ 
++/* Host fixtures also exercise the diagnostic counters. */
++#ifndef PC5_TRACE
++#define PC5_TRACE 1
++#endif
++
+ #if defined(__SSE2__) && (defined(__PROSPERO__) || defined(PC5_TEST_STREAM_CLEAR))
+ #include <emmintrin.h>
+ #endif
+@@ -256,7 +261,7 @@ radv_ps5_take_page(struct radv_ps5_queue *queue)
+       /* A slow mapping must not block unrelated producers or retirement.
+        * Use the ordinary one-buffer path when the budget is exhausted. */
+       if (queue->ready_limit < RADV_PS5_SLAB_BYTES) {
+-         p_atomic_inc(&queue->window_fallbacks);
++         if (PC5_TRACE) p_atomic_inc(&queue->window_fallbacks);
+          simple_mtx_unlock(&queue->reclaim_lock);
+          return NULL;
+       }
+@@ -265,21 +270,22 @@ radv_ps5_take_page(struct radv_ps5_queue *queue)
+       slab = calloc(1, sizeof(*slab));
+       if (!slab || !radv_ps5_memory_alloc(RADV_PS5_SLAB_BYTES, RADV_PS5_PAGE_BYTES, true, &slab->backing)) {
+          free(slab);
+-         p_atomic_inc(&queue->window_fallbacks);
++         if (PC5_TRACE) p_atomic_inc(&queue->window_fallbacks);
+          return NULL;
+       }
+       slab->available = UINT64_MAX;
+       p_atomic_add(&radv_ps5_allocated_bytes, RADV_PS5_SLAB_BYTES);
+       simple_mtx_lock(&queue->reclaim_lock);
+       radv_ps5_link_partial(queue, slab);
+-      p_atomic_inc(&queue->window_maps);
++      if (PC5_TRACE) p_atomic_inc(&queue->window_maps);
+    }
+    const unsigned page = __builtin_ctzll(slab->available);
+    slab->available &= slab->available - 1;
+    if (!slab->available)
+       radv_ps5_unlink_partial(slab);
+    /* Writers are serialized by reclaim_lock. A release store suffices. */
+-   p_atomic_set(&queue->window_pages, p_atomic_read(&queue->window_pages) + 1);
++   if (PC5_TRACE)
++      p_atomic_set(&queue->window_pages, p_atomic_read(&queue->window_pages) + 1);
+    simple_mtx_unlock(&queue->reclaim_lock);
+ 
+    const int64_t offset = page * RADV_PS5_PAGE_BYTES;
+@@ -469,7 +475,7 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    const bool window32 = flags & RADEON_FLAG_32BIT;
+    const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
+ 
+-   const uint64_t begin = os_time_get_nano();
++   const uint64_t begin = PC5_TRACE ? os_time_get_nano() : 0;
+    const bool ordinary = !replayable && size && !p_atomic_read(&ws->queue->lost) &&
+                          !(alignment & (alignment - 1)) &&
+                          !(flags & (RADEON_FLAG_ENCRYPTED | RADEON_FLAG_IMPLICIT_SYNC |
+@@ -481,7 +487,7 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+           (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) &&
+           (priority == RADV_BO_PRIORITY_UPLOAD_BUFFER || priority == RADV_BO_PRIORITY_DESCRIPTOR))
+          bo = radv_ps5_take_page(ws->queue);
+-      else
++      else if (PC5_TRACE)
+          p_atomic_inc(&ws->queue->window_other);
+    }
+    const bool reused = bo != NULL;
+@@ -515,12 +521,12 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+     * both: an event's buffer is never written before its first status read
+     * (dEQP-VK.api.command_buffers.submit_count_equal_zero read a stale 1).
+     * The GPU reads through the CPU's writes only once they are in memory. */
+-   const uint64_t backed = os_time_get_nano();
++   const uint64_t backed = PC5_TRACE ? os_time_get_nano() : 0;
+    if ((flags & RADEON_FLAG_ZERO_VRAM) || (domain & RADEON_DOMAIN_GTT)) {
+       radv_ps5_clear_range(bo->memory.cpu, size, bo->slab != NULL);
+-      p_atomic_add(&clearing_ns, os_time_get_nano() - backed);
++      if (PC5_TRACE) p_atomic_add(&clearing_ns, os_time_get_nano() - backed);
+    }
+-   p_atomic_add(&backing_ns, backed - begin);
++   if (PC5_TRACE) p_atomic_add(&backing_ns, backed - begin);
+ 
+    if (!reused)
+       p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 7fca138..f2c31d5 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -971,6 +971,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+       return VK_ERROR_DEVICE_LOST;
+    }
+    const unsigned parts = layout.parts;
++#if !defined(PC5_TRACE) || PC5_TRACE
+    /* Coherent, numeric diagnostics for the next stalled sequence. The
+     * logging thread cannot acquire submit_lock from a queue wait. */
+    const unsigned audit = seq % RADV_PS5_MAX_IN_FLIGHT;
+@@ -980,6 +981,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    p_atomic_set(&queue->trace[audit].streams, submit->cs_count);
+    p_atomic_set(&queue->trace[audit].waits, wait_count);
+    p_atomic_set(&queue->trace[audit].seq, seq);
++#endif
+    p_atomic_set(&queue->submitted_seq, seq);
+    const uint32_t *starts = words + count;
+    int submitted = 0;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 95b1f22..d3156b6 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -70,7 +70,10 @@ radv_ps5_queue_create(void)
+       return;
+    }
+    simple_mtx_init(&queue->reclaim_lock, mtx_plain);
++#if PC5_TRACE
+    const char *mode = getenv("RADV_PS5_CHECKPOINTS");
++   if (!mode)
++      mode = "1";
+    if (mode && (!strcmp(mode, "1") || !strcmp(mode, "dense"))) {
+       const uint64_t bytes = (uint64_t)RADV_PS5_TRACE_SLOTS * RADV_PS5_TRACE_POINTS * sizeof(uint32_t);
+       struct radv_ps5_trace *trace = calloc(1, sizeof(*trace));
+@@ -87,6 +90,7 @@ radv_ps5_queue_create(void)
+          fprintf(stderr, "radv/ps5: checkpoint storage unavailable\n");
+       }
+    }
++#endif
+    p_atomic_set(&radv_ps5_queue_instance, queue);
+ }
+ 

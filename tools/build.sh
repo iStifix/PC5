@@ -4,6 +4,7 @@
 # patch and title/, its Wine, RADV and Mesa Zink for the console, VKD3D-Proton, and the app.
 #
 #   tools/build.sh [PIECE...]      build these pieces, in the order below (default: all)
+#   tools/build.sh pair            verify and replace the Debug and Release ZIPs together
 #   tools/build.sh key PIECE...    each piece's key: a fingerprint of all it is built from
 #   tools/build.sh paths PIECE...  what each piece leaves for the pieces after it
 #   tools/build.sh work PIECE...   what a piece keeps to build again in less time
@@ -38,6 +39,7 @@
 # PC5_RELEASE=DIR puts the app there instead of release/ (on a shared build machine, say
 # /mnt/media/builder/releases/PC5); PC5_BUILD_DIR=DIR builds there instead of .build/.
 # PC5_ZINK_JOBS sets Zink's jobs (default 2).
+# PC5_TRACE=1 builds the tracing variant. Release is the default.
 #
 # On Debian 13 or Ubuntu 24.04 (x86-64) with tools/packages.txt installed it runs here, as
 # root or a user who can write the repo; anywhere else it runs itself inside
@@ -47,6 +49,11 @@ set -euo pipefail
 here=$(realpath -- "$(dirname -- "$0")/..")
 release=$(realpath -m -- "${PC5_RELEASE:-$here/release}")
 B=$(realpath -m -- "${PC5_BUILD_DIR:-$here/.build}")
+export PC5_TRACE=${PC5_TRACE:-0}
+case "$PC5_TRACE" in
+    0|1) ;;
+    *) echo "PC5_TRACE must be 0 or 1" >&2; exit 2 ;;
+esac
 
 # ---- the projects, each at a fixed commit ------------------------------------------
 PW_URL=https://github.com/mpereiraesaa/prospero-win.git
@@ -140,7 +147,7 @@ STEPS="sources title radv tools hostwine wineps5 dxvk vkd3d zink package app bun
 # The pieces with a key: built again only when it changes. GitHub's build keeps what each
 # leaves (paths) under its key, and builds only the pieces whose key it hasn't kept.
 KEYED="title radv tools hostwine wineps5 dxvk vkd3d zink"
-COMMANDS="key paths work ci toolchain"
+COMMANDS="pair key paths work ci toolchain"
 
 # ---- here on Debian 13 or Ubuntu 24.04, else in the build image ----------------------
 supported() {
@@ -153,7 +160,7 @@ if [[ -z ${PC5_IN_IMAGE:-} ]] && ! supported; then
     mkdir -p "$B" "$release"
     docker build -q -t pc5-build "$here/tools" >/dev/null
     exec docker run --rm -v "$here:/PC5" -v "$release:$release" -v "$B:$B" -w /PC5 -e PC5_IN_IMAGE=1 \
-        -e PC5_RELEASE="$release" -e PC5_BUILD_DIR="$B" -e PC5_ZINK_JOBS="${PC5_ZINK_JOBS:-2}" pc5-build tools/build.sh "$@"
+        -e PC5_RELEASE="$release" -e PC5_BUILD_DIR="$B" -e PC5_TRACE -e PC5_ZINK_JOBS="${PC5_ZINK_JOBS:-2}" pc5-build tools/build.sh "$@"
 fi
 
 export LC_ALL=C TZ=UTC
@@ -481,7 +488,7 @@ step_title() {
     /usr/lib/llvm-18/bin/llvm-ar rcs "$tls/libmbedtls-pc5.a" "$tls"/*.o
     sources=$(cd "$PW" && ls native/pc5*.c | tr '\n' ' ')
     (cd "$PW" && PW_TITLE_ID=$TITLE PW_LAPY_DIR=$helper PW_EXTRA_SOURCES="$sources" \
-        PW_EXTRA_CFLAGS="-DPW_PC5=1 -DFRIBIDI_LIB_STATIC -I$bidi_source/lib -I$bidi_source/pc5-config -DPC5_VIDEO_FFMPEG=1 -DPC5_FFMPEG_EAGAIN=$video_eagain -I$video_ffmpeg/include -I$PW/wine/ps5 -I$mbedtls/include $config" \
+        PW_EXTRA_CFLAGS="-DPW_PC5=1 -DPC5_TRACE=$PC5_TRACE -DFRIBIDI_LIB_STATIC -I$bidi_source/lib -I$bidi_source/pc5-config -DPC5_VIDEO_FFMPEG=1 -DPC5_FFMPEG_EAGAIN=$video_eagain -I$video_ffmpeg/include -I$PW/wine/ps5 -I$mbedtls/include $config" \
         PW_EXTRA_LIBS="$bidi/libfribidi-pc5.a $tls/libmbedtls-pc5.a $B/video_ffmpeg_shim.o $video_ffmpeg/lib/libavformat.a $video_ffmpeg/lib/libavcodec.a $video_ffmpeg/lib/libswscale.a $B/video-avutil.a --wrap=pthread_create --version-script=$B/video-local.map" \
         PS5_NATIVE_FOUNDATION="$foundation" PW_FOUNDATION_READY=1 tools/build_native.sh)
     # The loader for a program a game starts, a process of its own (title/pc5_children.h):
@@ -524,6 +531,13 @@ step_radv() {
     rm -f "$index"
     GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" read-tree "$pin"
     GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" apply --cached "$here"/patches/radv/*.patch
+    # Include the mode in the actual Mesa tree as well as the outer key.
+    # The incremental RADV builder only sees this tree's commit ID.
+    local hdr=src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h blob
+    blob=$({ printf '#define PC5_TRACE %s\n' "$PC5_TRACE"
+             GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" show ":$hdr"
+           } | git -C "$B/PS5_Mesa" hash-object -w --stdin)
+    GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" update-index --cacheinfo "100644,$blob,$hdr"
     tree=$(GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" write-tree)
     rm -f "$index"
     rev=$(GIT_AUTHOR_NAME=PC5 GIT_AUTHOR_EMAIL=pc5@invalid GIT_AUTHOR_DATE=2026-10-25T00:00:00Z \
@@ -937,11 +951,11 @@ key_of() { # piece
     # Since 2.2.6 with PC5's patches/zink on it.
     zink) echo "zink-$(cat "$PW/tools/build_mesa_zink.sh" "$PW/tools/mesa_zink_manifest.py" "$here/patches/zink"/*.patch |
                      sha256sum | cut -c1-16)"; return ;;
-    title) hash=$(printf '%s\n' "$(git -C "$PW" rev-parse 'HEAD^{tree}')" "$BOILERPLATE_URL" "$LAPY_URL" "$LAPY_COMMIT" \
+    title) hash=$(printf '%s\n' "trace=$PC5_TRACE" "$(git -C "$PW" rev-parse 'HEAD^{tree}')" "$BOILERPLATE_URL" "$LAPY_URL" "$LAPY_COMMIT" \
                   "$MBEDTLS_VERSION" "$(commands step_title need_sdk)" \
                   "$(find "$here/third_party/fribidi-1.0.18" -type f -print0 | sort -z | xargs -0 cat | sha256sum | cut -c1-64)" \
                   "$(sha256sum "$here/tools/build-fribidi.sh" | cut -c1-64)") ;;
-    radv) hash=$(printf '%s\n' "$VULKAN_COMMIT" "$(patches_id radv)" "$(pwid tools/mesa_zink_requirements.txt)" \
+    radv) hash=$(printf '%s\n' "trace=$PC5_TRACE" "$VULKAN_COMMIT" "$(patches_id radv)" "$(pwid tools/mesa_zink_requirements.txt)" \
                  "$(commands step_radv)") ;;
     tools) hash=$(printf '%s\n' "$WINE_URL" "$(pwid wine)" "$(pwid tools)" "$(commands step_tools)") ;;
     hostwine) hash=$(printf '%s\n' "$WINE_URL" "$(pwid wine)" "$(pwid tools)" "$(commands step_hostwine)") ;;
@@ -999,6 +1013,9 @@ quiet_pw() {
 }
 
 case ${1:-} in
+pair)
+    [[ $# == 1 ]] || { echo "usage: tools/build.sh pair" >&2; exit 2; }
+    exec python3 "$here/tools/build-pair.py" "$release" "$B" ;;
 key) shift; quiet_pw; for piece; do key_of "$piece"; done; exit 0 ;;
 paths) shift; for piece; do paths_of "$piece"; done; exit 0 ;;
 work) shift; for piece; do work_of "$piece"; done; exit 0 ;;
