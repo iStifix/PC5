@@ -27,6 +27,7 @@ struct Cm {
     volatile int *cancel;
     /* the logon's answer */
     int logon_done, logon_eresult;
+    char user_country[3], ip_country[3];
     /* the licenses */
     SteamLicense *licenses;
     int license_count, licenses_done;
@@ -198,6 +199,17 @@ static int handle(Cm *cm, const uint8_t *frame, size_t size, int depth)
             if (f.field == 1 && f.wire == 0) eresult = (int32_t)f.value;
             else if (f.field == 2 && f.wire == 0) legacy = (int32_t)f.value;
             else if (f.field == 3 && f.wire == 0) hb = (int32_t)f.value;
+            else if ((f.field == 16 || f.field == 21) && f.wire == 2 && f.size == 2) {
+                unsigned char a = f.data[0], b = f.data[1];
+                if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
+                if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
+                if (a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z') {
+                    char *code = f.field == 16 ? cm->user_country : cm->ip_country;
+                    code[0] = (char)a;
+                    code[1] = (char)b;
+                    code[2] = 0;
+                }
+            }
             else if (f.field == 4 && f.wire == 0) dep_ip = (uint32_t)f.value;
             else if (f.field == 15 && f.wire == 2) {
                 PbReader ipr;
@@ -400,13 +412,20 @@ int cm_job(Cm *cm, int emsg, const char *target, const Pc5Buf *body, int (*on_an
     cm->answer_context = context;
     cm->job_done = 0;
     cm->job_eresult = 1;
-    if (cm_send(cm, emsg, job, target, body)) return -1;
+    if (cm_send(cm, emsg, job, target, body)) {
+        cm->waiting_job = 0;
+        cm->on_answer = NULL;
+        cm->answer_context = NULL;
+        return -1;
+    }
     uint64_t until = now_ms() + (uint64_t)timeout_ms;
     while (!cm->job_done && now_ms() < until) {
         if (cm->cancel && __atomic_load_n(cm->cancel, __ATOMIC_ACQUIRE)) break;
         if (pump(cm, 250)) break;
     }
     cm->waiting_job = 0;
+    cm->on_answer = NULL;
+    cm->answer_context = NULL;
     if (eresult) *eresult = cm->job_eresult;
     return cm->job_done ? 0 : -1;
 }
@@ -430,6 +449,11 @@ const SteamLicense *cm_licenses(Cm *cm, int *count)
 uint64_t cm_steamid(Cm *cm)
 {
     return cm->steamid;
+}
+
+const char *cm_store_country(const Cm *cm)
+{
+    return cm->user_country[0] ? cm->user_country : cm->ip_country;
 }
 
 uint32_t cm_public_ip(Cm *cm)

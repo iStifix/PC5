@@ -121,6 +121,7 @@ int cm_pump(Cm *cm, int wait_ms);
 /* The licenses Steam pushed after the logon. */
 const SteamLicense *cm_licenses(Cm *cm, int *count);
 uint64_t cm_steamid(Cm *cm);
+const char *cm_store_country(const Cm *cm);
 uint32_t cm_public_ip(Cm *cm);
 uint64_t cm_connect_ms(Cm *cm);
 int cm_logged_on(Cm *cm);

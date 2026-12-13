@@ -90,7 +90,7 @@ static void clean_game_name(char *s)
 enum { STORE_BATCH = 50 };
 typedef struct StoreBatch {
     const uint32_t *ids;
-    int count;
+    int count, answers;
     Pc5SteamGame games[STORE_BATCH];
 } StoreBatch;
 
@@ -120,11 +120,12 @@ static int store_games(void *context, const uint8_t *body, size_t size)
             else if (field.field == 9) app = field.value;
             else if (field.field == 10) type = field.value;
         }
-        if (rc < 0 || kind != 0 || type != 0 || success != 1 || (app && id && app != id) ||
-            !name || !length || length >= PC5_NAME || memchr(name, 0, length)) continue;
+        if (rc < 0 || kind != 0 || (app && id && app != id)) continue;
         if (!app) app = id;
         for (int i = 0; i < batch->count; ++i) {
             if (batch->ids[i] != app) continue;
+            batch->answers++;
+            if (type != 0 || success != 1 || !name || !length || length >= PC5_NAME || memchr(name, 0, length)) break;
             Pc5SteamGame *game = &batch->games[i];
             game->appid = (uint32_t)app;
             memcpy(game->name, name, length);
@@ -144,9 +145,18 @@ static int lookup_games(Cm *cm, StoreBatch *batch)
         item.len = 0;
         if (pb_varint(&item, 1, batch->ids[i]) || pb_bytes(&request, 1, item.data, item.len)) goto out;
     }
-    if (pb_string(&context, 1, "english") || pb_bytes(&request, 2, context.data, context.len)) goto out;
+    /* StoreBrowse rejects a language-only context. Use the account's
+     * region from this connection, falling back to Steam's network region. */
+    const char *country = cm_store_country(cm);
+    if (!country[0]) {
+        steam_say("PC5 Steam catalog: no country in logon response");
+        goto out;
+    }
+    if (pb_string(&context, 1, "english") || pb_string(&context, 3, country) ||
+        pb_bytes(&request, 2, context.data, context.len)) goto out;
     if (!cm_job(cm, EMSG_SERVICE_CALL, "StoreBrowse.GetItems#1", &request, store_games, batch, &eresult, 15000) &&
-        eresult == 1) result = 0;
+        eresult == 1 && batch->answers) result = 0;
+    else steam_say("PC5 Steam catalog: store result=%d requested=%d returned=%d", eresult, batch->count, batch->answers);
 out:
     pc5_buf_free(&item);
     pc5_buf_free(&context);
@@ -159,7 +169,10 @@ static int include_licensed_games(Cm *cm, Pc5SteamLibrary *library)
     char error[PC5_ERROR] = "";
     uint32_t *apps = NULL;
     int count = 0;
-    if (steam_library_appids(cm, &apps, &count, error, sizeof(error))) return -1;
+    if (steam_library_appids(cm, &apps, &count, error, sizeof(error))) {
+        steam_say("PC5 Steam catalog: licensed package lookup failed");
+        return -1;
+    }
     qsort(apps, (size_t)count, sizeof(*apps), by_number);
     int missing = 0, at = 0;
     for (int i = 0; i < count; ++i) {

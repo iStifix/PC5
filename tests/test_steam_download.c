@@ -282,7 +282,7 @@ static const char *SERVERS_JSON =
     "{\"type\":\"CDN\",\"host\":\"plain.test\",\"load\":0,\"weighted_load\":1,\"https_support\":\"unavailable\"}]}}";
 
 static const char *owned_response;
-static int store_requests, store_unavailable, package_case;
+static int store_requests, store_unavailable, package_case, region_case;
 
 static int fake_get(void *context, const char *url, Pc5Buf *out, size_t max, int *status)
 {
@@ -408,12 +408,26 @@ static int fake_ws_send(void *ws, const void *data, size_t size)
     pb_reader(&r, p + 8 + header, size - 8 - header);
     while (pb_next(&r, &f) > 0) {
         if (f.field == 1 && f.wire == 0) first = f.value;
-        if (f.field == 2 && f.wire == 2) apps = 1;
+        if (f.field == 2 && f.wire == 2) {
+            apps = 1;
+            if (library_call == 2) {
+                PbReader context;
+                PbField v;
+                int region = 0;
+                pb_reader(&context, f.data, f.size);
+                while (pb_next(&context, &v) > 0)
+                    if (v.field == 3 && v.wire == 2 && v.size == 2 && !memcmp(v.data, region_case ? "DE" : "CA", 2))
+                        region = 1;
+                CHECK(region, "catalog uses the regional context supplied by Steam");
+            }
+        }
     }
     Pc5Buf body = { 0 };
     if (emsg == EMSG_LOGON) {
         pb_varint(&body, 1, 1);
         pb_varint(&body, 3, 3600);
+        pb_string(&body, 16, region_case ? "??" : "ca");
+        pb_string(&body, 21, "DE");
         answer(EMSG_LOGON_RESPONSE, 0, &body);
         body.len = 0;
         Pc5Buf license = { 0 };
@@ -744,6 +758,7 @@ static void test_library(void)
     CHECK(!pc5_steam_library_cached(&library) && library.count == 2, "partial refresh preserves last complete cache");
     pc5_steam_library_free(&library);
     store_unavailable = 0;
+    region_case = 1;
     owned_response = "{\"response\":{\"game_count\":0}}";
     CHECK(!pc5_steam_library_load(&library, error, sizeof(error), &signed_out) && library.count == 2,
           "empty web list with active games");
