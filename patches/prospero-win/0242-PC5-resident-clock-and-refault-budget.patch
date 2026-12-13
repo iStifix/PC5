@@ -1,0 +1,204 @@
+From 3d62bf599bf5ef46385f0c24127fa895f904697b Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 12 Dec 2026 23:56:27 +0700
+Subject: [PATCH] Keep the pager clock on resident pages and adapt to refaults
+
+---
+ wine/ps5/pw_wine_file_cache.h | 105 +++++++++++++++++++++++-----------
+ 1 file changed, 73 insertions(+), 32 deletions(-)
+
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index 6d2dda2..e76b30a 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -15,7 +15,8 @@ enum {
+     FILE_MAX_VIEW = 1024 * 1024 * 1024,
+     FILE_MAX_BLOCKS = FILE_MAX_VIEW / FILE_BLOCK,
+     FILE_HANDLES = 32,
+-    FILE_SLOTS = 1536,               /* 384 MiB ceiling, shared across views */
++    FILE_NORMAL_SLOTS = 1536,        /* 384 MiB for normal streaming */
++    FILE_SLOTS = 2048,               /* 512 MiB with measured reuse and headroom */
+     FILE_WARM = 2,
+     FILE_MIN_SLOTS = 128
+ };
+@@ -38,14 +39,17 @@ struct file_cache_slot {
+     struct file_cache_view *view;
+     unsigned short index;
+     unsigned char credit;
++    uint16_t next, prev;
+     int64_t offset;
+     size_t bytes;
+ };
+ 
+ static struct file_cache_slot file_slots[FILE_SLOTS];
+ static struct file_cache_view *file_handles[FILE_HANDLES];
+-static unsigned file_hand, handle_hand, file_used, file_limit = FILE_SLOTS;
+-static uint64_t cache_time_us, cache_worst_us, cache_slow;
++static unsigned handle_hand, file_used, file_limit = FILE_NORMAL_SLOTS;
++static uint16_t file_hand, file_free, file_initialized;
++_Static_assert(FILE_SLOTS <= UINT16_MAX, "file slot links are one-based");
++static uint64_t cache_time_us, cache_worst_us, cache_slow, last_refaults;
+ static uint64_t cache_bytes, cache_misses, cache_refaults, cache_evictions, cache_errors, cache_views;
+ #define CACHE_GET(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+ #define CACHE_ADD(x,n) ((void)__atomic_fetch_add(&(x), (uint64_t)(n), __ATOMIC_RELAXED))
+@@ -92,6 +96,43 @@ static uintptr_t file_address(struct file_cache_view *view, unsigned i)
+     return view->base + (size_t)i * FILE_BLOCK;
+ }
+ 
++/* The resident CLOCK and the free list share the same one-based links.
++ * The virtual memory lock covers every mutation. Claim an empty slot only
++ * after the mapping succeeds, so failed refills need no rollback. */
++static struct file_cache_slot *file_claim(void)
++{
++    uint16_t id = file_free;
++    if (id) file_free = file_slots[id - 1].next;
++    else id = ++file_initialized;
++    struct file_cache_slot *s = &file_slots[id - 1];
++    if (!file_hand) {
++        file_hand = s->next = s->prev = id;
++    } else {
++        struct file_cache_slot *first = &file_slots[file_hand - 1];
++        s->next = file_hand;
++        s->prev = first->prev;
++        file_slots[first->prev - 1].next = id;
++        first->prev = id;
++    }
++    file_used++;
++    return s;
++}
++
++static void file_unlink(struct file_cache_slot *s)
++{
++    uint16_t id = (uint16_t)(s - file_slots + 1);
++    if (s->next == id) file_hand = 0;
++    else {
++        file_slots[s->prev - 1].next = s->next;
++        file_slots[s->next - 1].prev = s->prev;
++        if (file_hand == id) file_hand = s->next;
++    }
++    s->view = NULL;
++    s->next = file_free;
++    file_free = id;
++    file_used--;
++}
++
+ /* Revoke the old address before allowing another block to use its pages.
+  * Nobody can observe a refill through the evicted address. A failed unmap
+  * leaves the mapping and its owner intact. */
+@@ -115,8 +156,7 @@ static int file_drop(struct file_cache_slot *slot, int evict, size_t reuse_bytes
+         CACHE_ADD(cache_evictions, 1);
+     }
+     view->slots[slot->index] = 0;
+-    slot->view = NULL;
+-    file_used--;
++    file_unlink(slot);
+     if (reused && slot->bytes == reuse_bytes) {
+         /* The old VA is already revoked. Transfer ownership without a
+          * release/allocation pair. file_fill initializes every byte before
+@@ -132,32 +172,21 @@ static int file_drop(struct file_cache_slot *slot, int evict, size_t reuse_bytes
+ /* A bounded clock with one ghost bit per block. Streaming data gets no
+  * second chance until its first refault. Repeated reads of resident pages
+  * cost no software bookkeeping. */
+-static struct file_cache_slot *file_victim(size_t bytes, int64_t *reused)
++static int file_victim(size_t bytes, int64_t *reused)
+ {
+     /* Failures cannot be repaired by repeatedly unmapping the same victim.
+      * Retry only entries that still have second-chance credit. */
+-    unsigned deferred = 0;
+-    for (unsigned n = 0; n < (FILE_WARM + 1) * FILE_SLOTS; n++) {
+-        if (n && n % FILE_SLOTS == 0) {
+-            if (!deferred) break;
+-            deferred = 0;
++    for (unsigned pass = 0; pass <= FILE_WARM; ++pass) {
++        unsigned deferred = 0;
++        for (unsigned left = file_used; left; --left) {
++            struct file_cache_slot *s = &file_slots[file_hand - 1];
++            file_hand = s->next;
++            if (s->credit) { s->credit--; deferred++; continue; }
++            if (!file_drop(s, 1, bytes, reused)) return 1;
+         }
+-        struct file_cache_slot *s = &file_slots[file_hand++ % FILE_SLOTS];
+-        if (!s->view) continue;
+-        if (s->credit) { s->credit--; deferred++; continue; }
+-        if (!file_drop(s, 1, bytes, reused)) return s;
++        if (!deferred) break;
+     }
+-    return NULL;
+-}
+-
+-static struct file_cache_slot *file_get_slot(size_t bytes, int64_t *reused)
+-{
+-    if (file_used >= file_limit) return file_victim(bytes, reused);
+-    for (unsigned n = 0; n < FILE_SLOTS; n++) {
+-        struct file_cache_slot *s = &file_slots[file_hand++ % FILE_SLOTS];
+-        if (!s->view) return s;
+-    }
+-    return NULL;
++    return 0;
+ }
+ 
+ static void file_pressure(void)
+@@ -165,13 +194,26 @@ static void file_pressure(void)
+     /* Sample only once per 8 MiB of misses. Keep the pool elastic for the
+      * graphics driver without chasing small changes on each fault. */
+     if ((CACHE_GET(cache_misses) & 31) != 1) return;
+-    size_t threshold = file_limit == FILE_SLOTS ? (512u << 20) : (1024u << 20) + 1u;
++    uint64_t refaults = CACHE_GET(cache_refaults);
++    int reuse = refaults - last_refaults >= 2;
++    last_refaults = refaults;
++    /* Lend another 8 MiB only to a full cache with repeated refaults.
++     * Reserve 2 GiB for the game and graphics, give borrowed space back
++     * below 1.5 GiB and keep the existing low-memory floor. */
++    int lend = reuse && file_used >= file_limit && file_limit >= FILE_NORMAL_SLOTS && file_limit < FILE_SLOTS;
++    size_t threshold = lend ? (2056u << 20) : file_limit > FILE_NORMAL_SLOTS ? (1536u << 20) :
++                       file_limit < FILE_NORMAL_SLOTS ? (1024u << 20) + 1u : (512u << 20);
+     size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), threshold);
+     if (avail < (512u << 20) && file_limit > FILE_MIN_SLOTS) {
+         file_limit = file_limit > FILE_MIN_SLOTS + 128 ? file_limit - 128 : FILE_MIN_SLOTS;
+         /* Spread reclamation over subsequent misses to avoid a burst of
+          * 128 unmaps and kernel calls while virtual_mutex is held. */
+-    } else if (avail > (1024u << 20) && file_limit < FILE_SLOTS) {
++    } else if (file_limit > FILE_NORMAL_SLOTS && avail < (1536u << 20)) {
++        file_limit = file_limit > FILE_NORMAL_SLOTS + 128 ? file_limit - 128 : FILE_NORMAL_SLOTS;
++    } else if (file_limit < FILE_NORMAL_SLOTS && avail > (1024u << 20)) {
++        file_limit += 32;
++        if (file_limit > FILE_NORMAL_SLOTS) file_limit = FILE_NORMAL_SLOTS;
++    } else if (lend && avail >= threshold) {
+         file_limit += 32;
+         if (file_limit > FILE_SLOTS) file_limit = FILE_SLOTS;
+     }
+@@ -200,7 +242,7 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     file_pressure();
+     for (unsigned trim = 0; trim < 4 && file_used > file_limit; ++trim)
+         if (!file_victim(0, NULL)) break;
+-    if (!(slot = file_get_slot(bytes, &phys))) return -1;
++    if (file_used >= file_limit && !file_victim(bytes, &phys)) return -1;
+     /* A short last block may release less than a full block. Reclaim
+      * enough neighbours to coalesce a run without draining the whole cache. */
+     for (unsigned tries = 0; phys < 0; ++tries) {
+@@ -225,6 +267,7 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     }
+     uint64_t bit = (uint64_t)1 << (index % 64);
+     uint64_t *seen = &v->seen[index / 64];
++    slot = file_claim();
+     slot->view = v;
+     slot->index = (unsigned short)index;
+     slot->bytes = bytes;
+@@ -233,7 +276,6 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+     if (*seen & bit) CACHE_ADD(cache_refaults, 1);
+     *seen |= bit;
+     v->slots[index] = (uint16_t)(slot - file_slots + 1);
+-    file_used++;
+     CACHE_ADD(cache_bytes, bytes);
+     return 0;
+ 
+@@ -313,8 +355,7 @@ void __wine_ps5_file_end(void *opaque)
+         struct file_cache_slot *s = &file_slots[v->slots[i] - 1];
+         if (file_drop(s, 0, 0, NULL)) {
+             /* Never retain a pointer into a destroyed view. */
+-            s->view = NULL;
+-            file_used--;
++            file_unlink(s);
+             CACHE_ADD(cache_errors, 1);
+         }
+     }

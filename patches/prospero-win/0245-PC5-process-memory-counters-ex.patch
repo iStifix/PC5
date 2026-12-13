@@ -1,0 +1,60 @@
+From 6c4af45e15af7c43181a90f60ebf56d0f6c916f9 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 02:21:27 +0700
+Subject: [PATCH] PC5: report private usage to extended process memory queries
+
+---
+ ...ernelbase-process-memory-counters-ex.patch | 44 +++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+ create mode 100644 wine/patches/1105-kernelbase-process-memory-counters-ex.patch
+
+diff --git a/wine/patches/1105-kernelbase-process-memory-counters-ex.patch b/wine/patches/1105-kernelbase-process-memory-counters-ex.patch
+new file mode 100644
+index 0000000..3f1b0a1
+--- /dev/null
++++ b/wine/patches/1105-kernelbase-process-memory-counters-ex.patch
+@@ -0,0 +1,44 @@
++From 4fa6d8270e6e7c3ef9a8954d53f1b14c4187a191 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sun, 13 Dec 2026 02:21:27 +0700
++Subject: [PATCH] kernelbase: return the private commit counter to extended
++ GetProcessMemoryInfo callers
++
++---
++ dlls/kernelbase/debug.c | 9 +++++++--
++ 1 file changed, 7 insertions(+), 2 deletions(-)
++
++diff --git a/dlls/kernelbase/debug.c b/dlls/kernelbase/debug.c
++index db7d98b..be4dfd5 100644
++--- a/dlls/kernelbase/debug.c
+++++ b/dlls/kernelbase/debug.c
++@@ -1918,7 +1918,10 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetProcessImageFileNameW( HANDLE process, WCHAR *
++ BOOL WINAPI DECLSPEC_HOTPATCH GetProcessMemoryInfo( HANDLE process, PROCESS_MEMORY_COUNTERS *pmc,
++                                                     DWORD count )
++ {
++-    VM_COUNTERS vmc;
+++    /* PROCESS_MEMORY_COUNTERS_EX appends a SIZE_T to the public prefix.
+++     * Use the supplied buffer length even if cb has not been initialized. */
+++    VM_COUNTERS_EX vmc;
+++    const DWORD extended_size = sizeof(*pmc) + sizeof(vmc.PrivateUsage);
++ 
++     if (count < sizeof(PROCESS_MEMORY_COUNTERS))
++     {
++@@ -1929,7 +1932,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetProcessMemoryInfo( HANDLE process, PROCESS_MEMO
++     if (!set_ntstatus( NtQueryInformationProcess( process, ProcessVmCounters, &vmc, sizeof(vmc), NULL )))
++         return FALSE;
++ 
++-    pmc->cb = sizeof(PROCESS_MEMORY_COUNTERS);
+++    pmc->cb = count >= extended_size ? extended_size : sizeof(*pmc);
++     pmc->PageFaultCount = vmc.PageFaultCount;
++     pmc->PeakWorkingSetSize = vmc.PeakWorkingSetSize;
++     pmc->WorkingSetSize = vmc.WorkingSetSize;
++@@ -1939,6 +1942,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetProcessMemoryInfo( HANDLE process, PROCESS_MEMO
++     pmc->QuotaNonPagedPoolUsage = vmc.QuotaNonPagedPoolUsage;
++     pmc->PagefileUsage = vmc.PagefileUsage;
++     pmc->PeakPagefileUsage = vmc.PeakPagefileUsage;
+++    if (count >= extended_size)
+++        memcpy( pmc + 1, &vmc.PrivateUsage, sizeof(vmc.PrivateUsage) );
++     return TRUE;
++ }
++ 

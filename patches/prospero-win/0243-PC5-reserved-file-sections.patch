@@ -1,0 +1,601 @@
+From 1ade19abddf30b6e3f1134b9716145fe13a82212 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 00:53:09 +0700
+Subject: [PATCH] PC5: support incremental commits on shared reserved files in
+ Wine
+
+---
+ ...103-ntdll-ps5-reserved-file-sections.patch | 382 ++++++++++++++++++
+ wine/ps5/pw_wine_dmem_ps5.c                   |   1 +
+ wine/ps5/pw_wine_growing_file.h               | 181 +++++++++
+ 3 files changed, 564 insertions(+)
+ create mode 100644 wine/patches/1103-ntdll-ps5-reserved-file-sections.patch
+ create mode 100644 wine/ps5/pw_wine_growing_file.h
+
+diff --git a/wine/patches/1103-ntdll-ps5-reserved-file-sections.patch b/wine/patches/1103-ntdll-ps5-reserved-file-sections.patch
+new file mode 100644
+index 0000000..26179a9
+--- /dev/null
++++ b/wine/patches/1103-ntdll-ps5-reserved-file-sections.patch
+@@ -0,0 +1,382 @@
++From 49ed484fa4bbae3e2de0acb88a0b1679208b36f5 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sun, 13 Dec 2026 00:53:09 +0700
++Subject: [PATCH] ntdll, server: back reserved file sections with bounded
++ coherent shared views
++
++---
++ dlls/ntdll/unix/file.c    |  20 ++++++-
++ dlls/ntdll/unix/sync.c    |   6 ++-
++ dlls/ntdll/unix/virtual.c | 107 ++++++++++++++++++++++++++++++++++----
++ server/mapping.c          |  13 ++++-
++ 4 files changed, 133 insertions(+), 13 deletions(-)
++
++diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
++index e8f9652..8e25081 100644
++--- a/dlls/ntdll/unix/file.c
+++++ b/dlls/ntdll/unix/file.c
++@@ -6944,6 +6944,8 @@ static void read_ahead_forget(void)
++  * next position, at once. Anything else that uses a file first writes them (server_get_unix_fd: reads, seeks,
++  * sizes, mappings and every other handle; a name opened or looked at; NtClose, NtDuplicateObject and the
++  * process's end), so nothing can see the file without them. One handle's writes are kept at a time. */
+++extern int __wine_ps5_file_shared( const struct stat *st );
+++extern unsigned __wine_ps5_shared_epoch(void);
++ #define WRITE_GATHER_SMALL 4096
++ #define WRITE_GATHER_SIZE  (64 * 1024)
++ static struct
++@@ -7024,10 +7026,16 @@ static BOOL write_gather_start( HANDLE handle, int fd, const void *buffer, ULONG
++     struct stat st;
++     int copy;
++ 
++-    if (fstat( fd, &st ) == -1 || !S_ISREG( st.st_mode )) return FALSE;
+++    if (fstat( fd, &st ) == -1 || !S_ISREG( st.st_mode ) || __wine_ps5_file_shared( &st )) return FALSE;
++     if (off < 0 && (off = lseek( fd, 0, SEEK_CUR )) == -1) return FALSE;
++     if ((copy = dup( fd )) == -1) return FALSE;
++     mutex_lock( &write_gather_mutex );
+++    if (__wine_ps5_file_shared( &st ))
+++    {
+++        mutex_unlock( &write_gather_mutex );
+++        close( copy );
+++        return FALSE;
+++    }
++     write_gather_flush_locked();
++     write_gather.handle = handle;
++     write_gather.fd = copy;
++@@ -7043,6 +7051,8 @@ static BOOL write_gather_start( HANDLE handle, int fd, const void *buffer, ULONG
++  * piece cannot serve it (the caller reads as before). */
++ static int read_ahead_read( int fd, void *buffer, ULONG length, off_t pos )
++ {
+++    static unsigned int shared_epoch;
+++    unsigned int epoch;
++     struct read_ahead *piece = NULL;
++     struct stat st;
++     unsigned int i;
++@@ -7057,9 +7067,15 @@ static int read_ahead_read( int fd, void *buffer, ULONG length, off_t pos )
++         if (!read_ahead_on) fprintf( stderr, "wine-ps5: read ahead off (WINE_PS5_READ_AHEAD=0)\n" );
++     }
++     if (!read_ahead_on) return -1;
++-    if (fstat( fd, &st ) == -1 || !S_ISREG( st.st_mode ) || pos < 0) return -1;
+++    if (fstat( fd, &st ) == -1 || !S_ISREG( st.st_mode ) || pos < 0 || __wine_ps5_file_shared( &st )) return -1;
++     if (pos >= st.st_size) return 0;
++     mutex_lock( &read_ahead_mutex );
+++    epoch = __wine_ps5_shared_epoch();
+++    if (epoch != shared_epoch)
+++    {
+++        for (i = 0; i < READ_AHEAD_PIECES; ++i) read_aheads[i].length = 0;
+++        shared_epoch = epoch;
+++    }
++     for (i = 0; i < READ_AHEAD_PIECES; i++)
++         if (read_aheads[i].data && read_aheads[i].dev == st.st_dev && read_aheads[i].ino == st.st_ino)
++         {
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++index e005102..28431e0 100644
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -2933,7 +2933,7 @@ static void ps5_log_sleeper( struct thread_data *data, const char *why, ULONGLON
++     int at, i;
++ 
++     at = snprintf( line, sizeof(line), "wine-ps5: sleeper %s tid=%04x calls=%u ms=%llu timeout=%lld", why,
++-                   (int)data->tid, data->ps5_sleeps, ms, timeout ? (long long)timeout->QuadPart : 0 );
+++                   (int)data->tid, data->ps5_sleeps, (unsigned long long)ms, timeout ? (long long)timeout->QuadPart : 0 );
++     if ((context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )) && context->Esp)
++     {
++         const DWORD *stack = ULongToPtr( context->Esp );
++@@ -3588,6 +3588,10 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
++ 
++     if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
++ 
+++#ifdef __PROSPERO__
+++    /* The server samples EOF at section creation, before it sends an fd. */
+++    if (file) write_gather_flush();
+++#endif
++     SERVER_START_REQ( create_mapping )
++     {
++         req->access      = access;
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++index 883343f..e2c0515 100644
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -194,6 +194,11 @@ extern size_t __wine_ps5_resident_bytes(void);
++ extern void *__wine_ps5_file_begin( void *base, size_t size, off_t offset, int fd, const char *path );
++ extern int __wine_ps5_file_fault( void *view, const void *address );
++ extern void __wine_ps5_file_end( void *view );
+++extern void *__wine_ps5_growing_begin( void *base, size_t size, off_t offset, int fd, int writable );
+++extern void __wine_ps5_growing_end( void *view );
+++extern int __wine_ps5_growing_fault( void *view, const void *address );
+++extern int __wine_ps5_growing_commit( void *view, const void *base, size_t bytes );
+++extern int __wine_ps5_growing_flush( void *view );
++ #define host_mmap __wine_ps5_mmap
++ #define host_munmap __wine_ps5_munmap
++ #define host_mprotect __wine_ps5_mprotect
++@@ -374,6 +379,7 @@ struct file_view
++     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
++ #ifdef __PROSPERO__
++     void *file_cache;            /* only immutable, read-only data mappings */
+++    void *growing_file;          /* shared file with a reserved tail */
++     BOOL read_only_data;
++ #endif
++ };
++@@ -2308,6 +2314,7 @@ static void delete_view( struct file_view *view ) /* [in] View */
++ {
++ #ifdef __PROSPERO__
++     if (view->file_cache) __wine_ps5_file_end( view->file_cache );
+++    if (view->growing_file) __wine_ps5_growing_end( view->growing_file );
++ #endif
++     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
++     set_page_vprot( view->base, view->size, 0 );
++@@ -2369,6 +2376,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
++     view->protect = vprot;
++ #ifdef __PROSPERO__
++     view->file_cache = NULL;
+++    view->growing_file = NULL;
++     view->read_only_data = FALSE;
++ #endif
++     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
++@@ -3425,6 +3433,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
++         new_view->protect = view->protect;
++ #ifdef __PROSPERO__
++         new_view->file_cache = NULL;
+++        new_view->growing_file = NULL;
++         new_view->read_only_data = FALSE;
++ #endif
++ 
++@@ -4481,6 +4490,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
++ #ifdef __PROSPERO__
++     char path[1024] = {0};
++     char *data_path = ps5_cache_files && protect == PAGE_READONLY ? path : NULL;
+++    BOOL growing = FALSE;
++ #else
++     char *data_path = NULL;
++ #endif
++@@ -4541,10 +4551,26 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
++ 
++     base = *addr_ptr;
++     if (offset.QuadPart >= full_size) return STATUS_INVALID_PARAMETER;
+++#ifdef __PROSPERO__
+++    /* A reserved view of a writable data section can be much larger
+++     * than the initial file. The section need not grant SECTION_MAP_WRITE
+++     * to the caller of a read-only map. The server checks the file access
+++     * originally granted at section creation. */
+++    growing = (alloc_type & MEM_RESERVE) && sec_flags == (SEC_FILE | SEC_RESERVE) &&
+++              *size_ptr > full_size - offset.QuadPart &&
+++              !(alloc_type & MEM_REPLACE_PLACEHOLDER) && !force_exec_prot &&
+++              (protect == PAGE_READONLY || protect == PAGE_READWRITE);
+++    if (sec_flags & SEC_FILE) sec_flags &= ~SEC_RESERVE;
+++    if (growing && (*size_ptr > 0x7fffffffffffffffULL - offset.QuadPart || commit_size > *size_ptr))
+++        return STATUS_INVALID_VIEW_SIZE;
+++#endif
++     if (*size_ptr)
++     {
++         size = *size_ptr;
++-        if (size > full_size - offset.QuadPart) return STATUS_INVALID_VIEW_SIZE;
+++#ifdef __PROSPERO__
+++        if (!growing)
+++#endif
+++            if (size > full_size - offset.QuadPart) return STATUS_INVALID_VIEW_SIZE;
++     }
++     else
++     {
++@@ -4561,6 +4587,9 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
++     get_vprot_flags( protect, &vprot, FALSE );
++     vprot |= sec_flags;
++     if (!(sec_flags & SEC_RESERVE)) vprot |= VPROT_COMMITTED;
+++#ifdef __PROSPERO__
+++    if (growing) vprot &= ~VPROT_COMMITTED;
+++#endif
++ 
++     if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
++ 
++@@ -4572,10 +4601,36 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
++     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
++ #ifdef __PROSPERO__
++     view->read_only_data = data_path && *data_path;
++-    if (view->read_only_data && !(alloc_type & MEM_REPLACE_PLACEHOLDER) && !force_exec_prot &&
+++    if (!growing && view->read_only_data && !(alloc_type & MEM_REPLACE_PLACEHOLDER) && !force_exec_prot &&
++         mmap_is_in_reserved_area( view->base, size ) == 1)
++         view->file_cache = __wine_ps5_file_begin( view->base, size, offset.QuadPart, unix_handle, data_path );
++-    if (!view->file_cache)
+++    if (growing)
+++    {
+++        SIZE_T initial = min( size, full_size - offset.QuadPart );
+++        view->growing_file = __wine_ps5_growing_begin( view->base, size, offset.QuadPart, unix_handle,
+++                                                      protect == PAGE_READWRITE );
+++        if (!view->growing_file) res = errno_to_status( errno );
+++        else
+++        {
+++            static unsigned int reported;
+++            int err;
+++            if (commit_size > initial)
+++            {
+++                initial = ROUND_SIZE( 0, commit_size, page_mask );
+++                if ((err = __wine_ps5_growing_commit( view->growing_file, view->base, initial )))
+++                {
+++                    delete_view( view );
+++                    res = errno_to_status( err );
+++                    goto done;
+++                }
+++            }
+++            set_page_vprot_bits( view->base, ROUND_SIZE( 0, initial, page_mask ), VPROT_COMMITTED, 0 );
+++            if (reported++ < 8)
+++                fprintf( stderr, "wine-ps5: growing shared file view bytes=%zu initial=%zu writable=%d\n",
+++                         (size_t)size, (size_t)initial, protect == PAGE_READWRITE );
+++        }
+++    }
+++    else if (!view->file_cache)
++ #endif
++     {
++         res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++@@ -5967,14 +6022,21 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
++     vm_stat_add( VM_STAT_FAULTS, 1 );
++ 
++ #ifdef __PROSPERO__
++-    if (err == EXCEPTION_READ_FAULT && (vprot & VPROT_READ))
+++    if ((err == EXCEPTION_READ_FAULT && (vprot & VPROT_READ)) ||
+++        (err == EXCEPTION_WRITE_FAULT && (vprot & VPROT_WRITE)))
++     {
++         struct file_view *view = find_view( addr, 1 );
++-        if (view && view->file_cache)
+++        if (view && (view->file_cache || view->growing_file))
++         {
++             /* virtual_mutex serializes faults, eviction and unmapping. A
++              * second fault queued before publication finds the block ready. */
++-            ret = __wine_ps5_file_fault( view->file_cache, addr ) ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
+++            if (view->growing_file)
+++            {
+++                if (get_page_vprot( addr ) & VPROT_COMMITTED)
+++                    ret = __wine_ps5_growing_fault( view->growing_file, addr ) ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
+++            }
+++            else if (err == EXCEPTION_READ_FAULT)
+++                ret = __wine_ps5_file_fault( view->file_cache, addr ) ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
++             mutex_unlock( &virtual_mutex );
++             rec->ExceptionCode = ret;
++             if (ret == STATUS_IN_PAGE_ERROR)
++@@ -6421,6 +6483,7 @@ SIZE_T virtual_uninterrupted_read_memory( const void *addr, void *buffer, SIZE_T
++                 SIZE_T block_size = min( size - bytes_read, page_size - ((UINT_PTR)addr & page_mask) );
++ #ifdef __PROSPERO__
++                 if (view->file_cache && __wine_ps5_file_fault( view->file_cache, addr )) break;
+++                if (view->growing_file && __wine_ps5_growing_fault( view->growing_file, addr )) break;
++ #endif
++                 if (host_page_size != page_size && !(get_host_page_unix_prot( addr, NULL, NULL, 0, 0 ) & PROT_READ))
++                 {
++@@ -6492,7 +6555,7 @@ void virtual_set_force_exec( BOOL enable )
++             BYTE commit = is_view_valloc( view ) ? 0 : VPROT_COMMITTED;
++ 
++ #ifdef __PROSPERO__
++-            if (view->file_cache) continue;
+++            if (view->file_cache || view->growing_file) continue;
++ #endif
++             mprotect_range( view->base, view->size, commit, 0 );
++         }
++@@ -6823,6 +6886,21 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
++     else  /* commit the pages */
++     {
++         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+++#ifdef __PROSPERO__
+++        else if (view->growing_file)
+++        {
+++            ULONG expected = (view->protect & VPROT_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
+++            int err;
+++            if (protect != expected) status = STATUS_INVALID_PAGE_PROTECTION;
+++            else if ((err = __wine_ps5_growing_commit( view->growing_file, base, size )))
+++                status = errno_to_status( err );
+++            else
+++            {
+++                set_page_vprot_bits( base, size, VPROT_COMMITTED, 0 );
+++                status = STATUS_SUCCESS;
+++            }
+++        }
+++#endif
++         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
++         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
++         else if (!(status = commit_pages( view, base, size, protect )) && (view->protect & SEC_RESERVE))
++@@ -7227,6 +7305,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
++             /* Immutable views must never acquire writable aliases that
++              * would lose modifications when the cache evicts a block. */
++             if (view->file_cache) status = new_prot == PAGE_READONLY ? STATUS_SUCCESS : STATUS_INVALID_PAGE_PROTECTION;
+++            else if (view->growing_file) status = new_prot == old ? STATUS_SUCCESS : STATUS_INVALID_PAGE_PROTECTION;
++             else
++ #endif
++                 status = set_protection( view, base, size, new_prot );
++@@ -8362,10 +8441,20 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
++     {
++         if (!*size_ptr) *size_ptr = view->size;
++         *addr_ptr = addr;
+++#ifdef __PROSPERO__
+++        if (view->growing_file)
+++        {
+++            /* A dirty shared block may already have been evicted. */
+++            if (__wine_ps5_growing_flush( view->growing_file )) status = STATUS_NOT_MAPPED_DATA;
+++        }
+++        else
+++#endif
+++        {
++ #ifdef MS_ASYNC
++-        if (msync( ROUND_ADDR( addr, host_page_mask ), ROUND_SIZE( addr, *size_ptr, host_page_mask ), MS_ASYNC ))
++-            status = STATUS_NOT_MAPPED_DATA;
+++            if (msync( ROUND_ADDR( addr, host_page_mask ), ROUND_SIZE( addr, *size_ptr, host_page_mask ), MS_ASYNC ))
+++                status = STATUS_NOT_MAPPED_DATA;
++ #endif
+++        }
++     }
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     return status;
++diff --git a/server/mapping.c b/server/mapping.c
++index f81205d..0020c58 100644
++--- a/server/mapping.c
+++++ b/server/mapping.c
++@@ -189,6 +189,7 @@ struct mapping
++     struct shared_map   *shared;     /* temp file for shared PE mapping */
++ #ifdef __PROSPERO__
++     struct ps5_dmem_backing *dmem;   /* direct memory backing for large anonymous section */
+++    bool                 growable;  /* writable non-image section */
++ #endif
++     char                *exp_name;   /* export name (for PE image mapping) */
++     void                *ver_res;    /* version resource (for PE image mapping) */
++@@ -204,6 +205,7 @@ struct mapping_init_data
++     struct fd   *fd;
++ #ifdef __PROSPERO__
++     int          allow_dmem;
+++    bool         reserve_file;
++ #endif
++ };
++ 
++@@ -1262,6 +1264,8 @@ static bool mapping_init( struct object *obj, const void *init_data )
++     mapping->committed   = NULL;
++ #ifdef __PROSPERO__
++     mapping->dmem        = NULL;
+++    mapping->growable    = data->fd && data->reserve_file && data->flags == SEC_FILE &&
+++                           (data->file_access & FILE_WRITE_DATA);
++ #endif
++     mapping->exp_name    = NULL;
++     mapping->ver_res     = NULL;
++@@ -1748,7 +1752,7 @@ DECL_HANDLER(create_mapping)
++     struct file *file = NULL;
++     struct mapping_init_data data = { .size = req->size, .file_access = req->file_access
++ #ifdef __PROSPERO__
++-                                      , .allow_dmem = 1
+++                                      , .allow_dmem = 1, .reserve_file = !!(req->flags & SEC_RESERVE)
++ #endif
++     };
++     struct object_params params = { .ops = &mapping_ops, .access = req->access, .init_data = &data };
++@@ -1794,6 +1798,9 @@ DECL_HANDLER(get_mapping_info)
++     reply->size    = mapping->size;
++     reply->flags   = mapping->flags;
++ #ifdef __PROSPERO__
+++    /* Describe a reservable file to the mapping client. Ordinary query
+++     * results must retain the Windows SEC_FILE attribute. */
+++    if (mapping->growable && req->access != SECTION_QUERY) reply->flags |= SEC_RESERVE;
++     /* A read-only data section has no PE data. Return its resolved name
++      * in that unused reply area so ntdll can park the backing descriptor.
++      * Keep total == 0, which identifies a data section to older clients. */
++@@ -1883,7 +1890,11 @@ DECL_HANDLER(map_view)
++     if ((mapping->flags & SEC_IMAGE) ||
++         req->start >= mapping->size ||
++         req->start + req->size < req->start ||
+++#ifdef __PROSPERO__
+++        (!mapping->growable && req->start + req->size > round_size( mapping->size, page_mask )))
+++#else
++         req->start + req->size > round_size( mapping->size, page_mask ))
+++#endif
++     {
++         set_error( STATUS_INVALID_PARAMETER );
++         goto done;
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index e9f70e2..1e3518f 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -621,6 +621,7 @@ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
+ }
+ 
+ #include "pw_wine_file_cache.h"
++#include "pw_wine_growing_file.h"
+ 
+ /* Called under Wine's virtual_mutex. Only take the allocator lock, never
+  * the libc heap lock. An alias of a file or shared segment is not another
+diff --git a/wine/ps5/pw_wine_growing_file.h b/wine/ps5/pw_wine_growing_file.h
+new file mode 100644
+index 0000000..c744047
+--- /dev/null
++++ b/wine/ps5/pw_wine_growing_file.h
+@@ -0,0 +1,181 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* File-backed MEM_RESERVE views. Included by pw_wine_dmem_ps5.c. Wine
++ * serializes access with virtual_mutex including faults and view deletion.
++ * Keep a reference to the original file even if it is renamed or unlinked.
++ * Unlike immutable data, reads here must see ordinary writes to that file.
++ * No allocation, path resolution or Wine IPC in the fault handler. */
++#ifndef PW_WINE_GROWING_FILE_H
++#define PW_WINE_GROWING_FILE_H
++
++#include <fcntl.h>
++#include <stdint.h>
++
++enum {
++    GROW_WAYS = 8,
++    GROW_SETS = 256,
++    GROW_SLOTS = GROW_SETS * GROW_WAYS /* 32 MiB across all reservations */
++};
++
++struct growing_file {
++    uintptr_t base;
++    size_t bytes;
++    off_t offset;
++    int fd, prot;
++    unsigned bucket;
++};
++
++/* An inode with shared views cannot use private write gathering or
++ * read-ahead copies. A collision only routes another file through the
++ * kernel. File operations never acquire virtual_mutex to check this. */
++static unsigned grow_buckets[1024];
++static unsigned grow_epoch;
++unsigned __wine_ps5_shared_epoch(void)
++{
++    return __atomic_load_n(&grow_epoch, __ATOMIC_ACQUIRE);
++}
++static unsigned grow_bucket(const struct stat *st)
++{
++    return ((uint64_t)st->st_ino ^ ((uint64_t)st->st_ino >> 16) ^ st->st_dev) % 1024;
++}
++
++int __wine_ps5_file_shared(const struct stat *st)
++{
++    return __atomic_load_n(&grow_buckets[grow_bucket(st)], __ATOMIC_ACQUIRE) != 0;
++}
++
++struct growing_slot {
++    struct growing_file *owner;
++    uintptr_t base;
++};
++
++static struct growing_slot grow_slots[GROW_SLOTS];
++static unsigned char grow_hand[GROW_SETS];
++
++/* Replace a shared mapping with a reservation at the very same address.
++ * A failed replacement must not make the slot available for reuse. */
++static int grow_revoke(struct growing_slot *slot)
++{
++    void *base = (void *)slot->base;
++    if (sceKernelReserveVirtualRange(&base, PAGE, KERNEL_FIXED, PAGE) ||
++        (uintptr_t)base != slot->base) return -1;
++    slot->owner = NULL;
++    return 0;
++}
++
++/* The faulting address is already known to be committed in Wine. Do not
++ * map past the last host page covered by the file, or make an anonymous
++ * copy when the filesystem cannot supply coherent shared mappings. */
++int __wine_ps5_growing_fault(void *opaque, const void *address)
++{
++    struct growing_file *view = opaque;
++    struct growing_slot *slot = NULL;
++    struct stat st;
++    uintptr_t pos = (uintptr_t)address - view->base;
++    size_t start = pos & ~(size_t)(PAGE - 1);
++    uintptr_t page = (view->base + start) / PAGE;
++    unsigned set = (page ^ (page >> 8) ^ (page >> 16)) % GROW_SETS;
++    struct growing_slot *ways = &grow_slots[set * GROW_WAYS];
++    void *want, *mapped;
++
++    if (pos >= view->bytes) return -1;
++    for (unsigned i = 0; i < GROW_WAYS; i++) {
++        struct growing_slot *cur = ways + i;
++        if (cur->owner == view && cur->base == view->base + start) return 0;
++        if (!slot && !cur->owner) slot = cur;
++    }
++    if (fstat(view->fd, &st) || view->offset + (off_t)start >= st.st_size) return -1;
++    if (!slot) {
++        for (unsigned i = 0; i < GROW_WAYS; i++) {
++            struct growing_slot *cur = &ways[grow_hand[set]++ % GROW_WAYS];
++            if (!grow_revoke(cur)) { slot = cur; break; }
++        }
++        if (!slot) return -1;
++    }
++    /* A larger mmap would publish uncommitted host pages in sparse
++     * reservations. The file system supplies the actual shared page. */
++    want = (void *)(view->base + start);
++    mapped = mmap(want, PAGE, view->prot, MAP_SHARED | MAP_FIXED, view->fd, view->offset + (off_t)start);
++    if (mapped != want) {
++        if (mapped != MAP_FAILED) munmap(mapped, PAGE);
++        return -1;
++    }
++    slot->base = (uintptr_t)want;
++    slot->owner = view;
++    return 0;
++}
++
++/* A commit grows only the portion the application needs. A recommit, a
++ * second view or a late commit to an earlier page must never truncate
++ * newer bytes. The size is read under the same lock as all view commits. */
++int __wine_ps5_growing_commit(void *opaque, const void *base, size_t bytes)
++{
++    struct growing_file *view = opaque;
++    uintptr_t pos = (uintptr_t)base - view->base;
++    struct stat st;
++    off_t end;
++
++    if (pos >= view->bytes || !bytes || bytes > view->bytes - pos) return EINVAL;
++    end = view->offset + (off_t)(pos + bytes);
++    if (fstat(view->fd, &st)) return errno;
++    if (st.st_size < end) {
++        /* Extend in place without changing the shared file position or
++         * truncating concurrent appends. Never write past the commit. */
++        static const unsigned char zero;
++        ssize_t n;
++        do n = pwrite(view->fd, &zero, 1, end - 1); while (n < 0 && errno == EINTR);
++        if (n != 1) return n < 0 ? errno : EIO;
++    }
++    return 0;
++}
++
++int __wine_ps5_growing_flush(void *opaque)
++{
++    struct growing_file *view = opaque;
++    return fsync(view->fd);
++}
++
++void __wine_ps5_growing_end(void *opaque)
++{
++    struct growing_file *view = opaque;
++    /* delete_view unmaps the entire reservation immediately afterwards. */
++    for (unsigned i = 0; i < GROW_SLOTS; i++)
++        if (grow_slots[i].owner == view) grow_slots[i].owner = NULL;
++    if (view->prot & PROT_WRITE) __atomic_fetch_add(&grow_epoch, 1, __ATOMIC_RELEASE);
++    __atomic_fetch_sub(&grow_buckets[view->bucket], 1, __ATOMIC_RELEASE);
++    __real_close(view->fd);
++    free(view);
++}
++
++void *__wine_ps5_growing_begin(void *base, size_t bytes, off_t offset, int fd, int writable)
++{
++    struct growing_file *view;
++    struct stat st;
++    int flags;
++    if (!base || (uintptr_t)base % PAGE || !bytes || bytes > UINTPTR_MAX - (uintptr_t)base ||
++        offset < 0 || offset % PAGE || bytes > (uint64_t)(INT64_MAX - offset)) {
++        errno = EINVAL;
++        return NULL;
++    }
++    if (fstat(fd, &st) || (flags = fcntl(fd, F_GETFL)) == -1) return NULL;
++    if (!S_ISREG(st.st_mode) || offset >= st.st_size ||
++        (flags & O_ACCMODE) != O_RDWR || (flags & O_APPEND)) {
++        errno = EACCES;
++        return NULL;
++    }
++    if (!(view = malloc(sizeof(*view)))) return NULL;
++    view->base = (uintptr_t)base;
++    view->bytes = bytes;
++    view->offset = offset;
++    view->bucket = grow_bucket(&st);
++    view->prot = PROT_READ | (writable ? PROT_WRITE : 0);
++    if ((view->fd = dup(fd)) < 0) { free(view); return NULL; }
++    __atomic_fetch_add(&grow_buckets[view->bucket], 1, __ATOMIC_RELEASE);
++    if (__wine_ps5_growing_fault(view, base)) {
++        int err = errno;
++        __wine_ps5_growing_end(view);
++        errno = err ? err : EIO;
++        return NULL;
++    }
++    return view;
++}
++#endif

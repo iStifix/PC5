@@ -1,0 +1,140 @@
+From 9f2ad3f7048149bd78cf176f5c680ac669492831 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 03:37:10 +0700
+Subject: [PATCH] PC5: preserve shared host-page edges across reset and
+ decommit
+
+---
+ ...8-ntdll-host-page-discard-boundaries.patch | 123 ++++++++++++++++++
+ 1 file changed, 123 insertions(+)
+ create mode 100644 wine/patches/1108-ntdll-host-page-discard-boundaries.patch
+
+diff --git a/wine/patches/1108-ntdll-host-page-discard-boundaries.patch b/wine/patches/1108-ntdll-host-page-discard-boundaries.patch
+new file mode 100644
+index 0000000..c3cd52a
+--- /dev/null
++++ b/wine/patches/1108-ntdll-host-page-discard-boundaries.patch
+@@ -0,0 +1,123 @@
++From 10e75e5471d0158ab5195cf987986230f0cc8a47 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sun, 13 Dec 2026 03:37:10 +0700
++Subject: [PATCH] ntdll: contain resets to fully covered host pages and
++ preflight partial decommits
++
++---
++ dlls/ntdll/unix/virtual.c | 75 +++++++++++++++++++++++----------------
++ 1 file changed, 45 insertions(+), 30 deletions(-)
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++index 3ebfe15..225318f 100644
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3444,20 +3444,26 @@ static NTSTATUS commit_pages( struct file_view *view, void *base, SIZE_T size, U
++  * Decommit some pages of a given view.
++  * virtual_mutex must be held by caller.
++  */
++-static NTSTATUS clear_committed_pages( char *start, char *end )
+++/* Edge pages may be shared with other Windows allocations. Open all
+++ * affected pages before detaching any backing or mutating guest data.
+++ * This operation touches at most two host pages, once each. */
+++static NTSTATUS clear_committed_pages( char *start, char *end, BOOL prepare )
++ {
++     char *page, *host_page;
++ 
++     for (page = start; page < end; page += page_size)
++     {
++         if (!(get_page_vprot( page ) & VPROT_COMMITTED)) continue;
++-        /* A protected page beside this one keeps the host page closed whatever this page
++-         * asks for (get_host_page_unix_prot), so open the host page itself. The caller
++-         * gives it the protection its remaining pages need. */
++-        host_page = ROUND_ADDR( page, host_page_mask );
++-        if (mprotect_exec( host_page, host_page_size,
++-                           get_unix_prot( get_host_page_vprot( host_page ) ) | PROT_READ | PROT_WRITE ))
++-            return STATUS_ACCESS_DENIED;
+++        if (prepare)
+++        {
+++            /* A protected neighbour can keep the whole host page closed.
+++             * The caller passes exactly one shared edge per invocation. */
+++            host_page = ROUND_ADDR( page, host_page_mask );
+++            if (mprotect_exec( host_page, host_page_size,
+++                               get_unix_prot( get_host_page_vprot( host_page ) ) | PROT_READ | PROT_WRITE ))
+++                return STATUS_ACCESS_DENIED;
+++            break;
+++        }
++         memset( page, 0, page_size );
++     }
++     return STATUS_SUCCESS;
++@@ -3465,34 +3471,43 @@ static NTSTATUS clear_committed_pages( char *start, char *end )
++ 
++ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size )
++ {
++-    char *end, *host_end, *host_start = (char *)ROUND_SIZE( 0, base, host_page_mask );
++-    NTSTATUS status = STATUS_SUCCESS;
+++    char *end, *first, *last;
+++    NTSTATUS status;
++ 
++     if (!size) size = view->size;
++     end = base + size;
++-    host_end = ROUND_ADDR( end, host_page_mask );
+++    first = min( end, (char *)ROUND_SIZE( 0, base, host_page_mask ));
+++    last = max( first, (char *)ROUND_ADDR( end, host_page_mask ));
++ 
++-    /* A host page that also holds pages staying committed cannot be replaced,
++-     * so the decommitted pages in it keep their contents, and committing them
++-     * again would return those instead of zeroes. Clear them. */
++-    if (host_start >= host_end) status = clear_committed_pages( base, end );
++-    else
++-    {
++-        status = clear_committed_pages( base, host_start );
++-        if (!status) status = clear_committed_pages( host_end, end );
++-    }
++-    if (status)
+++    status = clear_committed_pages( base, first, TRUE );
+++    if (!status) status = clear_committed_pages( last, end, TRUE );
+++    if (!status && first < last && anon_mmap_fixed( first, last - first, PROT_NONE, 0 ) != first)
+++        status = STATUS_NO_MEMORY;
+++    if (!status)
++     {
++-        mprotect_range( base, size, 0, 0 );
++-        return status;
+++        clear_committed_pages( base, first, FALSE );
+++        clear_committed_pages( last, end, FALSE );
+++        set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
+++        if (first < last) kernel_writewatch_register_range( view, first, last - first );
++     }
++ 
++-    if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
++-    set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
++-    if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
++-    /* the partial host pages get the protection their remaining pages need */
++-    if (host_page_mask != page_mask && mprotect_range( base, size, 0, 0 )) return STATUS_ACCESS_DENIED;
++-    return STATUS_SUCCESS;
+++    /* The complete interior already has PROT_NONE. Recalculate only
+++     * shared edge protections, including on rollback of an earlier error. */
+++    if (base < first && mprotect_range( base, first - base, 0, 0 )) status = STATUS_ACCESS_DENIED;
+++    if (last < end && mprotect_range( last, end - last, 0, 0 )) status = STATUS_ACCESS_DENIED;
+++    return status;
+++}
+++
+++/* MEM_RESET is a discard hint. A 4 KiB guest range cannot authorize
+++ * dropping data in the rest of a 16 KiB host page. The complete pages
+++ * are safe to reclaim, and the partial pages retain their original data
+++ * and protections. Unlike MEM_DECOMMIT, a reset does not promise zeroes. */
+++static void reset_pages( char *base, size_t size )
+++{
+++    char *first = (char *)ROUND_SIZE( 0, base, host_page_mask );
+++    char *last = ROUND_ADDR( base + size, host_page_mask );
+++
+++    if (first < last) madvise( first, last - first, MADV_DONTNEED );
++ }
++ 
++ 
++@@ -6968,7 +6983,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
++     else if (type & MEM_RESET)
++     {
++         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
++-        else madvise( base, size, MADV_DONTNEED );
+++        else reset_pages( base, size );
++     }
++     else  /* commit the pages */
++     {

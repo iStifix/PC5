@@ -1,0 +1,290 @@
+From fede40598debbd6464e10ed62b1fc9a7439309d6 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 02:43:46 +0700
+Subject: [PATCH] PS5: partition Wine reservations and RADV address space
+
+---
+ ...tdll-ps5-partition-virtual-addresses.patch | 274 ++++++++++++++++++
+ 1 file changed, 274 insertions(+)
+ create mode 100644 wine/patches/1104-ntdll-ps5-partition-virtual-addresses.patch
+
+diff --git a/wine/patches/1104-ntdll-ps5-partition-virtual-addresses.patch b/wine/patches/1104-ntdll-ps5-partition-virtual-addresses.patch
+new file mode 100644
+index 0000000..9e46fa1
+--- /dev/null
++++ b/wine/patches/1104-ntdll-ps5-partition-virtual-addresses.patch
+@@ -0,0 +1,274 @@
++From 030b75ce69f77ca094325fe090c0eb7333eeff4e Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sun, 13 Dec 2026 02:43:46 +0700
++Subject: [PATCH] ntdll: isolate large file reservations from ordinary pools
++ and the PS5 Vulkan arena
++
++---
++ dlls/ntdll/unix/virtual.c | 151 +++++++++++++++++++++++++++++++-------
++ 1 file changed, 124 insertions(+), 27 deletions(-)
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++index e2c0515..3ebfe15 100644
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -824,7 +824,7 @@ static int mmap_is_in_reserved_area( void *addr, SIZE_T size )
++ 
++     LIST_FOR_EACH_ENTRY( area, &reserved_areas, struct reserved_area, entry )
++     {
++-        if ((char *)area->base > (char *)addr + size) break;
+++        if ((char *)area->base >= (char *)addr + size) break;
++         if ((char *)area->base + area->size <= (char *)addr) continue;
++         /* area must contain block completely */
++         if (area->base > addr) return -1;
++@@ -875,7 +875,39 @@ extern int sceKernelVirtualQuery( const void *addr, int flags, void *info, size_
++  * of the console's address space less this much, which stays free for the
++  * console's own mappings (a margin chosen here, not a measured need). */
++ #define PS5_HIGH_KEEP        ((size_t)64 << 30)
++-/* Where the high areas end: map_view reserves more from here. */
+++/* RADV owns the device-memory arena even before the first Vulkan instance.
+++ * A software reservation in that interval is invisible to the driver.
+++ * Keep ordinary kernel-backed growth below it and use a separate arena
+++ * above it for very large address-only reservations. */
+++#define PS5_RADV_BEGIN ((UINT_PTR)0x4000000000ULL)
+++#define PS5_RADV_END   ((UINT_PTR)0x8000000000ULL)
+++#define PS5_LARGE_THRESHOLD ((SIZE_T)64 << 30)
+++
+++static BOOL ps5_crosses_radv( const void *base, SIZE_T size )
+++{
+++    UINT_PTR at = (UINT_PTR)base;
+++    return size && at < PS5_RADV_END && (at >= PS5_RADV_BEGIN || size > PS5_RADV_BEGIN - at);
+++}
+++
+++static BOOL ps5_large_reservation( size_t size, int prot )
+++{
+++    return prot == PROT_NONE && size > PS5_LARGE_THRESHOLD;
+++}
+++
+++/* Candidate starts are aligned, but the range is exactly the host-page
+++ * span of the view. Never publish rounded-up slack to free_ranges. */
+++static BOOL ps5_large_bounds( UINT_PTR low, UINT_PTR high, size_t size, size_t mask,
+++                              UINT_PTR *first, UINT_PTR *last )
+++{
+++    if (!size || high <= PS5_RADV_END || mask == ~(UINT_PTR)0 || (mask & (mask + 1))) return FALSE;
+++    low = max( low, PS5_RADV_END );
+++    if (low >= high || size > high - low || mask > ~(UINT_PTR)0 - low) return FALSE;
+++    *first = (low + mask) & ~mask;
+++    *last = (high - size) & ~mask;
+++    return *first <= *last;
+++}
+++
+++/* Where ordinary backed reservations end. */
++ static char *ps5_high_top = (char *)PS5_HIGH_BASE;
++ static BOOL ps5_cache_files;
++ /* Where an allocation free to go anywhere starts in the high areas. WINE_PS5_HIGH_FREE_GIB=n
++@@ -891,6 +923,13 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
++ {
++     void *ptr;
++ 
+++#ifdef __PROSPERO__
+++    if (ps5_crosses_radv( start, size ))
+++    {
+++        errno = EEXIST;
+++        return MAP_FAILED;
+++    }
+++#endif
++ #ifdef MAP_FIXED_NOREPLACE
++     ptr = mmap( start, size, prot, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANON | flags, -1, 0 );
++ #elif defined(MAP_TRYFIXED)
++@@ -2060,6 +2099,19 @@ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
++ {
++     while (start && base <= start && (char*)start + size <= (char*)end)
++     {
+++#ifdef __PROSPERO__
+++        /* Jump across the device arena once, rather than testing millions
+++         * of consecutive 64 KiB addresses in an unsatisfiable interval. */
+++        if (ps5_crosses_radv( start, size ))
+++        {
+++            if (step > 0)
+++                start = ROUND_ADDR( PS5_RADV_END + (UINT_PTR)step - 1, (UINT_PTR)step - 1 );
+++            else if (step < 0 && size <= PS5_RADV_BEGIN)
+++                start = ROUND_ADDR( PS5_RADV_BEGIN - size, (UINT_PTR)-step - 1 );
+++            else return NULL;
+++            continue;
+++        }
+++#endif
++         if (anon_mmap_tryfixed( start, size, unix_prot, 0 ) != MAP_FAILED) return start;
++         TRACE( "Found free area is already mapped, start %p.\n", start );
++         if (errno != EEXIST)
++@@ -2702,6 +2754,15 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size,
++     void *ptr = NULL;
++     struct reserved_area *area;
++ 
+++#ifdef __PROSPERO__
+++    /* A released large range remains available to the next large view.
+++     * Small allocations only use the original kernel-backed areas. */
+++    if (ps5_large_reservation( size, unix_prot ))
+++        limit_low = max( limit_low, (void *)PS5_RADV_END );
+++    else
+++        limit_high = min( limit_high, (void *)PS5_RADV_BEGIN );
+++    if (limit_high <= limit_low || size > (UINT_PTR)limit_high - (UINT_PTR)limit_low) return NULL;
+++#endif
++     if (top_down)
++     {
++         LIST_FOR_EACH_ENTRY_REV( area, &reserved_areas, struct reserved_area, entry )
++@@ -2758,6 +2819,9 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
++ 
++     if ((UINT_PTR)base & host_page_mask) return STATUS_CONFLICTING_ADDRESSES;
++     if (find_view_range( base, size )) return STATUS_CONFLICTING_ADDRESSES;
+++#ifdef __PROSPERO__
+++    if (ps5_crosses_radv( base, (SIZE_T)(end - start) )) return STATUS_CONFLICTING_ADDRESSES;
+++#endif
++ 
++     LIST_FOR_EACH_ENTRY( area, &reserved_areas, struct reserved_area, entry )
++     {
++@@ -2854,7 +2918,7 @@ static BOOL ps5_probe_virtual_hole( char *addr, size_t length )
++     struct { void *start, *end; int64_t offset; int32_t protection, memory_type;
++              uint8_t flags; char name[32]; } info;
++     const size_t probe_size = granularity_mask + 1;
++-    void *probes[3] = { addr, addr + ((length / 2) & ~granularity_mask), addr + length - probe_size };
+++    void *probes[3] = { addr, addr + ((length / 2) & ~granularity_mask), addr + ((length - probe_size) & ~granularity_mask) };
++     int query, i;
++ 
++     memset( &info, 0, sizeof(info) );
++@@ -2874,10 +2938,36 @@ static BOOL ps5_probe_virtual_hole( char *addr, size_t length )
++     return TRUE;
++ }
++ 
++-static BOOL ps5_grow_high_area( void *limit, size_t size, int unix_prot )
+++static BOOL ps5_grow_large_area( void *low, void *high, size_t size, size_t mask, BOOL top_down )
+++{
+++    UINT_PTR first, last, at, step = max( mask + 1, (SIZE_T)1 << 30 );
+++    UINT_PTR ceiling = (UINT_PTR)host_addr_space_limit;
+++
+++    if (ceiling <= PS5_HIGH_KEEP ||
+++        !ps5_large_bounds( (UINT_PTR)low, min( (UINT_PTR)high, ceiling - PS5_HIGH_KEEP ),
+++                           size, mask, &first, &last )) return FALSE;
+++    at = top_down ? last : first;
+++    for (;;)
+++    {
+++        void *base = (void *)at;
+++        if (!find_view_range( base, size ) && !mmap_is_in_reserved_area( base, size ) &&
+++            ps5_probe_virtual_hole( base, size ))
+++        {
+++            mmap_add_reserved_area( base, size );
+++            if (mmap_is_in_reserved_area( base, size ) != 1) return FALSE;
+++            fprintf( stderr, "wine-ps5: large view reserved bytes=%zu\n", size );
+++            return TRUE;
+++        }
+++        if (top_down ? at - first < step : last - at < step) return FALSE;
+++        at = top_down ? at - step : at + step;
+++    }
+++}
+++
+++static BOOL ps5_grow_high_area( void *low, void *limit, size_t span, size_t mask, int unix_prot, BOOL top_down )
++ {
++     static unsigned int grown, refused;
++     const size_t piece = (size_t)1 << 30;
+++    size_t size = span + mask + 1;
++     size_t need = ROUND_SIZE( 0, size, piece - 1 ), want = max( PS5_HIGH_RESERVE, need );
++     size_t step = need > PS5_HIGH_RESERVE ? (size_t)4 << 30 : piece;
++     char *top = (char *)host_addr_space_limit - PS5_HIGH_KEEP, *addr = ps5_high_top;
++@@ -2885,34 +2975,24 @@ static BOOL ps5_grow_high_area( void *limit, size_t size, int unix_prot )
++     BOOL limited = FALSE;
++ 
++     if ((char *)host_addr_space_limit <= (char *)PS5_HIGH_BASE + PS5_HIGH_KEEP) return FALSE;
+++    if (ps5_large_reservation( span, unix_prot ))
+++        return ps5_grow_large_area( low, limit, span, mask, top_down );
+++    if (size < span || need < size || (UINT_PTR)low >= PS5_RADV_BEGIN) return FALSE;
+++    top = min( top, (char *)PS5_RADV_BEGIN );
++     if ((char *)limit < top)
++     {
++         top = limit;
++         limited = TRUE;  /* the allocation's own limit: nothing to report */
++     }
++ 
++-    /* Giant MEM_RESERVE-only arenas (e.g. > 64 GiB) exceed PS5's kernel VA
++-     * reservation quota (~160 GiB). Register an unmapped virtual-only hole
++-     * in reserved_areas/pw_wine_dmem; committed subranges map direct memory
++-     * on demand via sceKernelMapDirectMemory(KERNEL_FIXED). */
++-    if (!unix_prot && need > ((size_t)64 << 30))
+++    /* A constrained allocation must neither consume memory below its
+++     * lower bound nor advance the next unrestricted growth cursor. */
+++    if ((char *)low > addr)
++     {
++-        char *vaddr = max( ps5_high_top, (char *)0x2a00000000 );
++-        while (vaddr < top && (size_t)(top - vaddr) >= need && tries < 256)
++-        {
++-            tries++;
++-            if (ps5_probe_virtual_hole( vaddr, need ))
++-            {
++-                mmap_add_reserved_area( vaddr, need );
++-                if (vaddr + need > (char *)ps5_high_top) ps5_high_top = vaddr + need;
++-                fprintf( stderr, "wine-ps5: virtual-only high area of %zu GiB at %p for an allocation "
++-                         "of %#zx bytes\n", need >> 30, vaddr, size );
++-                return TRUE;
++-            }
++-            vaddr += step;
++-        }
+++        if ((char *)low >= top) return FALSE;
+++        addr = ROUND_ADDR( (char *)low + granularity_mask, granularity_mask );
+++        limited = TRUE;
++     }
++-
++     while (addr < top && (size_t)(top - addr) >= need && tries < 1024)
++     {
++         size_t length = min( want, (size_t)(top - addr) );
++@@ -2924,7 +3004,7 @@ static BOOL ps5_grow_high_area( void *limit, size_t size, int unix_prot )
++             tries++;
++             if (ps5_reserve_range( addr, length, NULL, NULL )) continue;
++             mmap_add_reserved_area( addr, length );
++-            if (addr + length > (char *)ps5_high_top) ps5_high_top = addr + length;
+++            if (!limited && addr + length > ps5_high_top) ps5_high_top = addr + length;
++             if (grown++ < 16)
++                 fprintf( stderr, "wine-ps5: address space for programs grows by %zu GiB at %p for an allocation "
++                          "of %#zx bytes\n", length >> 30, addr, size );
++@@ -2934,7 +3014,7 @@ static BOOL ps5_grow_high_area( void *limit, size_t size, int unix_prot )
++     }
++     /* what lies below addr was refused: the next growth starts above it,
++      * unless this was an oversized request that skipped gaps usable by smaller ones */
++-    if (need <= PS5_HIGH_RESERVE) ps5_high_top = addr;
+++    if (!limited && need <= PS5_HIGH_RESERVE) ps5_high_top = addr;
++     if (!limited && refused++ < 4)
++     {
++         struct reserved_area *area;
++@@ -3036,7 +3116,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
++         if ((char *)end > ps5_anywhere_base &&
++             ((ptr = map_reserved_area( max( start, (void *)ps5_anywhere_base ), end, host_size, top_down,
++                                        unix_prot, align_mask )) ||
++-             (ps5_grow_high_area( end, view_size, unix_prot ) &&
+++             (ps5_grow_high_area( start, end, host_size, align_mask, unix_prot, top_down ) &&
++               (ptr = map_reserved_area( max( start, (void *)ps5_anywhere_base ), end, host_size, top_down,
++                                         unix_prot, align_mask )))))
++         {
++@@ -3068,6 +3148,13 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
++                 return status;
++             }
++             TRACE( "got mem with anon mmap %p-%p\n", ptr, (char *)ptr + size );
+++#ifdef __PROSPERO__
+++            if (ps5_crosses_radv( ptr, view_size ))
+++            {
+++                munmap( ptr, view_size );
+++                return STATUS_NO_MEMORY;
+++            }
+++#endif
++             /* if we got something beyond the user limit, unmap it and retry */
++             if (!is_beyond_limit( ptr, view_size, user_space_limit )) break;
++             unmap_size = unmap_area_above_user_limit( ptr, view_size );
++@@ -7408,6 +7495,16 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
++     }
++ #endif
++ #ifdef __PROSPERO__
+++    /* VirtualQuery must agree with the fixed and automatic placement rules. */
+++    if ((UINT_PTR)base < PS5_RADV_BEGIN) *region_end = min( *region_end, (char *)PS5_RADV_BEGIN );
+++    else if ((UINT_PTR)base < PS5_RADV_END)
+++    {
+++        *region_start = max( *region_start, (char *)PS5_RADV_BEGIN );
+++        *region_end = min( *region_end, (char *)PS5_RADV_END );
+++        *fake_reserved = TRUE;
+++    }
+++    else *region_start = max( *region_start, (char *)PS5_RADV_END );
+++
++     /* A 64-bit program on PS5, outside Wine's views and reserved areas: the
++      * console keeps mappings of its own there too (a native thread's stack
++      * at the top of the high area), and a reservation there is refused.  A

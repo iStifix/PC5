@@ -1,0 +1,96 @@
+From 188b38bdeb513cd5df9618f08dc7eff2b590ea44 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 03:39:45 +0700
+Subject: [PATCH] PC5: bound immutable file refills to the real payload and
+ check subsecond modifications
+
+---
+ wine/ps5/pw_wine_file_cache.h | 27 +++++++++++++++++----------
+ 1 file changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index e76b30a..dbd8831 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -25,9 +25,10 @@ struct file_cache_view {
+     uintptr_t base;
+     size_t size, span;
+     off_t offset, length;
++    size_t payload;                 /* actual bytes before EOF, excluding view padding */
+     dev_t device;
+     ino_t inode;
+-    time_t modified;
++    struct timespec modified;
+     int fd;
+     /* Entry i is the slot number plus one. A zero is not resident. */
+     uint16_t *slots;
+@@ -73,7 +74,8 @@ static int file_open(struct file_cache_view *view)
+     int fd = __real_open(view->path, O_RDONLY);
+     if (fd < 0) return -1;
+     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_dev != view->device ||
+-        st.st_ino != view->inode || st.st_size != view->length || st.st_mtime != view->modified) {
++        st.st_ino != view->inode || st.st_size != view->length ||
++        st.st_mtim.tv_sec != view->modified.tv_sec || st.st_mtim.tv_nsec != view->modified.tv_nsec) {
+         __real_close(fd);
+         return -1;
+     }
+@@ -227,14 +229,17 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+ {
+     struct file_cache_slot *slot;
+     size_t pos = (size_t)index * FILE_BLOCK;
++    if (pos >= v->size) return -1;
+     size_t bytes = v->span - pos < FILE_BLOCK ? v->span - pos : FILE_BLOCK;
+-    size_t wanted = v->size - pos < bytes ? v->size - pos : bytes;
+-    off_t start = v->offset + (off_t)pos;
++    /* The last host page may straddle EOF. Clamp before subtracting
++     * so a padding-only block cannot wrap a signed length into size_t. */
++    size_t wanted = pos < v->payload ? v->payload - pos : 0;
++    if (wanted > bytes) wanted = bytes;
+     void *dst = (void *)file_address(v, index), *alias = NULL, *at = dst;
+     int64_t phys = -1;
+     int fd = supplied_fd;
+     if (v->slots[index]) return 0;
+-    if (fd < 0) {
++    if (wanted && fd < 0) {
+         if (file_open(v)) return -1;
+         fd = v->fd;
+     }
+@@ -251,9 +256,8 @@ static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+         if (tries == FILE_BLOCK / PAGE || !file_victim(bytes, &phys)) return -1;
+     }
+     if (sceKernelMapDirectMemory(&alias, bytes, map_protection, 0, phys, PAGE) || !alias) goto release_block;
+-    if ((off_t)wanted > v->length - start) wanted = (size_t)(v->length - start);
+     for (size_t done = 0; done < wanted;) {
+-        ssize_t n = pread(fd, (char *)alias + done, wanted - done, start + (off_t)done);
++        ssize_t n = pread(fd, (char *)alias + done, wanted - done, v->offset + (off_t)(pos + done));
+         if (n == -1 && errno == EINTR) continue;
+         if (n <= 0) goto release_alias;
+         done += (size_t)n;
+@@ -289,9 +293,11 @@ release_block:
+ void *__wine_ps5_file_begin(void *address, size_t bytes, off_t offset, int fd, const char *path)
+ {
+     struct stat st;
+-    size_t span = page_span(address, bytes);
+     if (!path || path[0] != '/' || bytes < FILE_BLOCK * 2 || bytes > FILE_MAX_VIEW || offset < 0 ||
+-        state <= 0 || !pw_wine_dmem_owns(&dmem, (uintptr_t)address, span)) return NULL;
++        !address || (uintptr_t)address % PAGE || bytes > UINTPTR_MAX - (uintptr_t)address ||
++        state <= 0) return NULL;
++    size_t span = page_span(address, bytes);
++    if (span > UINTPTR_MAX - (uintptr_t)address || !pw_wine_dmem_owns(&dmem, (uintptr_t)address, span)) return NULL;
+     size_t n = strlen(path);
+     if (n >= 1024 || fstat(fd, &st) || !S_ISREG(st.st_mode) || offset >= st.st_size ||
+         bytes > (uint64_t)(st.st_size - offset) + PAGE - 1) return NULL;
+@@ -306,11 +312,12 @@ void *__wine_ps5_file_begin(void *address, size_t bytes, off_t offset, int fd, c
+     v->base = (uintptr_t)address;
+     v->span = span;
+     v->size = bytes;
++    v->payload = (uint64_t)(st.st_size - offset) < bytes ? (size_t)(st.st_size - offset) : bytes;
+     v->offset = offset;
+     v->length = st.st_size;
+     v->device = st.st_dev;
+     v->inode = st.st_ino;
+-    v->modified = st.st_mtime;
++    v->modified = st.st_mtim;
+     v->fd = -1;
+     memcpy(v->path, path, n + 1);
+     /* Probe the path, the physical map permissions and the first read at

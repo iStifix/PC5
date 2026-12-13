@@ -31,7 +31,9 @@ static size_t sceKernelGetDirectMemorySize(void) { return (size_t)12 << 30; }
 static size_t free_bytes_until(size_t pool, size_t threshold)
 {
     assert(pool >= available);
-    assert(threshold == (512u << 20) || threshold == (1024u << 20) + 1u);
+    assert(threshold == (512u << 20) || threshold == (1024u << 20) + 1u ||
+           threshold == (1536u << 20) || threshold == (2056u << 20) ||
+           threshold == (1608u << 20));
     return available > threshold ? threshold : available;
 }
 static int sceKernelAllocateMainDirectMemory(size_t bytes, size_t align, int type, int64_t *offset)
@@ -81,8 +83,99 @@ static int sceKernelMunmap(void *base, size_t size) { return munmap(base, size);
 #define __real_close close
 #include "pw_wine_file_cache.h"
 
+static void check_clock(void)
+{
+    unsigned char visited[FILE_SLOTS] = { 0 };
+    unsigned resident = 0, empty = 0;
+    uint16_t id = file_hand;
+    if (id) do {
+        assert(id <= file_initialized && !visited[id - 1]++);
+        const struct file_cache_slot *s = &file_slots[id - 1];
+        assert(s->next && s->next <= file_initialized && file_slots[s->next - 1].prev == id);
+        id = s->next;
+        resident++;
+    } while (id != file_hand);
+    for (id = file_free; id; id = file_slots[id - 1].next) {
+        assert(id <= file_initialized && !visited[id - 1]++ && !file_slots[id - 1].view);
+        empty++;
+    }
+    assert(resident == file_used && empty + resident == file_initialized);
+}
+
+/* Drive the policy at the actual slot counts without allocating a second
+ * physical pool. The mapping tests below use the same links. */
+static void test_budget(void)
+{
+    cache_misses = 1;
+    available = (size_t)3 << 30;
+    while (file_used < FILE_NORMAL_SLOTS) file_claim();
+    check_clock();
+    file_pressure();
+    assert(file_limit == FILE_NORMAL_SLOTS);
+    cache_misses += 32;
+    cache_refaults += 2;
+    available = 2u << 30;
+    file_pressure();
+    assert(file_limit == FILE_NORMAL_SLOTS);
+    available = (size_t)3 << 30;
+    while (file_limit < FILE_REUSE_SLOTS) {
+        unsigned old = file_limit;
+        cache_misses += 32;
+        cache_refaults += 2;
+        file_pressure();
+        assert(file_limit == old + 32);
+        while (file_used < file_limit) file_claim();
+    }
+    /* Distant refaults alone cannot justify any more space. Even very
+     * local churn must leave the reserve intact after the next window. */
+    cache_misses += FILE_WINDOW;
+    cache_refaults += FILE_WINDOW;
+    file_pressure();
+    assert(file_limit == FILE_REUSE_SLOTS);
+    available = (1608u << 20) - 1;
+    file_recent = FILE_WINDOW;
+    cache_misses += FILE_WINDOW;
+    cache_refaults += FILE_WINDOW;
+    file_pressure();
+    assert(file_limit == FILE_REUSE_SLOTS && !file_recent);
+    available++;
+    while (file_limit < FILE_SLOTS) {
+        unsigned old = file_limit;
+        cache_misses += FILE_WINDOW;
+        cache_refaults += FILE_WINDOW / 4;
+        file_recent = FILE_WINDOW / 4;
+        file_pressure();
+        assert(file_limit == old + FILE_WINDOW && !file_recent);
+        while (file_used < file_limit) file_claim();
+    }
+    check_clock();
+    cache_misses += 32;
+    available = 1536u << 20;
+    file_pressure();
+    assert(file_limit == FILE_SLOTS);
+    available--;
+    while (file_limit > FILE_NORMAL_SLOTS) {
+        unsigned old = file_limit;
+        cache_misses += 32;
+        file_pressure();
+        assert(file_limit == old - 128);
+    }
+    for (unsigned i = 1; i < FILE_SLOTS; i += 2) file_unlink(&file_slots[i]);
+    check_clock();
+    while (file_hand) file_unlink(&file_slots[file_hand - 1]);
+    check_clock();
+    file_limit = FILE_SLOTS;
+    available = 2u << 30;
+    cache_misses += FILE_WINDOW;
+    file_pressure();
+    assert(file_limit == FILE_REUSE_SLOTS);
+    file_limit = FILE_NORMAL_SLOTS;
+    cache_misses = cache_refaults = last_refaults = 0;
+}
+
 int main(void)
 {
+    test_budget();
     enum { BLOCKS = 96, LENGTH = BLOCKS * FILE_BLOCK + 173 };
     char tmp[] = "/tmp/pc5-pager-XXXXXX", folder[256], file[512];
     assert(mkdtemp(tmp));
@@ -120,7 +213,7 @@ int main(void)
         assert(count <= POOL && cache_bytes == (size_t)count * PAGE);
         if (i == BLOCKS) assert(!p[173] && !p[PAGE - 1]);
     }
-    assert(cache_evictions && !view->slots[0]);
+    assert(cache_evictions && !file_slot_id(view, 0));
     assert(!__wine_ps5_file_fault(view, base) && *base == 1 && cache_refaults);
     assert(__wine_ps5_file_fault(view, base + LENGTH));
     available = 16u << 20;
@@ -132,6 +225,7 @@ int main(void)
     assert(file_limit < initial);
     __wine_ps5_file_end(view);
     assert(!count && !file_used && !cache_bytes);
+    check_clock();
     for (int i = 0; i < FILE_HANDLES; ++i) assert(!file_handles[i]);
 
     /* Keep the budget smaller than the physical pool. A streaming workload
@@ -145,6 +239,9 @@ int main(void)
         assert(!__wine_ps5_file_fault(view, base + i * FILE_BLOCK));
     unsigned allocations = allocation_calls, releases = released;
     assert(cache_bytes == file_limit * FILE_BLOCK);
+    /* Cross the tag's timestamp wrap between eviction and reuse. */
+    uint64_t old_evictions = cache_evictions;
+    cache_evictions = FILE_EVICTED - 2;
     for (int i = 4; i < BLOCKS; ++i) {
         unsigned char *p = base + (size_t)i * FILE_BLOCK;
         assert(!__wine_ps5_file_fault(view, p));
@@ -152,22 +249,61 @@ int main(void)
         assert(cache_bytes == 4u * FILE_BLOCK && file_used == 4);
     }
     assert(allocation_calls == allocations && released == releases);
+    assert(view->slots[0] == UINT32_MAX && !file_slot_id(view, 0));
     printf("pager reuse: %u consecutive full blocks, zero allocations or releases after warmup\n", BLOCKS - 4);
     /* A failed reservation may not cause reuse of a still reachable block. */
     refuse_reservation = 1;
     assert(__wine_ps5_file_fault(view, base));
-    assert(!view->slots[0] && file_used == 4 && count == 64);
+    assert(!file_slot_id(view, 0) && file_used == 4 && count == 64);
+    check_clock();
     for (int i = BLOCKS - 4; i < BLOCKS; ++i)
-        assert(view->slots[i] && base[(size_t)i * FILE_BLOCK] == i + 1);
+        assert(file_slot_id(view, i) && base[(size_t)i * FILE_BLOCK] == i + 1);
     refuse_reservation = 0;
     fail_publication = 1;
+    file_recent = 0;
     assert(__wine_ps5_file_fault(view, base));
-    assert(!view->slots[0] && file_used == 3 && count == 48);
+    assert(!file_recent && view->slots[0] == UINT32_MAX && file_used == 3 && count == 48);
+    check_clock();
     fail_publication = 0;
     assert(!__wine_ps5_file_fault(view, base) && *base == 1);
+    assert(file_recent == 1 && file_slot_id(view, 0));
+    /* Refault statistics still include distant reads. They should not
+     * cause a loan even when this file is scanned many times. */
+    file_recent = 0;
+    cache_evictions += FILE_SLOTS;
+    uint64_t old_refaults = cache_refaults;
+    assert(!__wine_ps5_file_fault(view, base + FILE_BLOCK) && base[FILE_BLOCK] == 2);
+    assert(!file_recent && cache_refaults == old_refaults + 1);
+    cache_evictions = old_evictions + (cache_evictions - (FILE_EVICTED - 2) - FILE_SLOTS);
     __wine_ps5_file_end(view);
     assert(!count && !file_used && !cache_bytes);
     file_limit = FILE_SLOTS;
+    /* View padding beyond EOF can span the final block boundary. */
+    size_t end_of_data = 2u * FILE_BLOCK - 37;
+    assert(!__wine_ps5_file_begin(base + 1, LENGTH, 0, fd, file));
+    assert(!__wine_ps5_file_begin(base, end_of_data + PAGE, LENGTH - end_of_data, fd, file));
+    view = __wine_ps5_file_begin(base, end_of_data + PAGE - 1, LENGTH - end_of_data, fd, file);
+    assert(view);
+    assert(!__wine_ps5_file_fault(view, base + end_of_data - 1));
+    assert(base[end_of_data - 1] == BLOCKS + 1 && !base[end_of_data]);
+    assert(!__wine_ps5_file_fault(view, base + 2 * FILE_BLOCK));
+    for (size_t k = 0; k < PAGE; ++k) assert(!base[2 * FILE_BLOCK + k]);
+    assert(file_fill(view, 3, fd) < 0);
+    __wine_ps5_file_end(view);
+    assert(!count && !file_used && !cache_bytes);
+    check_clock();
+
+    /* A same-size rewrite in the same second invalidates a parked fd. */
+    struct timespec when[2] = {{.tv_sec = 100}, {.tv_sec = 100, .tv_nsec = 1}};
+    assert(!futimens(fd, when));
+    view = __wine_ps5_file_begin(base, LENGTH, 0, fd, file);
+    assert(view);
+    file_close(view);
+    when[1].tv_nsec++;
+    assert(!futimens(fd, when));
+    assert(__wine_ps5_file_fault(view, base + FILE_BLOCK) && !view->slots[1]);
+    __wine_ps5_file_end(view);
+    assert(!count && !file_used && !cache_bytes);
     view = __wine_ps5_file_begin(base, 2 * FILE_BLOCK, FILE_BLOCK, fd, file);
     assert(view && *base == 2);
     file_close(view);
@@ -177,6 +313,7 @@ int main(void)
     assert(__wine_ps5_file_fault(view, base + FILE_BLOCK) && !view->slots[1]);
     __wine_ps5_file_end(view);
     assert(!count && !file_used && !cache_bytes);
+    check_clock();
     close(phys);
     close(fd);
     close(replacement);

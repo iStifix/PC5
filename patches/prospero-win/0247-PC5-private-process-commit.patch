@@ -1,0 +1,143 @@
+From f20cfd3dfc217e816ef4840b2c50981089b41f37 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 03:39:24 +0700
+Subject: [PATCH] PC5: account for private page commitments separately from
+ shared sections
+
+---
+ .../1107-ntdll-private-process-commit.patch   | 126 ++++++++++++++++++
+ 1 file changed, 126 insertions(+)
+ create mode 100644 wine/patches/1107-ntdll-private-process-commit.patch
+
+diff --git a/wine/patches/1107-ntdll-private-process-commit.patch b/wine/patches/1107-ntdll-private-process-commit.patch
+new file mode 100644
+index 0000000..da609ee
+--- /dev/null
++++ b/wine/patches/1107-ntdll-private-process-commit.patch
+@@ -0,0 +1,126 @@
++From 466432a7681735eebf20cbba78ff6cc398f1b309 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sun, 13 Dec 2026 03:39:24 +0700
++Subject: [PATCH] ntdll: keep shared mappings out of private commit on PS5
++
++---
++ dlls/ntdll/unix/virtual.c | 95 +++++++++++++++++++--------------------
++ 1 file changed, 47 insertions(+), 48 deletions(-)
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++index 3ebfe15..9af91b8 100644
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -1924,65 +1924,64 @@ static void VIRTUAL_Dump(void)
++  */
++ void virtual_fill_vm_counters( VM_COUNTERS_EX *pvmi )
++ {
++-    /* Counting walks every view's pages with virtual_mutex held, which every allocation,
++-     * protection change and page fault waits for. Unreal Engine games ask about 80 times a
++-     * second (its memory stats), and with tens of GiB of views the walk took most of that
++-     * time: the game ran on about one core at 0-1 fps. The counts are kept for a second. */
++-    static SIZE_T peak_virtual, peak_working_set, peak_pagefile;
++-    static SIZE_T kept_virtual, kept_working_set, kept_pagefile;
+++    static VM_COUNTERS_EX cached;
++     static ULONGLONG kept_at;
++-    SIZE_T virtual_size = 0, working_set = 0, pagefile = 0, size, committed;
+++    static unsigned int samples;
+++    SIZE_T virtual_size = 0, working_set, pagefile = 0;
++     struct file_view *view;
++     struct timespec now;
++     ULONGLONG now_ms;
++     sigset_t sigset;
++-    char *base;
++-    BYTE vprot;
+++    BOOL report = FALSE;
++ 
++     clock_gettime( CLOCK_MONOTONIC, &now );
++     now_ms = (ULONGLONG)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-    if (kept_at && now_ms - kept_at < 1000)
++-    {
++-        pvmi->VirtualSize = kept_virtual;
++-        pvmi->PeakVirtualSize = peak_virtual;
++-        pvmi->WorkingSetSize = kept_working_set;
++-        pvmi->PeakWorkingSetSize = peak_working_set;
++-        pvmi->PagefileUsage = kept_pagefile;
++-        pvmi->PeakPagefileUsage = peak_pagefile;
++-        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++-        return;
++-    }
++-    WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+++    /* Calls can acquire virtual_mutex in a different order than clock_gettime. */
+++    if (!kept_at || (now_ms >= kept_at && now_ms - kept_at >= 1000))
++     {
++-        virtual_size += view->size;
++-        /* File sections are not private commit. Scanning their protection
++-         * tables under virtual_mutex can visit millions of irrelevant pages. */
++-        if (view->protect & (SEC_FILE | VPROT_SYSTEM)) continue;
++-        committed = 0;
++-        for (base = view->base; base != (char *)view->base + view->size; base += size)
++-        {
++-            size = get_vprot_range_size( base, (char *)view->base + view->size - base, VPROT_COMMITTED, &vprot );
++-            if (vprot & VPROT_COMMITTED) committed += size;
++-        }
++-        pagefile += committed;
++-    }
++-    working_set = __wine_ps5_resident_bytes();
++-    if (!working_set) working_set = pagefile;
++-    if (virtual_size > peak_virtual) peak_virtual = virtual_size;
++-    if (working_set > peak_working_set) peak_working_set = working_set;
++-    if (pagefile > peak_pagefile) peak_pagefile = pagefile;
++-    kept_virtual = virtual_size;
++-    kept_working_set = working_set;
++-    kept_pagefile = pagefile;
++-    kept_at = now_ms ? now_ms : 1;
++-    pvmi->VirtualSize = virtual_size;
++-    pvmi->PeakVirtualSize = peak_virtual;
++-    pvmi->WorkingSetSize = working_set;
++-    pvmi->PeakWorkingSetSize = peak_working_set;
++-    pvmi->PagefileUsage = pagefile;
++-    pvmi->PeakPagefileUsage = peak_pagefile;
+++        WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+++        {
+++            SIZE_T offset = 0;
+++
+++            virtual_size += view->size;
+++            /* SEC_COMMIT and SEC_RESERVE are shared section views. Including
+++             * them in private commit charges every alias again. Ordinary
+++             * VirtualAlloc reservations, in contrast, have no SEC flags. */
+++            if (!is_view_valloc( view ) || (view->protect & VPROT_SYSTEM)) continue;
+++            while (offset < view->size)
+++            {
+++                BYTE vprot;
+++                SIZE_T size = get_vprot_range_size( (char *)view->base + offset, view->size - offset,
+++                                                    VPROT_COMMITTED, &vprot );
+++                if (vprot & VPROT_COMMITTED) pagefile += size;
+++                offset += size;
+++            }
+++        }
+++        working_set = __wine_ps5_resident_bytes();
+++        if (!working_set) working_set = pagefile;
+++        cached.PeakVirtualSize = max( virtual_size, cached.PeakVirtualSize );
+++        cached.PeakWorkingSetSize = max( working_set, cached.PeakWorkingSetSize );
+++        cached.PeakPagefileUsage = max( pagefile, cached.PeakPagefileUsage );
+++        cached.VirtualSize = virtual_size;
+++        cached.WorkingSetSize = working_set;
+++        cached.PagefileUsage = cached.PrivateUsage = pagefile;
+++        kept_at = now_ms ? now_ms : 1;
+++        if (samples < 8)
+++        {
+++            samples++;
+++            report = TRUE;
+++        }
+++    }
+++    *pvmi = cached;
+++    pvmi->PageFaultCount = __atomic_load_n( &vm_stats[VM_STAT_FAULTS], __ATOMIC_RELAXED );
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++
+++    /* Bounded startup telemetry, outside the allocator lock. Both PSAPI
+++     * queries and SystemProcessInformation now use these same values. */
+++    if (report)
+++        fprintf( stderr, "wine-ps5: VM counters virtual_kib=%zu resident_kib=%zu private_kib=%zu faults=%u\n",
+++                 virtual_size >> 10, (size_t)pvmi->WorkingSetSize >> 10, pagefile >> 10, (unsigned int)pvmi->PageFaultCount );
++ }
++ #endif
++ 
