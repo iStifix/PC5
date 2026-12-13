@@ -1,0 +1,140 @@
+From 3ecc224ade8203295f1edf2917aaf087aa1d8056 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 21:55:37 +0700
+Subject: [PATCH] radv/ps5: validate persisted keys and stream CRC before
+ rejecting a repeated write
+
+A reopened part has only a 64-bit index until its first read. Verify the full key and CRC of a matching entry before checking space or compacting. The on-disk format and shader ABI are unchanged.
+
+PC5-Cache-Compatible: yes
+---
+ src/util/crc32.c         |  9 ++++++--
+ src/util/crc32.h         |  3 +++
+ src/util/mesa_cache_db.c | 49 ++++++++++++++++++++++++++++++++--------
+ 3 files changed, 50 insertions(+), 11 deletions(-)
+
+diff --git a/src/util/crc32.c b/src/util/crc32.c
+index ec5ad2c..dead1da 100644
+--- a/src/util/crc32.c
++++ b/src/util/crc32.c
+@@ -113,9 +113,14 @@ util_crc32_table[256] = {
+  */
+ uint32_t
+ util_hash_crc32(const void *data, size_t size)
++{
++   return util_hash_crc32_update(UINT32_MAX, data, size);
++}
++
++uint32_t
++util_hash_crc32_update(uint32_t crc, const void *data, size_t size)
+ {
+    const uint8_t *p = data;
+-   uint32_t crc = 0xffffffff;
+ 
+ #ifdef HAVE_ZLIB
+    /* Prefer zlib's implementation for better performance.
+@@ -124,7 +129,7 @@ util_hash_crc32(const void *data, size_t size)
+     * available function to avoid build system complications.
+     */
+    if ((uInt)size == size)
+-      return ~crc32(0, data, size);
++      return size ? ~crc32(~crc, data, size) : crc;
+ #endif
+ 
+    while (size--)
+diff --git a/src/util/crc32.h b/src/util/crc32.h
+index 3ddfc16..c271f6e 100644
+--- a/src/util/crc32.h
++++ b/src/util/crc32.h
+@@ -47,6 +47,9 @@ extern "C" {
+ uint32_t
+ util_hash_crc32(const void *data, size_t size);
+ 
++uint32_t
++util_hash_crc32_update(uint32_t crc, const void *data, size_t size);
++
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/util/mesa_cache_db.c b/src/util/mesa_cache_db.c
+index 4b158b0..7fd07dd 100644
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -1069,6 +1069,38 @@ mesa_cache_db_has_verified_key(struct mesa_cache_db *db, const uint8_t *key)
+    return found;
+ }
+ 
++/* A reload recovers just the first 64 key bits from the index. Check
++ * the rest and the stored payload once on a matching write, before
++ * considering space or eviction. Called with the owned part locked. */
++static bool
++mesa_db_verify_existing(struct mesa_cache_db *db, struct mesa_index_db_hash_entry *entry,
++                        const uint8_t *key)
++{
++   if (entry->key_verified)
++      return mesa_db_key_matches(entry, key);
++
++   struct mesa_cache_db_file_entry header;
++   if (!mesa_db_seek(db->cache.file, entry->cache_db_file_offset) ||
++       !mesa_db_read(db->cache.file, &header) || header.size != entry->size ||
++       !mesa_db_cache_entry_valid(&header) || memcmp(key, header.key, sizeof(header.key)))
++      return false;
++
++   uint8_t buf[4096];
++   uint32_t crc = UINT32_MAX;
++   for (size_t left = header.size; left; ) {
++      size_t n = MIN2(left, sizeof(buf));
++      if (!mesa_db_read_data(db->cache.file, buf, n))
++         return false;
++      crc = util_hash_crc32_update(crc, buf, n);
++      left -= n;
++   }
++   if (crc != header.crc)
++      return false;
++
++   mesa_db_verify_key(entry, key);
++   return true;
++}
++
+ static bool
+ mesa_cache_db_has_space_locked(struct mesa_cache_db *db, size_t blob_size)
+ {
+@@ -1111,9 +1143,13 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+ 
+    /* Another writer can win between the worker's probe and this lock.
+     * Check before trying the next part or compacting a full database. */
+-   if (db->owned && mesa_db_key_matches(_mesa_hash_table_u64_search(db->index_db, hash), cache_key_160bit)) {
+-      mesa_db_unlock(db);
+-      return MESA_DB_WRITE_DUPLICATE;
++   if (db->owned) {
++      struct mesa_index_db_hash_entry *existing = _mesa_hash_table_u64_search(db->index_db, hash);
++      if (existing) {
++         bool duplicate = mesa_db_verify_existing(db, existing, cache_key_160bit);
++         mesa_db_unlock(db);
++         return duplicate ? MESA_DB_WRITE_DUPLICATE : MESA_DB_WRITE_FAILED;
++      }
+    }
+ 
+    if (!mesa_cache_db_has_space_locked(db, blob_size)) {
+@@ -1123,8 +1159,6 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+          mesa_db_unlock(db);
+          return MESA_DB_WRITE_FULL;
+       }
+-      if (db->owned && _mesa_hash_table_u64_search(db->index_db, hash))
+-         goto fail;
+       if (!mesa_db_compact(db, MAX2(blob_file_size(blob_size), mesa_cache_db_eviction_size(db)),
+                            NULL))
+          goto fail_compact;
+@@ -1133,11 +1167,8 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+          goto fail_fatal;
+    }
+ 
+-   hash_entry = _mesa_hash_table_u64_search(db->index_db, hash);
+-   if (hash_entry) {
+-      hash_entry = NULL;
++   if (!db->owned && _mesa_hash_table_u64_search(db->index_db, hash))
+       goto fail;
+-   }
+ 
+    if (!mesa_db_seek_end(db->cache.file) ||
+        !mesa_db_seek_end(db->index.file))

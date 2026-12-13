@@ -38,7 +38,7 @@ def main():
             sys.stderr.write(run.stderr)
             run.check_returncode()
         reports = [s for s in run.stderr.splitlines() if s.startswith("radv/ps5: shader cache ")]
-        if reports != ["radv/ps5: shader cache hits=4 misses=1 writes=4 failed=1 duplicates=129"]:
+        if reports != ["radv/ps5: shader cache hits=4 misses=1 writes=4 failed=1 duplicates=130"]:
             raise RuntimeError(f"Unexpected shader cache reports {reports!r}")
 
 

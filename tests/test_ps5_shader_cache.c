@@ -166,6 +166,15 @@ static void test_persistence(void)
     cache_key key;
     key_for(key, 1);
     assert(!mesa_cache_db_multipart_has_verified_key(&db, key));
+    unsigned value = 1;
+    off_t original = file_size(data);
+    key[CACHE_KEY_SIZE - 1] ^= 1;
+    assert(mesa_cache_db_multipart_write_result(&db, key, &value, sizeof(value)) == MESA_DB_WRITE_FAILED);
+    assert(!mesa_cache_db_multipart_has_verified_key(&db, key));
+    key[CACHE_KEY_SIZE - 1] ^= 1;
+    assert(mesa_cache_db_multipart_write_result(&db, key, &value, sizeof(value)) == MESA_DB_WRITE_DUPLICATE);
+    assert(mesa_cache_db_multipart_has_verified_key(&db, key));
+    assert(!writes && file_size(data) == original);
     for (unsigned n = 1; n <= 512; n++)
         expect(&db, n, true);
     assert(mesa_cache_db_multipart_has_verified_key(&db, key));
@@ -205,6 +214,10 @@ static void test_persistence(void)
     f = fopen(data, "r+b");
     assert(f && !fseek(f, -1, SEEK_END) && fputc(0x55, f) >= 0 && !fclose(f));
     open_cache(&db, "persist", 65536);
+    key_for(key, 513);
+    value = 513;
+    assert(mesa_cache_db_multipart_write_result(&db, key, &value, sizeof(value)) == MESA_DB_WRITE_FAILED);
+    assert(!mesa_cache_db_multipart_has_verified_key(&db, key));
     expect(&db, 513, false); /* CRC mismatch. */
     expect(&db, 512, true);
     assert(put(&db, 513));
@@ -235,6 +248,14 @@ static void test_file_slots(void)
         for (int i = 0; i < 2; ++i) {
             parts = i ? 8 : 50;
             open_cache(&db[i], i ? "builtins" : "app", bytes);
+            if (pass) {
+                cache_key key;
+                unsigned value = 4000;
+                key_for(key, value);
+                writes = 0;
+                assert(mesa_cache_db_multipart_write_result(&db[i], key, &value, sizeof(value)) == MESA_DB_WRITE_DUPLICATE);
+                assert(!writes);
+            }
             for (int j = 0; j < parts; ++j) {
                 if (!pass) assert(put(&db[i], 4000u + j));
                 expect(&db[i], 4000u + j, true);
@@ -261,6 +282,12 @@ static void test_lru(void)
         assert(put(&db, n));
     expect(&db, 1, true);
     assert(put(&db, 9));
+    cache_key survivor;
+    key_for(survivor, 1);
+    unsigned saved = 1;
+    writes = 0;
+    assert(mesa_cache_db_multipart_write_result(&db, survivor, &saved, sizeof(saved)) == MESA_DB_WRITE_DUPLICATE);
+    assert(!writes);
     cache_key evicted;
     key_for(evicted, 2);
     assert(!mesa_cache_db_multipart_has_verified_key(&db, evicted));
@@ -421,6 +448,11 @@ static void test_disk_jobs(void)
     mesa_cache_db_multipart_close(&disk.cache_db);
 
     open_cache(&disk.cache_db, "jobs", 1024 * 1024);
+    key_for(key, 2);
+    writes = 0;
+    disk.compression_disabled = false;
+    disk_cache_put(&disk, key, data, sizeof(data), NULL);
+    assert(!writes && mesa_cache_db_multipart_has_verified_key(&disk.cache_db, key));
     for (unsigned n = 1; n <= 4; n++) {
         key_for(key, n);
         disk.compression_disabled = n > 2;
