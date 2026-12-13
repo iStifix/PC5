@@ -27,17 +27,30 @@ int main(void)
     base = (void *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
     a = __wine_ps5_file_begin(base, 2 * FILE_BLOCK, 0, fd, path);
     b = __wine_ps5_file_begin(base + 2 * FILE_BLOCK, 2 * FILE_BLOCK, 2 * FILE_BLOCK, fd, path);
-    assert(a && b && a->fd == -1 && b->fd >= 0);
-    int shared = b->fd;
+    assert(a && b && a->fd == -1 && b->fd == -1);
     c = __wine_ps5_file_begin(base + 4 * FILE_BLOCK, 3 * FILE_BLOCK, 0, fd2, second);
-    assert(c && c->fd >= 0);
-    file_close(c);
+    assert(c && c->fd == -1);
+    for (int i = 0; i < FILE_HANDLES; ++i) assert(!file_handles[i]);
+    assert(!file_open(b));
+    int shared = b->fd;
     while (n < 1024) {
         int extra = open("/dev/null", O_RDONLY);
         if (extra < 0) break;
         fds[n++] = extra;
     }
     assert(n && n < 1024 && errno == EMFILE && b->fd >= 0);
+    /* Map-time reads must succeed with only the caller's open descriptor.
+     * Cycle 700 views past the pager ring at a full process limit. */
+    for (int i = 0; i < 700; ++i) {
+        struct file_cache_view *header;
+        unsigned char *dst = base + 4 * FILE_BLOCK;
+        __wine_ps5_file_end(c);
+        header = __wine_ps5_file_begin(dst, 2 * FILE_BLOCK, FILE_BLOCK, fd2, second);
+        assert(header && header->fd == -1 && *dst == 'c' && b->fd == shared);
+        __wine_ps5_file_end(header);
+        c = __wine_ps5_file_begin(dst, 3 * FILE_BLOCK, 0, fd2, second);
+        assert(c && c->fd == -1 && *dst == 0);
+    }
     assert(!__wine_ps5_file_fault(a, base + FILE_BLOCK));
     assert(base[FILE_BLOCK] == 'a' && a->fd == shared && b->fd == -1);
     /* A different archive must reclaim an idle owner despite an empty ring slot. */

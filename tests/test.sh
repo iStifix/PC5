@@ -86,6 +86,10 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
     python3 tests/test_ps5_shader_cache.py "$amd_work/radv-src"
 fi
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
+    sed -n '/^static void ps5_set_file_cacheable( struct fd \*fd )$/,/^}/p' \
+        "$PW/.deps/wine-ps5/source/server/fd.c" > "$out/ps5_section_policy.inc"
+    cc -std=c11 -O2 -Wall -Wextra -Werror -I"$out" tests/test_wine_section_fds.c -o "$out/test_wine_section_fds"
+    "$out/test_wine_section_fds"
     python3 tests/test_wine_va.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_private.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_page_edges.py "$PW/.deps/wine-ps5/source"

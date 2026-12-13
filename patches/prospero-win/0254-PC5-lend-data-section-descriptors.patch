@@ -1,0 +1,94 @@
+From 500ffa7bbd70ce719b34bf674393063e1ec88088 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 13 Dec 2026 15:53:24 +0700
+Subject: [PATCH] PC5: release section loans and avoid redundant opens on the
+ first page
+
+Keep read-only data sections on the server LRU. Check the absolute path and populate the first block from the descriptor already supplied by Wine. Acquire a private descriptor on a later miss and revalidate the opened file before reading.
+---
+ ...er-ps5-lend-data-section-descriptors.patch | 30 +++++++++++++++++++
+ wine/ps5/pw_wine_file_cache.h                 | 22 ++++++++++----
+ 2 files changed, 47 insertions(+), 5 deletions(-)
+ create mode 100644 wine/patches/1110-server-ps5-lend-data-section-descriptors.patch
+
+diff --git a/wine/patches/1110-server-ps5-lend-data-section-descriptors.patch b/wine/patches/1110-server-ps5-lend-data-section-descriptors.patch
+new file mode 100644
+index 0000000..aa4eb21
+--- /dev/null
++++ b/wine/patches/1110-server-ps5-lend-data-section-descriptors.patch
+@@ -0,0 +1,30 @@
++From 2ef07559632dc67cde227dcacc7767236b7f59dc Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sun, 13 Dec 2026 15:53:24 +0700
++Subject: [PATCH] server: lend read-only data section descriptors on PS5
++
++---
++ server/fd.c | 7 ++++---
++ 1 file changed, 4 insertions(+), 3 deletions(-)
++
++diff --git a/server/fd.c b/server/fd.c
++index 952cc58..2db7506 100644
++--- a/server/fd.c
+++++ b/server/fd.c
++@@ -2312,12 +2312,13 @@ static void ps5_track_file( struct fd *fd, int flags )
++     ps5_trim_live_files( limit, fd, 0 );
++ }
++ 
++-/* the first files a client asks for are its to cache, the others it gets
++- * for one call at a time; called once the fd has its unix_fd */
+++/* Read-only data sections outlive the handle used to map them. The client
+++ * reads through a loan and owns any later pager descriptor separately.
+++ * Keep these sections in the live LRU so they can be parked after use. */
++ static void ps5_set_file_cacheable( struct fd *fd )
++ {
++     if (!fd->ps5_file || fd->ps5_pinned || !fd->cacheable) return;
++-    if (!fd->ps5_dir && ps5_pinned_count < ps5_cached_files_limit())
+++    if (!fd->ps5_dir && fd->access != FILE_MAPPING_ACCESS && ps5_pinned_count < ps5_cached_files_limit())
++     {
++         fd->ps5_pinned = 1;
++         ps5_pinned_count++;
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index b2d194e..364c577 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -63,12 +63,24 @@ static uint64_t cache_bytes, cache_misses, cache_refaults, cache_evictions, cach
+  * current directory wrappers (they lock, allocate and track open files). */
+ extern int __real_open(const char *, int, ...);
+ extern int __real_close(int);
++#ifdef __PROSPERO__
++extern int __real_stat(const char *, struct stat *);
++#endif
+ 
+ static int file_matches(int fd, const struct file_cache_view *v)
+ {
+     struct stat st;
+     int ret;
+-    do ret = fstat(fd, &st); while (ret && errno == EINTR);
++    /* A negative fd probes the already resolved absolute path at map time.
++     * A refill always validates the actual open descriptor before pread. */
++    do {
++        if (fd >= 0) ret = fstat(fd, &st);
++#ifdef __PROSPERO__
++        else ret = __real_stat(v->path, &st);
++#else
++        else ret = stat(v->path, &st);
++#endif
++    } while (ret && errno == EINTR);
+     return !ret && S_ISREG(st.st_mode) && st.st_dev == v->device &&
+            st.st_ino == v->inode && st.st_size == v->length &&
+            st.st_mtim.tv_sec == v->modified.tv_sec && st.st_mtim.tv_nsec == v->modified.tv_nsec;
+@@ -382,10 +394,10 @@ void *__wine_ps5_file_begin(void *address, size_t bytes, off_t offset, int fd, c
+     v->modified = st.st_mtim;
+     v->fd = -1;
+     memcpy(v->path, path, n + 1);
+-    /* Probe the path, the physical map permissions and the first read at
+-     * map time. If any part is unsupported the normal Wine read takes over. */
+-    if (file_open(v) || file_fill(v, 0, fd)) {
+-        file_close(v);
++    /* The server loan already covers the first pread. Pinning an extra
++     * open description here consumes a file slot even for header-only
++     * views. Let the first later miss acquire the pager's own descriptor. */
++    if (!file_matches(-1, v) || file_fill(v, 0, fd)) {
+         free(v);
+         CACHE_ADD(cache_errors, 1);
+         return NULL;
