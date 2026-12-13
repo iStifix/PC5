@@ -283,6 +283,7 @@ def main() -> int:
     parser.add_argument("--mono", type=Path, required=True, help="wine-mono-<version>-x86.msi")
     parser.add_argument("--mono-version", required=True, help="its version, as Wine names it")
     parser.add_argument("--out", type=Path, required=True, help="the app folder being put together")
+    parser.add_argument("--cache-home", type=Path, help="shared cache for the installer's pinned downloads")
     args = parser.parse_args()
     for needed in (args.wine, args.cpu_dll, args.vkd3d, args.mono, args.pw / "tools" / "pw_install.py"):
         if not needed.is_file():
@@ -295,7 +296,10 @@ def main() -> int:
         shutil.rmtree(work)
     library = work / "library"
     os.makedirs(library)
-    env = dict(os.environ, WINEDEBUG="-all", XDG_CACHE_HOME=str(work.parent / ".cache"))
+    # Each build has a private prefix. Only the installer's content cache
+    # survives the temporary Debug and Release output directories.
+    cache = args.cache_home if args.cache_home is not None else work.parent / ".cache"
+    env = dict(os.environ, WINEDEBUG="-all", XDG_CACHE_HOME=str(cache.resolve()))
     # "-- " lines name the stage for tools/build.sh's line a minute.
     print("-- the Windows template: Wine makes an empty Windows", flush=True)
     subprocess.run([sys.executable, str(args.pw / "tools" / "pw_install.py"), str(RECIPE),

@@ -788,6 +788,7 @@ EOF_SOURCES
     mkdir -p "$app/win/wine/share/wine"
     cp "$app/pc5/ca-certificates.crt" "$app/win/wine/share/wine/ca-certificates.crt"
     python3 "$here/tools/make-prefix.py" --pw "$PW" --wine "$PW/.deps/wine-host/install/usr/bin/wine" \
+        --cache-home "$B/downloads/prefix-cache" \
         --cpu-dll "$PW/.deps/wine-host/build/dlls/wowprospero/x86_64-windows/wowprospero.dll" \
         --vkd3d "$B/vkd3d/vkd3d-proton-$VKD3D_VERSION.tar.zst" --dxvk "$B/dxvk" \
         --mono "$B/downloads/wine-mono-$MONO_VERSION-x86.msi" --mono-version "$MONO_VERSION" --out "$app"
