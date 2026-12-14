@@ -187,6 +187,45 @@ class PerfTests(unittest.TestCase):
         self.assertEqual(row["gpu"], "")
         self.assertTrue(all(not s or s.replace(".", "").isdecimal() for s in row.values()))
 
+    def test_startup_only_and_frame_counters(self):
+        request = "REC seq=1 t=11.0 PC5 game fps=1 direct_system_calls=1 steam_online=0\n"
+        failure = "REC seq=2 t=12.0 WINE wine-ps5: kstuff SUD enable rc=53 caps=0 allow=PrivateMarker\n"
+        self.log.write_text(request + failure, encoding="ascii")
+        early = self.run_cli(self.log, "--csv", "-")
+        self.assertIn("requested=on  SUD=unavailable  rc=53", early.stderr)
+        self.assertIn("FPS  n/a", early.stderr)
+        self.assertNotIn("vk_shown=", early.stderr)
+        self.assertEqual(list(csv.DictReader(io.StringIO(early.stdout))), [])
+        archive = self.folder / "report.zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("run-start.log", request + failure)
+            z.writestr("run.log", failure + "REC seq=3 t=20.2 PW_WINE64 alive shown=0 vk_shown=0 cpu_ms=105\n"
+                       "REC seq=4 t=21.2 PW_WINE64 alive shown=0 vk_shown=60 cpu_ms=405\n")
+            z.writestr("game/Player.log", failure.replace("rc=53", "rc=0"))
+        played = self.run_cli(archive, "--csv", "-")
+        self.assertIn("shown=0  vk_shown=60", played.stderr)
+        self.assertEqual(played.stderr.count("SUD=unavailable"), 1)
+        self.assertIn("gpu_stalls=0", played.stderr)
+        row, = csv.DictReader(io.StringIO(played.stdout))
+        self.assertEqual((row["second"], row["cpu_ms_delta"]), ("1", "300"))
+
+    def test_dispatch_observations_do_not_leak_between_inputs(self):
+        files = []
+        for i, value in enumerate(("enable rc=0 caps=0", "off: disabled", "enable rc=-1 caps=0",
+                                   "enable rc=0x", "enable rc=9223372036854775808", "enable rc=")):
+            log = self.folder / f"{i}.log"
+            log.write_text("REC seq=1 t=1 PC5 game direct_system_calls=1\n"
+                           f"REC seq=2 t=1 WINE wine-ps5: kstuff SUD {value}\n"
+                           "REC seq=3 t=1 STDOUT WINE wine-ps5: kstuff SUD enable rc=4242001\n"
+                           "REC seq=4 t=2 PW_WINE64 alive shown=0 vk_shown=0 cpu_ms=100\n", encoding="ascii")
+            files.append(log)
+        summary = self.run_cli(*files).stdout
+        self.assertEqual(summary.count("SUD=active  rc=0"), 1)
+        self.assertEqual(summary.count("SUD=off"), 1)
+        self.assertEqual(summary.count("SUD=unavailable  rc=-1"), 1)
+        self.assertEqual(summary.count("SUD=unknown"), 3)
+        self.assertEqual(summary.count("shown=0  vk_shown=0"), len(files))
+
     def test_no_hud_and_no_sensitive_diagnostics(self):
         self.log.write_text("REC seq=42 t=1.25 STDERR std::bad_alloc PrivateMarker\n", encoding="ascii")
         self.assertIn("oom_reports=1", self.run_cli(self.log).stdout)

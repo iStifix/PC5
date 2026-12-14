@@ -16,6 +16,8 @@ FPS percentiles describe one-second samples. Flip percentiles are already
 summarized by the producer and cannot reconstruct a global frame distribution.
 CP reports use numeric fields from the last snapshot in each second. cp_reports
 counts distinct snapshots. Summary text describes each observed snapshot.
+Startup evidence is reported separately, even before the first FPS sample.
+It does not change CSV time offsets or count as a GPU event.
 """
 import argparse
 import csv
@@ -34,6 +36,8 @@ RECORD = re.compile(rb"REC\s+seq=(\d{1,20})\s+t=(\d{1,15})(?:\.(\d{1,9}))?\s+")
 MESSAGE = re.compile(rb"(?:[A-Z][A-Z0-9_]*\s+)?(pw_pc5_hud: second|alive|memory|PC5 file cache|PC5 pager|"
                      rb"PC5 present|radv/ps5: (?:GPU (?:stall|lost)|stream|checkpoints|point|layout|interlock|shader cache|phases))(?:\s+|$)")
 FIELD = re.compile(rb"(?:^|\s)([a-z][a-z0-9_]{0,23})=(-?\d{1,20})(?=\s|$)")
+SUD = re.compile(rb"WINE wine-ps5: kstuff SUD (?:off:|enable rc=(-?\d{1,19})(?=\s|$))")
+DIRECT_CALLS = re.compile(rb"PC5 game (?:.*\s)?direct_system_calls=([01])(?=\s|$)")
 OOM = re.compile(rb"\b(?:out of (?:device |host |video )?memory|outofmemory(?:error|exception)?|"
                  rb"(?:vk_error_)?out_of_(?:device|host)_memory|e_outofmemory|bad_alloc|enomem|"
                  rb"could not allocate memory|failed to allocate memory|memory allocation failed|"
@@ -251,6 +255,24 @@ def checkpoint_report(events):
         yield "CP markers record observed writes. They do not establish completion or the cause of a stall."
 
 
+def startup_fields(line):
+    """Retain only the request and Wine's result, never paths or arbitrary values."""
+    if line.startswith(b"WINE wine-ps5: kstuff SUD "):
+        match = SUD.match(line)
+        if not match:
+            return None
+        if match[1] is None:
+            return {"off": 1}
+        rc = int(match[1])
+        if -(1 << 63) <= rc < (1 << 63):
+            return {"rc": rc}
+    elif line.startswith(b"PC5 game "):
+        match = DIRECT_CALLS.match(line)
+        if match:
+            return {"requested": int(match[1])}
+    return None
+
+
 def records(stream):
     """Yield only numeric telemetry. Bound individual lines even in binary or damaged inputs."""
     while True:
@@ -277,14 +299,17 @@ def records(stream):
                 if not values:
                     continue
                 values["seq"] = seq
-            if tag == b"alive" and "cpu_ms" not in values:
+            if tag == b"alive" and not any(k in values for k in ("cpu_ms", "shown", "vk_shown")):
                 continue
             if tag == b"memory" and "dmem_failures" not in values:
                 continue
         elif OOM.search(line):
             tag, values = b"oom", {}
         else:
-            continue
+            values = startup_fields(line)
+            if not values:
+                continue
+            tag = b"startup"
         clock = int(header[2]) * NS + int((header[3] or b"").ljust(9, b"0"))
         yield clock, int(header[1]), tag, values
 
@@ -320,11 +345,25 @@ def maximum(row, key, value):
     row[key] = max(row.get(key, 0), value)
 
 
-def summarize_records(source, events=None):
+def summarize_records(source, events=None, startup=None):
     """Keep one numeric row per observed second, including only measured fields."""
     rows, previous, cp = {}, {}, {}
     min_second = None
     for clock, number, tag, fields in source:
+        if tag == b"startup":
+            if startup is not None:
+                if "requested" in fields:
+                    startup.setdefault("requested", fields["requested"])
+                elif "off" not in startup and "rc" not in startup:
+                    startup.update(fields)
+            continue
+        if tag == b"alive":
+            if startup is not None:
+                for key in ("shown", "vk_shown"):
+                    if fields.get(key, -1) >= 0:
+                        maximum(startup, key, fields[key])
+            if "cpu_ms" not in fields:
+                continue
         second = clock // NS
         if min_second is None or second < min_second:
             min_second = second
@@ -406,6 +445,19 @@ def summarize_records(source, events=None):
                 row[k] = round(row[k], 3)
         row["second"] = second - min_second
         yield row
+
+
+def startup_report(startup):
+    if "requested" in startup or "rc" in startup or "off" in startup:
+        requested = {1: "on", 0: "off"}.get(startup.get("requested"), "unknown")
+        result = "off" if "off" in startup else "unknown"
+        if "rc" in startup:
+            result = "active" if startup["rc"] == 0 else "unavailable"
+            result += f"  rc={startup['rc']}"
+        yield f"Direct system calls  requested={requested}  SUD={result}"
+    if "shown" in startup or "vk_shown" in startup:
+        yield (f"Highest reported frame counters  shown={startup.get('shown', 'n/a')}  "
+               f"vk_shown={startup.get('vk_shown', 'n/a')}")
 
 
 def report(rows):
@@ -514,16 +566,18 @@ def main(argv=None):
         for index, path in enumerate(args.logs, 1):
             try:
                 events = []
-                rows = list(summarize_records(read_log(path), events))
+                startup = {}
+                rows = list(summarize_records(read_log(path), events, startup))
             except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error):
                 print(f"Input {index} could not be read as a log or ZIP.", file=sys.stderr)
                 failed = True
                 continue
-            if not rows:
+            if not rows and not startup:
                 print(f"Input {index} contains no recognized PC5 metrics.", file=sys.stderr)
                 failed = True
                 continue
-            print(f"Input {index}", *report(rows), *checkpoint_report(events), sep="\n  ", file=summary)
+            print(f"Input {index}", *startup_report(startup), *report(rows), *checkpoint_report(events),
+                  sep="\n  ", file=summary)
             if writer:
                 for row in rows:
                     writer.writerow(dict(row, input=index))
