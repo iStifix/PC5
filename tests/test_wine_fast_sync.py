@@ -30,7 +30,7 @@ def main():
     code.append(server[pos:server.index("\n}", pos) + 2])
     for name in ("NtCreateEvent", "NtCreateSemaphore", "NtReleaseSemaphore", "NtSetEvent",
                  "NtResetEvent", "NtWaitForSingleObject", "NtWaitForMultipleObjects",
-                 "NtQueryEvent", "NtQuerySemaphore"):
+                 "NtQueryEvent", "NtQuerySemaphore", "NtSignalAndWaitForSingleObject"):
         start = sync.index("NTSTATUS WINAPI " + name + "(")
         end = sync.index("\n}", start)
         func = sync[start:end]
@@ -49,7 +49,10 @@ def main():
                 prefix += "\n    DWORD i;"
             if name == "NtWaitForSingleObject":
                 prefix += "\n    LARGE_INTEGER rest;"
-            if name in ("NtWaitForSingleObject", "NtWaitForMultipleObjects"):
+            if name == "NtSignalAndWaitForSingleObject":
+                prefix += "\n    (void)alertable;\n    if (!signal) return STATUS_INVALID_HANDLE;"
+            if name in ("NtWaitForSingleObject", "NtWaitForMultipleObjects",
+                        "NtSignalAndWaitForSingleObject"):
                 prefix += "\n    unsigned int ret;"
                 body += "    server_budget = timeout ? timeout->QuadPart : TIMEOUT_INFINITE;\n"
             code.append(prefix + "\n" + body + "    return SERVER_PATH;\n#endif\n}")
@@ -61,8 +64,8 @@ def main():
             subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                             *flags, f"-DPC5_TRACE={trace}", "-UNDEBUG", "-pthread", "-I", tmp,
                             Path(__file__).with_suffix(".c"), "-o", out / "test"], check=True)
-            if sys.argv[2:] == ["--bench-slots"]:
-                subprocess.run([out / "test", "--bench-slots"], check=True, timeout=15)
+            if sys.argv[2:] in (["--bench-slots"], ["--bench-handoff"]):
+                subprocess.run([out / "test", sys.argv[2]], check=True, timeout=15)
                 return
             subprocess.run([out / "test"], check=True, timeout=15)
 

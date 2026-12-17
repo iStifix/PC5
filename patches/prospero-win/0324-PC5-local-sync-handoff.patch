@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 06:00:00 +0700
+Subject: [PATCH] Wine: finish ready private signal-and-wait pairs locally
+
+Commit both effects under the existing ordered stripes. Leave all waiting,
+contended, aliased, overflow and alertable cases to the original path.
+
+diff --git a/wine/patches/1153-ntdll-ps5-local-sync-handoff.patch b/wine/patches/1153-ntdll-ps5-local-sync-handoff.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1153-ntdll-ps5-local-sync-handoff.patch
+@@ -0,0 +1,71 @@
++Subject: [PATCH] ntdll: complete ready private signal-and-wait pairs locally
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1444,6 +1444,57 @@
++             ps5_wait_remainder( timeout, remaining, start );
++         return status;
++     }
+++}
+++
+++/* Both slots must still be private under their stripes. Complete only
+++ * operations that cannot block or bypass a registered waiter. Otherwise
+++ * the existing server path owns both the signal and wait from the start. */
+++static BOOL ps5_signal_and_try_wait( HANDLE signal, HANDLE wait, const LARGE_INTEGER *timeout )
+++{
+++    struct ps5_fast_sem *src = ps5_fast_sem_slot( signal );
+++    struct ps5_fast_sem *dst = ps5_fast_sem_slot( wait );
+++    unsigned int first = ps5_fast_sem_stripe( src ), last = ps5_fast_sem_stripe( dst );
+++    BOOL completed = FALSE;
+++
+++    if (src == dst || !ps5_slot_matches( signal, FALSE ) || !ps5_slot_matches( wait, FALSE ))
+++        return FALSE;
+++    /* Read guest memory before locking. A ready object wins over expiry. */
+++    if (timeout)
+++    {
+++        volatile LONGLONG value = timeout->QuadPart;
+++        (void)value;
+++    }
+++    if (first > last)
+++    {
+++        unsigned int tmp = first;
+++        first = last;
+++        last = tmp;
+++    }
+++    /* Match ps5_wait_local_set lock ordering. Contention must not spend
+++     * the caller's timeout before falling through to the server. */
+++    if (pthread_mutex_trylock( &ps5_fast_locks[first] )) return FALSE;
+++    if (last != first && pthread_mutex_trylock( &ps5_fast_locks[last] ))
+++    {
+++        pthread_mutex_unlock( &ps5_fast_locks[first] );
+++        return FALSE;
+++    }
+++
+++    if (src->state != 1 || dst->state != 1 ||
+++        !ps5_fast_sem_matches( src, signal ) || !ps5_fast_sem_matches( dst, wait )) goto done;
+++    if (!dst->count || (!src->kind && src->count == src->max)) goto done;
+++    if (src->linked || dst->linked ||
+++        __atomic_load_n( &ps5_sleepers[first].count, __ATOMIC_RELAXED ) ||
+++        __atomic_load_n( &ps5_sleepers[last].count, __ATOMIC_RELAXED )) goto done;
+++
+++    if (src->kind) src->count = 1;
+++    else ++src->count;
+++    if (dst->kind != 2) --dst->count;
+++    completed = TRUE;
+++
+++done:
+++    if (last != first) pthread_mutex_unlock( &ps5_fast_locks[last] );
+++    pthread_mutex_unlock( &ps5_fast_locks[first] );
+++    return completed;
++ }
++ 
++ void ps5_fast_sem_close( HANDLE h )
++@@ -3314,6 +3365,7 @@
++     if (!signal) return STATUS_INVALID_HANDLE;
++ 
++ #ifdef __PROSPERO__
+++    if (!alertable && ps5_signal_and_try_wait( signal, wait, timeout )) return STATUS_WAIT_0;
++     if ((ret = ps5_fast_sem_demote( signal ))) return ret;
++     if ((ret = ps5_fast_sem_demote( wait ))) return ret;
++ #endif

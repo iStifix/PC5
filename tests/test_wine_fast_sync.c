@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <assert.h>
 #include <sched.h>
+#include <signal.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -949,8 +950,165 @@ static void benchmark_slots(void)
     ps5_fast_sem_close(event);
 }
 
+static void test_local_handoff(void)
+{
+    const LARGE_INTEGER poll = {0}, relative = {-500000};
+    const uintptr_t saved = next_handle;
+    const unsigned initial = transfers;
+    HANDLE a, b;
+    for (unsigned int stride = 1; stride <= PS5_FSEM_LOCKS; stride *= PS5_FSEM_LOCKS) {
+        next_handle = 4;
+        assert(!NtCreateEvent(&a, ACCESS, NULL, SynchronizationEvent, FALSE));
+        next_handle = 4 + 4 * stride;
+        assert(!NtCreateEvent(&b, ACCESS, NULL, SynchronizationEvent, TRUE));
+        assert(!NtSignalAndWaitForSingleObject(H(7), H(next_handle | 2), FALSE, &relative));
+        assert(!NtSignalAndWaitForSingleObject(b, a, FALSE, NULL));
+        assert(!NtSignalAndWaitForSingleObject(a, b, FALSE, &poll));
+        assert(!NtWaitForSingleObject(a, FALSE, &poll));
+        assert(NtWaitForSingleObject(a, FALSE, &poll) == STATUS_TIMEOUT);
+        assert(transfers == initial);
+        ps5_fast_sem_close(a);
+        ps5_fast_sem_close(b);
+    }
+    next_handle = 4;
+    assert(!NtCreateSemaphore(&a, ACCESS, NULL, 0, 2));
+    next_handle = 8;
+    assert(!NtCreateEvent(&b, ACCESS, NULL, NotificationEvent, TRUE));
+    assert(!NtSignalAndWaitForSingleObject(a, b, FALSE, NULL));
+    assert(!NtSignalAndWaitForSingleObject(a, b, FALSE, NULL));
+    assert(!NtWaitForSingleObject(b, FALSE, &poll));
+    assert(!NtWaitForSingleObject(a, FALSE, &poll));
+    assert(!NtWaitForSingleObject(a, FALSE, &poll));
+    assert(NtWaitForSingleObject(a, FALSE, &poll) == STATUS_TIMEOUT);
+    assert(!NtReleaseSemaphore(a, 1, NULL));
+    assert(!NtSignalAndWaitForSingleObject(b, a, FALSE, &poll));
+    assert(NtWaitForSingleObject(a, FALSE, &poll) == STATUS_TIMEOUT);
+    assert(transfers == initial);
+    ps5_fast_sem_close(a);
+    ps5_fast_sem_close(b);
+    next_handle = saved;
+}
+static void test_handoff_fallback(void)
+{
+    const LARGE_INTEGER poll = {0}, delay = {-5000};
+    const uintptr_t saved = next_handle;
+    HANDLE a, b;
+
+    /* These cases reach the server before making either local change. */
+    for (unsigned int i = 0; i < 5; ++i) {
+        next_handle = 4;
+        assert(!NtCreateEvent(&a, ACCESS, NULL, SynchronizationEvent, FALSE));
+        next_handle = 8;
+        assert(!NtCreateEvent(&b, ACCESS, NULL, SynchronizationEvent, i != 0));
+        struct ps5_fast_sem *first = ps5_fast_sem_slot(a);
+        struct ps5_fast_sem *second = ps5_fast_sem_slot(b);
+        unsigned int stripe = ps5_fast_sem_stripe(second);
+        if (i == 2) first->linked = (ULONGLONG)1 << stripe;
+        if (i == 3) ps5_fast_change_sleepers(stripe, 1);
+        if (i == 4) reject_transfer = next_handle;
+        NTSTATUS result = NtSignalAndWaitForSingleObject(a, b, i == 1 || i == 4, &delay);
+        if (i == 3) ps5_fast_change_sleepers(stripe, -1);
+        assert(!first->count && first->state == 2);
+        if (i == 4) {
+            assert(result == STATUS_INVALID_HANDLE && second->state == 1);
+            assert(!NtWaitForSingleObject(b, FALSE, &poll));
+            reject_transfer = 0;
+        } else {
+            assert(result == SERVER_PATH && server_budget == delay.QuadPart);
+            assert(second->state == 2 && server_count == (i != 0));
+        }
+        ps5_fast_sem_close(a);
+        ps5_fast_sem_close(b);
+    }
+    next_handle = 4;
+    assert(!NtCreateSemaphore(&a, ACCESS, NULL, 1, 1));
+    next_handle = 8;
+    assert(!NtCreateEvent(&b, ACCESS, NULL, SynchronizationEvent, TRUE));
+    next_handle = 4;
+    reject_transfer = next_handle;
+    assert(NtSignalAndWaitForSingleObject(a, b, FALSE, NULL) == STATUS_INVALID_HANDLE);
+    assert(ps5_fast_sem_slot(a)->count == 1 && ps5_fast_sem_slot(b)->count == 1);
+    reject_transfer = 0;
+    ps5_fast_sem_close(a);
+    ps5_fast_sem_close(b);
+    assert(!NtCreateEvent(&a, ACCESS, NULL, SynchronizationEvent, TRUE));
+    assert(NtSignalAndWaitForSingleObject(a, H(7), FALSE, &poll) == SERVER_PATH);
+    assert(server_count == 1);
+    ps5_fast_sem_close(a);
+    next_handle = saved;
+}
+
+/* The isolated server models two resolved events and one mutex. Measure
+ * it both with and without server_select's signal mask calls. Neither
+ * variant includes request framing, IPC or scheduler transitions. */
+static pthread_mutex_t pair_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int pair_events[2];
+static sigset_t pair_mask;
+
+static NTSTATUS pair_server(HANDLE signal, HANDLE wait, unsigned int stride, BOOL masked)
+{
+    sigset_t previous;
+    unsigned int s = ((uintptr_t)signal >> 2) - 1;
+    unsigned int w = ((uintptr_t)wait >> 2) - 1;
+    assert((!s && w == stride) || (!w && s == stride));
+    s = !!s;
+    w = !!w;
+    if (masked) assert(!pthread_sigmask(SIG_BLOCK, &pair_mask, &previous));
+    assert(!pthread_mutex_lock(&pair_lock));
+    pair_events[s] = 1;
+    assert(pair_events[w]);
+    pair_events[w] = 0;
+    assert(!pthread_mutex_unlock(&pair_lock));
+    if (masked) assert(!pthread_sigmask(SIG_SETMASK, &previous, NULL));
+    return STATUS_WAIT_0;
+}
+
+static void benchmark_handoff(unsigned int stride, BOOL masked)
+{
+    const unsigned int rounds = 600000;
+    const LARGE_INTEGER poll = {0};
+    HANDLE a, b;
+    pthread_t worker;
+    assert(!pthread_create(&worker, NULL, enter_threaded_mode, NULL));
+    assert(!pthread_join(worker, NULL));
+    next_handle = 4;
+    assert(!NtCreateEvent(&a, ACCESS, NULL, SynchronizationEvent, FALSE));
+    next_handle = 4 + 4 * stride;
+    assert(!NtCreateEvent(&b, ACCESS, NULL, SynchronizationEvent, TRUE));
+    unsigned int local = 0;
+    LONGLONG start = monotonic_ticks();
+    for (unsigned int i = 0; i < rounds; ++i) {
+        NTSTATUS status = NtSignalAndWaitForSingleObject(a, b, FALSE, &poll);
+        if (status == SERVER_PATH) {
+            if (!i) pair_events[1] = server_count;
+            status = pair_server(a, b, stride, masked);
+        } else ++local;
+        assert(status == STATUS_WAIT_0);
+        HANDLE swap = a;
+        a = b;
+        b = swap;
+    }
+    LONGLONG elapsed = monotonic_ticks() - start;
+    assert(local == 0 || local == rounds);
+    if (local) assert(!ps5_fast_sem_slot(a)->count && ps5_fast_sem_slot(b)->count);
+    else assert(!pair_events[0] && pair_events[1]);
+    printf("handoff stride=%u %.3f ns/op local=%u masked=%d\n",
+           stride, 100.0 * elapsed / rounds, local, masked);
+    ps5_fast_sem_close(a);
+    ps5_fast_sem_close(b);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--bench-handoff")) {
+        assert(!sigemptyset(&pair_mask));
+        assert(!sigaddset(&pair_mask, SIGUSR1));
+        for (int masked = 0; masked <= 1; ++masked) {
+            benchmark_handoff(1, masked);
+            benchmark_handoff(PS5_FSEM_LOCKS, masked);
+        }
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bench-slots")) {
         benchmark_slots();
         return 0;
@@ -1044,6 +1202,8 @@ int main(int argc, char **argv)
     test_handoff_budget();
     test_rejected_handoff();
     test_slot_ownership();
+    test_local_handoff();
+    test_handoff_fallback();
     test_local_sets();
     puts("Local event/semaphore queries, 64-object WaitAny/WaitAll and contended claims passed");
     puts("PS5 alert publication, TID bounds, thread alerts, event transfer, repeated sets, tagged reuse, access and semaphore bounds passed");
