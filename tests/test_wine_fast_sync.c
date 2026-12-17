@@ -63,6 +63,7 @@ struct request {
     struct request *req = &request, *reply = req; (void)reply; do
 #define SERVER_END_REQ while (0); } while (0)
 static int wine_server_call(struct request *req);
+static NTSTATUS NtClose(HANDLE handle);
 static uintptr_t shared;
 static uintptr_t *shared_sync_slot(uintptr_t handle, int allocate)
 {
@@ -130,6 +131,14 @@ static ULONGLONG monotonic_counter(void)
 static uintptr_t next_handle = 4;
 static unsigned int server_count, transfers;
 static int probe_transfer, transfer_locked;
+static uintptr_t reject_transfer, last_closed;
+
+static NTSTATUS NtClose(HANDLE handle)
+{
+    last_closed = (uintptr_t)handle;
+    ps5_fast_sem_close(handle);
+    return STATUS_SUCCESS;
+}
 
 /* The server hook stalls a transfer while a second thread tries the same
  * stripe. This forces the old publication window without sleeps or timing. */
@@ -155,6 +164,7 @@ static int wine_server_call(struct request *req)
         server_count = req->initial_state + req->initial;
         return 0;
     }
+    if (req->handle == reject_transfer) return STATUS_INVALID_HANDLE;
     if (probe_transfer) {
         assert(!pthread_create(&worker, NULL, try_reset, H(req->handle)));
         assert(!pthread_join(worker, NULL));
@@ -716,6 +726,63 @@ static void test_local_sets(void)
     ps5_fast_sem_close(h[0]);
 }
 
+static void test_rejected_handoff(void)
+{
+    const uintptr_t saved = next_handle;
+    const LARGE_INTEGER poll = {0};
+    HANDLE h, pair[2];
+    unsigned before = transfers;
+
+    next_handle = 4;
+    assert(!NtCreateEvent(&h, ACCESS, NULL, SynchronizationEvent, TRUE));
+    struct ps5_fast_sem *slot = ps5_fast_sem_slot(h);
+    ULONGLONG generation = slot->generation;
+    slot->linked = 2;
+    reject_transfer = next_handle;
+    assert(NtWaitForSingleObject(H(5), TRUE, &poll) == STATUS_INVALID_HANDLE);
+    assert(slot->state == 1 && slot->count == 1 && slot->generation == generation);
+    assert(slot->linked == 2 && !server_count && transfers == before);
+    slot->linked = 0;
+    assert(!NtWaitForSingleObject(h, FALSE, &poll));
+    assert(NtWaitForSingleObject(h, FALSE, &poll) == STATUS_TIMEOUT);
+    assert(!NtSetEvent(h, NULL));
+    reject_transfer = 0;
+    assert(!ps5_fast_sem_demote(h));
+    assert(!ps5_fast_sem_demote(h));
+    assert(transfers == before + 1 && server_count == 1);
+    ps5_fast_sem_close(h);
+
+    assert(!NtCreateEvent(&pair[0], ACCESS, NULL, NotificationEvent, FALSE));
+    next_handle = 8;
+    assert(!NtCreateSemaphore(&pair[1], ACCESS, NULL, 2, 3));
+    reject_transfer = next_handle;
+    assert(NtWaitForMultipleObjects(2, pair, WaitAll, TRUE, &poll) == STATUS_INVALID_HANDLE);
+    assert(ps5_fast_sem_slot(pair[0])->state == 2);
+    slot = ps5_fast_sem_slot(pair[1]);
+    assert(slot->state == 1 && slot->count == 2 && !server_count);
+    assert(!NtWaitForSingleObject(pair[1], FALSE, &poll));
+    reject_transfer = 0;
+    assert(!ps5_fast_sem_demote(pair[1]));
+    assert(server_count == 1 && transfers == before + 2);
+    ps5_fast_sem_close(pair[0]);
+    ps5_fast_sem_close(pair[1]);
+
+    assert(!NtCreateSemaphore(&h, ACCESS, NULL, 2, 3));
+    next_handle += 4 * PS5_FSEM_SLOTS;
+    reject_transfer = next_handle;
+    HANDLE other = NULL;
+    assert(NtCreateEvent(&other, ACCESS, NULL, NotificationEvent, TRUE) == STATUS_INVALID_HANDLE);
+    assert(!other && last_closed == next_handle);
+    last_closed = 0;
+    assert(NtCreateSemaphore(&other, ACCESS, NULL, 1, 2) == STATUS_INVALID_HANDLE);
+    assert(!other && last_closed == next_handle);
+    assert(slot->handle == h && slot->state == 1 && slot->count == 2);
+    ps5_fast_sem_close(h);
+    reject_transfer = 0;
+    next_handle = saved;
+    puts("Rejected transfers preserved private signals, links, mixed ownership and colliding handles");
+}
+
 int main(void)
 {
     LARGE_INTEGER poll = {0};
@@ -800,6 +867,7 @@ int main(void)
     test_local_query();
     test_ready_wait_clock();
     test_handoff_budget();
+    test_rejected_handoff();
     test_local_sets();
     puts("Local event/semaphore queries, 64-object WaitAny/WaitAll and contended claims passed");
     puts("PS5 alert publication, TID bounds, thread alerts, event transfer, repeated sets, tagged reuse, access and semaphore bounds passed");

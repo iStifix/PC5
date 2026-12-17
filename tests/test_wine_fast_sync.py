@@ -14,7 +14,7 @@ def main():
     sync = (root / "sync.c").read_text()
     server = (root / "server.c").read_text()
     start = sync.index("enum ps5_wait_kind {")
-    end = sync.index("\n#endif", sync.index("void ps5_fast_sem_demote(", start))
+    end = sync.index("\n#endif", sync.index("NTSTATUS ps5_fast_sem_demote(", start))
     code = [sync[start:end]]
     alert = sync.index("union tid_alert_entry\n{")
     lookup = sync.index("static union tid_alert_entry *get_tid_alert_entry(", alert)
@@ -38,7 +38,7 @@ def main():
             code.append(func + "\n}")
         elif name.startswith("NtQuery"):
             # Include the normal class/length validation and the local snapshot.
-            body = func[:func.index("#endif")].replace("    unsigned int ret;\n", "")
+            body = func[:func.index("#endif")]
             code.append(body + "#endif\n    return SERVER_PATH;\n}")
         else:
             # Keep the complete PS5 path and mark transfers to wineserver.
@@ -50,6 +50,7 @@ def main():
             if name == "NtWaitForSingleObject":
                 prefix += "\n    LARGE_INTEGER rest;"
             if name in ("NtWaitForSingleObject", "NtWaitForMultipleObjects"):
+                prefix += "\n    unsigned int ret;"
                 body += "    server_budget = timeout ? timeout->QuadPart : TIMEOUT_INFINITE;\n"
             code.append(prefix + "\n" + body + "    return SERVER_PATH;\n#endif\n}")
     with tempfile.TemporaryDirectory(prefix="wine-fast-sync-") as tmp:

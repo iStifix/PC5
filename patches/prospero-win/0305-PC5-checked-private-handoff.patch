@@ -1,0 +1,368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:04:00 +0700
+Subject: [PATCH] Wine: retain private signals on failed handoff and skip redundant query locks
+
+diff --git a/wine/patches/1139-ntdll-ps5-checked-private-handoff.patch b/wine/patches/1139-ntdll-ps5-checked-private-handoff.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1139-ntdll-ps5-checked-private-handoff.patch
+@@ -0,0 +1,358 @@
++Subject: [PATCH] retain private signals on failed handoff and skip redundant query locks
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1417,12 +1417,13 @@
++     if (links) ps5_fast_sem_wake_links( links );
++ }
++ 
++-void ps5_fast_sem_demote( HANDLE h )
+++NTSTATUS ps5_fast_sem_demote( HANDLE h )
++ {
++     struct ps5_fast_sem *s;
++     ULONGLONG links = 0;
++-
++-    if (!h) return;
+++    NTSTATUS status = STATUS_SUCCESS;
+++
+++    if (!h) return STATUS_SUCCESS;
++     pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++     s = ps5_fast_sem_slot( h );
++     pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++@@ -1441,7 +1442,7 @@
++                 {
++                     req->handle = wine_server_obj_handle( s->handle );
++                     req->count  = s->count;
++-                    wine_server_call( req );
+++                    status = wine_server_call( req );
++                 }
++                 SERVER_END_REQ;
++             }
++@@ -1451,9 +1452,16 @@
++                 {
++                     req->handle = wine_server_obj_handle( s->handle );
++                     req->op     = SET_EVENT;
++-                    wine_server_call( req );
+++                    status = wine_server_call( req );
++                 }
++                 SERVER_END_REQ;
+++            }
+++            /* On failure the local slot still owns the count and every
+++             * registered waiter. Do not publish a zero server snapshot. */
+++            if (status)
+++            {
+++                pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
+++                return status;
++             }
++         }
++         links = s->linked;
++@@ -1463,6 +1471,7 @@
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++     if (links) ps5_fast_sem_wake_links( links );
+++    return STATUS_SUCCESS;
++ }
++ #endif
++ 
++@@ -1531,9 +1540,14 @@
++             {
++                 req->handle = wine_server_obj_handle( *handle );
++                 req->count  = initial;
++-                wine_server_call( req );
+++                ret = wine_server_call( req );
++             }
++             SERVER_END_REQ;
+++            if (ret)
+++            {
+++                NtClose( *handle );
+++                *handle = 0;
+++            }
++         }
++     }
++ #endif
++@@ -1605,9 +1619,12 @@
++             if (ret_len) *ret_len = sizeof(snapshot);
++             return STATUS_SUCCESS;
++         }
+++        /* Shared objects and slot collisions already use the server.
+++         * Only a private fallback needs to transfer its pending count. */
+++        const BOOL local = s->state == 1 && ps5_fast_sem_matches( s, handle );
++         pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++-    }
++-    ps5_fast_sem_demote( handle );
+++        if (local && (ret = ps5_fast_sem_demote( handle ))) return ret;
+++    }
++ #endif
++ 
++     if ((ret = inproc_query_semaphore( handle, out )) != STATUS_NOT_IMPLEMENTED)
++@@ -1759,9 +1776,14 @@
++             {
++                 req->handle = wine_server_obj_handle( *handle );
++                 req->op     = SET_EVENT;
++-                wine_server_call( req );
+++                ret = wine_server_call( req );
++             }
++             SERVER_END_REQ;
+++            if (ret)
+++            {
+++                NtClose( *handle );
+++                *handle = 0;
+++            }
++         }
++     }
++ #endif
++@@ -1933,7 +1955,7 @@
++     TRACE( "handle %p, prev_state %p\n", handle, prev_state );
++ 
++ #ifdef __PROSPERO__
++-    ps5_fast_sem_demote( handle );
+++    if ((ret = ps5_fast_sem_demote( handle ))) return ret;
++ #endif
++ 
++     if ((ret = inproc_pulse_event( handle, prev_state )) != STATUS_NOT_IMPLEMENTED)
++@@ -1988,9 +2010,12 @@
++             if (ret_len) *ret_len = sizeof(snapshot);
++             return STATUS_SUCCESS;
++         }
+++        /* Shared objects and slot collisions already use the server.
+++         * Only a private fallback needs to transfer its pending count. */
+++        const BOOL local = s->state == 1 && ps5_fast_sem_matches( s, handle );
++         pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++-    }
++-    ps5_fast_sem_demote( handle );
+++        if (local && (ret = ps5_fast_sem_demote( handle ))) return ret;
+++    }
++ #endif
++ 
++     if ((ret = inproc_query_event( handle, out )) != STATUS_NOT_IMPLEMENTED)
++@@ -3078,7 +3103,8 @@
++         NTSTATUS status = ps5_wait_local_set( count, handles, type, &timeout, &remaining );
++         if (status != STATUS_NOT_IMPLEMENTED) return status;
++     }
++-    for (i = 0; i < count; i++) ps5_fast_sem_demote( handles[i] );
+++    for (i = 0; i < count; i++)
+++        if ((ret = ps5_fast_sem_demote( handles[i] ))) return ret;
++ #endif
++ 
++     if ((ret = inproc_wait( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
++@@ -3115,7 +3141,7 @@
++ #ifdef __PROSPERO__
++     if (alertable)
++     {
++-        ps5_fast_sem_demote( handle );
+++        if ((ret = ps5_fast_sem_demote( handle ))) return ret;
++     }
++     else if (handle)
++     {
++@@ -3239,8 +3265,8 @@
++     if (!signal) return STATUS_INVALID_HANDLE;
++ 
++ #ifdef __PROSPERO__
++-    ps5_fast_sem_demote( signal );
++-    ps5_fast_sem_demote( wait );
+++    if ((ret = ps5_fast_sem_demote( signal ))) return ret;
+++    if ((ret = ps5_fast_sem_demote( wait ))) return ret;
++ #endif
++ 
++     if ((ret = inproc_signal_and_wait( signal, wait, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -528,16 +528,13 @@
++ }
++ 
++ #ifdef __PROSPERO__
++-extern void ps5_fast_sem_demote( HANDLE h );
+++extern NTSTATUS ps5_fast_sem_demote( HANDLE h );
++ #endif
++ 
++ static inline struct async_data server_async( HANDLE handle, struct async_fileio *user, HANDLE event,
++                                               PIO_APC_ROUTINE apc, void *apc_context, client_ptr_t iosb )
++ {
++     struct async_data async;
++-#ifdef __PROSPERO__
++-    if (event) ps5_fast_sem_demote( event );
++-#endif
++     async.handle      = wine_server_obj_handle( handle );
++     async.user        = wine_server_client_ptr( user );
++     async.iosb        = iosb;
++diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
++--- a/dlls/ntdll/unix/registry.c
+++++ b/dlls/ntdll/unix/registry.c
++@@ -642,7 +642,11 @@
++     }
++ 
++ #ifdef __PROSPERO__
++-    if (event) ps5_fast_sem_demote( event );
+++    if (event && (ret = ps5_fast_sem_demote( event )))
+++    {
+++        if (!async) NtClose( event );
+++        return ret;
+++    }
++ #endif
++     SERVER_START_REQ( set_registry_notification )
++     {
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -2625,7 +2625,12 @@
++ 
++ #ifdef __PROSPERO__
++     write_gather_flush();
++-    if (source_process == NtCurrentProcess() && source) ps5_fast_sem_demote( source );
+++    if (source_process == NtCurrentProcess() && source && (ret = ps5_fast_sem_demote( source )))
+++    {
+++        if (dest) *dest = 0;
+++        if (options & DUPLICATE_CLOSE_SOURCE) NtClose( source );
+++        return ret;
+++    }
++ #endif
++     /* Duplication can close a source, reuse a number or rewrite access. */
++     server_clear_fast_mutex_hints();
++diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
++--- a/dlls/ntdll/unix/file.c
+++++ b/dlls/ntdll/unix/file.c
++@@ -6645,6 +6645,9 @@
++     HANDLE wait_handle;
++     ULONG options;
++ 
+++#ifdef __PROSPERO__
+++    if (event && (status = ps5_fast_sem_demote( event ))) return status;
+++#endif
++     if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, handle )))
++         return STATUS_NO_MEMORY;
++ 
++@@ -6680,6 +6683,9 @@
++     HANDLE wait_handle;
++     ULONG options;
++ 
+++#ifdef __PROSPERO__
+++    if (event && (status = ps5_fast_sem_demote( event ))) return status;
+++#endif
++     if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, handle )))
++         return STATUS_NO_MEMORY;
++ 
++@@ -6717,6 +6723,9 @@
++     HANDLE wait_handle;
++     ULONG options;
++ 
+++#ifdef __PROSPERO__
+++    if (event && (status = ps5_fast_sem_demote( event ))) return status;
+++#endif
++     if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, handle )))
++         return STATUS_NO_MEMORY;
++     async->buffer  = out_buffer;
++@@ -6866,6 +6875,9 @@
++     struct async_fileio_read *fileio;
++     unsigned int status;
++ 
+++#ifdef __PROSPERO__
+++    if (event && (status = ps5_fast_sem_demote( event ))) return status;
+++#endif
++     if (!(fileio = (struct async_fileio_read *)alloc_fileio( sizeof(*fileio), async_read_proc, handle )))
++         return STATUS_NO_MEMORY;
++ 
++@@ -7646,6 +7658,9 @@
++         {
++             struct async_fileio_write *fileio;
++ 
+++#ifdef __PROSPERO__
+++            if (event && (status = ps5_fast_sem_demote( event ))) goto err;
+++#endif
++             fileio = (struct async_fileio_write *)alloc_fileio( sizeof(*fileio), async_write_proc, handle );
++             if (!fileio)
++             {
++@@ -8546,6 +8561,9 @@
++     if (!iosb) return STATUS_ACCESS_VIOLATION;
++     if (filter == 0 || (filter & ~FILE_NOTIFY_ALL)) return STATUS_INVALID_PARAMETER;
++ 
+++#ifdef __PROSPERO__
+++    if (event && (status = ps5_fast_sem_demote( event ))) return status;
+++#endif
++     fileio = (struct async_fileio_read_changes *)alloc_fileio(
++         offsetof(struct async_fileio_read_changes, data[size]), read_changes_apc, handle );
++     if (!fileio) return STATUS_NO_MEMORY;
++@@ -9349,7 +9367,8 @@
++ #ifdef __PROSPERO__
++         /* Inherited objects must be visible to other processes. A failed
++          * protected close also must not discard an in-process signal. */
++-        if (p->Inherit || p->ProtectFromClose) ps5_fast_sem_demote( handle );
+++        if ((p->Inherit || p->ProtectFromClose) && (status = ps5_fast_sem_demote( handle )))
+++            return status;
++ #endif
++         SERVER_START_REQ( set_handle_info )
++         {
++diff --git a/dlls/ntdll/unix/serial.c b/dlls/ntdll/unix/serial.c
++--- a/dlls/ntdll/unix/serial.c
+++++ b/dlls/ntdll/unix/serial.c
++@@ -1183,6 +1183,9 @@
++         (commio->evtmask & (EV_CTS | EV_DSR| EV_RING| EV_RLSD)))
++ 	goto out_now;
++ 
+++#ifdef __PROSPERO__
+++    if (event && (status = ps5_fast_sem_demote( event ))) goto out_now;
+++#endif
++     SERVER_START_REQ( ioctl )
++     {
++         req->code   = IOCTL_SERIAL_WAIT_ON_MASK;
++diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
++--- a/dlls/ntdll/unix/socket.c
+++++ b/dlls/ntdll/unix/socket.c
++@@ -954,6 +954,13 @@
++         }
++     }
++ 
+++#ifdef __PROSPERO__
+++    if (event && (status = ps5_fast_sem_demote( event )))
+++    {
+++        release_fileio( &async->io );
+++        return status;
+++    }
+++#endif
++     SERVER_START_REQ( recv_socket )
++     {
++         req->force_async = force_async;
++@@ -1212,6 +1219,13 @@
++     unsigned int status;
++     ULONG options;
++ 
+++#ifdef __PROSPERO__
+++    if (event && (status = ps5_fast_sem_demote( event )))
+++    {
+++        release_fileio( &async->io );
+++        return status;
+++    }
+++#endif
++     SERVER_START_REQ( send_socket )
++     {
++         req->flags = server_flags;
++@@ -1514,6 +1528,9 @@
++         }
++     }
++ 
+++#ifdef __PROSPERO__
+++    if (event && (status = ps5_fast_sem_demote( event ))) return status;
+++#endif
++     if (!(async = (struct async_transmit_ioctl *)alloc_fileio( sizeof(*async), async_transmit_proc, handle )))
++         return STATUS_NO_MEMORY;
++ 
++@@ -1692,7 +1709,8 @@
++             TRACE( "event %p, mask %#x\n", params->event, params->mask );
++             if (out_size) FIXME( "unexpected output size %u\n", out_size );
++ #ifdef __PROSPERO__
++-            if (in_size >= sizeof(*params) && params->event) ps5_fast_sem_demote( params->event );
+++            if (in_size >= sizeof(*params) && params->event &&
+++                (status = ps5_fast_sem_demote( params->event ))) break;
++ #endif
++ 
++             status = STATUS_BAD_DEVICE_TYPE;
++@@ -1707,7 +1725,7 @@
++             TRACE( "reset_event %p\n", reset_event );
++             if (in_size) FIXME( "unexpected input size %u\n", in_size );
++ #ifdef __PROSPERO__
++-            if (reset_event) ps5_fast_sem_demote( reset_event );
+++            if (reset_event && (status = ps5_fast_sem_demote( reset_event ))) break;
++ #endif
++ 
++             if (out_size < sizeof(*params))
