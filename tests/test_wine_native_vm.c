@@ -192,6 +192,46 @@ static void bench(size_t pages)
     }
 }
 
+/* Measure the exported protection path with the same mock platform and
+ * counters on both sides. A hit must skip the platform, an alternating
+ * protection must call it once, and a failed update must invalidate it. */
+static void bench_protect(size_t pages)
+{
+    enum { hit, change, failed, trials = 9 };
+    const unsigned iterations = pages > 64 ? 20000 : 300000;
+    int (*protect[2])(void *, size_t, int) = {old_counted_mprotect, counted_mprotect};
+    void *addr = address(LEAF + 16);
+    size_t length = pages * PAGE;
+    const char *const names[] = {"hit", "change", "failure"};
+    double samples[2][trials];
+
+    for (unsigned mode = hit; mode <= failed; ++mode) {
+        for (unsigned trial = 0; trial < trials; ++trial) {
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                unsigned k = pass ^ (trial & 1);
+                fail_protect = 0;
+                assert(!protect[k](addr, length, PROT_READ));
+                fail_protect = mode == failed;
+                protect_calls = 0;
+                unsigned errors = 0;
+                uint64_t start = clock_ns();
+                for (unsigned i = 0; i < iterations; ++i) {
+                    int prot = mode == hit || (i & 1) ? PROT_READ : PROT_WRITE;
+                    errors += protect[k](addr, length, prot) != 0;
+                }
+                samples[k][trial] = (double)(clock_ns() - start) / iterations;
+                assert(protect_calls == (mode == hit ? 0u : iterations));
+                assert(errors == (mode == failed ? iterations : 0u));
+            }
+        }
+        for (unsigned k = 0; k < 2; ++k)
+            qsort(samples[k], trials, sizeof(double), by_time);
+        printf("protect %s %zu pages: median ns/op old=%.2f new=%.2f\n",
+               names[mode - hit], pages, samples[0][trials / 2], samples[1][trials / 2]);
+    }
+    fail_protect = 0;
+}
+
 int main(void)
 {
     test_cache();
@@ -201,6 +241,10 @@ int main(void)
     bench(8);
     bench(64);
     bench(4096);
+    bench_protect(1);
+    bench_protect(4);
+    bench_protect(64);
+    bench_protect(4096);
     for (size_t i = 0; i < host_prot_leaf_count; ++i) {
         free(old_host_prot_leaves[i]);
         free(host_prot_leaves[i]);

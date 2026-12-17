@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:04:00 +0700
+Subject: [PATCH] Wine: Reuse page indices across protection checks, updates and invalidation
+
+diff --git a/wine/patches/1159-ntdll-ps5-vm-range-reuse.patch b/wine/patches/1159-ntdll-ps5-vm-range-reuse.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1159-ntdll-ps5-vm-range-reuse.patch
+@@ -0,0 +1,77 @@
++Subject: [PATCH] Reuse page indices across protection checks, updates and invalidation
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -166,8 +166,25 @@
++ }
++
++-static void host_prot_record( const void *addr, size_t len, unsigned char value )
+++struct host_prot_range
+++{
+++    size_t first, last;
+++};
+++
+++/* Page size is a power of two. Compute the half-open page range once.
+++ * Keep only indices across the platform call, never a cached leaf pointer. */
+++static inline struct host_prot_range host_prot_pages( const void *addr, size_t len )
++ {
++     const size_t size = host_prot_page_size();
++-    size_t first = (size_t)addr / size, last = ((size_t)addr + len + size - 1) / size;
+++    const unsigned int shift = __builtin_ctzl( size );
+++    struct host_prot_range pages;
+++
+++    pages.first = (size_t)addr >> shift;
+++    pages.last = ((size_t)addr + len + size - 1) >> shift;
+++    return pages;
+++}
+++
+++static void host_prot_store( struct host_prot_range pages, unsigned char value )
+++{
+++    size_t first = pages.first, last = pages.last;
++
++     while (first < last)
++@@ -193,13 +210,15 @@
++ }
++
++-static BOOL host_prot_unchanged( const void *addr, size_t len, int prot )
++-{
++-    const size_t size = host_prot_page_size();
+++static inline void host_prot_record( const void *addr, size_t len, unsigned char value )
+++{
+++    host_prot_store( host_prot_pages( addr, len ), value );
+++}
+++
+++static inline __attribute__((always_inline)) BOOL host_prot_matches( struct host_prot_range pages, int prot )
+++{
++     const unsigned char expected = prot | HOST_PROT_KNOWN;
++-    /* Use the same power-of-two host page shift as host_prot_entry. */
++-    const unsigned int shift = __builtin_ctzl( size );
++-    size_t first = (size_t)addr >> shift, last = ((size_t)addr + len + size - 1) >> shift;
++-
++-    if (!len || last <= first) return FALSE;
+++    size_t first = pages.first, last = pages.last;
+++
+++    if (last <= first) return FALSE;
++     if (last - first <= 4 && !((first ^ (last - 1)) >> HOST_PROT_LEAF_SHIFT))
++     {
++@@ -311,7 +330,8 @@
++ static inline int counted_mprotect( void *addr, size_t len, int prot )
++ {
+++    const struct host_prot_range pages = host_prot_pages( addr, len );
++     int ret;
++
++-    if (host_prot_unchanged( addr, len, prot ))
+++    if (len && host_prot_matches( pages, prot ))
++     {
++         vm_stat_add( VM_STAT_MPROTECT_SKIPPED, 1 );
++@@ -320,6 +340,7 @@
++     vm_stat_add( VM_STAT_MPROTECT, 1 );
++     vm_stat_add( VM_STAT_MPROTECT_BYTES, len );
++-    if (!(ret = host_mprotect( addr, len, prot ))) host_prot_record( addr, len, prot | HOST_PROT_KNOWN );
++-    else host_prot_record( addr, len, 0 );
+++    ret = host_mprotect( addr, len, prot );
+++    if (!ret) host_prot_store( pages, prot | HOST_PROT_KNOWN );
+++    else host_prot_store( pages, 0 );
++     return ret;
++ }
