@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 06:50:00 +0700
+Subject: [PATCH] Wine: use native page shifts for protection cache probes
+
+Use the page shift already assumed by the protection directory. Match
+two-page spans directly and reduce large spans in four-word chunks.
+Keep every access within the current protection leaf.
+
+diff --git a/wine/patches/1158-ntdll-ps5-short-vm.patch b/wine/patches/1158-ntdll-ps5-short-vm.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1158-ntdll-ps5-short-vm.patch
+@@ -0,0 +1,55 @@
++Subject: [PATCH] ntdll: use page shifts and bounded word checks for host protections
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -196,9 +196,25 @@
++ {
++     const size_t size = host_prot_page_size();
++     const unsigned char expected = prot | HOST_PROT_KNOWN;
++-    size_t first = (size_t)addr / size, last = ((size_t)addr + len + size - 1) / size;
+++    /* Use the same power-of-two host page shift as host_prot_entry. */
+++    const unsigned int shift = __builtin_ctzl( size );
+++    size_t first = (size_t)addr >> shift, last = ((size_t)addr + len + size - 1) >> shift;
++ 
++     if (!len || last <= first) return FALSE;
+++    if (last - first <= 4 && !((first ^ (last - 1)) >> HOST_PROT_LEAF_SHIFT))
+++    {
+++        const unsigned char *entry = host_prot_entry( first, 0 );
+++        if (!entry) return FALSE;
+++        if (last - first == 1) return *entry == expected;
+++        if (last - first == 4)
+++        {
+++            uint32_t value;
+++
+++            memcpy( &value, entry, sizeof(value) );
+++            return value == 0x01010101u * expected;
+++        }
+++        return entry[0] == expected && entry[1] == expected && entry[last - first - 1] == expected;
+++    }
++     while (first < last)
++     {
++         const unsigned char *entry = host_prot_entry( first, 0 );
++@@ -213,6 +229,22 @@
++             memcpy( &word, entry, sizeof(word) );
++             if (word != 0x01010101u * expected) return FALSE;
++             continue;
+++        }
+++        if (count == 2)
+++        {
+++            if (entry[1] != expected) return FALSE;
+++            continue;
+++        }
+++        while (count >= 4 * sizeof(uint64_t))
+++        {
+++            uint64_t words[4];
+++            const uint64_t fill = 0x0101010101010101ull * expected;
+++
+++            memcpy( words, entry, sizeof(words) );
+++            if ((words[0] ^ fill) | (words[1] ^ fill) |
+++                (words[2] ^ fill) | (words[3] ^ fill)) return FALSE;
+++            entry += sizeof(words);
+++            count -= sizeof(words);
++         }
++         while (count >= sizeof(uint64_t))
++         {

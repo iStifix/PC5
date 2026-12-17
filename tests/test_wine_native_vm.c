@@ -45,7 +45,10 @@ static int host_mprotect(void *p, size_t n, int prot)
 }
 
 #define mmap mock_map
-#define sysconf(n) PAGE
+/* Wine learns the host page size at runtime. A compile-time constant
+ * here would let the optimizer remove the divisions in the reference. */
+static volatile size_t runtime_page = PAGE;
+#define sysconf(n) runtime_page
 #include "vm.inc"
 #undef sysconf
 #undef mmap
@@ -110,6 +113,16 @@ static void test_cache(void)
             compare_record(address(start + i), PAGE, known, 0);
             assert(host_prot_unchanged(address(start), n * PAGE, rw));
         }
+    }
+    /* Hit every byte in each four-word chunk, including the final byte
+     * before the leaf boundary, then force a short unaligned tail. */
+    compare_record(address(LEAF - 64), 67 * PAGE, known, 0);
+    for (unsigned i = 0; i < 67; ++i) {
+        size_t begin = LEAF - 64;
+        compare_record(address(begin + i), PAGE, 0, 0);
+        assert(!host_prot_unchanged(address(begin), 67 * PAGE, rw));
+        compare_record(address(begin + i), PAGE, known, 0);
+        assert(host_prot_unchanged(address(begin), 67 * PAGE, rw));
     }
     compare_call(address(LEAF - 2), 4 * PAGE, rw);
     assert(!protect_calls);
@@ -183,7 +196,9 @@ int main(void)
 {
     test_cache();
     bench(1);
+    bench(2);
     bench(4);
+    bench(8);
     bench(64);
     bench(4096);
     for (size_t i = 0; i < host_prot_leaf_count; ++i) {
