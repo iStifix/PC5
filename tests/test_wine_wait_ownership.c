@@ -73,11 +73,15 @@ static int object_sync_add_queue(struct object *o, struct wait_queue_entry *entr
     return 1;
 }
 
+static void (*on_detach)(struct thread_wait *);
+static void (*on_cancel)(struct timeout_user *);
+
 static void object_sync_remove_queue(struct object *o, struct wait_queue_entry *entry)
 {
     assert(entry->obj == o && o->queued && o->refs);
     assert(current->idle_wait != entry->wait);
     --o->queued;
+    if (on_detach) on_detach(entry->wait);
 }
 
 static void object_sync_satisfied(struct object *o, struct wait_queue_entry *entry)
@@ -91,6 +95,7 @@ static void remove_timeout_user(struct timeout_user *timer)
     assert(timer->pending);
     timer->pending = 0;
     ++timer_removals;
+    if (on_cancel) on_cancel(timer);
 }
 
 static unsigned get_error(void) { return FAILED; }
@@ -136,6 +141,43 @@ static void failure_cases(void)
     clean();
     fail_alloc = 0;
     assert(grabs == drops);
+}
+
+static struct thread_wait *retiring;
+static unsigned reentries;
+
+static void cycle_during_detach(struct thread_wait *wait)
+{
+    assert(wait == retiring && current->idle_wait != wait);
+    on_detach = NULL;
+    assert(begin(1, SELECT_WAIT));
+    assert(current->wait != retiring);
+    assert(end_wait(current, STATUS_TIMEOUT) == STATUS_TIMEOUT);
+    ++reentries;
+}
+
+static void cycle_during_cancel(struct timeout_user *timer)
+{
+    assert(!timer->pending && current->idle_wait != retiring);
+    on_cancel = NULL;
+    assert(begin(1, SELECT_WAIT));
+    assert(current->wait != retiring);
+    assert(end_wait(current, STATUS_TIMEOUT) == STATUS_TIMEOUT);
+    ++reentries;
+}
+
+static void reentrant_cleanup(void)
+{
+    struct timeout_user timer = {1};
+    assert(begin(1, SELECT_WAIT));
+    retiring = current->wait;
+    retiring->user = &timer;
+    on_detach = cycle_during_detach;
+    on_cancel = cycle_during_cancel;
+    assert(end_wait(current, STATUS_TIMEOUT) == STATUS_TIMEOUT);
+    assert(reentries == 2 && !timer.pending && !on_detach && !on_cancel);
+    retiring = NULL;
+    clean();
 }
 
 static void lifetime_cases(void)
@@ -222,6 +264,7 @@ int main(int argc, char **argv)
     }
     failure_cases();
     lifetime_cases();
+    reentrant_cleanup();
     printf("Wait ownership %s: 64 registration failures, nesting, timeout, reuse and 4096 cycles passed\n",
            TRANSFER ? "transferred" : "baseline");
     return 0;
