@@ -1,0 +1,77 @@
+Subject: [PATCH] wsi/videoout: query scanout only for acquirable buffers
+PC5-Cache-Compatible: yes
+
+A held or queued range waits on the condition variable regardless of flip
+status. Select the oldest eligible candidate before looking up scanout.
+A never-flipped candidate needs no output-wide search. Otherwise any later
+shown flip proves the candidate is off screen, including on other sets.
+All nonzero arguments are unique, assigned by the locked output counter.
+
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -1459,28 +1459,42 @@
+ videoout_free_buffer_locked(uint32_t first, uint32_t count, bool *vblank)
+ {
+    struct wsi_videoout_output *out = &videoout_output;
+-   const int64_t shown = videoout_shown_argument_locked();
+-
+-   /* On screen: the buffer of the latest flip shown. */
+-   uint32_t on_screen = UINT32_MAX;
+-   for (uint32_t i = 0; i < ARRAY_SIZE(out->buffer); i++)
+-      if (out->buffer[i].argument != 0 && out->buffer[i].argument <= shown &&
+-          (on_screen == UINT32_MAX || out->buffer[i].argument > out->buffer[on_screen].argument))
+-         on_screen = i;
+-
+-   uint32_t best = UINT32_MAX;
+-   *vblank = false;
+-   for (uint32_t i = first; i < first + count; i++) {
+-      if (out->buffer[i].held || out->buffer[i].pending || i == on_screen)
+-         continue;
+-      if (out->buffer[i].argument > shown) {
+-         *vblank = true;
+-         continue;
+-      }
+-      if (best == UINT32_MAX || out->buffer[i].argument < out->buffer[best].argument)
+-         best = i;
+-   }
+-   return best;
++   const uint32_t end = first + count;
++   *vblank = false;
++   /* Held and queued images cannot be acquired at any scanout position.
++    * Skip this prefix once, including a fully occupied swapchain. */
++   while (first < end && (out->buffer[first].held || out->buffer[first].pending))
++      first++;
++   if (first == end)
++      return UINT32_MAX;
++
++   const int64_t shown = videoout_shown_argument_locked();
++   uint32_t best = UINT32_MAX;
++   for (uint32_t i = first; i < end; i++) {
++      if (out->buffer[i].held || out->buffer[i].pending)
++         continue;
++      if (out->buffer[i].argument > shown) {
++         *vblank = true;
++         continue;
++      }
++      if (best == UINT32_MAX || out->buffer[i].argument < out->buffer[best].argument)
++         best = i;
++   }
++
++   /* Finish the range first: a later flip can still set vblank. An unused
++    * buffer cannot be on screen. With no candidate, scanout is irrelevant. */
++   if (best == UINT32_MAX || out->buffer[best].argument == 0)
++      return best;
++
++   /* A later shown flip anywhere on the output makes the oldest candidate
++    * safe. Flip arguments increase strictly, so otherwise it is the only
++    * eligible buffer and is still on screen. */
++   for (uint32_t i = 0; i < ARRAY_SIZE(out->buffer); i++) {
++      const int64_t argument = out->buffer[i].argument;
++      if (argument > out->buffer[best].argument && argument <= shown)
++         return best;
++   }
++   return UINT32_MAX;
+ }
+ 
+ /* A never-shown swapchain is out of date once the display changes hands, and once its owner

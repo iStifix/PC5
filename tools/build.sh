@@ -564,6 +564,7 @@ radv_cache_revision() {
                 63954ff350130f06c3eaed341cc3bdbd440fedb35a408a92fc16769e1fd14efe) ;; # 0070, direct host copy and recorder timing
                 34e8b941b7b628f961c81e473467c1373399230f878a86a041b7c3e27f565a57) ;; # 0071, host pending sync snapshot
                 c4637e26c9b2eb96d3b47dd5194a13273c1cbe23f1748c98f53c6da183ba0493) ;; # 0072, host completion polling
+                763bf632b1c47d096e5eccbe248b4f069c6abe1c66f64d6a96330778917cfbe2) ;; # 0073, VideoOut buffer selection
                 *) continue ;;
             esac
         fi
