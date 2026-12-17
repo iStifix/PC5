@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 04:25:00 +0700
+Subject: [PATCH] Vulkan: replay all value records on the resolved device and fill remaining payloads in place
+
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -119,8 +119,26 @@
+                 '        out->pOffsets = (const VkDeviceSize *)(storage + 1);',
+             ]
+             names = [arg for arg in names if arg not in ('pBuffers', 'pOffsets')]
++        elif name in ('vkCmdPushConstants', 'vkCmdSetViewport', 'vkCmdSetScissor'):
++            count, pointer, element = {
++                'vkCmdPushConstants': ('size', 'pValues', 'void'),
++                'vkCmdSetViewport': ('viewportCount', 'pViewports', 'VkViewport'),
++                'vkCmdSetScissor': ('scissorCount', 'pScissors', 'VkRect2D'),
++            }[name]
++            width = '' if element == 'void' else f'sizeof({element})'
++            limit = f'PW_VK_DRAW_BYTES / {width}' if width else 'PW_VK_DRAW_BYTES'
++            size = f'{count} * {width}' if width else count
++            condition += f' && {pointer} && {count} && {count} <= {limit}'
++            setup = [
++                '        UINT64 *storage = list->storage + list->used_words;',
++                f'        UINT32 bytes = {size};',
++                '        list->used_words += (bytes + sizeof(UINT64) - 1) / sizeof(UINT64);',
++                f'        memcpy(storage, {pointer}, bytes);',
++                f'        out->{pointer} = (const {element} *)storage;',
++            ]
++            names.remove(pointer)
+         elif '*' in fields:
+-            continue
++            raise AssertionError(name)
+         assert not {'list', 'out', 'record', 'storage'} & set(names), name
+         code = ['#ifdef _WIN64',
+                 '    struct pw_vk_draw_list *list = commandBuffer->draws;',
+@@ -145,7 +163,7 @@
+                 + expected[-1] + '\n#endif')
+         loader = loader[:pos] + '\n'.join(code) + '\n' + original + loader[end:]
+         direct += 1
+-    assert direct == 133, direct
++    assert direct == 136, direct
+     print(f'PC5 Vulkan: {direct} PE entry points with direct x64 record stores')
+     (d / 'loader_thunks.c').write_text(loader)
+ 
+@@ -170,7 +188,7 @@
+         'VkSampleCountFlagBits', 'VkShaderInstrumentationARM', 'VkStencilFaceFlags',
+         'VkStencilOp', 'VkSubpassContents', 'VkTessellationDomainOrigin',
+     }
+-    members, encoders, checks, handlers = [], [], [], {}
++    members, encoders, checks, handlers, replay = [], [], [], {}, []
+     for name in recording:
+         if name not in void_names or name not in bodies:
+             continue
+@@ -193,6 +211,18 @@
+             members.append(f'        struct {name}_params {name};')
+             encoders.append(f'    case unix_{name}: r->args.{name} = *(const struct {name}_params *)params; break;')
+             checks.append(f'        case unix_{name}:')
++            # The value record already has the exact native argument types.
++            # Reuse the checked command buffer and the verified thunk signature.
++            replay.append(f'        case unix_{name}:')
++            replay.append('        {')
++            if suffix:
++                replay.append(f'            const struct {name}_params *params = &record->args.{name};')
++            replay.extend([
++                '            last_index = NULL;',
++                f'            cb->device->p_{name}(cb->host.command_buffer{suffix});',
++                '            break;',
++                '        }',
++            ])
+         declaration = f'            const struct {name}_params *params = args;\n' if suffix else ''
+         handlers[name] = ('        {\n' + declaration +
+                           f'            cb->device->p_{name}(cb->host.command_buffer{suffix});\n'
+@@ -204,6 +234,7 @@
+     edit('pw_vk_batch.h', lambda s: once(s, '        /* Generated scalar members */', '\n'.join(members)))
+     edit('pw_vk_draw_pe.h', lambda s: once(s, '    /* Generated scalar encoders */', '\n'.join(encoders)))
+     edit('pw_vk_batch_unix.c', lambda s: once(s, '        /* Generated scalar preflight */', '\n'.join(checks)))
++    edit('pw_vk_batch_unix.c', lambda s: once(s, '        /* Generated scalar replay */', '\n'.join(replay)))
+     print(f'PC5 Vulkan x64: {len(handlers)} direct device calls, {len(members)} additional value records')
+ 
+     return handlers
+diff --git a/wine/ps5/vulkan/pw_vk_batch_unix.c b/wine/ps5/vulkan/pw_vk_batch_unix.c
+--- a/wine/ps5/vulkan/pw_vk_batch_unix.c
++++ b/wine/ps5/vulkan/pw_vk_batch_unix.c
+@@ -219,12 +219,7 @@
+                     params->scissorCount, params->pScissors);
+             break;
+         }
+-        default:
+-            /* Preflight admits only value records with a void device call.
+-             * BindIndexBuffer2 and its aliases can change the bound range. */
+-            last_index = NULL;
+-            pw_vk_batch_dispatch_native(record->code, (void *)&record->args, cb);
+-            break;
++        /* Generated scalar replay */
+         }
+     }
+     /* A tail error belongs to the individual call. Never replay the prefix twice. */

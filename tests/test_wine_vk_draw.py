@@ -32,6 +32,7 @@ def main():
     commands = set(re.findall(r"^    unix_(vkCmd\w+),", thunks, re.M))
     assert len(direct) == 311 and set(direct) == commands
     assert set(names).issubset(direct)
+    assert "pw_vk_batch_dispatch_native(record->code" not in unix
     original = (base / "vulkan_thunks.c").read_text().split("NTSTATUS pw_vk_batch_dispatch_native(")[0]
     for name in commands | {"vkEndCommandBuffer"}:
         signature = f"thunk64_{name}(void *args)\n{{"
@@ -63,9 +64,8 @@ def main():
             ", params->" + field for field in values[1:]) + ");"
         branch = part(native, "case unix_" + name + ":", "#else").split("#ifdef _WIN64")[1]
         assert expected in " ".join(branch.split()), name
-        if index < 12:
-            assert expected in " ".join(unix.split()), name
-        else:
+        assert expected in " ".join(unix.split()), name
+        if index >= 12:
             assert all("*" not in field for field in fields), name
             types.update(field.split()[0] for field in fields[1:] if field.startswith("Vk"))
             cases.append(f"case unix_{name}:\n{branch}\nreturn STATUS_SUCCESS;")
@@ -85,7 +85,7 @@ def main():
         stubs.append(f"static void mock_{name}({args}) {{\n"
                      f"    struct {name}_params params = {{{init}}};\n"
                      f"    assert(!mock_device(unix_{name}, &params));\n}}")
-    assert len(entries) == 133 and len(direct_samples) == 124
+    assert len(entries) == 136 and len(direct_samples) == 124
     known = {"VkBuffer", "VkPipeline", "VkPipelineLayout", "VkDeviceSize", "VkIndexType",
              "VkShaderStageFlags", "VkPipelineBindPoint"}
     wide = {"VkAccelerationStructureNV", "VkDeviceAddress", "VkEvent", "VkGpaSessionAMD",
