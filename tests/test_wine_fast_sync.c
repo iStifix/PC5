@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <assert.h>
+#include <sched.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -12,7 +13,22 @@ typedef uintptr_t ULONG_PTR;
 typedef int BOOL, BOOLEAN, EVENT_TYPE, WAIT_TYPE, NTSTATUS;
 typedef int32_t LONG;
 typedef int64_t LONGLONG;
+typedef uint64_t ULONGLONG;
+static _Thread_local struct thread_data { uint32_t tid; } test_thread = {4};
+static struct thread_data *get_thread_data(void) { return &test_thread; }
+static ULONGLONG ps5_now_us(void)
+{
+    static ULONGLONG ticks;
+    return __atomic_add_fetch(&ticks, 1, __ATOMIC_RELAXED);
+}
 typedef uint32_t ULONG, DWORD, ACCESS_MASK, data_size_t;
+typedef int SEMAPHORE_INFORMATION_CLASS, EVENT_INFORMATION_CLASS;
+typedef struct { LONG CurrentCount, MaximumCount; } SEMAPHORE_BASIC_INFORMATION;
+typedef struct { EVENT_TYPE EventType; LONG EventState; } EVENT_BASIC_INFORMATION;
+enum { EventBasicInformation = 0, SemaphoreBasicInformation = 0,
+       EVENT_QUERY_STATE = 1, SEMAPHORE_QUERY_STATE = 1, MAXIMUM_ALLOWED = 0x02000000,
+       MAXIMUM_WAIT_OBJECTS = 64, STATUS_INVALID_INFO_CLASS = 110, STATUS_INFO_LENGTH_MISMATCH,
+       STATUS_NOT_IMPLEMENTED, STATUS_INVALID_HANDLE };
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER;
 typedef struct { void *ObjectName; ULONG Attributes; } OBJECT_ATTRIBUTES;
 enum { FALSE, TRUE, WaitAny, SET_EVENT, STATUS_TIMEOUT, STATUS_SEMAPHORE_LIMIT_EXCEEDED, SERVER_PATH,
@@ -54,7 +70,48 @@ static uintptr_t *shared_sync_slot(uintptr_t handle, int allocate)
     return (handle == 4) ? &shared : NULL;
 }
 
+static unsigned int broadcasts;
+static int count_broadcast(pthread_cond_t *cond)
+{
+    __atomic_fetch_add(&broadcasts, 1, __ATOMIC_RELAXED);
+    return pthread_cond_broadcast(cond);
+}
+
+#define pthread_cond_broadcast count_broadcast
+#define ULongToHandle(x) ((HANDLE)(uintptr_t)(x))
+#define TIMEOUT_INFINITE INT64_MAX
+#define TICKSPERSEC 10000000
+#define STATUS_INVALID_CID 100
+#define STATUS_ALERTED 101
+static LONGLONG monotonic_ticks(void)
+{
+    struct timespec now;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+    return (LONGLONG)now.tv_sec * TICKSPERSEC + now.tv_nsec / 100;
+}
+static ULONGLONG get_absolute_timeout(const LARGE_INTEGER *timeout)
+{
+    assert(timeout->QuadPart <= 0);
+    return monotonic_ticks() - timeout->QuadPart;
+}
+static LONGLONG update_timeout(ULONGLONG end) { return (LONGLONG)end - monotonic_ticks(); }
+static unsigned signals;
+static int count_signal(pthread_cond_t *cond)
+{
+    __atomic_fetch_add(&signals, 1, __ATOMIC_RELAXED);
+    return pthread_cond_signal(cond);
+}
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define FIXME(...) ((void)0)
+#define MAP_FAILED ((void *)-1)
+enum { PROT_READ = 1, PROT_WRITE = 2 };
+static void *anon_mmap_alloc(size_t size, int prot);
+static int munmap(void *block, size_t size);
+#define pthread_cond_signal count_signal
+#define WaitAll 0
 #include "sync.inc"
+#undef pthread_cond_signal
+#undef pthread_cond_broadcast
 
 #define H(x) ((HANDLE)(uintptr_t)(x))
 #define ACCESS (SYNCHRONIZE | EVENT_MODIFY_STATE)
@@ -100,6 +157,481 @@ static int wine_server_call(struct request *req)
     }
     transfers++;
     return 0;
+}
+
+static void test_repeated_set(EVENT_TYPE type)
+{
+    LARGE_INTEGER poll = {0}, brief = {-10000};
+    HANDLE pair[2];
+    LONG previous;
+
+    next_handle = 4;
+    assert(!NtCreateEvent(&pair[0], ACCESS, NULL, NotificationEvent, FALSE));
+    next_handle = 8;
+    assert(!NtCreateEvent(&pair[1], ACCESS, NULL, type, FALSE));
+
+    /* A blocking WaitAny links the second event to the first stripe. */
+    assert(NtWaitForMultipleObjects(2, pair, WaitAny, FALSE, &brief) == STATUS_TIMEOUT);
+    broadcasts = 0;
+    assert(!NtSetEvent(pair[1], &previous) && !previous);
+    assert(broadcasts == 0);
+    assert(!NtSetEvent(H(9), &previous) && previous == 1);
+    assert(broadcasts == 0);
+    assert(NtWaitForMultipleObjects(2, pair, WaitAny, FALSE, &poll) == 1);
+    if (type == NotificationEvent) {
+        assert(!NtWaitForSingleObject(pair[1], FALSE, &poll));
+        assert(!NtSetEvent(pair[1], NULL) && broadcasts == 0);
+        assert(!NtResetEvent(pair[1], &previous) && previous == 1);
+    }
+    assert(NtWaitForSingleObject(pair[1], FALSE, &poll) == STATUS_TIMEOUT);
+    assert(!NtSetEvent(pair[1], &previous) && !previous);
+    assert(broadcasts == 0);
+    ps5_fast_sem_close(pair[1]);
+    ps5_fast_sem_close(pair[0]);
+}
+
+static void *wait_pair(void *arg)
+{
+    HANDLE *pair = arg;
+    LARGE_INTEGER deadline = {-30000000};
+    assert(NtWaitForMultipleObjects(2, pair, WaitAny, FALSE, &deadline) == 1);
+    return NULL;
+}
+
+static void *wait_single(void *arg)
+{
+    assert(!NtWaitForSingleObject(arg, FALSE, NULL));
+    return NULL;
+}
+
+static void test_live_waiters(void)
+{
+    HANDLE pair[2];
+    pthread_t threads[2];
+    next_handle = 4;
+    assert(!NtCreateEvent(&pair[0], ACCESS, NULL, NotificationEvent, FALSE));
+    next_handle = 8;
+    assert(!NtCreateEvent(&pair[1], ACCESS, NULL, NotificationEvent, FALSE));
+    unsigned int first = ps5_fast_sem_stripe(ps5_fast_sem_slot(pair[0]));
+    unsigned int second = ps5_fast_sem_stripe(ps5_fast_sem_slot(pair[1]));
+    broadcasts = 0;
+    assert(!pthread_create(&threads[0], NULL, wait_pair, pair));
+    assert(!pthread_create(&threads[1], NULL, wait_single, pair[1]));
+    while (!__atomic_load_n(&ps5_sleepers[first].count, __ATOMIC_RELAXED) ||
+           !__atomic_load_n(&ps5_sleepers[second].count, __ATOMIC_RELAXED))
+        sched_yield();
+    assert(!NtSetEvent(pair[1], NULL));
+    assert(!pthread_join(threads[0], NULL));
+    assert(!pthread_join(threads[1], NULL));
+    assert(broadcasts == 2);
+    assert(!ps5_sleepers[first].count && !ps5_sleepers[second].count);
+    assert(!NtResetEvent(pair[1], NULL));
+    assert(!NtSetEvent(pair[1], NULL) && broadcasts == 2);
+    ps5_fast_sem_close(pair[1]);
+    ps5_fast_sem_close(pair[0]);
+}
+
+/* The first two allocations rendezvous inside the allocator. Both readers
+ * must have observed the empty slot before either can publish its block. */
+static union tid_alert_entry mappings[4][TID_ALERT_BLOCK_SIZE];
+static unsigned allocated;
+static void *discarded;
+
+static void *anon_mmap_alloc(size_t size, int prot)
+{
+    unsigned index = __atomic_fetch_add(&allocated, 1, __ATOMIC_ACQ_REL);
+    assert(size == 65536 && prot == (PROT_READ | PROT_WRITE));
+    assert(index < ARRAY_SIZE(mappings));
+    while (__atomic_load_n(&allocated, __ATOMIC_ACQUIRE) < 2)
+        sched_yield();
+    return mappings[index];
+}
+
+static int munmap(void *block, size_t size)
+{
+    assert(size == 65536);
+    assert(!__atomic_exchange_n(&discarded, block, __ATOMIC_RELAXED));
+    return 0;
+}
+
+static void *lookup_alert(void *tid)
+{
+    return get_tid_alert_entry(tid);
+}
+
+static void test_alert_blocks(void)
+{
+    const uintptr_t stride = 4 * TID_ALERT_BLOCK_SIZE;
+    const uintptr_t last = ARRAY_SIZE(tid_alert_blocks) * stride;
+    pthread_t worker;
+    void *other;
+    union tid_alert_entry *first;
+
+    assert(!is_alert_tid_valid(H(0)) && !get_tid_alert_entry(H(0)));
+    assert(!is_alert_tid_valid(H(last + 4)));
+    assert(NtAlertThreadByThreadId(H(last + 4)) == STATUS_INVALID_CID);
+    assert(!allocated);
+
+    assert(!pthread_create(&worker, NULL, lookup_alert, H(4)));
+    first = get_tid_alert_entry(H(4));
+    assert(!pthread_join(worker, &other));
+    assert(allocated == 2 && first == other);
+    assert((first == mappings[0] && discarded == mappings[1]) ||
+           (first == mappings[1] && discarded == mappings[0]));
+    assert(get_tid_alert_entry(H(4)) == first);
+    assert(get_tid_alert_entry(H(stride)) == first + TID_ALERT_BLOCK_SIZE - 1);
+    assert(allocated == 2);
+
+    assert(get_tid_alert_entry(H(stride + 4)) == mappings[2]);
+    assert(is_alert_tid_valid(H(last)));
+    assert(get_tid_alert_entry(H(last)) == &mappings[3][TID_ALERT_BLOCK_SIZE - 1]);
+    assert(allocated == 4);
+}
+
+static void *alert_waiter(void *unused)
+{
+    (void)unused;
+    assert(NtWaitForAlertByThreadId(NULL, NULL) == STATUS_ALERTED);
+    return NULL;
+}
+
+enum { HANDOFF_ROUNDS = 4096 };
+
+static void *alert_peer(void *unused)
+{
+    (void)unused;
+    test_thread.tid = 8;
+    for (unsigned i = 0; i < HANDOFF_ROUNDS; ++i) {
+        assert(NtWaitForAlertByThreadId(NULL, NULL) == STATUS_ALERTED);
+        assert(!NtAlertThreadByThreadId(H(4)));
+    }
+    return NULL;
+}
+
+static void test_alert_handoff(void)
+{
+    union tid_alert_entry *peer = get_tid_alert_entry(H(8));
+    pthread_t worker;
+    LARGE_INTEGER poll = {0}, brief = {-100}, deadline = {-30000000};
+    assert(!pthread_mutex_init(&peer->p.lock, NULL));
+    assert(!pthread_cond_init(&peer->p.cond, NULL));
+    assert(!pthread_create(&worker, NULL, alert_peer, NULL));
+    for (unsigned i = 0; i < HANDOFF_ROUNDS; ++i) {
+        assert(!NtAlertThreadByThreadId(H(8)));
+        /* A timeout may win the race, but the reply must be delivered
+         * exactly once before the next request is issued. */
+        NTSTATUS status = NtWaitForAlertByThreadId(NULL, (i & 1) ? &brief : &poll);
+        if (status == STATUS_TIMEOUT)
+            status = NtWaitForAlertByThreadId(NULL, &deadline);
+        assert(status == STATUS_ALERTED);
+        assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_TIMEOUT);
+    }
+    assert(!pthread_join(worker, NULL));
+    assert(!peer->p.alerted);
+    assert(!pthread_cond_destroy(&peer->p.cond));
+    assert(!pthread_mutex_destroy(&peer->p.lock));
+}
+
+static void *alert_burst(void *arg)
+{
+    test_thread.tid = (uintptr_t)arg;
+    for (unsigned i = 0; i < 1024; ++i)
+        assert(!NtAlertThreadByThreadId(H(4)));
+    return NULL;
+}
+
+static void test_concurrent_alerts(void)
+{
+    pthread_t writers[4];
+    LARGE_INTEGER poll = {0};
+    unsigned before = signals;
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!pthread_create(&writers[i], NULL, alert_burst, H(8 + i * 4)));
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!pthread_join(writers[i], NULL));
+    assert(signals == before);
+    assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_ALERTED);
+    assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_TIMEOUT);
+}
+
+static void test_sleeping_senders(void)
+{
+    union tid_alert_entry *target = get_tid_alert_entry(H(4));
+    pthread_t waiter, writers[4];
+    LARGE_INTEGER poll = {0};
+    unsigned before = signals;
+
+    assert(!pthread_create(&waiter, NULL, alert_waiter, NULL));
+    while (__atomic_load_n(&target->p.alerted, __ATOMIC_ACQUIRE) != PS5_SLEEPING)
+        sched_yield();
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!pthread_create(&writers[i], NULL, alert_burst, H(8 + i * 4)));
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!pthread_join(writers[i], NULL));
+    assert(!pthread_join(waiter, NULL));
+    assert(signals == before + 1 && !target->p.signal_us);
+    /* Later senders may have installed one more pending alert. */
+    NTSTATUS pending = NtWaitForAlertByThreadId(NULL, &poll);
+    assert(pending == STATUS_ALERTED || pending == STATUS_TIMEOUT);
+    assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_TIMEOUT);
+}
+
+static void test_wait_registration(void)
+{
+    LARGE_INTEGER brief = {-10000}, poll = {0};
+    HANDLE pair[2];
+    next_handle = 256;
+    assert(!NtCreateEvent(&pair[1], ACCESS, NULL, NotificationEvent, FALSE));
+    struct ps5_fast_sem *secondary = ps5_fast_sem_slot(pair[1]);
+    for (unsigned i = 1; i < 64; ++i) {
+        next_handle = i * 4;
+        assert(!NtCreateEvent(&pair[0], ACCESS, NULL, NotificationEvent, FALSE));
+        assert(NtWaitForMultipleObjects(2, pair, WaitAny, FALSE, &brief) == STATUS_TIMEOUT);
+        assert(!secondary->linked && secondary->state == 1);
+        ps5_fast_sem_close(pair[0]);
+    }
+    next_handle = 4;
+    assert(!NtCreateEvent(&pair[0], ACCESS, NULL, NotificationEvent, FALSE));
+    pthread_t workers[2];
+    for (unsigned i = 0; i < 2; ++i)
+        assert(!pthread_create(&workers[i], NULL, wait_pair, pair));
+    while (__atomic_load_n(&ps5_sleepers[1].count, __ATOMIC_RELAXED) != 2) sched_yield();
+    assert(!NtSetEvent(pair[1], NULL));
+    for (unsigned i = 0; i < 2; ++i) assert(!pthread_join(workers[i], NULL));
+    assert(!secondary->linked);
+    assert(!NtWaitForMultipleObjects(1, pair + 1, WaitAny, FALSE, &poll));
+    assert(!NtWaitForMultipleObjects(1, pair + 1, WaitAll, FALSE, &poll));
+    assert(secondary->state == 1);
+    ULONGLONG generation = secondary->generation;
+    ps5_fast_sem_close(pair[1]);
+    next_handle = 256;
+    assert(!NtCreateEvent(&pair[1], ACCESS, NULL, SynchronizationEvent, TRUE));
+    assert(secondary->generation != generation);
+    pthread_mutex_lock(ps5_fast_sem_lock(secondary));
+    ps5_fast_link_locked(secondary, 1);
+    ps5_fast_link_locked(secondary, 1);
+    ps5_fast_unlink_locked(secondary, 1, generation);
+    ps5_fast_unlink_locked(secondary, 1, secondary->generation);
+    assert(secondary->linked == 2);
+    ps5_fast_unlink_locked(secondary, 1, secondary->generation);
+    assert(!secondary->linked);
+    pthread_mutex_unlock(ps5_fast_sem_lock(secondary));
+    assert(!NtWaitForMultipleObjects(1, pair + 1, WaitAll, FALSE, &poll));
+    assert(NtWaitForMultipleObjects(1, pair + 1, WaitAny, FALSE, &poll) == STATUS_TIMEOUT);
+    ps5_fast_sem_close(pair[1]);
+    ps5_fast_sem_close(pair[0]);
+}
+
+static void test_wait_samples(void)
+{
+    struct ps5_wait_signal note = { .stamp = 10100, .sender = 8 };
+    struct ps5_wait_bucket *bucket = NULL;
+    unsigned int start = ps5_path_write;
+    unsigned int before = ps5_path_lost;
+    struct ps5_wait_writer *writer = &ps5_wait_writers[1];
+    unsigned long long local = writer->calls[PS5_ALERT];
+    unsigned long long shared = ps5_wait_stats[PS5_ALERT][1].calls;
+    /* The same stripe can serve another thread while its owner sleeps. */
+    writer->owner = (uintptr_t)&test_thread;
+    ps5_wait_start(PS5_ALERT, &bucket);
+    assert(writer->calls[PS5_ALERT] == local + 1);
+    writer->owner = (uintptr_t)&note;
+    ps5_wait_start(PS5_ALERT, &bucket);
+    assert(ps5_wait_stats[PS5_ALERT][1].calls == shared + 1);
+    writer->owner = (uintptr_t)&test_thread;
+    ps5_save_path(PS5_ALERT, 10000, 10125, 55, 90, &note);
+    struct ps5_wait_path p = ps5_paths[start % PS5_WAIT_PATHS];
+    assert(p.tid == 4 && p.thread == (uintptr_t)pthread_self());
+    assert(p.start == 10000 && p.end == 10125 && p.sender == 8 && p.signal == 10100);
+    ps5_save_path(PS5_SERVER, 900000, 900400, 55, 90, NULL);
+    assert(ps5_path_write == start + 1);
+    ps5_save_path(PS5_SERVER, 999900, 1000100, 55, 90, NULL);
+    assert(ps5_path_write == start + 2);
+    ps5_report_paths();
+    assert(ps5_path_write == ps5_path_read);
+    ps5_path_write = ps5_path_read = ~0u - 304;
+    for (unsigned i = 0; i <= PS5_WAIT_PATHS; ++i)
+        ps5_save_path(PS5_SINGLE, 1000, 2000, i, i + 1, NULL);
+    assert(ps5_path_write - ps5_path_read == PS5_WAIT_PATHS && ps5_path_lost == before + 1);
+    for (unsigned i = 0; i < PS5_WAIT_PATHS; ++i)
+        assert(ps5_paths[(ps5_path_read + i) % PS5_WAIT_PATHS].cpu0 == i);
+    ps5_path_read = ps5_path_write;
+}
+
+struct exchange_pair {
+    unsigned int tid;
+    unsigned int rounds;
+    unsigned int ready;
+};
+
+static void *running_producer(void *arg)
+{
+    struct exchange_pair *pair = arg;
+    test_thread.tid = pair->tid + 4;
+    for (unsigned int i = 1; i <= pair->rounds; ++i) {
+        while (__atomic_load_n(&pair->ready, __ATOMIC_ACQUIRE) != i)
+            __asm__ __volatile__("pause");
+        assert(!NtAlertThreadByThreadId(H(pair->tid)));
+    }
+    return NULL;
+}
+
+static void test_running_sender(void)
+{
+    enum { ROUNDS = 4096 };
+    struct exchange_pair pair = {4, ROUNDS, 0};
+    pthread_t worker;
+    LARGE_INTEGER poll = {0};
+    union tid_alert_entry *entry = get_tid_alert_entry(H(4));
+
+    /* No timing assumptions: either an early alert or an ordinary wake is
+     * valid. The producer cannot advance until we request another alert. */
+    assert(!pthread_create(&worker, NULL, running_producer, &pair));
+    for (unsigned int i = 1; i <= pair.rounds; ++i) {
+        __atomic_store_n(&pair.ready, i, __ATOMIC_RELEASE);
+        assert(NtWaitForAlertByThreadId(NULL, NULL) == STATUS_ALERTED);
+        assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_TIMEOUT);
+    }
+    assert(!pthread_join(worker, NULL));
+    assert(entry->p.alerted == PS5_CLEAR && !entry->p.signal_us);
+}
+
+static void test_alerts(void)
+{
+    union tid_alert_entry *target = get_tid_alert_entry(H(4));
+    LARGE_INTEGER poll = {0}, brief = {-10000};
+    pthread_t thread;
+    assert(!pthread_mutex_init(&target->p.lock, NULL));
+    assert(!pthread_cond_init(&target->p.cond, NULL));
+    /* Early alerts and zero-time polls must work even with the mutex held. */
+    pthread_mutex_lock(&target->p.lock);
+    assert(!NtAlertThreadByThreadId(H(4)));
+    assert(!NtAlertThreadByThreadId(H(4)));
+    assert(!signals);
+    assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_ALERTED);
+    assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_TIMEOUT);
+    pthread_mutex_unlock(&target->p.lock);
+    assert(NtWaitForAlertByThreadId(NULL, &brief) == STATUS_TIMEOUT);
+    assert(target->p.alerted == PS5_CLEAR);
+    for (unsigned i = 0; i < 64; ++i) {
+        assert(!pthread_create(&thread, NULL, alert_waiter, NULL));
+        for (;;) {
+            pthread_mutex_lock(&target->p.lock);
+            int ready = __atomic_load_n(&target->p.alerted, __ATOMIC_ACQUIRE) == PS5_SLEEPING;
+            pthread_mutex_unlock(&target->p.lock);
+            if (ready) break;
+            sched_yield();
+        }
+        assert(!NtAlertThreadByThreadId(H(4)));
+        assert(!pthread_join(thread, NULL));
+        assert(!target->p.alerted && !target->p.signal_us);
+    }
+    assert(signals == 64 && ps5_wait_stats[PS5_WAKE][1].samples);
+    unsigned long long total = 0;
+    for (unsigned i = 0; i < 5; ++i) total += ps5_wait_stats[PS5_WAKE][1].bins[i];
+    assert(total == ps5_wait_stats[PS5_WAKE][1].samples);
+    assert(ps5_wait_stats[PS5_PRESIGNAL][1].calls == 1);
+    assert(ps5_wait_stats[PS5_COALESCED][1].calls == 1);
+    test_alert_handoff();
+    test_concurrent_alerts();
+    test_sleeping_senders();
+    test_running_sender();
+    pthread_cond_destroy(&target->p.cond);
+    pthread_mutex_destroy(&target->p.lock);
+}
+
+static void test_local_query(void)
+{
+    EVENT_BASIC_INFORMATION event = {0};
+    SEMAPHORE_BASIC_INFORMATION sem = {0};
+    HANDLE h;
+    ULONG length = 77;
+    unsigned initial = transfers;
+    next_handle = 4;
+    assert(!NtCreateEvent(&h, ACCESS | EVENT_QUERY_STATE, NULL, NotificationEvent, TRUE));
+    assert(NtQueryEvent(h, 7, &event, sizeof(event), &length) == STATUS_INVALID_INFO_CLASS);
+    assert(NtQueryEvent(h, 0, &event, 1, &length) == STATUS_INFO_LENGTH_MISMATCH);
+    assert(length == 77 && !event.EventState);
+    assert(!NtQueryEvent(H(7), 0, &event, sizeof(event), &length));
+    assert(event.EventType == NotificationEvent && event.EventState == 1 && length == sizeof(event));
+    assert(!NtResetEvent(h, NULL));
+    assert(!NtQueryEvent(h, 0, &event, sizeof(event), NULL) && !event.EventState);
+    ps5_fast_sem_close(h);
+    assert(!NtCreateSemaphore(&h, ACCESS | SEMAPHORE_QUERY_STATE, NULL, 2, 5));
+    assert(!NtQuerySemaphore(H(5), 0, &sem, sizeof(sem), &length));
+    assert(length == sizeof(sem) && sem.CurrentCount == 2 && sem.MaximumCount == 5);
+    assert(ps5_fast_sem_slot(h)->state == 1 && transfers == initial);
+    length = 77;
+    assert(NtQueryEvent(h, 0, &event, sizeof(event), &length) == SERVER_PATH);
+    assert(length == 77 && ps5_fast_sem_slot(h)->state == 2);
+    ps5_fast_sem_close(h);
+    assert(!NtCreateEvent(&h, ACCESS, NULL, SynchronizationEvent, FALSE));
+    assert(NtQueryEvent(h, 0, &event, sizeof(event), &length) == SERVER_PATH);
+    assert(length == 77);
+    ps5_fast_sem_close(h);
+}
+
+struct claim_args { HANDLE pair[2]; NTSTATUS result; };
+static void *claim_all(void *ptr)
+{
+    struct claim_args *a = ptr;
+    LARGE_INTEGER deadline = {-5000000};
+    a->result = NtWaitForMultipleObjects(2, a->pair, WaitAll, FALSE, &deadline);
+    return NULL;
+}
+
+static void test_local_sets(void)
+{
+    HANDLE h[MAXIMUM_WAIT_OBJECTS];
+    LARGE_INTEGER poll = {0};
+    struct claim_args a[2] = {0};
+    pthread_t workers[2];
+    for (unsigned i = 0; i < MAXIMUM_WAIT_OBJECTS; ++i) {
+        next_handle = 4 * (64 - i);
+        assert(!NtCreateEvent(h+i, ACCESS, NULL, SynchronizationEvent, i != 63));
+    }
+    assert(NtWaitForMultipleObjects(64, h, WaitAll, FALSE, &poll) == STATUS_TIMEOUT);
+    for (unsigned i = 0; i < 63; ++i) assert(ps5_fast_sem_slot(h[i])->count == 1);
+    assert(!NtSetEvent(h[63], NULL));
+    assert(!NtWaitForMultipleObjects(64, h, WaitAll, FALSE, &poll));
+    assert(NtWaitForMultipleObjects(64, h, WaitAny, FALSE, &poll) == STATUS_TIMEOUT);
+    assert(!NtSetEvent(h[51], NULL) && !NtSetEvent(h[33], NULL));
+    assert(NtWaitForMultipleObjects(64, h, WaitAny, FALSE, &poll) == 33);
+    assert(NtWaitForMultipleObjects(64, h, WaitAny, FALSE, &poll) == 51);
+    for (unsigned i = 0; i < 64; ++i) ps5_fast_sem_close(h[i]);
+
+    next_handle = 4;
+    assert(!NtCreateEvent(&h[0], ACCESS, NULL, NotificationEvent, TRUE));
+    next_handle = 8;
+    assert(!NtCreateSemaphore(&h[1], ACCESS, NULL, 0, 2));
+    for (unsigned i = 0; i < 2; ++i) {
+        a[i].pair[0] = h[i];
+        a[i].pair[1] = h[1-i];
+        assert(!pthread_create(&workers[i], NULL, claim_all, a+i));
+    }
+    for (int i = 1; i <= 2; ++i) {
+        LONGLONG end = monotonic_ticks() + 2 * TICKSPERSEC;
+        while (!__atomic_load_n(&ps5_sleepers[i].count, __ATOMIC_RELAXED)) {
+            assert(monotonic_ticks() < end);
+            sched_yield();
+        }
+    }
+    assert(!NtReleaseSemaphore(h[1], 1, NULL));
+    for (int i = 0; i < 2; ++i) assert(!pthread_join(workers[i], NULL));
+    assert((a[0].result == STATUS_WAIT_0 && a[1].result == STATUS_TIMEOUT) ||
+           (a[1].result == STATUS_WAIT_0 && a[0].result == STATUS_TIMEOUT));
+    assert(!NtWaitForSingleObject(h[0], FALSE, &poll));
+    assert(!ps5_fast_sem_slot(h[0])->linked && !ps5_fast_sem_slot(h[1])->linked);
+    ps5_fast_sem_close(h[1]);
+    ps5_fast_sem_close(h[0]);
+    next_handle = 4;
+    assert(!NtCreateEvent(h, ACCESS, NULL, NotificationEvent, TRUE));
+    next_handle = 260;
+    assert(!NtCreateSemaphore(h+1, ACCESS, NULL, 1, 1));
+    assert(!NtWaitForMultipleObjects(2, h, WaitAll, FALSE, &poll));
+    assert(!ps5_fast_sem_slot(h[1])->count && ps5_fast_sem_slot(h[0])->count);
+    ps5_fast_sem_close(h[1]);
+    ps5_fast_sem_close(h[0]);
 }
 
 int main(void)
@@ -168,6 +700,24 @@ int main(void)
     assert(NtWaitForMultipleObjects(2, pair, WaitAny, FALSE, &poll) == STATUS_TIMEOUT);
     ps5_fast_sem_close(pair[0]);
     ps5_fast_sem_close(pair[1]);
-    puts("PS5 event transfer, tagged reuse, access and semaphore bounds passed");
+    assert(!ps5_wait_enabled);
+    ps5_report_wait_stats();
+    test_wait_samples();
+    test_alert_blocks();
+    test_alerts();
+    test_live_waiters();
+    test_wait_registration();
+    assert(ps5_wait_stats[PS5_SINGLE][1].calls + ps5_wait_writers[1].calls[PS5_SINGLE]);
+    assert(ps5_wait_stats[PS5_MULTI][1].calls + ps5_wait_writers[1].calls[PS5_MULTI]);
+    for (unsigned i = 0; i < 256; ++i)
+        PS5_TIME_WAIT(PS5_SERVER, (void)0);
+    assert(ps5_wait_stats[PS5_SERVER][1].samples > 0);
+    assert(ps5_wait_stats[PS5_SERVER][1].samples == ps5_wait_stats[PS5_SERVER][1].elapsed_us);
+    test_repeated_set(NotificationEvent);
+    test_repeated_set(SynchronizationEvent);
+    test_local_query();
+    test_local_sets();
+    puts("Local event/semaphore queries, 64-object WaitAny/WaitAll and contended claims passed");
+    puts("PS5 alert publication, TID bounds, thread alerts, event transfer, repeated sets, tagged reuse, access and semaphore bounds passed");
     return 0;
 }

@@ -13,18 +13,33 @@ def main():
     root = Path(sys.argv[1]) / "dlls/ntdll/unix"
     sync = (root / "sync.c").read_text()
     server = (root / "server.c").read_text()
-    start = sync.index("#define PS5_FSEM_SLOTS")
+    start = sync.index("enum ps5_wait_kind {")
     end = sync.index("\n#endif", sync.index("void ps5_fast_sem_demote(", start))
     code = [sync[start:end]]
+    alert = sync.index("union tid_alert_entry\n{")
+    lookup = sync.index("static union tid_alert_entry *get_tid_alert_entry(", alert)
+    code.append(sync[alert:sync.index("\n}", lookup) + 2])
+    for name in ("NtAlertThreadByThreadId", "NtWaitForAlertByThreadId"):
+        start = sync.index("NTSTATUS WINAPI " + name + "(")
+        end = sync.index("#elif defined(USE_FUTEX)", start)
+        body = sync[start:end]
+        if name == "NtWaitForAlertByThreadId":
+            body = body.replace("TRACE(", "(void)address; TRACE(")
+        code.append(body + "#endif\n}")
     pos = server.index("static void server_clear_shared_sync_slot(")
     code.append(server[pos:server.index("\n}", pos) + 2])
     for name in ("NtCreateEvent", "NtCreateSemaphore", "NtReleaseSemaphore", "NtSetEvent",
-                 "NtResetEvent", "NtWaitForSingleObject", "NtWaitForMultipleObjects"):
+                 "NtResetEvent", "NtWaitForSingleObject", "NtWaitForMultipleObjects",
+                 "NtQueryEvent", "NtQuerySemaphore"):
         start = sync.index("NTSTATUS WINAPI " + name + "(")
         end = sync.index("\n}", start)
         func = sync[start:end]
         if name.startswith("NtCreate"):
             code.append(func + "\n}")
+        elif name.startswith("NtQuery"):
+            # Include the normal class/length validation and the local snapshot.
+            body = func[:func.index("#endif")].replace("    unsigned int ret;\n", "")
+            code.append(body + "#endif\n    return SERVER_PATH;\n}")
         else:
             # Keep the complete PS5 path and mark transfers to wineserver.
             block = func.index("#ifdef __PROSPERO__")
@@ -41,6 +56,17 @@ def main():
                         *flags, "-UNDEBUG", "-pthread", "-I", tmp,
                         Path(__file__).with_suffix(".c"), "-o", out / "test"], check=True)
         subprocess.run([out / "test"], check=True, timeout=15)
+
+        # Exercise the PE queues with the same source and list helpers Wine uses.
+        pe_sync = (root.parent / "sync.c").read_text()
+        start = pe_sync.index("struct futex_entry\n{")
+        end = pe_sync.index("void WINAPI RtlInitializeSListHead(", start)
+        lists = (Path(sys.argv[1]) / "include/wine/list.h").read_text()
+        (out / "address_wait.inc").write_text(lists + "\n" + pe_sync[start:end])
+        subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        *flags, "-UNDEBUG", "-pthread", "-I", tmp,
+                        Path(__file__).with_name("test_wine_address_wait.c"), "-o", out / "address"], check=True)
+        subprocess.run([out / "address"], check=True, timeout=15)
 
 
 if __name__ == "__main__":
