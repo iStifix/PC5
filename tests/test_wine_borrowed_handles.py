@@ -22,6 +22,10 @@ def compile_handler(tree, target):
         function(source, "struct object *get_handle_obj("),
         function(source, "unsigned int get_handle_access("),
     ]
+    self_check = "int ps5_is_self_process_handle("
+    if self_check in source:
+        parts.append("#define HAVE_SELF_HANDLE 1")
+        parts.append(function(source, self_check))
     helper = "static inline struct object *borrow_handle_object("
     if helper in source:
         parts.append(function(source, helper))

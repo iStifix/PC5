@@ -9,7 +9,12 @@
 
 #define DECLSPEC_EXPORT
 #define __SERVER_MAX_DATA 5
-enum { APC_USER = 1, TERMINATED = 2 };
+enum { APC_NONE, APC_USER, APC_ASYNC_IO, APC_VIRTUAL_ALLOC, APC_VIRTUAL_ALLOC_EX,
+       APC_VIRTUAL_FREE, APC_VIRTUAL_QUERY, APC_VIRTUAL_PROTECT, APC_VIRTUAL_FLUSH,
+       APC_VIRTUAL_LOCK, APC_VIRTUAL_UNLOCK, APC_MAP_VIEW, APC_MAP_VIEW_EX, APC_UNMAP_VIEW,
+       APC_CREATE_THREAD, APC_DUP_HANDLE };
+enum { TERMINATED = 2, PROCESS_VM_OPERATION = 8, PROCESS_QUERY_LIMITED_INFORMATION = 4096,
+       PROCESS_CREATE_THREAD = 2, PROCESS_DUP_HANDLE = 64 };
 typedef uint64_t client_ptr_t;
 typedef unsigned int data_size_t;
 union apc_call {
@@ -20,11 +25,12 @@ union apc_result { uint64_t words[5]; };
 struct request_header { enum request req; data_size_t request_size, reply_size; };
 union generic_request {
     struct request_header request_header;
-    struct { struct request_header header; unsigned int reserve_handle; } queue_apc_request;
+    struct { struct request_header header; unsigned int handle, reserve_handle; } queue_apc_request;
     struct { struct request_header header; unsigned int size; } select_request;
     uint64_t pad[8];
 };
 union generic_reply {
+    struct { uint32_t error, size, handle; int self; } queue_apc_reply;
     struct { unsigned int error; data_size_t reply_size; } reply_header;
     uint64_t pad[8];
 };
@@ -46,6 +52,14 @@ static struct thread caller = {.teb = 22, .reply_fd = 1}, *current;
 static int inprocess_direct_ok = 1, debug_level, inprocess_server_mutex;
 static int locked, active, kill_mode, revoke, traces, reconciles, released;
 static uint64_t monotonic_time;
+static unsigned global_error = 73;
+static unsigned int granted;
+static uint64_t monotonic_counter(void) { return ++monotonic_time; }
+static int ps5_is_self_process_handle(unsigned int handle, unsigned int access)
+{
+    assert(current == &caller && locked);
+    return handle == 44 && access == granted;
+}
 static unsigned int payload_bytes;
 static const void *expected;
 static int borrow;
@@ -158,6 +172,65 @@ static void benchmark(unsigned mode)
     printf("%.3f\n", (clock() - start) * 1e9 / CLOCKS_PER_SEC / repeats);
 }
 
+static void test_process_apcs(void)
+{
+    union apc_call call = {0};
+    const unsigned int types[] = {
+        APC_VIRTUAL_ALLOC, APC_VIRTUAL_ALLOC_EX, APC_VIRTUAL_FREE, APC_VIRTUAL_QUERY,
+        APC_VIRTUAL_PROTECT, APC_VIRTUAL_FLUSH, APC_VIRTUAL_LOCK, APC_VIRTUAL_UNLOCK,
+        APC_MAP_VIEW, APC_MAP_VIEW_EX, APC_UNMAP_VIEW, APC_CREATE_THREAD, APC_DUP_HANDLE
+    };
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i)
+    {
+        call.type = types[i];
+        switch (call.type)
+        {
+        case APC_VIRTUAL_QUERY: granted = PROCESS_QUERY_LIMITED_INFORMATION; break;
+        case APC_CREATE_THREAD: granted = PROCESS_CREATE_THREAD; break;
+        case APC_DUP_HANDLE: granted = PROCESS_DUP_HANDLE; break;
+        default: granted = PROCESS_VM_OPERATION; break;
+        }
+        struct __server_request_info info = make_request(REQ_queue_apc, &call, sizeof(call));
+        info.u.req.queue_apc_request.handle = 45;
+        run(&info, 1);
+        info.u.req.queue_apc_request.handle = 44;
+        unsigned int rights = granted;
+        granted = 0;
+        run(&info, 1);
+        granted = rights;
+        info.u.req.queue_apc_request.reserve_handle = 1;
+        run(&info, 1);
+        info.u.req.queue_apc_request.reserve_handle = 0;
+        info.u.req.request_header.reply_size = 4;
+        run(&info, 1);
+        info.u.req.request_header.reply_size = 0;
+        info.data[0].size--;
+        run(&info, 1);
+        info.data[0].size++;
+        info.data[0].ptr = (char *)&call + 1;
+        run(&info, 1);
+        info.data[0].ptr = &call;
+        debug_level = 1;
+        run(&info, 1);
+        debug_level = 0;
+        caller.state = TERMINATED;
+        run(&info, 1);
+        caller.state = 0;
+        assert(pw_wineserver_call_direct(11, 21, &info) == 1);
+        assert(pw_wineserver_call_direct(11, 22, &info) == 0);
+        assert(!locked && !active && !current && !caller.req_data);
+        assert(info.u.reply.queue_apc_reply.self == 1 && !info.u.reply.queue_apc_reply.handle);
+        assert(!info.u.reply.reply_header.error && !info.u.reply.reply_header.reply_size);
+        assert(caller.ps5_last_req == REQ_queue_apc && caller.ps5_last_req_time == monotonic_time);
+        assert(call.type == types[i]);
+    }
+    call.type = APC_ASYNC_IO;
+    struct __server_request_info info = make_request(REQ_queue_apc, &call, sizeof(call));
+    info.u.req.queue_apc_request.handle = 44;
+    run(&info, 1);
+    puts("13 local process APC types, permissions, TEB, lifecycle, shape and untouched fallback passed");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2) { benchmark((unsigned)atoi(argv[1])); return 0; }
@@ -167,6 +240,8 @@ int main(int argc, char **argv)
     run(&info, 0);
     assert(traces == 2 && reconciles == 1 && released == 1);
     debug_level = 0;
+    test_process_apcs();
+    assert(global_error == 73);
     union apc_result result = {{17,18,19}};
     info = make_request(REQ_select, &result, sizeof(result));
 #ifndef BASELINE

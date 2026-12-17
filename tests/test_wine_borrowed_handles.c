@@ -127,6 +127,24 @@ int main(int argc, char **argv)
     struct process process = {{NULL, 1, 0}, &table, &process_token};
     struct thread thread = {{NULL, 1, 0}, &process, &thread_token};
     current = &thread;
+#ifdef HAVE_SELF_HANDLE
+    assert(ps5_is_self_process_handle(CURRENT_PROCESS, 0xffffffffu));
+    assert(ps5_is_self_process_handle(0x7fffffffu, 8));
+    assert(!ps5_is_self_process_handle(CURRENT_THREAD, 8));
+    assert(!ps5_is_self_process_handle(CURRENT_PROCESS_TOKEN, 8));
+    assert(!ps5_is_self_process_handle(0, 8));
+    struct handle_entry saved = entries[0];
+    entries[0] = (struct handle_entry){&process.obj, 8};
+    assert(ps5_is_self_process_handle(4, 8));
+    assert(ps5_is_self_process_handle(5, 8));
+    assert(!ps5_is_self_process_handle(4, 10));
+    entries[0].ptr = NULL;
+    assert(!ps5_is_self_process_handle(4, 8));
+    entries[0].ptr = &other;
+    assert(!ps5_is_self_process_handle(4, 8));
+    entries[0] = saved;
+    assert(process.obj.refcount == 1 && !error);
+#endif
     global_table = &table;
     if (argc == 2 && !strcmp(argv[1], "--bench")) {
         bench();

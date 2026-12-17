@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:04:00 +0700
+Subject: [PATCH] Wine: Resolve process APCs addressed to the caller without a temporary object or queue round trip
+
+diff --git a/wine/patches/1156-ntdll-ps5-self-process-apc.patch b/wine/patches/1156-ntdll-ps5-self-process-apc.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1156-ntdll-ps5-self-process-apc.patch
+@@ -0,0 +1,145 @@
++Subject: [PATCH] Resolve process APCs addressed to the caller without a temporary object or queue round trip
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -518,8 +518,7 @@
++
++ /* Only NtQueueApcThreadEx2 with an ordinary, stack-owned user call can
++  * borrow its payload for the synchronous handler. create_apc takes its own
++- * copy before publication. Process operations and special APC delivery use
++- * the existing request channel. */
+++ * copy before publication. Special APC delivery uses the request channel. */
++ static const union apc_call *direct_user_apc( const struct __server_request_info *info )
++ {
++     const union apc_call *call;
++@@ -531,6 +530,43 @@
++     if (!call || (uintptr_t)call % __alignof__(*call) ||
++         call->type != APC_USER || call->user.flags || !call->user.func) return NULL;
++     return call;
+++}
+++
+++/* The client already invokes system APCs locally on a self reply. Use the
+++ * same rights as req_queue_apc before eliding its temporary APC and sync.
+++ * No operation payload is retained or executed under the server lock. */
+++static unsigned int self_apc_access( const struct __server_request_info *info )
+++{
+++    const union apc_call *call;
+++
+++    if (info->data_count != 1 || info->u.req.request_header.request_size != sizeof(*call) ||
+++        info->u.req.request_header.reply_size || info->data[0].size != sizeof(*call) ||
+++        info->u.req.queue_apc_request.reserve_handle) return 0;
+++    call = info->data[0].ptr;
+++    if (!call || (uintptr_t)call % __alignof__(*call)) return 0;
+++
+++    switch (call->type)
+++    {
+++    case APC_VIRTUAL_ALLOC:
+++    case APC_VIRTUAL_ALLOC_EX:
+++    case APC_VIRTUAL_FREE:
+++    case APC_VIRTUAL_PROTECT:
+++    case APC_VIRTUAL_FLUSH:
+++    case APC_VIRTUAL_LOCK:
+++    case APC_VIRTUAL_UNLOCK:
+++    case APC_UNMAP_VIEW:
+++    case APC_MAP_VIEW:
+++    case APC_MAP_VIEW_EX:
+++        return PROCESS_VM_OPERATION;
+++    case APC_VIRTUAL_QUERY:
+++        return PROCESS_QUERY_LIMITED_INFORMATION;
+++    case APC_CREATE_THREAD:
+++        return PROCESS_CREATE_THREAD;
+++    case APC_DUP_HANDLE:
+++        return PROCESS_DUP_HANDLE;
+++    default:
+++        return 0;
+++    }
++ }
++
++ /* Requests a client thread may run itself: they act on sync objects,
++@@ -609,6 +645,42 @@
++     pthread_mutex_lock( &inprocess_server_mutex );
++ }
++
+++static int try_self_apc( unsigned int tid, client_ptr_t teb, struct __server_request_info *info )
+++{
+++    unsigned int access = self_apc_access( info ), saved_error;
+++    struct thread *thread;
+++    int ret = 1;
+++
+++    if (!access || !teb) return 1;
+++    lock_server_for_client();
+++    saved_error = global_error;
+++    if (!__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ) || current || debug_level)
+++        goto done;
+++    if (!(thread = get_thread_from_id( tid ))) goto done;
+++    if (thread->teb == teb && thread->state != TERMINATED && thread->reply_fd &&
+++        !thread->req_toread && !thread->reply_towrite && !thread->req_data && !thread->reply_data)
+++    {
+++        current = thread;
+++        if (ps5_is_self_process_handle( info->u.req.queue_apc_request.handle, access ))
+++        {
+++            thread->ps5_last_req = REQ_queue_apc;
+++            thread->ps5_last_req_time = monotonic_counter();
+++            thread->reply_size = 0;
+++            clear_error();
+++            memset( &info->u.reply, 0, sizeof(info->u.reply) );
+++            info->u.reply.queue_apc_reply.self = 1;
+++            ret = 0;
+++        }
+++        current = NULL;
+++    }
+++    release_object( thread );
+++done:
+++    global_error = saved_error;
+++    ps5_mutex_server_reconcile();
+++    pthread_mutex_unlock( &inprocess_server_mutex );
+++    return ret;
+++}
+++
++ /* A handler runs synchronously with the server lock held. Only the copied
++  * request header remains valid after req_data has been detached. */
++ static int dispatch_direct_request( unsigned int tid, client_ptr_t teb,
++@@ -719,7 +791,7 @@
++
++     if (req == REQ_queue_apc)
++     {
++-        if (!(payload = direct_user_apc( info ))) return 1;
+++        if (!(payload = direct_user_apc( info ))) return try_self_apc( tid, teb, info );
++     }
++     else
++     {
++diff --git a/server/handle.c b/server/handle.c
++--- a/server/handle.c
+++++ b/server/handle.c
++@@ -456,6 +456,20 @@
++     }
++ }
++
+++#ifdef WINE_INPROCESS_SERVER
+++/* Only used with current set and the handle table locked. A miss has
+++ * no side effects: the ordinary request still resolves the handle. */
+++int ps5_is_self_process_handle( obj_handle_t handle, unsigned int access )
+++{
+++    struct object *obj = get_magic_handle( handle );
+++    struct handle_entry *entry;
+++
+++    if (obj) return obj == &current->process->obj;
+++    entry = get_handle( current->process, handle );
+++    return entry && entry->ptr == &current->process->obj && (entry->access & access) == access;
+++}
+++#endif
+++
++ /* retrieve the object corresponding to a handle, incrementing its refcount */
++ struct object *get_handle_obj( struct process *process, obj_handle_t handle,
++                                unsigned int access, const struct object_ops *ops )
++diff --git a/server/handle.h b/server/handle.h
++--- a/server/handle.h
+++++ b/server/handle.h
++@@ -58,4 +58,6 @@
++ void enum_handles_of_type( const struct object_ops *ops,
++                            int (*cb)(struct process*, struct object*, void*), void *user );
++
+++extern int ps5_is_self_process_handle( obj_handle_t handle, unsigned int access );
+++
++ #endif  /* __WINE_SERVER_HANDLE_H */
