@@ -35,6 +35,7 @@ def build(src, folder, name):
     frames.append(abi[abi.index("#define SERVER_START_REQ("):abi.index("#endif  /* __WINE_WINE_SERVER_H */")])
     (folder / "select_types.inc").write_text("\n".join(frames))
     (folder / "select_gather.inc").write_text(
+        body(server, "static inline const union select_op *direct_wait_op(") + "\n" +
         body(server, "static __attribute__((noinline)) int gather_direct_request("))
     (folder / "select_client.inc").write_text(body(client, "unsigned int server_select("))
     binary = folder / name

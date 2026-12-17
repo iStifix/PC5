@@ -72,13 +72,15 @@ static void invoke_system_apc(const union apc_call *call, union apc_result *out,
     out->words[0] = ++invocations;
 }
 static __attribute__((noinline)) int dispatch_direct_request(unsigned tid, client_ptr_t teb,
-        struct __server_request_info *info, const void *payload)
+        struct __server_request_info *info, const void *payload, const union select_op *direct_op)
 {
     const struct select_request req = info->u.req.select_request;
     struct select_reply *reply = &info->u.reply.select_reply;
     union apc_call *call = info->reply_data;
-    const union apc_result *result = payload;
-    const unsigned char *op = (const unsigned char *)payload + sizeof(*result);
+    const union apc_result *result = direct_op ? info->data[0].ptr : payload;
+    const unsigned char *op = direct_op ? (const unsigned char *)direct_op :
+                                         (const unsigned char *)payload + sizeof(*result);
+    if (direct_op) assert(direct_op == submitted && !req.prev_apc);
     unsigned index = calls++;
     assert(tid == 17 && teb == 19 && mask == 6 && req.__header.req == REQ_select);
     memset(&info->u.reply, 0, sizeof(info->u.reply));
@@ -132,7 +134,9 @@ static __attribute__((noinline)) unsigned int server_call_unlocked(void *ptr)
     struct __server_request_info *info = ptr;
     if (info->data_count == 1 && info->data[0].size == sizeof(union apc_result)
         && !info->u.req.select_request.size)
-        return dispatch_direct_request(17, 19, info, info->data[0].ptr);
+        return dispatch_direct_request(17, 19, info, info->data[0].ptr, NULL);
+    const union select_op *op = direct_wait_op(info);
+    if (op) return dispatch_direct_request(17, 19, info, NULL, op);
     return gather_direct_request(17, 19, info);
 }
 #include "select_client.inc"
@@ -165,6 +169,7 @@ int main(int argc, char **argv)
         unsigned n = (unsigned)atoi(argv[1]);
         data_size_t size = offsetof(union select_op, wait.handles[0]) + n * sizeof(obj_handle_t);
         assert(n && n <= MAXIMUM_WAIT_OBJECTS);
+        submitted = &op;
         stage = 10;
         const unsigned iterations = 1200000;
         clock_gettime(CLOCK_MONOTONIC, &a);

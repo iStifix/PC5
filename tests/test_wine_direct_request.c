@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,13 +24,27 @@ union apc_call {
 };
 union apc_result { uint64_t words[5]; };
 struct request_header { enum request req; data_size_t request_size, reply_size; };
+typedef unsigned int obj_handle_t;
+enum select_opcode { SELECT_NONE, SELECT_WAIT, SELECT_WAIT_ALL, SELECT_SIGNAL_AND_WAIT };
+union select_op {
+    enum select_opcode op;
+    struct { enum select_opcode op; obj_handle_t handles[64]; int pad; } wait;
+    uint64_t alignment;
+};
+struct select_request {
+    struct request_header header;
+    unsigned int size, prev_apc;
+    client_ptr_t cookie;
+};
+struct select_reply { unsigned int error, size, signaled; };
 union generic_request {
     struct request_header request_header;
     struct { struct request_header header; unsigned int handle, reserve_handle; } queue_apc_request;
-    struct { struct request_header header; unsigned int size; } select_request;
+    struct select_request select_request;
     uint64_t pad[8];
 };
 union generic_reply {
+    struct select_reply select_reply;
     struct { uint32_t error, size, handle; int self; } queue_apc_reply;
     struct { unsigned int error; data_size_t reply_size; } reply_header;
     uint64_t pad[8];
@@ -92,6 +107,22 @@ static void kill_thread(struct thread *thread, int violent)
 {
     assert(thread == &caller && violent && thread->exit_code == 1);
     current = NULL;
+}
+
+static const union select_op *submitted_wait;
+static unsigned int wait_calls;
+static void thread_select_op(const struct select_request *req, struct select_reply *reply,
+                             const union select_op *op, data_size_t size)
+{
+    assert(locked && active && current == &caller && !caller.req_data);
+    assert(req == &current->req.select_request && size == req->size);
+    assert(op == submitted_wait && req->cookie && !req->prev_apc);
+    assert(op->op == SELECT_WAIT || op->op == SELECT_WAIT_ALL);
+    unsigned n = (size - offsetof(union select_op, wait.handles)) / sizeof(obj_handle_t);
+    assert(n && n <= 64 && op->wait.handles[n - 1] == 4 * n);
+    ++wait_calls;
+    reply->signaled = n == 1;
+    current->error = n == 1 ? 0 : 0x103;
 }
 
 #include "request.inc"
@@ -172,6 +203,58 @@ static void benchmark(unsigned mode)
     printf("%.3f\n", (clock() - start) * 1e9 / CLOCKS_PER_SEC / repeats);
 }
 
+static void test_wait_lists(void)
+{
+    union apc_result previous = {0};
+    union select_op op = {0};
+    submitted_wait = &op;
+    for (unsigned n = 1; n <= 64; ++n)
+    {
+        op.wait.handles[n - 1] = 4 * n;
+        for (unsigned all = 0; all < 2; ++all)
+        {
+            op.op = all ? SELECT_WAIT_ALL : SELECT_WAIT;
+            unsigned bytes = offsetof(union select_op, wait.handles) + n * sizeof(obj_handle_t);
+            struct __server_request_info info = make_request(REQ_select, &previous, sizeof(previous));
+            info.u.req.select_request.cookie = 19;
+            info.u.req.select_request.size = bytes;
+            info.u.req.request_header.request_size += bytes;
+            info.data_count = 2;
+            info.data[1].ptr = &op;
+            info.data[1].size = bytes;
+            assert(direct_wait_op(&info) == &op);
+            info.u.req.select_request.prev_apc = 4;
+            assert(!direct_wait_op(&info));
+            info.u.req.select_request.prev_apc = 0;
+            info.u.req.select_request.cookie = 0;
+            assert(!direct_wait_op(&info));
+            info.u.req.select_request.cookie = 19;
+            info.data_count = 3;
+            assert(!direct_wait_op(&info));
+            info.data_count = 2;
+            info.data[1].ptr = (char *)&op + 1;
+            assert(!direct_wait_op(&info));
+            info.data[1].ptr = &op;
+            info.data[1].size--;
+            assert(!direct_wait_op(&info));
+            info.data[1].size++;
+            op.op = SELECT_SIGNAL_AND_WAIT;
+            assert(!direct_wait_op(&info));
+            op.op = all ? SELECT_WAIT_ALL : SELECT_WAIT;
+            debug_level = 1;
+            run(&info, 1);
+            debug_level = 0;
+            assert(pw_wineserver_call_direct(11, 22, &info) == 0);
+            assert(info.u.reply.select_reply.signaled == (n == 1));
+            assert(info.u.reply.reply_header.error == (n == 1 ? 0u : 0x103u));
+            assert(!locked && !active && !current && !caller.req_data);
+        }
+    }
+    assert(wait_calls == 128);
+    submitted_wait = NULL;
+    puts("Direct WaitAny/WaitAll, 1-64 objects, pending, tracing, previous APC and shape checks passed");
+}
+
 static void test_process_apcs(void)
 {
     union apc_call call = {0};
@@ -241,6 +324,7 @@ int main(int argc, char **argv)
     assert(traces == 2 && reconciles == 1 && released == 1);
     debug_level = 0;
     test_process_apcs();
+    test_wait_lists();
     assert(global_error == 73);
     union apc_result result = {{17,18,19}};
     info = make_request(REQ_select, &result, sizeof(result));

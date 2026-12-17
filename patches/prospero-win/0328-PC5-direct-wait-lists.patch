@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 18:30:00 +0700
+Subject: [PATCH] Wine: Borrow decoded handle lists for in-process waits and share APC completion
+
+diff --git a/wine/patches/1157-server-ps5-direct-wait-lists.patch b/wine/patches/1157-server-ps5-direct-wait-lists.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1157-server-ps5-direct-wait-lists.patch
+@@ -0,0 +1,233 @@
++Subject: [PATCH] Borrow decoded handle lists for in-process waits and share APC completion
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -645,7 +645,7 @@
++     pthread_mutex_lock( &inprocess_server_mutex );
++ }
++
++-static int try_self_apc( unsigned int tid, client_ptr_t teb, struct __server_request_info *info )
+++static __attribute__((noinline)) int try_self_apc( unsigned int tid, client_ptr_t teb, struct __server_request_info *info )
++ {
++     unsigned int access = self_apc_access( info ), saved_error;
++     struct thread *thread;
++@@ -683,8 +683,32 @@
++
++ /* A handler runs synchronously with the server lock held. Only the copied
++  * request header remains valid after req_data has been detached. */
+++/* server_select owns both pieces until the synchronous reply. Only
+++ * complete, aligned handle lists with no prior APC or input contexts can
+++ * skip decoding. All other shapes use the original request parser. */
+++static inline const union select_op *direct_wait_op( const struct __server_request_info *info )
+++{
+++    const struct select_request *req = &info->u.req.select_request;
+++    const union select_op *op;
+++    const data_size_t header = offsetof( union select_op, wait.handles );
+++
+++    if (info->data_count != 2 || req->prev_apc || !req->cookie ||
+++        req->size < header + sizeof(obj_handle_t) ||
+++        req->size > header + sizeof(op->wait.handles) ||
+++        (req->size - header) % sizeof(obj_handle_t) ||
+++        info->u.req.request_header.request_size != sizeof(union apc_result) + req->size ||
+++        !info->data[0].ptr || info->data[0].size != sizeof(union apc_result) ||
+++        info->data[1].size != req->size) return NULL;
+++
+++    op = info->data[1].ptr;
+++    if (!op || (uintptr_t)op % __alignof__(*op)) return NULL;
+++    if (op->op != SELECT_WAIT && op->op != SELECT_WAIT_ALL) return NULL;
+++    return op;
+++}
+++
++ static int dispatch_direct_request( unsigned int tid, client_ptr_t teb,
++-                                    struct __server_request_info *info, const void *payload )
+++                                    struct __server_request_info *info, const void *payload,
+++                                    const union select_op *wait_op )
++ {
++     enum request req = info->u.req.request_header.req;
++     union generic_reply *reply = &info->u.reply;
++@@ -692,7 +716,9 @@
++     int ret = 1;
++
++     lock_server_for_client();
++-    if (!__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ) || !(thread = get_thread_from_id( tid )))
+++    /* Tracing expects a contiguous payload. Let the pipe supply it. */
+++    if (!__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ) ||
+++        (wait_op && debug_level) || !(thread = get_thread_from_id( tid )))
++     {
++         ps5_mutex_server_reconcile();
++         pthread_mutex_unlock( &inprocess_server_mutex );
++@@ -716,7 +742,11 @@
++         if (debug_level) trace_request();
++
++         ps5_mutex_server_begin();
++-        req_handlers[req]( &current->req, reply );
+++        if (wait_op)
+++            thread_select_op( &current->req.select_request, &reply->select_reply, wait_op,
+++                              current->req.select_request.size );
+++        else
+++            req_handlers[req]( &current->req, reply );
++
++         if (current && current->reply_fd)
++         {
++@@ -769,7 +799,7 @@
++         pos += len;
++     }
++     if (pos != size) return 1;
++-    return dispatch_direct_request( tid, teb, info, size ? data : NULL );
+++    return dispatch_direct_request( tid, teb, info, size ? data : NULL, NULL );
++ }
++
++ /* Run a request on the calling thread, which is the client thread tid of
++@@ -798,9 +828,12 @@
++         if (!is_direct_request( req, info )) return 1;
++         if (info->data_count)
++         {
++-            /* server_select owns the result until the synchronous reply.
++-             * The select handler copies a previous APC result by value.
++-             * A context or operation requires gathering the other pieces. */
+++            if (req == REQ_select && info->data_count == 2)
+++            {
+++                const union select_op *op = direct_wait_op( info );
+++                if (op) return dispatch_direct_request( tid, teb, info, NULL, op );
+++            }
+++            /* The one-piece poll borrows its APC result by value. */
++             if (req != REQ_select || info->data_count != 1 || info->u.req.select_request.size ||
++                 size != sizeof(union apc_result) || info->data[0].size != size ||
++                 !info->data[0].ptr || (uintptr_t)info->data[0].ptr % __alignof__(union apc_result))
++@@ -809,7 +842,7 @@
++         }
++         else if (size) return 1;
++     }
++-    return dispatch_direct_request( tid, teb, info, payload );
+++    return dispatch_direct_request( tid, teb, info, payload, NULL );
++ }
++ #endif
++
++diff --git a/server/thread.c b/server/thread.c
++--- a/server/thread.c
+++++ b/server/thread.c
++@@ -2090,6 +2090,60 @@
++     }
++ }
++
+++/* The wait retains object references, never a pointer to the input.
+++ * Complete both decoded pipe requests and synchronous in-process waits
+++ * here so APC delivery and suspend-context replies cannot diverge. */
+++void thread_select_op( const struct select_request *req, struct select_reply *reply,
+++                       const union select_op *op, data_size_t op_size )
+++{
+++    struct thread_apc *apc;
+++    struct context *ctx;
+++
+++    reply->signaled = select_on( op, op_size, req->cookie, req->flags, req->timeout );
+++
+++    if (get_error() == STATUS_USER_APC && get_reply_max_size() >= sizeof(union apc_call))
+++    {
+++        apc = thread_dequeue_apc( current, 0 );
+++        set_reply_data( &apc->call, sizeof(apc->call) );
+++        release_object( apc );
+++    }
+++    else if (get_error() == STATUS_KERNEL_APC && get_reply_max_size() >= sizeof(union apc_call))
+++    {
+++        apc = thread_dequeue_apc( current, 1 );
+++        if ((reply->apc_handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 )))
+++        {
+++            set_reply_data( &apc->call, sizeof(apc->call) );
+++        }
+++        else
+++        {
+++            apc->executed = 1;
+++            signal_sync( apc->sync );
+++        }
+++        release_object( apc );
+++    }
+++    else if (reply->signaled && get_reply_max_size() >= sizeof(union apc_call) + sizeof(struct context_data) &&
+++             current->context && current->suspend_cookie == req->cookie)
+++    {
+++        ctx = current->context;
+++        if (ctx->regs[CTX_NATIVE].flags || ctx->regs[CTX_WOW].flags)
+++        {
+++            union apc_call *data;
+++            data_size_t size = sizeof(*data) + (ctx->regs[CTX_WOW].flags ? 2 : 1) * sizeof(struct context_data);
+++            unsigned int flags = system_flags & ctx->regs[CTX_NATIVE].flags;
+++
+++            if (flags) set_thread_context( current, &ctx->regs[CTX_NATIVE], flags );
+++            size = min( size, get_reply_max_size() );
+++            if ((data = set_reply_data_size( size )))
+++            {
+++                memset( data, 0, sizeof(*data) );
+++                memcpy( data + 1, ctx->regs, size - sizeof(*data) );
+++            }
+++        }
+++        release_object( ctx );
+++        current->context = NULL;
+++    }
+++}
+++
++ /* select on a handle list */
++ DECL_HANDLER(select)
++ {
++@@ -2177,49 +2231,7 @@
++         release_object( apc );
++     }
++
++-    reply->signaled = select_on( &select_op, op_size, req->cookie, req->flags, req->timeout );
++-
++-    if (get_error() == STATUS_USER_APC && get_reply_max_size() >= sizeof(union apc_call))
++-    {
++-        apc = thread_dequeue_apc( current, 0 );
++-        set_reply_data( &apc->call, sizeof(apc->call) );
++-        release_object( apc );
++-    }
++-    else if (get_error() == STATUS_KERNEL_APC && get_reply_max_size() >= sizeof(union apc_call))
++-    {
++-        apc = thread_dequeue_apc( current, 1 );
++-        if ((reply->apc_handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 )))
++-        {
++-            set_reply_data( &apc->call, sizeof(apc->call) );
++-        }
++-        else
++-        {
++-            apc->executed = 1;
++-            signal_sync( apc->sync );
++-        }
++-        release_object( apc );
++-    }
++-    else if (reply->signaled && get_reply_max_size() >= sizeof(union apc_call) + sizeof(struct context_data) &&
++-             current->context && current->suspend_cookie == req->cookie)
++-    {
++-        ctx = current->context;
++-        if (ctx->regs[CTX_NATIVE].flags || ctx->regs[CTX_WOW].flags)
++-        {
++-            union apc_call *data;
++-            data_size_t size = sizeof(*data) + (ctx->regs[CTX_WOW].flags ? 2 : 1) * sizeof(struct context_data);
++-            unsigned int flags = system_flags & ctx->regs[CTX_NATIVE].flags;
++-
++-            if (flags) set_thread_context( current, &ctx->regs[CTX_NATIVE], flags );
++-            size = min( size, get_reply_max_size() );
++-            if ((data = set_reply_data_size( size )))
++-            {
++-                memset( data, 0, sizeof(*data) );
++-                memcpy( data + 1, ctx->regs, size - sizeof(*data) );
++-            }
++-        }
++-        release_object( ctx );
++-        current->context = NULL;
++-    }
+++    thread_select_op( req, reply, &select_op, op_size );
++     return;
++
++ invalid_param:
++diff --git a/server/thread.h b/server/thread.h
++--- a/server/thread.h
+++++ b/server/thread.h
++@@ -118,6 +118,8 @@
++ extern struct thread *get_thread_from_tid( int tid );
++ extern struct thread *get_thread_from_pid( int pid );
++ extern struct thread *get_wait_queue_thread( struct wait_queue_entry *entry );
+++extern void thread_select_op( const struct select_request *req, struct select_reply *reply,
+++                              const union select_op *op, data_size_t op_size );
++ extern enum select_opcode get_wait_queue_select_op( struct wait_queue_entry *entry );
++ extern client_ptr_t get_wait_queue_key( struct wait_queue_entry *entry );
++ extern void make_wait_abandoned( struct wait_queue_entry *entry );
