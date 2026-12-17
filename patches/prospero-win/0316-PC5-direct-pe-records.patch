@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 04:25:00 +0700
+Subject: [PATCH] Vulkan: emit command arguments directly into x64 recording slots
+
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -73,6 +73,83 @@
+ 
+ # Only a complete, conversion-free x64 thunk can use the resolved device.
+ # Generate the PE encoder, the Unix preflight and the native calls together.
++def stage_inline_records():
++    """Write x64 scalar arguments directly into their final command record."""
++    header = (d / 'pw_vk_batch.h').read_text()
++    members = dict(re.findall(r'struct (vkCmd\w+)_params (\w+);', header))
++    assert len(members) == 136
++    loader = (d / 'loader_thunks.c').read_text()
++    direct = 0
++    for name, member in members.items():
++        fields = declarations.split(f'struct {name}_params\n{{', 1)[1].split('};', 1)[0]
++        signature = f'void WINAPI {name}('
++        assert loader.count(signature) == 1, name
++        start = loader.index(signature)
++        pos = loader.index('\n{\n', start) + 3
++        end = loader.index('\n}', pos)
++        original = loader[pos:end]
++        names = re.findall(r'^    params\.(\w+) = \1;$', original, re.M)
++        assert names and names[0] == 'commandBuffer', name
++        expected = [f'    struct {name}_params params;']
++        expected.extend(f'    params.{arg} = {arg};' for arg in names)
++        expected.append(f'    UNIX_CALL({name}, &params);')
++        assert original == '\n'.join(expected), name
++
++        condition = 'list'
++        setup = []
++        if name == 'vkCmdBindDescriptorSets':
++            condition += ' && descriptorSetCount == 1 && dynamicOffsetCount <= 1 && pDescriptorSets &&\n        (!dynamicOffsetCount || pDynamicOffsets)'
++            setup = [
++                '        UINT64 *storage = list->storage + list->used_words;',
++                '        memcpy(storage, pDescriptorSets, sizeof(VkDescriptorSet));',
++                '        list->used_words += 1 + dynamicOffsetCount;',
++                '        if (dynamicOffsetCount) memcpy(storage + 1, pDynamicOffsets, sizeof(UINT32));',
++                '        out->pDescriptorSets = (const VkDescriptorSet *)storage;',
++                '        out->pDynamicOffsets = dynamicOffsetCount ? (const UINT32 *)(storage + 1) : NULL;',
++            ]
++            names = [arg for arg in names if arg not in ('pDescriptorSets', 'pDynamicOffsets')]
++        elif name == 'vkCmdBindVertexBuffers':
++            condition += ' && bindingCount == 1 && pBuffers && pOffsets'
++            setup = [
++                '        UINT64 *storage = list->storage + list->used_words;',
++                '        memcpy(storage, pBuffers, sizeof(VkBuffer));',
++                '        memcpy(storage + 1, pOffsets, sizeof(VkDeviceSize));',
++                '        list->used_words += 2;',
++                '        out->pBuffers = (const VkBuffer *)storage;',
++                '        out->pOffsets = (const VkDeviceSize *)(storage + 1);',
++            ]
++            names = [arg for arg in names if arg not in ('pBuffers', 'pOffsets')]
++        elif '*' in fields:
++            continue
++        assert not {'list', 'out', 'record', 'storage'} & set(names), name
++        code = ['#ifdef _WIN64',
++                '    struct pw_vk_draw_list *list = commandBuffer->draws;',
++                f'    if ({condition})',
++                '    {',
++                '        struct pw_vk_draw_record *record = &list->records[list->count];',
++                f'        struct {name}_params *out = &record->args.{member};',
++                *setup]
++        code.extend(f'        out->{arg} = {arg};' for arg in names)
++        code.append(f'        record->code = unix_{name};')
++        # The last payload writer reserves room for the next command.
++        full = '++list->count == PW_VK_DRAW_MAX'
++        if setup:
++            full += ' ||\n            list->used_words > ARRAY_SIZE(list->storage) - PW_VK_DRAW_BYTES / sizeof(UINT64)'
++        code.extend([f'        if ({full})',
++                     f'            pw_vk_draw_boundary(unix_{name}, out, TRUE);',
++                     '        return;', '    }', '#endif'])
++        if not setup:
++            # A missing list still takes the negotiated fallback.
++            original = original.replace(expected[-1],
++                f'#ifdef _WIN64\n    pw_vk_draw_boundary(unix_{name}, &params, FALSE);\n#else\n'
++                + expected[-1] + '\n#endif')
++        loader = loader[:pos] + '\n'.join(code) + '\n' + original + loader[end:]
++        direct += 1
++    assert direct == 133, direct
++    print(f'PC5 Vulkan: {direct} PE entry points with direct x64 record stores')
++    (d / 'loader_thunks.c').write_text(loader)
++
++
+ def stage_device_records():
+     header = (d / 'pw_vk_batch.h').read_text()
+     handwritten = set(re.findall(r'struct (vkCmd\w+)_params \w+;', header))
+@@ -152,6 +229,7 @@
+ 
+ def native_dispatch():
+     handlers = stage_device_records()
++    stage_inline_records()
+     converted = set(recording).intersection(void_names).difference(handlers)
+     assert converted == {'vkCmdExecuteCommands', 'vkCmdPreprocessGeneratedCommandsEXT',
+                          'vkCmdBindTileMemoryQCOM'}, converted

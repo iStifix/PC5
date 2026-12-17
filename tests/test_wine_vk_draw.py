@@ -48,6 +48,9 @@ def main():
     cases = []
     samples = []
     members = []
+    loader = (base / "loader_thunks.c").read_text()
+    entries = []
+    direct_samples = []
     stubs = []
     functions = []
     for index, name in enumerate(names):
@@ -68,12 +71,21 @@ def main():
             cases.append(f"case unix_{name}:\n{branch}\nreturn STATUS_SUCCESS;")
             samples.append(f"    struct {name}_params p{index} = {{.commandBuffer = x}};\n"
                            f"    assert(!pw_vk_draw_call(unix_{name}, &p{index}));")
+        signature = f"void WINAPI {name}("
+        if signature in loader:
+            entry = part(loader, signature, "\n}") + "\n}"
+            if "struct pw_vk_draw_record *record" in entry:
+                entries.append(entry)
+                if index >= 12:
+                    arguments = ", ".join(["x"] + ["0"] * (len(values) - 1))
+                    direct_samples.append(f"    {name}({arguments});")
         members.append(f"    void (*p_{name})({args});")
         functions.append(f"    .p_{name} = mock_{name},")
         init = ", ".join("." + field + " = " + field for field in values)
         stubs.append(f"static void mock_{name}({args}) {{\n"
                      f"    struct {name}_params params = {{{init}}};\n"
                      f"    assert(!mock_device(unix_{name}, &params));\n}}")
+    assert len(entries) == 133 and len(direct_samples) == 124
     known = {"VkBuffer", "VkPipeline", "VkPipelineLayout", "VkDeviceSize", "VkIndexType",
              "VkShaderStageFlags", "VkPipelineBindPoint"}
     wide = {"VkAccelerationStructureNV", "VkDeviceAddress", "VkEvent", "VkGpaSessionAMD",
@@ -100,7 +112,12 @@ def main():
         encoder,
         part(pe, "enum draw_metric {", "NTSTATUS pw_vk_draw_boundary("),
         part(pe, "NTSTATUS pw_vk_draw_boundary(", "#endif"),
+        "#define _WIN64 1",
+        "#define WINAPI __attribute__((ms_abi, noinline))",
+        "#define UNIX_CALL(name, params) pw_vk_draw_call(unix_ ## name, params)",
+        *entries,
         "static void emit_scalar_records(VkCommandBuffer x) {", *samples, "}",
+        "static void emit_direct_records(VkCommandBuffer x) {", *direct_samples, "}",
     ])
     with tempfile.TemporaryDirectory(prefix="pc5-draw-") as td:
         work = Path(td)

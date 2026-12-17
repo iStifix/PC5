@@ -139,8 +139,7 @@ static NTSTATUS mock_unix(unsigned int code, void *args)
 
 static void draw(VkCommandBuffer cb, unsigned first)
 {
-    struct vkCmdDrawIndexed_params p = {.commandBuffer=cb, .vertexOffset=-7, .firstIndex=first};
-    assert(!pw_vk_draw_call(unix_vkCmdDrawIndexed, &p));
+    vkCmdDrawIndexed(cb, 0, 0, first, -7, 0);
 }
 
 static void *sequence(void *unused)
@@ -408,14 +407,45 @@ static void test_record_publication(void)
     calls = replays = direct = 0;
 }
 
-static void test_scalar_records(void)
+static void test_direct_snapshots(void)
+{
+    struct buffer buffer = {0};
+    VkCommandBuffer x = &buffer;
+    VkDescriptorSet set = UINT64_C(0x123456789);
+    VkBuffer vertex = UINT64_C(0xfedcba987);
+    VkDeviceSize offset = UINT64_C(0x110000011);
+    uint32_t dynamic = 17;
+    assert(!pw_vk_draw_call(unix_vkBeginCommandBuffer, &x));
+    vkCmdBindDescriptorSets(x, 1, 7, 3, 1, &set, 1, &dynamic);
+    vkCmdBindDescriptorSets(x, 0, 5, 0, 1, &set, 0, NULL);
+    vkCmdBindVertexBuffers(x, 5, 1, &vertex, &offset);
+    vkCmdBindPipeline(x, 1, UINT64_C(0x100000123));
+    set = vertex = offset = dynamic = 0;
+    assert(x->draws->count == 4 && x->draws->used_words == 5);
+    const struct pw_vk_draw_record *r = x->draws->records;
+    assert(r[0].code == unix_vkCmdBindDescriptorSets && r[0].args.sets.commandBuffer == x);
+    assert(r[0].args.sets.firstSet == 3 && r[0].args.sets.layout == 7);
+    assert(r[0].args.sets.pDescriptorSets[0] == UINT64_C(0x123456789));
+    assert(r[0].args.sets.pDynamicOffsets[0] == 17 && r[0].args.sets.dynamicOffsetCount == 1);
+    assert(!r[1].args.sets.pDynamicOffsets && r[1].args.sets.pDescriptorSets[0] == UINT64_C(0x123456789));
+    assert(r[2].code == unix_vkCmdBindVertexBuffers && r[2].args.vertex.firstBinding == 5);
+    assert(r[2].args.vertex.pBuffers[0] == UINT64_C(0xfedcba987));
+    assert(r[2].args.vertex.pOffsets[0] == UINT64_C(0x110000011));
+    assert(r[3].code == unix_vkCmdBindPipeline && r[3].args.pipeline.pipeline == UINT64_C(0x100000123));
+    assert(!pw_vk_draw_call(unix_vkResetCommandBuffer, &x));
+    pw_vk_draw_free(x->draws);
+    calls = replays = direct = 0;
+}
+
+static void test_scalar_records(void (*emit)(VkCommandBuffer))
 {
     struct buffer a = {0};
     VkCommandBuffer x = &a;
     assert(!pw_vk_draw_call(unix_vkBeginCommandBuffer, &x));
     unsigned initial = calls;
+    memset(scalar_seen, 0, sizeof(scalar_seen));
     verify_scalars = 1;
-    emit_scalar_records(x);
+    emit(x);
     assert(calls == initial + 1 && x->draws->count == 28);
     assert(!pw_vk_draw_call(unix_vkEndCommandBuffer, &x));
     verify_scalars = 0;
@@ -430,7 +460,9 @@ int main(void)
 {
     test_exact_payloads();
     test_draw_mix();
-    test_scalar_records();
+    test_direct_snapshots();
+    test_scalar_records(emit_scalar_records);
+    test_scalar_records(emit_direct_records);
     test_bind_replay();
     test_record_publication();
     LONG64 before_records = draw_records;
