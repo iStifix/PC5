@@ -47,6 +47,10 @@ def main():
             prefix = func[:func.index("{") + 1]
             if name == "NtWaitForMultipleObjects":
                 prefix += "\n    DWORD i;"
+            if name == "NtWaitForSingleObject":
+                prefix += "\n    LARGE_INTEGER rest;"
+            if name in ("NtWaitForSingleObject", "NtWaitForMultipleObjects"):
+                body += "    server_budget = timeout ? timeout->QuadPart : TIMEOUT_INFINITE;\n"
             code.append(prefix + "\n" + body + "    return SERVER_PATH;\n#endif\n}")
     with tempfile.TemporaryDirectory(prefix="wine-fast-sync-") as tmp:
         out = Path(tmp)

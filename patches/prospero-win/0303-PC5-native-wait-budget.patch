@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:40:00 +0700
+Subject: [PATCH] Wine: preserve the original relative budget across wait publication
+
+diff --git a/wine/patches/1137-ntdll-ps5-native-wait-budget.patch b/wine/patches/1137-ntdll-ps5-native-wait-budget.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1137-ntdll-ps5-native-wait-budget.patch
+@@ -0,0 +1,93 @@
++Subject: [PATCH] preserve the original relative budget across wait publication
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1275,6 +1275,19 @@
++     }
++ }
++ 
+++/* Preserve a relative wait across publication to the server. Measure
+++ * elapsed time in 100 ns ticks. Unsigned magnitude also covers INT64_MIN.
+++ * Absolute deadlines and nonblocking waits never enter this helper. */
+++static void ps5_wait_remainder( const LARGE_INTEGER **timeout, LARGE_INTEGER *remaining, ULONGLONG start )
+++{
+++    ULONGLONG elapsed = monotonic_counter() - start;
+++    ULONGLONG budget = 0 - (ULONGLONG)(*timeout)->QuadPart;
+++
+++    if (!elapsed) return;
+++    remaining->QuadPart = elapsed >= budget ? 0 : -(LONGLONG)(budget - elapsed);
+++    *timeout = remaining;
+++}
+++
++ /* All members are private, non-inheritable objects with SYNCHRONIZE.
++  * Never hold a stripe while entering the server or reading guest memory.
++  * A successful claim is linearized under the union of the stripes. */
++@@ -1288,6 +1301,8 @@
++     unsigned int first, i;
++     int mode, wrc = 0;
++     BOOL registered = FALSE;
+++    ULONGLONG start = 0;
+++    const BOOL relative = *timeout && (*timeout)->QuadPart < 0;
++ 
++     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_NOT_IMPLEMENTED;
++     pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++@@ -1305,6 +1320,7 @@
++         mask |= bit;
++     }
++     first = ps5_fast_sem_stripe( slots[0] );
+++    if (relative) start = monotonic_counter();
++     mode = ps5_fast_sem_to_timespec( *timeout, &ts );
++     for (;;)
++     {
++@@ -1375,16 +1391,8 @@
++ release:
++         for (locks = mask; locks; locks &= locks - 1)
++             pthread_mutex_unlock( &ps5_fast_locks[__builtin_ctzll( locks )] );
++-        if (status == STATUS_NOT_IMPLEMENTED && registered && mode > 0 && (*timeout)->QuadPart < 0)
++-        {
++-            /* Keep the original deadline if a duplicate forced publication. */
++-            struct timespec now;
++-            LONGLONG ticks;
++-            clock_gettime( CLOCK_REALTIME, &now );
++-            ticks = (ts.tv_sec - now.tv_sec) * (LONGLONG)TICKSPERSEC + (ts.tv_nsec - now.tv_nsec) / 100;
++-            remaining->QuadPart = ticks > 0 ? -ticks : 0;
++-            *timeout = remaining;
++-        }
+++        if (status == STATUS_NOT_IMPLEMENTED && registered && relative)
+++            ps5_wait_remainder( timeout, remaining, start );
++         return status;
++     }
++ }
++@@ -3113,8 +3121,13 @@
++     {
++         struct ps5_fast_sem *s;
++         struct timespec ts;
++-        ULONGLONG generation;
++-        int tmode = ps5_fast_sem_to_timespec( timeout, &ts );
+++        ULONGLONG generation, start = 0;
+++        BOOL parked = FALSE;
+++        const BOOL relative = timeout && timeout->QuadPart < 0;
+++        int tmode;
+++
+++        if (relative) start = monotonic_counter();
+++        tmode = ps5_fast_sem_to_timespec( timeout, &ts );
++         pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++@@ -3135,6 +3148,7 @@
++             }
++             {
++                 unsigned int stripe = ps5_fast_sem_stripe( s );
+++                parked = TRUE;
++                 ps5_fast_change_sleepers( stripe, 1 );
++                 if (tmode == 0) PS5_TIME_WAIT( PS5_SINGLE, wrc = pthread_cond_wait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe] ) );
++                 else PS5_TIME_WAIT( PS5_SINGLE, wrc = pthread_cond_timedwait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe], &ts ) );
++@@ -3158,6 +3172,7 @@
++             }
++         }
++         pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
+++        if (parked && relative) ps5_wait_remainder( &timeout, &rest, start );
++     }
++ #endif
++ 

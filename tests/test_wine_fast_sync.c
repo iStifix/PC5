@@ -109,7 +109,17 @@ static void *anon_mmap_alloc(size_t size, int prot);
 static int munmap(void *block, size_t size);
 #define pthread_cond_signal count_signal
 #define WaitAll 0
+static _Thread_local LONGLONG server_budget;
+static _Thread_local ULONGLONG fake_start, fake_elapsed;
+static _Thread_local HANDLE publish_wait;
+static int publish_on_wait(pthread_cond_t *cond, pthread_mutex_t *lock, const struct timespec *until);
+static ULONGLONG monotonic_counter(void)
+{
+    return fake_start ? fake_start : (ULONGLONG)monotonic_ticks();
+}
+#define pthread_cond_timedwait publish_on_wait
 #include "sync.inc"
+#undef pthread_cond_timedwait
 #undef pthread_cond_signal
 #undef pthread_cond_broadcast
 
@@ -580,6 +590,51 @@ static void *claim_all(void *ptr)
     return NULL;
 }
 
+/* Simulate another thread transferring the pending object in the unlocked
+ * part of a timed wait. Capture the budget passed to the server boundary. */
+static int publish_on_wait(pthread_cond_t *cond, pthread_mutex_t *lock, const struct timespec *until)
+{
+    if (!publish_wait) return pthread_cond_timedwait(cond, lock, until);
+    HANDLE handle = publish_wait;
+    publish_wait = NULL;
+    assert(!pthread_mutex_unlock(lock));
+    ps5_fast_sem_demote(handle);
+    fake_start += fake_elapsed;
+    assert(!pthread_mutex_lock(lock));
+    return 0;
+}
+
+static void test_handoff_budget(void)
+{
+    static const struct { LONGLONG timeout; ULONGLONG elapsed; LONGLONG expected; } cases[] = {
+        {-10000, 0, -10000}, {-10000, 7500, -2500}, {-10000, 9999, -1},
+        {-10000, 10000, 0}, {-10000, 11000, 0},
+        {INT64_MIN, 1, INT64_MIN + 1},
+        {INT64_MAX - 1, 7500, INT64_MAX - 1}
+    };
+    for (unsigned n = 1; n <= 2; ++n) {
+        for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+            LARGE_INTEGER timeout = {cases[i].timeout};
+            HANDLE handles[2];
+            for (unsigned j = 0; j < n; ++j) {
+                next_handle = 4 * (j + 1);
+                assert(!NtCreateEvent(handles+j, ACCESS, NULL, SynchronizationEvent, FALSE));
+            }
+            fake_start = 100;
+            fake_elapsed = cases[i].elapsed;
+            server_budget = 42;
+            publish_wait = handles[n - 1];
+            NTSTATUS status = n == 1 ? NtWaitForSingleObject(handles[0], FALSE, &timeout)
+                                     : NtWaitForMultipleObjects(n, handles, WaitAny, FALSE, &timeout);
+            assert(status == SERVER_PATH && !publish_wait);
+            assert(timeout.QuadPart == cases[i].timeout && server_budget == cases[i].expected);
+            fake_start = 0;
+            for (unsigned j = 0; j < n; ++j) ps5_fast_sem_close(handles[j]);
+        }
+    }
+    puts("Relative handoff budgets, exact deadline, INT64_MIN and absolute deadlines passed");
+}
+
 static void test_local_sets(void)
 {
     HANDLE h[MAXIMUM_WAIT_OBJECTS];
@@ -716,6 +771,7 @@ int main(void)
     test_repeated_set(NotificationEvent);
     test_repeated_set(SynchronizationEvent);
     test_local_query();
+    test_handoff_budget();
     test_local_sets();
     puts("Local event/semaphore queries, 64-object WaitAny/WaitAll and contended claims passed");
     puts("PS5 alert publication, TID bounds, thread alerts, event transfer, repeated sets, tagged reuse, access and semaphore bounds passed");
