@@ -18,7 +18,8 @@ def main():
     root = Path(sys.argv[1]) / "server"
     thread = (root / "thread.c").read_text()
     request = (root / "request.c").read_text()
-    code = [body(thread, "int thread_can_fast_mutex("),
+    code = [body(request, "static const union apc_call *direct_user_apc("),
+            body(thread, "int thread_can_fast_mutex("),
             body(thread, "int thread_try_empty_alert("),
             body(request, "DECLSPEC_EXPORT int pw_wineserver_try_empty_alert(")]
     with tempfile.TemporaryDirectory(prefix="pc5-apc-") as tmp:

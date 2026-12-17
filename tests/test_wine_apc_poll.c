@@ -44,7 +44,54 @@ static void ps5_mutex_server_begin(void) { assert(!depth && current == &target);
 static void ps5_mutex_server_end(void) { assert(depth == 1 && !current); --depth; }
 static void ps5_mutex_server_reconcile(void) { assert(!depth); }
 
+enum apc_type { APC_NONE, APC_USER, APC_VIRTUAL_ALLOC };
+union apc_call
+{
+    enum apc_type type;
+    struct { enum apc_type type; unsigned flags; uintptr_t func, args[3]; } user;
+};
+struct __server_request_info
+{
+    unsigned data_count;
+    struct
+    {
+        struct
+        {
+            struct { unsigned request_size; } request_header;
+            struct { unsigned reserve_handle; } queue_apc_request;
+        } req;
+    } u;
+    struct { unsigned size; const void *ptr; } data[1];
+};
+
 #include "poll.inc"
+
+static void check_user_apc_routing(void)
+{
+    for (unsigned mask = 0; mask < 256; ++mask)
+    {
+        union apc_call call = { .user = { .type = mask & 1 ? APC_VIRTUAL_ALLOC : APC_USER,
+                                         .flags = mask & 2 ? 1 : 0, .func = mask & 4 ? 0 : 5 } };
+        struct __server_request_info info = {0};
+        info.data_count = mask & 8 ? 2 : 1;
+        info.u.req.request_header.request_size = sizeof(call) - !!(mask & 16);
+        info.data[0].size = sizeof(call) + !!(mask & 32);
+        info.data[0].ptr = mask & 64 ? NULL : &call;
+        info.u.req.queue_apc_request.reserve_handle = !!(mask & 128);
+        assert(direct_user_apc(&info) == (mask ? NULL : &call));
+        call.type = APC_NONE;
+        assert(!direct_user_apc(&info));
+        call.type = APC_USER;
+        call.user.flags = 2;
+        assert(!direct_user_apc(&info));
+        call.user.flags = 0;
+        info.data[0].ptr = (const char *)&call + 1;
+        assert(!direct_user_apc(&info));
+        info.data_count = 0;
+        assert(!direct_user_apc(&info));
+    }
+    puts("User APC routing, flags, reserve handles, alignment and payload sizes passed");
+}
 
 static void check_gates(void)
 {
@@ -80,6 +127,7 @@ static void *poll_while_locked(void *unused)
 int main(void)
 {
     pthread_t worker;
+    check_user_apc_routing();
     check_gates();
     target = (struct thread){ .teb = 33, .reply_fd = 1 };
     inprocess_direct_ok = 1;
