@@ -34,10 +34,11 @@ union select_op {
 };
 struct select_request {
     struct request_header header;
-    unsigned int size, prev_apc;
+    unsigned int size, prev_apc, flags;
+    int64_t timeout;
     client_ptr_t cookie;
 };
-struct select_reply { unsigned int error, size, signaled; };
+struct select_reply { unsigned int error, size, signaled, apc_handle; };
 union generic_request {
     struct request_header request_header;
     struct { struct request_header header; unsigned int handle, reserve_handle; } queue_apc_request;
@@ -60,6 +61,9 @@ struct thread {
     client_ptr_t teb;
     unsigned state, reply_fd, req_toread, reply_towrite, error, exit_code, reply_size;
     void *req_data, *reply_data;
+    struct context *context;
+    client_ptr_t suspend_cookie;
+    unsigned int process;
     int request_fd;
     union generic_request req;
     enum request ps5_last_req;
@@ -226,19 +230,73 @@ static void test_pipe_lifetime(void)
 
 static const union select_op *submitted_wait;
 static unsigned int wait_calls;
-static void thread_select_op(const struct select_request *req, struct select_reply *reply,
-                             const union select_op *op, data_size_t size)
+enum { STATUS_USER_APC = 0xc0, STATUS_KERNEL_APC = 0x100, SYNCHRONIZE = 1,
+       CTX_NATIVE = 0, CTX_WOW = 1 };
+struct context_data { unsigned flags; unsigned regs[7]; };
+struct context { struct context_data regs[2]; };
+struct thread_apc { union apc_call call; unsigned executed, sync; };
+static struct thread_apc queued;
+static unsigned outcome, dequeues, signaled, released_apcs, reply_allocs, fail_handle;
+static const unsigned system_flags = 1;
+#define min(x,y) ((x) < (y) ? (x) : (y))
+static unsigned get_error(void) { return current->error; }
+static unsigned get_reply_max_size(void) { return current->req.request_header.reply_size; }
+static void *set_reply_data_size(unsigned size)
 {
+    assert(!current->reply_data && size <= get_reply_max_size());
+    ++reply_allocs;
+    current->reply_size = size;
+    current->reply_data = malloc(size);
+    assert(current->reply_data);
+    return current->reply_data;
+}
+static void set_reply_data(const void *p, unsigned size)
+{
+    memcpy(set_reply_data_size(size), p, size);
+}
+static int select_on(const union select_op *op, data_size_t size, client_ptr_t cookie,
+                     unsigned flags, int64_t timeout)
+{
+    (void)flags;
+    (void)timeout;
     assert(locked && active && current == &caller && !caller.req_data);
-    assert(req == &current->req.select_request && size == req->size);
-    assert(op == submitted_wait && req->cookie && !req->prev_apc);
+    assert(op == submitted_wait && cookie && !current->req.select_request.prev_apc);
     assert(op->op == SELECT_WAIT || op->op == SELECT_WAIT_ALL);
     unsigned n = (size - offsetof(union select_op, wait.handles)) / sizeof(obj_handle_t);
     assert(n && n <= 64 && op->wait.handles[n - 1] == 4 * n);
     ++wait_calls;
-    reply->signaled = n == 1;
-    current->error = n == 1 ? 0 : 0x103;
+    current->error = outcome ? outcome : (n == 1 ? 0 : 0x103);
+    return n == 1;
 }
+static struct thread_apc *thread_dequeue_apc(struct thread *thread, int system)
+{
+    assert(thread == current && system == (outcome == STATUS_KERNEL_APC));
+    ++dequeues;
+    return &queued;
+}
+static unsigned alloc_handle(unsigned process, struct thread_apc *apc, unsigned rights, unsigned attr)
+{
+    assert(process == current->process && apc == &queued && rights == SYNCHRONIZE && !attr);
+    if (!fail_handle) return 77;
+    current->error = 0xc0000017u;
+    return 0;
+}
+static void signal_sync(unsigned sync) { assert(sync == 31); ++signaled; }
+static void set_thread_context(struct thread *thread, struct context_data *ctx, unsigned flags)
+{
+    assert(thread == current && ctx == &current->context->regs[0] && flags);
+}
+static void release_selected(void *obj)
+{
+    if (obj == &queued) {
+        ++released_apcs;
+        memset(&queued.call, 0xee, sizeof(queued.call));
+    } else assert(obj == current->context);
+}
+#define release_object release_selected
+#include "completion.inc"
+#undef release_object
+#undef min
 
 #include "request.inc"
 
@@ -370,6 +428,66 @@ static void test_wait_lists(void)
     puts("Direct WaitAny/WaitAll, 1-64 objects, pending, tracing, previous APC and shape checks passed");
 }
 
+static void test_apc_replies(void)
+{
+    union apc_result previous = {0};
+    union select_op op = {.wait = {SELECT_WAIT, {4}, 0}};
+    union apc_call call = {.user = {APC_USER, 0, 17, {7, 19, 23}}};
+    unsigned char output[sizeof(call) + 2];
+    submitted_wait = &op;
+    for (unsigned scenario = 0; scenario < 5; ++scenario)
+    {
+        struct __server_request_info info = make_request(REQ_select, &previous, sizeof(previous));
+        unsigned bytes = offsetof(union select_op, wait.handles) + sizeof(obj_handle_t);
+        info.u.req.select_request.cookie = 19;
+        info.u.req.select_request.size = bytes;
+        info.u.req.request_header.request_size += bytes;
+        info.u.req.request_header.reply_size = sizeof(call) - (scenario == 2);
+        info.data_count = 2;
+        info.data[1].ptr = &op;
+        info.data[1].size = bytes;
+        memset(output, 0xa5, sizeof(output));
+        info.reply_data = output + 1;
+        fail_handle = scenario == 3;
+        outcome = scenario == 0 || scenario == 2 ? STATUS_USER_APC : STATUS_KERNEL_APC;
+        queued = (struct thread_apc){.call = call, .sync = 31};
+        dequeues = released_apcs = signaled = reply_allocs = 0;
+        if (scenario == 4) {
+            /* Compare the pipe reply against the direct copy. */
+            current = &caller;
+            caller.req = info.u.req;
+            active = locked = 1;
+            struct select_reply reply = {0};
+            thread_select_op(&caller.req.select_request, &reply, &op, bytes, NULL);
+            assert(reply_allocs == 1 && caller.reply_size == sizeof(call));
+            assert(!memcmp(caller.reply_data, &call, sizeof(call)) && reply.apc_handle == 77);
+            free(caller.reply_data);
+            caller.reply_data = NULL;
+            caller.reply_size = 0;
+            current = NULL;
+            active = locked = 0;
+            continue;
+        }
+        assert(!pw_wineserver_call_direct(11, 22, &info));
+        assert(!caller.reply_data && !reply_allocs && !current && !locked && !active);
+        assert(output[0] == 0xa5 && output[sizeof(output) - 1] == 0xa5);
+        assert(dequeues == (scenario != 2) && released_apcs == dequeues);
+        assert(signaled == fail_handle && queued.executed == fail_handle);
+        assert(info.u.reply.select_reply.apc_handle == (scenario == 1 ? 77u : 0u));
+        assert(info.u.reply.reply_header.error == (fail_handle ? 0xc0000017u : outcome));
+        if (scenario < 2) {
+            assert(info.u.reply.reply_header.reply_size == sizeof(call));
+            assert(!memcmp(output + 1, &call, sizeof(call)));
+        } else {
+            assert(!info.u.reply.reply_header.reply_size);
+            for (unsigned i = 0; i < sizeof(output); ++i) assert(output[i] == 0xa5);
+        }
+    }
+    submitted_wait = NULL;
+    outcome = fail_handle = 0;
+    puts("APC reply: direct user and kernel, short buffer, failed handle and owned pipe copy passed");
+}
+
 static void test_process_apcs(void)
 {
     union apc_call call = {0};
@@ -440,6 +558,7 @@ int main(int argc, char **argv)
     debug_level = 0;
     test_process_apcs();
     test_wait_lists();
+    test_apc_replies();
     assert(global_error == 73);
     union apc_result result = {{17,18,19}};
     info = make_request(REQ_select, &result, sizeof(result));

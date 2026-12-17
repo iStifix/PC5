@@ -43,6 +43,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pc5-direct-") as tmp:
         (Path(tmp) / "cleanup.inc").write_text(cleanup)
         (Path(tmp) / "reader.inc").write_text(read_request)
+        apc = extract(thread, "static void reply_select_apc(")
+        select = extract(thread, "void thread_select_op(")
+        (Path(tmp) / "completion.inc").write_text(apc + "\n" + select)
         binary = build(source, Path(tmp), "test")
         subprocess.run([binary], check=True, timeout=10)
 

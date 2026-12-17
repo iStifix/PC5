@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 18:30:00 +0700
+Subject: [PATCH] Wine: Deliver APCs into the synchronous wait caller buffer without a heap round trip
+
+diff --git a/wine/patches/1162-server-ps5-direct-apc-reply.patch b/wine/patches/1162-server-ps5-direct-apc-reply.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1162-server-ps5-direct-apc-reply.patch
+@@ -0,0 +1,96 @@
++Subject: [PATCH] Deliver APCs into the synchronous wait caller buffer without a heap round trip
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -744,7 +744,7 @@
++         ps5_mutex_server_begin();
++         if (wait_op)
++             thread_select_op( &current->req.select_request, &reply->select_reply, wait_op,
++-                              current->req.select_request.size );
+++                              current->req.select_request.size, info->reply_data );
++         else
++             req_handlers[req]( &current->req, reply );
++
++@@ -753,9 +753,10 @@
++             reply->reply_header.error = current->error;
++             reply->reply_header.reply_size = current->reply_size;
++             if (debug_level) trace_reply( req, reply );
++-            if (current->reply_size) memcpy( info->reply_data, current->reply_data, current->reply_size );
+++            /* A select APC may have been copied into the final reply already. */
++             if (current->reply_data)
++             {
+++                if (current->reply_size) memcpy( info->reply_data, current->reply_data, current->reply_size );
++                 free( current->reply_data );
++                 current->reply_data = NULL;
++             }
++diff --git a/server/thread.c b/server/thread.c
++--- a/server/thread.c
+++++ b/server/thread.c
++@@ -2114,11 +2114,26 @@
++     }
++ }
++
+++/* The direct caller owns the reply until the synchronous select returns.
+++ * Never publish that pointer in a thread or APC. Pipe replies still need
+++ * independent storage for a possibly asynchronous write. */
+++static void reply_select_apc( const union apc_call *call, void *destination )
+++{
+++    if (!destination)
+++    {
+++        set_reply_data( call, sizeof(*call) );
+++        return;
+++    }
+++    assert( get_reply_max_size() >= sizeof(*call) );
+++    memcpy( destination, call, sizeof(*call) );
+++    current->reply_size = sizeof(*call);
+++}
+++
++ /* The wait retains object references, never a pointer to the input.
++  * Complete both decoded pipe requests and synchronous in-process waits
++  * here so APC delivery and suspend-context replies cannot diverge. */
++ void thread_select_op( const struct select_request *req, struct select_reply *reply,
++-                       const union select_op *op, data_size_t op_size )
+++                       const union select_op *op, data_size_t op_size, void *apc_reply )
++ {
++     struct thread_apc *apc;
++     struct context *ctx;
++@@ -2128,7 +2143,7 @@
++     if (get_error() == STATUS_USER_APC && get_reply_max_size() >= sizeof(union apc_call))
++     {
++         apc = thread_dequeue_apc( current, 0 );
++-        set_reply_data( &apc->call, sizeof(apc->call) );
+++        reply_select_apc( &apc->call, apc_reply );
++         release_object( apc );
++     }
++     else if (get_error() == STATUS_KERNEL_APC && get_reply_max_size() >= sizeof(union apc_call))
++@@ -2136,7 +2151,7 @@
++         apc = thread_dequeue_apc( current, 1 );
++         if ((reply->apc_handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 )))
++         {
++-            set_reply_data( &apc->call, sizeof(apc->call) );
+++            reply_select_apc( &apc->call, apc_reply );
++         }
++         else
++         {
++@@ -2255,7 +2270,7 @@
++         release_object( apc );
++     }
++
++-    thread_select_op( req, reply, &select_op, op_size );
+++    thread_select_op( req, reply, &select_op, op_size, NULL );
++     return;
++
++ invalid_param:
++diff --git a/server/thread.h b/server/thread.h
++--- a/server/thread.h
+++++ b/server/thread.h
++@@ -120,7 +120,7 @@
++ extern struct thread *get_thread_from_pid( int pid );
++ extern struct thread *get_wait_queue_thread( struct wait_queue_entry *entry );
++ extern void thread_select_op( const struct select_request *req, struct select_reply *reply,
++-                              const union select_op *op, data_size_t op_size );
+++                              const union select_op *op, data_size_t op_size, void *apc_reply );
++ extern enum select_opcode get_wait_queue_select_op( struct wait_queue_entry *entry );
++ extern client_ptr_t get_wait_queue_key( struct wait_queue_entry *entry );
++ extern void make_wait_abandoned( struct wait_queue_entry *entry );
