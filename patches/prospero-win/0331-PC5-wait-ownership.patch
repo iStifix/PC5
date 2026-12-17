@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 22:40:00 +0700
+Subject: [PATCH] Wine: transfer wait references once and reuse a per-thread wait
+
+diff --git a/wine/patches/1160-server-ps5-wait-ownership.patch b/wine/patches/1160-server-ps5-wait-ownership.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1160-server-ps5-wait-ownership.patch
+@@ -0,0 +1,118 @@
++Subject: [PATCH] server: move resolved references to wait queues and reuse a single wait per thread
++
++diff --git a/server/thread.c b/server/thread.c
++--- a/server/thread.c
+++++ b/server/thread.c
++@@ -407,6 +407,7 @@
++     thread->system_regs     = 0;
++     thread->queue           = NULL;
++     thread->wait            = NULL;
+++    thread->idle_wait       = NULL;
++     thread->error           = 0;
++     thread->req_data        = NULL;
++     thread->req_toread      = 0;
++@@ -670,6 +671,7 @@
++
++     list_remove( &thread->entry );
++     cleanup_thread( thread );
+++    free( thread->idle_wait );
++     release_object( thread->process );
++     if (thread->id) free_ptid( thread->id );
++     if (thread->token) release_object( thread->token );
++@@ -1113,7 +1115,10 @@
++         entry->obj = NULL;
++     }
++     if (wait->user) remove_timeout_user( wait->user );
++-    free( wait );
+++    /* Callbacks above can re-enter and install another wait. Publish the
+++     * slot only after all queue entries and the timer are disconnected. */
+++    if (wait->count == 1 && !thread->idle_wait) thread->idle_wait = wait;
+++    else free( wait );
++     return status;
++ }
++
++@@ -1236,6 +1241,8 @@
++ }
++ #endif
++
+++/* Consume all supplied references, including on failure. The queue owns
+++ * the accepted prefix. Release the unregistered suffix in reverse order. */
++ static int wait_on( const union select_op *select_op, unsigned int count, struct object *objects[],
++                     int flags, abstime_t when )
++ {
++@@ -1243,7 +1250,18 @@
++     struct wait_queue_entry *entry;
++     unsigned int i;
++
++-    if (!(wait = mem_alloc( FIELD_OFFSET(struct thread_wait, queues[count]) ))) return 0;
+++    if (count == 1 && current->idle_wait)
+++    {
+++        wait = current->idle_wait;
+++        current->idle_wait = NULL;
+++    }
+++    else if (!(wait = mem_alloc( FIELD_OFFSET(struct thread_wait, queues[count]) )))
+++    {
+++        while (count) release_object( objects[--count] );
+++        return 0;
+++    }
+++    wait->key = 0;
+++    wait->status = STATUS_PENDING;
++     wait->next    = current->wait;
++     wait->thread  = current;
++     wait->count   = count;
++@@ -1265,10 +1283,11 @@
++         {
++             wait->count = i;
++             end_wait( current, get_error() );
+++            while (count > i) release_object( objects[--count] );
++             return 0;
++         }
++
++-        entry->obj = grab_object( obj );
+++        entry->obj = obj;
++     }
++
++     return current->wait ? 1 : 0;
++@@ -1279,7 +1298,6 @@
++ {
++     struct object *objects[MAXIMUM_WAIT_OBJECTS];
++     unsigned int i;
++-    int ret = 0;
++
++     assert( count <= MAXIMUM_WAIT_OBJECTS );
++
++@@ -1287,10 +1305,10 @@
++         if (!(objects[i] = get_handle_obj( current->process, handles[i], SYNCHRONIZE, NULL )))
++             break;
++
++-    if (i == count) ret = wait_on( select_op, count, objects, flags, when );
+++    if (i == count) return wait_on( select_op, count, objects, flags, when );
++
++     while (i > 0) release_object( objects[--i] );
++-    return ret;
+++    return 0;
++ }
++
++ /* check if the thread waiting condition is satisfied */
++@@ -1502,9 +1520,7 @@
++         object = (struct object *)get_keyed_event_obj( current->process, select_op->keyed_event.handle,
++                          select_op->op == SELECT_KEYED_EVENT_WAIT ? KEYEDEVENT_WAIT : KEYEDEVENT_WAKE );
++         if (!object) return 1;
++-        ret = wait_on( select_op, 1, &object, flags, when );
++-        release_object( object );
++-        if (!ret) return 1;
+++        if (!wait_on( select_op, 1, &object, flags, when )) return 1;
++         current->wait->key = select_op->keyed_event.key;
++         break;
++
++diff --git a/server/thread.h b/server/thread.h
++--- a/server/thread.h
+++++ b/server/thread.h
++@@ -65,6 +65,7 @@
++     unsigned int           system_regs;   /* which system regs have been set */
++     struct msg_queue      *queue;         /* message queue */
++     struct thread_wait    *wait;          /* current wait condition if sleeping */
+++    struct thread_wait    *idle_wait;     /* fully detached single-object wait */
++     struct list            system_apc;    /* queue of system async procedure calls */
++     struct list            user_apc;      /* queue of user async procedure calls */
++     struct inflight_fd     inflight[MAX_INFLIGHT_FDS];  /* fds currently in flight */
