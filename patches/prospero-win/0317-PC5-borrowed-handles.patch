@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 05:00:00 +0700
+Subject: [PATCH] Wine: borrow objects in synchronous handle comparisons
+
+Reuse the locked lookup from get_object_info. Validate even identical
+handles, resolve distinct handles in order and keep the owning path for
+requests that may call back into an object or mutate the handle table.
+
+diff --git a/wine/patches/1149-server-ps5-borrowed-handles.patch b/wine/patches/1149-server-ps5-borrowed-handles.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1149-server-ps5-borrowed-handles.patch
+@@ -0,0 +1,79 @@
++Subject: [PATCH] server: borrow objects during locked handle comparisons
++
++diff --git a/server/handle.c b/server/handle.c
++--- a/server/handle.c
+++++ b/server/handle.c
++@@ -684,25 +684,36 @@
++     }
++ }
++ 
++-/* The server lock pins the entry through this scalar snapshot. Nothing
++- * escapes the lock. Pseudo handles keep their token and type lookup. */
+++#ifdef WINE_INPROCESS_SERVER
+++/* Scalar requests run under the server lock. Borrow only for access == 0,
+++ * without a type constraint, callbacks, or changes to the handle table.
+++ * The object belongs to the handle entry or the current thread/process. */
+++static inline struct object *borrow_handle_object( obj_handle_t handle, unsigned int *access )
+++{
+++    struct handle_entry *entry;
+++    struct object *obj = get_magic_handle( handle );
+++
+++    if (obj)
+++    {
+++        if (access) *access = ~RESERVED_ALL;
+++        return obj;
+++    }
+++    if (!(entry = get_handle( current->process, handle )))
+++    {
+++        set_error( STATUS_INVALID_HANDLE );
+++        return NULL;
+++    }
+++    if (access) *access = entry->access & ~RESERVED_ALL;
+++    return entry->ptr;
+++}
+++#endif
+++
++ DECL_HANDLER(get_object_info)
++ {
++ #ifdef WINE_INPROCESS_SERVER
++-    struct handle_entry *entry;
++-    struct object *obj = get_magic_handle( req->handle );
++-
++-    if (obj) reply->access = ~RESERVED_ALL;
++-    else
++-    {
++-        if (!(entry = get_handle( current->process, req->handle )))
++-        {
++-            set_error( STATUS_INVALID_HANDLE );
++-            return;
++-        }
++-        obj = entry->ptr;
++-        reply->access = entry->access & ~RESERVED_ALL;
++-    }
+++    struct object *obj;
+++
+++    if (!(obj = borrow_handle_object( req->handle, &reply->access ))) return;
++     /* Match the pointer count observed while get_handle_obj held a reference. */
++     reply->ref_count = (unsigned int)obj->refcount + 1;
++     reply->handle_count = obj->handle_count;
++@@ -959,6 +970,13 @@
++ {
++     struct object *obj1, *obj2;
++ 
+++#ifdef WINE_INPROCESS_SERVER
+++    if (!(obj1 = borrow_handle_object( req->first, NULL ))) return;
+++    /* Equal handles still need one validity check, including pseudo handles. */
+++    if (req->first == req->second) return;
+++    if (!(obj2 = borrow_handle_object( req->second, NULL ))) return;
+++    if (obj1 != obj2) set_error( STATUS_NOT_SAME_OBJECT );
+++#else
++     if (!(obj1 = get_handle_obj( current->process, req->first, 0, NULL ))) return;
++     if (!(obj2 = get_handle_obj( current->process, req->second, 0, NULL )))
++     {
++@@ -970,4 +988,5 @@
++ 
++     release_object( obj2 );
++     release_object( obj1 );
++-}
+++#endif
+++}
