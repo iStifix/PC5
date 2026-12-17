@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:04:00 +0700
+Subject: [PATCH] Wine: sample recorder waits in bounded bursts without biasing histograms
+
+diff --git a/wine/patches/1143-ntdll-ps5-dense-wait-slice.patch b/wine/patches/1143-ntdll-ps5-dense-wait-slice.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1143-ntdll-ps5-dense-wait-slice.patch
+@@ -0,0 +1,55 @@
++Subject: [PATCH] sample recorder waits in bounded bursts without biasing histograms
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -993,9 +993,9 @@
++     unsigned int tid, sender, kind;
++ };
++ 
++-/* Sampling shares the existing 1/32 timer decision. The consumer never
+++/* The bounded trace has a dense slice and 1/32 background samples. A reader never
++  * holds the producer gate across any I/O. Ignore simultaneous reporters. */
++-#define PS5_WAIT_PATHS 512
+++#define PS5_WAIT_PATHS 1024
++ static struct ps5_wait_path ps5_paths[PS5_WAIT_PATHS];
++ static unsigned int ps5_path_write, ps5_path_read, ps5_path_gate, ps5_path_reporting, ps5_path_lost;
++ 
++@@ -1127,15 +1127,35 @@
++     ps5_report_paths();
++ }
++ 
+++/* Add a short dense slice within RADV's 200 ms recorder window. Keep
+++ * the ordinary latency histogram on its independent 1/32 schedule.
+++ * The first 5 ms give waits a head start before the 15 ms analysis slice. */
+++static inline BOOL ps5_trace_wait_slice( ULONGLONG now )
+++{
+++    ULONGLONG phase = now % 1000000;
+++    return phase >= 80000 && phase < 100000;
+++}
+++
++ #define PS5_TIME_WAIT_NOTE(kind, operation, signal_note) do { \
++     struct ps5_wait_bucket *bucket = NULL; \
++     struct ps5_wait_signal *note = (signal_note); \
++     ULONGLONG start_us = ps5_wait_start( kind, &bucket ); \
++-    ULONGLONG cpu = start_us ? ps5_wait_cpu_ns() : 0; \
+++    BOOL sampled = !!start_us; \
+++    ULONGLONG cpu; \
+++    if (!sampled && bucket) { \
+++        ULONGLONG now = ps5_now_us(); \
+++        if (ps5_trace_wait_slice( now )) start_us = now; \
+++    } \
+++    cpu = start_us ? ps5_wait_cpu_ns() : 0; \
++     if (note) note->stamp = !!start_us; \
++     operation; \
++     if (start_us) { \
++-        ULONGLONG cpu_end, end_us = ps5_wait_end( bucket, start_us, &cpu_end ); \
+++        ULONGLONG cpu_end, end_us; \
+++        if (sampled) end_us = ps5_wait_end( bucket, start_us, &cpu_end ); \
+++        else { \
+++            end_us = ps5_now_us(); \
+++            cpu_end = ps5_wait_cpu_ns(); \
+++        } \
++         ps5_save_path( kind, start_us, end_us, cpu, cpu_end, note ); \
++     } \
++ } while (0)

@@ -16,8 +16,10 @@ typedef int64_t LONGLONG;
 typedef uint64_t ULONGLONG;
 static _Thread_local struct thread_data { uint32_t tid; } test_thread = {4};
 static struct thread_data *get_thread_data(void) { return &test_thread; }
+static _Thread_local ULONGLONG trace_time;
 static ULONGLONG ps5_now_us(void)
 {
+    if (trace_time) return trace_time;
     static ULONGLONG ticks;
     return __atomic_add_fetch(&ticks, 1, __ATOMIC_RELAXED);
 }
@@ -444,6 +446,37 @@ static void test_wait_registration(void)
     ps5_fast_sem_close(pair[0]);
 }
 
+static void test_dense_wait_slice(void)
+{
+    struct ps5_wait_writer *writer = &ps5_wait_writers[1];
+    struct ps5_wait_bucket *stats = &ps5_wait_stats[PS5_SINGLE][1];
+    const unsigned int before = ps5_path_write;
+    const unsigned long long samples = stats->samples;
+    unsigned long long calls = writer->calls[PS5_SINGLE];
+
+    assert(!ps5_trace_wait_slice(1079999));
+    assert(ps5_trace_wait_slice(1080000));
+    assert(ps5_trace_wait_slice(1099999));
+    assert(!ps5_trace_wait_slice(1100000));
+    /* Pick two consecutive calls outside the regular sample schedule. */
+    while (!(((unsigned int)(calls + 1) * 2654435769u) >> 27) ||
+           !(((unsigned int)(calls + 2) * 2654435769u) >> 27)) ++calls;
+    writer->owner = (uintptr_t)&test_thread;
+    writer->calls[PS5_SINGLE] = calls;
+    trace_time = 1080000;
+    PS5_TIME_WAIT(PS5_SINGLE, trace_time += 150);
+    assert(ps5_path_write == before + 1 && stats->samples == samples);
+    assert(ps5_paths[before % PS5_WAIT_PATHS].start == 1080000);
+    assert(ps5_paths[before % PS5_WAIT_PATHS].end == 1080150);
+    trace_time = 1120000;
+    PS5_TIME_WAIT(PS5_SINGLE, trace_time += 150);
+    assert(ps5_path_write == before + 1 && stats->samples == samples);
+    assert(writer->calls[PS5_SINGLE] == calls + 2);
+    trace_time = 0;
+    ps5_path_read = ps5_path_write;
+    puts("Dense wait slice boundaries and independent aggregate sampling passed");
+}
+
 static void test_wait_samples(void)
 {
     struct ps5_wait_signal note = { .stamp = 10100, .sender = 8 };
@@ -852,6 +885,7 @@ int main(void)
     assert(!ps5_wait_enabled);
     ps5_report_wait_stats();
     test_wait_samples();
+    test_dense_wait_slice();
     test_alert_blocks();
     test_alerts();
     test_live_waiters();
