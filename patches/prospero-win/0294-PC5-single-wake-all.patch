@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 06:04:00 +0700
+Subject: [PATCH] Wine: bypass group assembly for a single address waiter
+
+diff --git a/wine/patches/1132-ntdll-ps5-single-wake-all.patch b/wine/patches/1132-ntdll-ps5-single-wake-all.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1132-ntdll-ps5-single-wake-all.patch
+@@ -0,0 +1,66 @@
++Subject: [PATCH] ntdll: fast path for WakeAll with a single waiter
++
++diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
++--- a/dlls/ntdll/sync.c
+++++ b/dlls/ntdll/sync.c
++@@ -964,24 +964,43 @@
++ 
++     if (!addr) return;
++ 
+++    lock_futex_queue( queue );
+++    if (!queue->queue.next || list_empty( &queue->queue ))
+++    {
+++        WriteRelease( &queue->lock, 0 );
+++        return;
+++    }
+++    if (queue->queue.next == queue->queue.prev)
+++    {
+++        DWORD tid;
+++        entry = LIST_ENTRY( queue->queue.next, struct futex_entry, entry );
+++        if (entry->addr != addr)
+++        {
+++            WriteRelease( &queue->lock, 1 );
+++            return;
+++        }
+++        tid = entry->tid;
+++        list_init( &queue->queue );
+++        __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
+++        WriteRelease( &queue->lock, 0 );
+++        NtAlertThreadByThreadId( (HANDLE)(ULONG_PTR)tid );
+++        return;
+++    }
+++
++     list_init( &overflow );
++-    lock_futex_queue( queue );
++-    if (queue->queue.next)
++-    {
++-        LIST_FOR_EACH_ENTRY_SAFE( entry, next, &queue->queue, struct futex_entry, entry )
++-        {
++-            if (entry->addr != addr) continue;
++-            list_remove( &entry->entry );
++-            if (count == ARRAY_SIZE(tids))
++-            {
++-                /* Keep the remaining snapshot on a private list protected by
++-                 * the same lock. A timeout can still unlink its own entry. */
++-                list_add_tail( &overflow, &entry->entry );
++-                continue;
++-            }
++-            tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
++-            __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
++-        }
+++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &queue->queue, struct futex_entry, entry )
+++    {
+++        if (entry->addr != addr) continue;
+++        list_remove( &entry->entry );
+++        if (count == ARRAY_SIZE(tids))
+++        {
+++            /* Keep the remaining snapshot on a private list protected by
+++             * the same lock. A timeout can still unlink its own entry. */
+++            list_add_tail( &overflow, &entry->entry );
+++            continue;
+++        }
+++        tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
+++        __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
++     }
++ 
++     for (;;)

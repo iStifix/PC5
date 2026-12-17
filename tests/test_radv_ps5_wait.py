@@ -27,9 +27,17 @@ def main():
     cs = (directory / "radv_ps5_cs.c").read_text()
     code = [
         section(header, "struct radv_ps5_progress {", "bool radv_ps5_queue_stalled"),
+        "#define PC5_TRACE 1",
         section(queue, "uint64_t\nradv_ps5_queue_poll(", "/* ---"),
+        # Wait timing itself advances the fake clock, including on the lost-device fast path.
+        "#undef PC5_TRACE",
         section(sync, "static VkResult\nradv_ps5_wait_lost(", "const struct vk_sync_type radv_ps5_sync_type"),
-        section(cs, "static void\nradv_ps5_queue_retire(", "/* Words for a submission"),
+        "#define PC5_TRACE 1",
+        "#define radv_ps5_finish_cuts(seq, start, end, previous) ((void)0)",
+        section(cs, "struct ps5_gpu_span {", "static void\nradv_ps5_report_phases("),
+        section(cs, "static volatile uint64_t *\nradv_ps5_stamp_slot(", "static void\nradv_ps5_stamp_start_words("),
+        section(cs, "static void\nradv_ps5_stamp_count(", "/* Forgets the ring records"),
+        section(cs, "static void\nradv_ps5_queue_retire(", "/* A submission walks the recorded buffers"),
     ]
     with tempfile.TemporaryDirectory(prefix="pc5-radv-wait-") as work:
         out = Path(work)

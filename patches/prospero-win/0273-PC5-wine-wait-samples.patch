@@ -1,0 +1,160 @@
+From 1a4310b26e54391ce5217a76581dd5f4846d4bb9 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 02:37:11 +0700
+Subject: [PATCH] Wine: report sampled PS5 wait durations by synchronization
+ path
+
+---
+ .../patches/1120-ntdll-ps5-wait-samples.patch | 140 ++++++++++++++++++
+ 1 file changed, 140 insertions(+)
+ create mode 100644 wine/patches/1120-ntdll-ps5-wait-samples.patch
+
+diff --git a/wine/patches/1120-ntdll-ps5-wait-samples.patch b/wine/patches/1120-ntdll-ps5-wait-samples.patch
+new file mode 100644
+index 0000000..5bc6d6e
+--- /dev/null
++++ b/wine/patches/1120-ntdll-ps5-wait-samples.patch
+@@ -0,0 +1,140 @@
++Subject: [PATCH] ntdll: sample PS5 Wine wait paths from the periodic stats hook
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -962,6 +962,58 @@
++ 
++ 
++ #ifdef __PROSPERO__
+++/* Sampling starts on the first periodic stats request. Use separate
+++ * cache lines for writers, with no global counter on the wait path. */
+++enum ps5_wait_kind { PS5_SINGLE, PS5_MULTI, PS5_ALERT, PS5_SERVER, PS5_WAIT_KINDS };
+++static struct __attribute__((aligned(64))) ps5_wait_bucket
+++{
+++    unsigned long long calls, samples, elapsed_us;
+++} ps5_wait_stats[PS5_WAIT_KINDS][64];
+++static int ps5_wait_enabled;
+++
+++static ULONGLONG ps5_wait_start( enum ps5_wait_kind kind, struct ps5_wait_bucket **bucket )
+++{
+++    unsigned int ordinal;
+++    if (!__atomic_load_n( &ps5_wait_enabled, __ATOMIC_RELAXED )) return 0;
+++    *bucket = &ps5_wait_stats[kind][(get_thread_data()->tid >> 2) & 63];
+++    ordinal = __atomic_add_fetch( &(*bucket)->calls, 1, __ATOMIC_RELAXED );
+++    return ((ordinal * 2654435769u) >> 27) ? 0 : ps5_now_us();
+++}
+++
+++static void ps5_wait_end( struct ps5_wait_bucket *bucket, ULONGLONG start )
+++{
+++    if (!start) return;
+++    __atomic_fetch_add( &bucket->elapsed_us, ps5_now_us() - start, __ATOMIC_RELAXED );
+++    __atomic_fetch_add( &bucket->samples, 1, __ATOMIC_RELAXED );
+++}
+++
+++void ps5_report_wait_stats(void)
+++{
+++    static const char *const names[] = { "single", "multi", "alert", "server" };
+++    unsigned int i, j;
+++    __atomic_store_n( &ps5_wait_enabled, 1, __ATOMIC_RELAXED );
+++    for (i = 0; i < PS5_WAIT_KINDS; ++i)
+++    {
+++        unsigned long long calls = 0, samples = 0, elapsed = 0;
+++        for (j = 0; j < 64; ++j)
+++        {
+++            struct ps5_wait_bucket *b = &ps5_wait_stats[i][j];
+++            calls += __atomic_load_n( &b->calls, __ATOMIC_RELAXED );
+++            samples += __atomic_load_n( &b->samples, __ATOMIC_RELAXED );
+++            elapsed += __atomic_load_n( &b->elapsed_us, __ATOMIC_RELAXED );
+++        }
+++        fprintf( stderr, "PC5 Wine waits kind=%s calls=%llu samples=%llu elapsed_us=%llu\n",
+++                 names[i], calls, samples, elapsed );
+++    }
+++}
+++
+++#define PS5_TIME_WAIT(kind, operation) do { \
+++    struct ps5_wait_bucket *bucket = NULL; \
+++    ULONGLONG start_us = ps5_wait_start( kind, &bucket ); \
+++    operation; \
+++    ps5_wait_end( bucket, start_us ); \
+++} while (0)
+++
++ #define PS5_FSEM_SLOTS 4096
++ #define PS5_FSEM_LOCKS 64
++ #define PS5_FSEM_MAX_LINKS 32
++@@ -2785,8 +2837,8 @@
++                 /* Unlock all unique stripes except s0, then wait on ps5_fast_conds[s0] */
++                 for (j = uniq_n; j > 0; j--)
++                     if (uniq[j - 1] != s0) pthread_mutex_unlock( &ps5_fast_locks[uniq[j - 1]] );
++-                if (tmode == 0) wrc = pthread_cond_wait( &ps5_fast_conds[s0], &ps5_fast_locks[s0] );
++-                else wrc = pthread_cond_timedwait( &ps5_fast_conds[s0], &ps5_fast_locks[s0], &ts );
+++                if (tmode == 0) PS5_TIME_WAIT( PS5_MULTI, wrc = pthread_cond_wait( &ps5_fast_conds[s0], &ps5_fast_locks[s0] ) );
+++                else PS5_TIME_WAIT( PS5_MULTI, wrc = pthread_cond_timedwait( &ps5_fast_conds[s0], &ps5_fast_locks[s0], &ts ) );
++                 ps5_fast_change_sleepers( s0, -1 );
++                 if (ps5_fast_sem_matches( slots[0], handles[0] ) && slots[0]->state == 1 && slots[0]->count > 0)
++                 {
++@@ -2811,7 +2863,11 @@
++     if (alertable) flags |= SELECT_ALERTABLE;
++     select_op.wait.op = type == WaitAll ? SELECT_WAIT_ALL : SELECT_WAIT;
++     for (i = 0; i < count; i++) select_op.wait.handles[i] = wine_server_obj_handle( handles[i] );
+++#ifdef __PROSPERO__
+++    PS5_TIME_WAIT( PS5_SERVER, ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout ) );
+++#else
++     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout );
+++#endif
++     TRACE( "-> %#x\n", ret );
++     return ret;
++ }
++@@ -2859,8 +2915,8 @@
++             {
++                 unsigned int stripe = ps5_fast_sem_stripe( s );
++                 ps5_fast_change_sleepers( stripe, 1 );
++-                if (tmode == 0) wrc = pthread_cond_wait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe] );
++-                else wrc = pthread_cond_timedwait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe], &ts );
+++                if (tmode == 0) PS5_TIME_WAIT( PS5_SINGLE, wrc = pthread_cond_wait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe] ) );
+++                else PS5_TIME_WAIT( PS5_SINGLE, wrc = pthread_cond_timedwait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe], &ts ) );
++                 ps5_fast_change_sleepers( stripe, -1 );
++             }
++             if (wrc == ETIMEDOUT)
++@@ -2899,7 +2955,11 @@
++     if (alertable) flags |= SELECT_ALERTABLE;
++     select_op.wait.op = SELECT_WAIT;
++     select_op.wait.handles[0] = wine_server_obj_handle( handle );
+++#ifdef __PROSPERO__
+++    PS5_TIME_WAIT( PS5_SERVER, ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout ) );
+++#else
++     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
+++#endif
++     TRACE( "-> %#x\n", ret );
++     return ret;
++ }
++@@ -4280,10 +4340,10 @@
++                 when.tv_sec += timeleft / (ULONGLONG)TICKSPERSEC;
++                 when.tv_nsec += (timeleft % TICKSPERSEC) * 100;
++                 if (when.tv_nsec >= 1000000000) { when.tv_sec++; when.tv_nsec -= 1000000000; }
++-                ret = pthread_cond_timedwait( &entry->p.cond, &entry->p.lock, &when );
+++                PS5_TIME_WAIT( PS5_ALERT, ret = pthread_cond_timedwait( &entry->p.cond, &entry->p.lock, &when ) );
++                 if (ret == ETIMEDOUT && !entry->p.alerted) { status = STATUS_TIMEOUT; break; }
++             }
++-            else pthread_cond_wait( &entry->p.cond, &entry->p.lock );
+++            else PS5_TIME_WAIT( PS5_ALERT, pthread_cond_wait( &entry->p.cond, &entry->p.lock ) );
++         }
++         if (status == STATUS_ALERTED) entry->p.alerted = 0;
++         pthread_mutex_unlock( &entry->p.lock );
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -329,6 +329,13 @@
++ {
++     unsigned int i;
++ 
+++#ifdef __PROSPERO__
+++    if (out && count == 16)
+++    {
+++        extern void ps5_report_wait_stats(void);
+++        ps5_report_wait_stats();
+++    }
+++#endif
++     for (i = 0; out && i < count && i < VM_STAT_COUNT; i++)
++         out[i] = __atomic_load_n( &vm_stats[i], __ATOMIC_RELAXED );
++     return VM_STAT_COUNT;
+-- 
+2.43.0
+

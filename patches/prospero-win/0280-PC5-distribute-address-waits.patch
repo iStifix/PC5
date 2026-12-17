@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 00:01:00 +0700
+Subject: [PATCH] Wine: distribute page-strided address waits across locks
+
+Addresses separated by multiples of 4096 previously shared the same queue.
+Fold higher address bits into the queue index in both PE architectures.
+
+---
+diff --git a/wine/patches/1123-ntdll-ps5-distribute-address-waits.patch b/wine/patches/1123-ntdll-ps5-distribute-address-waits.patch
+new file mode 100644
+index 0000000..fe22c87
+--- /dev/null
++++ b/wine/patches/1123-ntdll-ps5-distribute-address-waits.patch
+@@ -0,0 +1,21 @@
++Subject: [PATCH] ntdll: spread page-strided address waits across existing queues
++
++diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
++--- a/dlls/ntdll/sync.c
+++++ b/dlls/ntdll/sync.c
++@@ -841,7 +841,14 @@
++ {
++     ULONG_PTR val = (ULONG_PTR)addr;
++ 
++-    return &futex_queues[(val >> 4) % ARRAY_SIZE(futex_queues)];
+++    /* Fold the page number into the index. Arrays of page-aligned job
+++     * records often put independent wait words at exactly the same offset. */
+++#ifdef _WIN64
+++    val ^= val >> 32;
+++#endif
+++    val ^= val >> 16;
+++    val ^= val >> 8;
+++    return &futex_queues[val % ARRAY_SIZE(futex_queues)];
++ }
++ 
++ static void spin_lock( LONG *lock )
+-- 
+2.43.0
+

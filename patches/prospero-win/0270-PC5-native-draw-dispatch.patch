@@ -1,0 +1,209 @@
+From 69f0ae3b791ffe03f9961f82ae9b29b49b355adf Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 02:07:41 +0700
+Subject: [PATCH] winevulkan: resolve the command buffer once per native batch
+ and isolate legacy scratch
+
+---
+ wine/ps5/vulkan/pw_vk_batch_pe.c   |   7 +-
+ wine/ps5/vulkan/pw_vk_batch_unix.c | 129 ++++++++++++++++++++++++++---
+ 2 files changed, 123 insertions(+), 13 deletions(-)
+
+diff --git a/wine/ps5/vulkan/pw_vk_batch_pe.c b/wine/ps5/vulkan/pw_vk_batch_pe.c
+index 181074a..b4f74e0 100644
+--- a/wine/ps5/vulkan/pw_vk_batch_pe.c
++++ b/wine/ps5/vulkan/pw_vk_batch_pe.c
+@@ -625,17 +625,20 @@ NTSTATUS pw_vk_draw_call(unsigned int code, void *params)
+         {
+             LARGE_INTEGER start, end;
+             LONG64 batches = InterlockedIncrement64(&draw_batches);
+-            BOOL sampled = !(batches & 63) && draw_frequency.QuadPart && QueryPerformanceCounter(&start);
++            /* Mix the ordinal to avoid sampling a fixed slot in a repeated frame. */
++            UINT32 slot = (UINT32)batches * 2654435769u;
++            BOOL sampled = (slot >> 26) == 0 && draw_frequency.QuadPart && QueryPerformanceCounter(&start);
+             list->tail_code = code;
+             list->tail_args = recorded ? NULL : params;
+             status = WINE_UNIX_CALL(unix_pw_vk_batch, list);
++            if (sampled) sampled = QueryPerformanceCounter(&end) && end.QuadPart >= start.QuadPart;
+             list->tail_args = NULL;
+             list->count = 0;
+             list->used_words = 0;
+             if (!status)
+             {
+                 LONG64 records = InterlockedExchangeAdd64(&draw_records, count) + count;
+-                if (sampled && QueryPerformanceCounter(&end) && end.QuadPart >= start.QuadPart)
++                if (sampled)
+                 {
+                     InterlockedExchangeAdd64(&sample_ticks, end.QuadPart - start.QuadPart);
+                     InterlockedExchangeAdd64(&sample_records, count);
+diff --git a/wine/ps5/vulkan/pw_vk_batch_unix.c b/wine/ps5/vulkan/pw_vk_batch_unix.c
+index 7e06ac0..466cd0e 100644
+--- a/wine/ps5/vulkan/pw_vk_batch_unix.c
++++ b/wine/ps5/vulkan/pw_vk_batch_unix.c
+@@ -78,15 +78,21 @@ static int replay(void *context,const struct pw_vk_stream_record *r)
+ #ifdef _WIN64
+ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+ {
++    struct vulkan_command_buffer *cb;
++    VkCommandBuffer handle;
+     unsigned int i, count = list->count;
+     if (!count || count > PW_VK_DRAW_MAX) return STATUS_INVALID_PARAMETER;
+     if (list->tail_args && list->tail_code != unix_vkEndCommandBuffer &&
+         (list->tail_code < unix_vkCmdBeginConditionalRendering2EXT ||
+          list->tail_code > unix_vkCmdWriteTimestamp2KHR))
+         return STATUS_INVALID_PARAMETER;
++    memcpy(&handle, &list->records[0].args, sizeof(handle));
+     for (i = 0; i < count; ++i)
+     {
+-        struct pw_vk_draw_record *record = &list->records[i];
++        const struct pw_vk_draw_record *record = &list->records[i];
++        VkCommandBuffer current;
++        memcpy(&current, &record->args, sizeof(current));
++        if (current != handle) return STATUS_INVALID_PARAMETER;
+         switch (record->code)
+         {
+         case unix_vkCmdBindPipeline:
+@@ -106,11 +112,102 @@ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+             return STATUS_INVALID_PARAMETER;
+         }
+     }
+-    /* Native thunks for these commands return void. Use their typed
+-     * dispatch switch and preserve order relative to every other command. */
++    /* Each record has the same command buffer. Resolve it once and use
++     * the device dispatch table for the plain, conversion-free calls. */
++    cb = vulkan_command_buffer_from_handle(handle);
+     for (i = 0; i < count; ++i)
+-        if (pw_vk_batch_dispatch_native(list->records[i].code, &list->records[i].args))
+-            return STATUS_UNSUCCESSFUL;
++    {
++        const struct pw_vk_draw_record *record = &list->records[i];
++        switch (record->code)
++        {
++        case unix_vkCmdBindPipeline:
++        {
++            const struct vkCmdBindPipeline_params *params = &record->args.pipeline;
++            cb->device->p_vkCmdBindPipeline(cb->host.command_buffer, params->pipelineBindPoint,
++                    params->pipeline);
++            break;
++        }
++        case unix_vkCmdBindIndexBuffer:
++        {
++            const struct vkCmdBindIndexBuffer_params *params = &record->args.index;
++            cb->device->p_vkCmdBindIndexBuffer(cb->host.command_buffer, params->buffer, params->offset,
++                    params->indexType);
++            break;
++        }
++        case unix_vkCmdBindDescriptorSets:
++        {
++            const struct vkCmdBindDescriptorSets_params *params = &record->args.sets;
++            cb->device->p_vkCmdBindDescriptorSets(cb->host.command_buffer, params->pipelineBindPoint,
++                    params->layout, params->firstSet, params->descriptorSetCount, params->pDescriptorSets,
++                    params->dynamicOffsetCount, params->pDynamicOffsets);
++            break;
++        }
++        case unix_vkCmdBindVertexBuffers:
++        {
++            const struct vkCmdBindVertexBuffers_params *params = &record->args.vertex;
++            cb->device->p_vkCmdBindVertexBuffers(cb->host.command_buffer, params->firstBinding,
++                    params->bindingCount, params->pBuffers, params->pOffsets);
++            break;
++        }
++        case unix_vkCmdPushConstants:
++        {
++            const struct vkCmdPushConstants_params *params = &record->args.push;
++            cb->device->p_vkCmdPushConstants(cb->host.command_buffer, params->layout, params->stageFlags,
++                    params->offset, params->size, params->pValues);
++            break;
++        }
++        case unix_vkCmdDraw:
++        {
++            const struct vkCmdDraw_params *params = &record->args.draw;
++            cb->device->p_vkCmdDraw(cb->host.command_buffer, params->vertexCount, params->instanceCount,
++                    params->firstVertex, params->firstInstance);
++            break;
++        }
++        case unix_vkCmdDrawIndexed:
++        {
++            const struct vkCmdDrawIndexed_params *params = &record->args.indexed;
++            cb->device->p_vkCmdDrawIndexed(cb->host.command_buffer, params->indexCount,
++                    params->instanceCount, params->firstIndex, params->vertexOffset,
++                    params->firstInstance);
++            break;
++        }
++        case unix_vkCmdDrawIndirect:
++        {
++            const struct vkCmdDrawIndirect_params *params = &record->args.indirect;
++            cb->device->p_vkCmdDrawIndirect(cb->host.command_buffer, params->buffer, params->offset,
++                    params->drawCount, params->stride);
++            break;
++        }
++        case unix_vkCmdDrawIndexedIndirect:
++        {
++            const struct vkCmdDrawIndexedIndirect_params *params = &record->args.indirect_indexed;
++            cb->device->p_vkCmdDrawIndexedIndirect(cb->host.command_buffer, params->buffer,
++                    params->offset, params->drawCount, params->stride);
++            break;
++        }
++        case unix_vkCmdDispatch:
++        {
++            const struct vkCmdDispatch_params *params = &record->args.dispatch;
++            cb->device->p_vkCmdDispatch(cb->host.command_buffer, params->groupCountX, params->groupCountY,
++                    params->groupCountZ);
++            break;
++        }
++        case unix_vkCmdSetViewport:
++        {
++            const struct vkCmdSetViewport_params *params = &record->args.viewport;
++            cb->device->p_vkCmdSetViewport(cb->host.command_buffer, params->firstViewport,
++                    params->viewportCount, params->pViewports);
++            break;
++        }
++        case unix_vkCmdSetScissor:
++        {
++            const struct vkCmdSetScissor_params *params = &record->args.scissor;
++            cb->device->p_vkCmdSetScissor(cb->host.command_buffer, params->firstScissor,
++                    params->scissorCount, params->pScissors);
++            break;
++        }
++        }
++    }
+     /* A tail error belongs to the individual call. Never replay the prefix twice. */
+     if (list->tail_args)
+         list->tail_status = pw_vk_batch_dispatch_native(list->tail_code, list->tail_args);
+@@ -118,13 +215,9 @@ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+ }
+ #endif
+ 
+-NTSTATUS pw_vk_batch_unix(void *args)
++static __attribute__((noinline)) NTSTATUS replay_legacy(struct pw_vk_batch_params *p)
+ {
+- struct pw_vk_batch_params *p=args;size_t completed;struct replay_context ctx;NTSTATUS status=STATUS_SUCCESS;
+-#ifdef _WIN64
+- if (p->version == PW_VK_DRAW_PROBE) { p->status = PW_VK_DRAW_LIST; return STATUS_SUCCESS; }
+- if (p->version == PW_VK_DRAW_LIST) return replay_draws(args);
+-#endif
++ size_t completed;struct replay_context ctx;NTSTATUS status=STATUS_SUCCESS;
+  if((p->version!=PW_VK_BATCH_VERSION&&p->version!=PW_VK_BATCH_LEGACY_VERSION)||p->bytes>PW_VK_BATCH_SCRATCH||p->code>unix_count||p->code==unix_pw_vk_batch)return STATUS_INVALID_PARAMETER;
+  ctx.version=p->version;ctx.arena=ctx.local;ctx.capacity=sizeof(ctx.local);ctx.failure=STATUS_SUCCESS;
+  if(pw_vk_stream_replay(UlongToPtr(p->batch),p->bytes,preflight,&ctx,&completed)!=PW_VK_STREAM_OK)status=ctx.failure?ctx.failure:STATUS_INVALID_PARAMETER;
+@@ -139,3 +232,17 @@ NTSTATUS pw_vk_batch_unix(void *args)
+  }
+  return STATUS_SUCCESS;
+ }
++
++NTSTATUS pw_vk_batch_unix(void *args)
++{
++    struct pw_vk_batch_params *p = args;
++#ifdef _WIN64
++    if (p->version == PW_VK_DRAW_LIST) return replay_draws(args);
++    if (p->version == PW_VK_DRAW_PROBE)
++    {
++        p->status = PW_VK_DRAW_LIST;
++        return STATUS_SUCCESS;
++    }
++#endif
++    return replay_legacy(p);
++}
+-- 
+2.43.0
+

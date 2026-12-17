@@ -1,0 +1,678 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 06:14:00 +0700
+Subject: [PATCH] Wine: overlap immutable page reads and coalesce faults per block
+
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -7,6 +7,7 @@
+ #define PW_WINE_FILE_CACHE_H
+ 
+ #include <fcntl.h>
++#include <pthread.h>
+ #include <stdint.h>
+ #include <time.h>
+ 
+@@ -15,6 +16,7 @@
+     FILE_MAX_VIEW = 1024 * 1024 * 1024,
+     FILE_MAX_BLOCKS = FILE_MAX_VIEW / FILE_BLOCK,
+     FILE_HANDLES = 32,
++    FILE_READERS = 16,             /* up to 4 MiB inside the ordinary cache budget */
+     FILE_NORMAL_SLOTS = 1536,        /* 384 MiB for normal streaming */
+     FILE_REUSE_SLOTS = 2048,         /* 512 MiB for ordinary refaults */
+     FILE_SLOTS = 2560,               /* 640 MiB only for a thrashing working set */
+@@ -34,6 +36,7 @@
+     ino_t inode;
+     struct timespec modified, changed;
+     int fd;
++    unsigned pins;                 /* outstanding reads on the cached fd */
+     /* Zero, a one-based resident slot, or an eviction timestamp. Only
+      * metadata survives eviction and it dies together with this view. */
+     uint32_t *slots;
+@@ -53,6 +56,54 @@
+ static struct file_cache_view *file_handles[FILE_HANDLES];
+ static unsigned handle_hand, file_used, file_limit = FILE_NORMAL_SLOTS;
+ static unsigned file_recent;
++static unsigned file_inflight;
++
++struct file_load {
++    void *alias;
++    int64_t phys;
++    off_t offset;
++    size_t bytes, wanted;
++    int fd;
++};
++
++/* Each gate protects one private alias only until pread completes. All
++ * metadata is serialized by virtual_mutex. refs prevents reuse even when
++ * another reader publishes while the original reader is being scheduled. */
++struct file_request {
++    pthread_mutex_t gate;
++    struct file_load load;
++    struct file_cache_view *view;
++    unsigned index, refs;
++    int recent;
++    int read_status, result, published;
++};
++static struct file_request file_requests[FILE_READERS];
++static unsigned file_gates;
++static int file_gates_ready;
++
++struct file_timing {
++    uint64_t request, acquired, read_start, read_end, resume, finish;
++    unsigned kind, tid;
++    uintptr_t thread;
++};
++struct file_fault_context {
++    pthread_mutex_t *vm;
++    int (*valid)(void *, const void *);
++    const void *address;
++    struct file_timing *timing;
++};
++
++/* Initialize any libc resources during mapping, outside the fault handler.
++ * If a gate is unavailable, keep the remaining work on the locked path. */
++static void file_init_gates(void)
++{
++    if (file_gates_ready) return;
++    while (file_gates < FILE_READERS) {
++        if (pthread_mutex_init(&file_requests[file_gates].gate, NULL)) break;
++        file_gates++;
++    }
++    file_gates_ready = 1;
++}
+ static unsigned file_views, file_park_limit;
+ static uint16_t file_hand, file_free, file_initialized;
+ _Static_assert(FILE_SLOTS <= UINT16_MAX, "file slot links are one-based");
+@@ -121,12 +172,11 @@
+ {
+     int fd;
+     if (view->fd >= 0) return 0;
+-    /* A file with several views needs just one open description. pread
+-     * uses the view's offset and virtual_mutex covers the entire read.
+-     * Transfer sole ownership, keeping each view's resident pages intact. */
++    /* Reuse an idle descriptor. A pinned descriptor belongs to its
++     * current view until all asynchronous readers have returned. */
+     for (unsigned i = 0; i < FILE_HANDLES; ++i) {
+         struct file_cache_view *old = file_handles[i];
+-        if (!old || old->inode != view->inode || old->device != view->device ||
++        if (!old || old->pins || old->inode != view->inode || old->device != view->device ||
+             old->length != view->length || old->modified.tv_sec != view->modified.tv_sec ||
+             old->modified.tv_nsec != view->modified.tv_nsec || strcmp(old->path, view->path))
+             continue;
+@@ -142,6 +192,11 @@
+      * ring. The VM lock serializes both fills and descriptor ownership. */
+     for (unsigned left = FILE_HANDLES; ; ) {
+         struct file_cache_view *old = file_handles[idx];
++        if (old && old->pins) {
++            if (!--left) return -1;
++            idx = handle_hand++ % FILE_HANDLES;
++            continue;
++        }
+         if (old) {
+             __real_close(old->fd);
+             old->fd = -1;
+@@ -170,7 +225,9 @@
+     if (view->fd < 0) return;
+     for (unsigned i = 0; i < FILE_HANDLES; i++)
+         if (file_handles[i] == view) file_handles[i] = NULL;
+-    __real_close(view->fd);
++    /* Detached readers retain only the fd and private physical block.
++     * The last reader closes the fd without touching this view again. */
++    if (!view->pins) __real_close(view->fd);
+     view->fd = -1;
+ }
+ 
+@@ -377,8 +434,8 @@
+         if (s->credit) { s->credit--; continue; }
+         if (file_drop(s, 1, 0, NULL)) return 0;
+         /* Do not immediately grow back to the previous high watermark. */
+-        if (file_limit > FILE_MIN_SLOTS && file_used + parked_count < file_limit) {
+-            unsigned target = file_used + parked_count;
++        if (file_limit > FILE_MIN_SLOTS && file_used + file_inflight + parked_count < file_limit) {
++            unsigned target = file_used + file_inflight + parked_count;
+             file_limit = target < FILE_MIN_SLOTS ? FILE_MIN_SLOTS : target;
+         }
+         return 1;
+@@ -424,11 +481,11 @@
+     last_refaults = refaults;
+     /* After views close, do not keep unused loan capacity for a later
+      * unrelated stream. Leave one sampling interval for ordinary churn. */
+-    if (file_limit > FILE_REUSE_SLOTS && file_used + FILE_WINDOW < file_limit) {
+-        unsigned rounded = (file_used / FILE_WINDOW + 1) * FILE_WINDOW;
++    if (file_limit > FILE_REUSE_SLOTS && file_used + file_inflight + FILE_WINDOW < file_limit) {
++        unsigned rounded = ((file_used + file_inflight) / FILE_WINDOW + 1) * FILE_WINDOW;
+         file_limit = rounded > FILE_REUSE_SLOTS ? rounded : FILE_REUSE_SLOTS;
+     }
+-    int full = file_used >= file_limit && file_limit >= FILE_NORMAL_SLOTS;
++    int full = file_used + file_inflight >= file_limit && file_limit >= FILE_NORMAL_SLOTS;
+     int thrashing = full && file_recent >= FILE_WINDOW / 4 && file_limit < FILE_SLOTS;
+     file_recent = 0;
+     /* Borrow beyond the ordinary budget only if at least a quarter of
+@@ -460,13 +517,155 @@
+     }
+ }
+ 
++static void file_install(struct file_cache_view *v, unsigned index, size_t bytes, int64_t phys, int recent)
++{
++    int refault = v->slots[index] != 0;
++    struct file_cache_slot *slot = file_claim();
++    slot->view = v;
++    slot->index = (unsigned short)index;
++    slot->bytes = bytes;
++    slot->offset = phys;
++    slot->credit = refault ? FILE_WARM : 0;
++    if (refault) {
++        CACHE_ADD(cache_refaults, 1);
++        file_recent += recent;
++    }
++    v->slots[index] = (uint16_t)(slot - file_slots + 1);
++    CACHE_ADD(cache_bytes, bytes);
++}
++
++#if PC5_TRACE
++static uint64_t pager_parallel, pager_joined, pager_locked, pager_stale, pager_vm_ns, pager_relock_ns;
++#endif
++
++/* All inputs are owned by this operation. The view, path and slot table
++ * can disappear as soon as the caller releases virtual_mutex. */
++static int file_read(const struct file_load *load, struct file_timing *t, unsigned kind)
++{
++#if PC5_TRACE
++    uint64_t tick = pager_clock();
++    if (t) {
++        t->read_start = tick;
++        t->kind = kind;
++    }
++    if (kind == 3) CACHE_ADD(pager_locked, 1);
++#else
++    (void)t;
++    (void)kind;
++#endif
++    size_t done = 0;
++    while (done < load->wanted) {
++        ssize_t n = pread(load->fd, (char *)load->alias + done, load->wanted - done,
++                          load->offset + (off_t)done);
++        if (n < 0 && errno == EINTR) continue;
++#if PC5_TRACE
++        CACHE_ADD(pager_calls, 1);
++        if (n > 0) CACHE_ADD(pager_bytes, n);
++        else CACHE_ADD(pager_read_fail, 1);
++#endif
++        if (n <= 0) break;
++        done += (size_t)n;
++    }
++#if PC5_TRACE
++    pager_elapsed(&pager_read_ns, &tick);
++    if (t) t->read_end = t->resume = tick;
++#endif
++    if (done != load->wanted) return -EIO;
++    if (done < load->bytes) memset((char *)load->alias + done, 0, load->bytes - done);
++    return 0;
++}
++
++/* virtual_mutex held. The I/O gate is already open. The first thread
++ * back (including an uninterrupted Wine reader) publishes exactly once. */
++static int file_finish(struct file_request *r, int valid)
++{
++    struct file_load *load = &r->load;
++    struct file_cache_view *v = r->view;
++    int rc = r->read_status;
++    --file_inflight;
++    if (v) {
++        --v->pins;
++        if (valid && !rc && !file_matches(load->fd, v)) rc = -EIO;
++    } else {
++        /* file_end detached this fd. Only the last operation may close it. */
++        unsigned left = 0;
++        for (unsigned i = 0; i < file_gates; i++) {
++            struct file_request *other = &file_requests[i];
++            if (other != r && other->refs && !other->published && other->load.fd == load->fd)
++                ++left;
++        }
++        if (!left) __real_close(load->fd);
++    }
++    if (!valid) rc = -EAGAIN;
++    if (sceKernelMunmap(load->alias, load->bytes)) return -EIO;
++    if (!rc) {
++        void *dst = (void *)file_address(v, r->index), *at = dst;
++        int status = file_map(&at, load->bytes, PROT_READ, KERNEL_FIXED, load->phys);
++        if (!status && at == dst) {
++            file_install(v, r->index, load->bytes, load->phys, r->recent);
++            return 0;
++        }
++        if (!status && sceKernelMunmap(at, load->bytes)) return -EIO;
++        rc = (uint32_t)status == FILE_MAP_NOMEM ? -ENOMEM : -EIO;
++    }
++    if (sceKernelReleaseDirectMemory(load->phys, load->bytes)) CACHE_ADD(cache_errors, 1);
++    return rc;
++}
++
++static int file_service(struct file_request *r, struct file_fault_context *ctx, int owner)
++{
++    struct file_timing *timing = ctx ? ctx->timing : NULL;
++    if (ctx) pthread_mutex_unlock(ctx->vm);
++    if (owner) {
++#if PC5_TRACE
++        CACHE_ADD(pager_parallel, 1);
++#endif
++        r->read_status = file_read(&r->load, timing, 1);
++    } else {
++#if PC5_TRACE
++        CACHE_ADD(pager_joined, 1);
++        if (timing) {
++            timing->kind = 2;
++            timing->read_start = pager_clock();
++        }
++#endif
++        /* The owner drops the gate BEFORE attempting to relock the VM.
++         * Even a recursive VM caller may therefore wait for this read. */
++        pthread_mutex_lock(&r->gate);
++#if PC5_TRACE
++        if (timing) timing->read_end = pager_clock();
++#endif
++    }
++    pthread_mutex_unlock(&r->gate);
++    if (ctx) pthread_mutex_lock(ctx->vm);
++#if PC5_TRACE
++    uint64_t tick = pager_clock();
++    if (timing) timing->resume = tick;
++#endif
++    /* file_end clears every live request's view before freeing it. A new
++     * allocation at the same VA (or heap address) cannot revive the ticket. */
++    int valid = r->view && (!ctx || ctx->valid(r->view, ctx->address));
++    if (!r->published) {
++        r->result = file_finish(r, valid);
++        r->published = 1;
++#if PC5_TRACE
++        if (!valid) CACHE_ADD(pager_stale, 1);
++        pager_elapsed(&pager_publish_ns, &tick);
++#endif
++    }
++    int rc = valid ? r->result : -EAGAIN;
++    if (!rc && !file_slot_id(r->view, r->index)) rc = -EAGAIN;
++    if (!--r->refs) r->view = NULL;
++    return rc;
++}
++
+ /* Fill a private alias first. The game sees only a fully initialized,
+  * read-only mapping, even when several threads fault on the same page.
+  * No intermediate copy of the decompressed bytes and no page-by-page
+  * permission changes. All offsets and lengths are native-page aligned. */
+-static int file_fill(struct file_cache_view *v, unsigned index, int supplied_fd)
+-{
+-    struct file_cache_slot *slot;
++static int file_fill_context(struct file_cache_view *v, unsigned index, int supplied_fd,
++                             struct file_fault_context *ctx)
++{
+     size_t pos = (size_t)index * FILE_BLOCK;
+     if (pos >= v->size) return -1;
+     size_t bytes = v->span - pos < FILE_BLOCK ? v->span - pos : FILE_BLOCK;
+@@ -479,6 +678,18 @@
+     int fd = supplied_fd;
+     int map_status = 0;
+     if (file_slot_id(v, index)) return 0;
++    struct file_request *empty = NULL;
++    if (supplied_fd < 0) {
++        for (unsigned i = 0; i < file_gates; ++i) {
++            struct file_request *r = &file_requests[i];
++            if (!r->refs) {
++                if (!empty) empty = r;
++            } else if (!r->published && r->view == v && r->index == index) {
++                ++r->refs;
++                return file_service(r, ctx, 0);
++            }
++        }
++    }
+ #if PC5_TRACE
+     uint64_t tick = pager_clock();
+     if (supplied_fd >= 0) CACHE_ADD(pager_first, 1);
+@@ -518,9 +729,9 @@
+     CACHE_ADD(cache_misses, 1);
+     file_pressure();
+     for (unsigned trim = 0; trim < 4 &&
+-         (parked_count > file_park_limit || file_used + parked_count > file_limit); ++trim)
++         (parked_count > file_park_limit || file_used + file_inflight + parked_count > file_limit); ++trim)
+         if (!file_victim(0, NULL)) break;
+-    if (file_used + parked_count >= file_limit) {
++    if (file_used + file_inflight + parked_count >= file_limit) {
+         if (!file_victim(bytes, &phys)) return -ENOMEM;
+     } else if (bytes == FILE_BLOCK && parked_count && parked_count >= file_park_limit) {
+         phys = file_take_parked(parked_head);
+@@ -540,25 +751,26 @@
+ #if PC5_TRACE
+     pager_elapsed(&pager_prepare_ns, &tick);
+ #endif
+-    for (size_t done = 0; done < wanted;) {
+-        ssize_t n = pread(fd, (char *)alias + done, wanted - done, v->offset + (off_t)(pos + done));
+-        if (n == -1 && errno == EINTR) continue;
+-#if PC5_TRACE
+-        CACHE_ADD(pager_calls, 1);
+-        if (n > 0) CACHE_ADD(pager_bytes, n);
+-        else {
+-            pager_elapsed(&pager_read_ns, &tick);
+-            CACHE_ADD(pager_read_fail, 1);
+-        }
+-#endif
+-        if (n <= 0) goto release_alias;
+-        done += (size_t)n;
+-    }
+-#if PC5_TRACE
+-    pager_elapsed(&pager_read_ns, &tick);
+-#endif
+-    if (wanted < bytes) memset((char *)alias + wanted, 0, bytes - wanted);
+-    if (sceKernelMunmap(alias, bytes)) return -1;
++    struct file_load load = {alias, phys, v->offset + (off_t)pos, bytes, wanted, fd};
++    if (ctx && wanted && empty && !pthread_mutex_lock(&empty->gate)) {
++        empty->view = v;
++        empty->index = index;
++        empty->load = load;
++        empty->recent = recent;
++        empty->published = 0;
++        empty->refs = 1;
++        ++v->pins;
++        ++file_inflight;
++        return file_service(empty, ctx, 1);
++    }
++    /* A borrowed descriptor, a nested Wine read or a saturated pool still
++     * has a fully synchronous path with exactly the same data contract. */
++    int result = file_read(&load, ctx ? ctx->timing : NULL, 3);
++#if PC5_TRACE
++    tick = pager_clock();
++#endif
++    if (result) goto release_alias;
++    if (sceKernelMunmap(alias, bytes)) return -EIO;
+     map_status = file_map(&at, bytes, PROT_READ, KERNEL_FIXED, phys);
+     if (map_status) goto release_block;
+ published:
+@@ -566,18 +778,7 @@
+         if (sceKernelMunmap(at, bytes)) return -1;
+         goto release_block;
+     }
+-    slot = file_claim();
+-    slot->view = v;
+-    slot->index = (unsigned short)index;
+-    slot->bytes = bytes;
+-    slot->offset = phys;
+-    slot->credit = stamp ? FILE_WARM : 0;
+-    if (stamp) {
+-        CACHE_ADD(cache_refaults, 1);
+-        file_recent += recent;
+-    }
+-    v->slots[index] = (uint16_t)(slot - file_slots + 1);
+-    CACHE_ADD(cache_bytes, bytes);
++    file_install(v, index, bytes, phys, recent);
+ #if PC5_TRACE
+     if (!alias) CACHE_ADD(pager_remaps, 1);
+     pager_elapsed(&pager_publish_ns, &tick);
+@@ -589,6 +790,11 @@
+ release_block:
+     sceKernelReleaseDirectMemory(phys, bytes);
+     return (uint32_t)map_status == FILE_MAP_NOMEM ? -ENOMEM : -EIO;
++}
++
++static int file_fill(struct file_cache_view *v, unsigned index, int fd)
++{
++    return file_fill_context(v, index, fd, NULL);
+ }
+ 
+ void *__wine_ps5_file_begin(void *address, size_t bytes, off_t offset, int fd, const char *path)
+@@ -619,6 +825,7 @@
+     v->modified = st.st_mtim;
+     v->changed = st.st_ctim;
+     v->fd = -1;
++    file_init_gates();
+     memcpy(v->path, path, n + 1);
+     /* The server loan already covers the first pread. Pinning an extra
+      * open description here consumes a file slot even for header-only
+@@ -633,7 +840,7 @@
+     return v;
+ }
+ 
+-int __wine_ps5_file_fault(void *opaque, const void *address)
++static int file_fault(void *opaque, const void *address, struct file_fault_context *ctx)
+ {
+     struct file_cache_view *v = opaque;
+     size_t delta = (uintptr_t)address - v->base;
+@@ -643,7 +850,7 @@
+     struct timespec start, end;
+     clock_gettime(CLOCK_MONOTONIC, &start);
+ #endif
+-    int ret = delta < v->size ? file_fill(v, (unsigned)(delta / FILE_BLOCK), -1) : -1;
++    int ret = delta < v->size ? file_fill_context(v, (unsigned)(delta / FILE_BLOCK), -1, ctx) : -1;
+ #if !defined(PC5_TRACE) || PC5_TRACE
+     clock_gettime(CLOCK_MONOTONIC, &end);
+     uint64_t us = ((end.tv_sec - start.tv_sec) * INT64_C(1000000000) + end.tv_nsec - start.tv_nsec) / 1000;
+@@ -653,14 +860,87 @@
+     while (us > worst && !__atomic_compare_exchange_n(&cache_worst_us, &worst, us, 0,
+                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+ #endif
+-    if (ret) CACHE_ADD(cache_errors, 1);
++    if (ret && ret != -EAGAIN) CACHE_ADD(cache_errors, 1);
+     errno = saved;
+     return ret;
+ }
+ 
++int __wine_ps5_file_fault(void *opaque, const void *address)
++{
++    return file_fault(opaque, address, NULL);
++}
++
++int __wine_ps5_file_fault_parallel(void *opaque, const void *address, pthread_mutex_t *vm,
++                                   int (*valid)(void *, const void *))
++{
++    struct file_fault_context ctx = {vm, valid, address, NULL};
++    return file_fault(opaque, address, &ctx);
++}
++
++/* The VM lock serializes producers. The sole consumer drains a bounded
++ * snapshot from the ordinary stats tick, never from a signal handler. */
++#if PC5_TRACE
++#define FILE_TRACE_SLOTS 128u
++static struct file_timing file_paths[FILE_TRACE_SLOTS];
++static unsigned file_write, file_read_cursor, file_path_lost;
++
++static void file_trace(struct file_timing *t)
++{
++    if (!t->request || t->acquired < t->request || t->finish < t->acquired) return;
++    CACHE_ADD(pager_vm_ns, t->acquired - t->request);
++    if (t->resume > t->read_end) CACHE_ADD(pager_relock_ns, t->resume - t->read_end);
++    if (t->finish - t->request < 50000) return;
++    if (t->request % 1000000000ull >= 200000000ull &&
++        t->request / 1000000000ull == t->finish / 1000000000ull) return;
++    unsigned write = __atomic_load_n(&file_write, __ATOMIC_RELAXED);
++    if (write - __atomic_load_n(&file_read_cursor, __ATOMIC_ACQUIRE) >= FILE_TRACE_SLOTS) {
++        __atomic_fetch_add(&file_path_lost, 1, __ATOMIC_RELAXED);
++        return;
++    }
++    t->thread = (uintptr_t)pthread_self();
++    file_paths[write % FILE_TRACE_SLOTS] = *t;
++    __atomic_store_n(&file_write, write + 1, __ATOMIC_RELEASE);
++}
++
++uint64_t __wine_ps5_fault_clock(void)
++{
++    return pager_clock();
++}
++#else
++uint64_t __wine_ps5_fault_clock(void)
++{
++    return 0;
++}
++#endif
++
++int __wine_ps5_file_fault_timed(void *opaque, const void *address, pthread_mutex_t *vm,
++                                int (*valid)(void *, const void *), unsigned tid,
++                                uint64_t request, uint64_t acquired)
++{
++#if PC5_TRACE
++    struct file_timing t = {.request = request, .acquired = acquired, .tid = tid, .kind = 4};
++    struct file_fault_context ctx = {vm, valid, address, &t};
++    int saved = errno;
++    int rc = file_fault(opaque, address, &ctx);
++    t.finish = pager_clock();
++    file_trace(&t);
++    errno = saved;
++    return rc;
++#else
++    (void)tid;
++    (void)request;
++    (void)acquired;
++    return __wine_ps5_file_fault_parallel(opaque, address, vm, valid);
++#endif
++}
++
+ void __wine_ps5_file_end(void *opaque)
+ {
+     struct file_cache_view *v = opaque;
++    /* Invalidate before the address or the metadata can be recycled.
++     * Requests are not reused until every joined fault has left. */
++    for (unsigned i = 0; i < file_gates; ++i)
++        if (file_requests[i].view == v) file_requests[i].view = NULL;
+     file_close(v);
+     if (!--file_views)
+         while (parked_head) file_release_parked();
+@@ -672,7 +952,7 @@
+          * block from an immutable mapping with a known file identity. */
+         size_t pos = (size_t)i * FILE_BLOCK;
+         if (file_views && file_park_limit && v->inode && v->changed.tv_sec &&
+-            pos + FILE_BLOCK <= v->payload && file_used + parked_count <= file_limit &&
++            pos + FILE_BLOCK <= v->payload && file_used + file_inflight + parked_count <= file_limit &&
+             !file_find_parked(v, v->offset + (off_t)pos)) {
+             int64_t phys = -1;
+             if (!file_drop(s, 0, FILE_BLOCK, &phys)) {
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -680,6 +680,34 @@
+     return stats.backed_bytes + CACHE_GET(cache_bytes);
+ }
+ 
++#if PC5_TRACE
++static void file_report_paths(void)
++{
++    static unsigned busy;
++    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return;
++    unsigned end = __atomic_load_n(&file_write, __ATOMIC_ACQUIRE);
++    unsigned read = __atomic_load_n(&file_read_cursor, __ATOMIC_RELAXED);
++    while (read != end) {
++        struct file_timing t = file_paths[read % FILE_TRACE_SLOTS];
++        __atomic_store_n(&file_read_cursor, ++read, __ATOMIC_RELEASE);
++#define T64(field) ((unsigned long long)t.field)
++        fprintf(stderr, "PC5 pager_path thread=%llu tid=%u request=%llu acquired=%llu read_start=%llu"
++                " read_end=%llu resume=%llu finish=%llu kind=%u\n", T64(thread), t.tid, T64(request),
++                T64(acquired), T64(read_start), T64(read_end), T64(resume), T64(finish), t.kind);
++#undef T64
++    }
++    unsigned lost = __atomic_exchange_n(&file_path_lost, 0, __ATOMIC_RELAXED);
++    if (lost) fprintf(stderr, "PC5 pager_path_lost count=%u\n", lost);
++#define COUNTER(x) ((unsigned long long)CACHE_GET(x))
++    fprintf(stderr, "PC5 pager_locks parallel=%llu joined=%llu locked=%llu stale=%llu"
++            " wait_us=%llu relock_us=%llu\n", COUNTER(pager_parallel), COUNTER(pager_joined),
++            COUNTER(pager_locked), COUNTER(pager_stale), COUNTER(pager_vm_ns) / 1000,
++            COUNTER(pager_relock_ns) / 1000);
++#undef COUNTER
++    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
++}
++#endif
++
+ /* For the title's log, as __wine_virtual_stats: direct memory backed now and
+  * at most, its runs and refused calls, the heap's mapped and peak mapped
+  * bytes, then the direct memory backed below 4 GiB now and at most, then
+@@ -735,6 +763,7 @@
+     values[33] = CACHE_GET(pager_map_pressure);
+     values[34] = CACHE_GET(pager_map_recovered);
+     values[35] = CACHE_GET(pager_map_failed);
++    if (count >= 33) file_report_paths();
+ #endif
+     unsigned int total = sizeof(values) / sizeof(values[0]);
+     for (unsigned int i = 0; i < count && i < total; i++) out[i] = values[i];
+diff --git a/wine/patches/1133-ntdll-ps5-concurrent-file-faults.patch b/wine/patches/1133-ntdll-ps5-concurrent-file-faults.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1133-ntdll-ps5-concurrent-file-faults.patch
+@@ -0,0 +1,83 @@
++Subject: [PATCH] ntdll: release the VM lock only during private file reads
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -194,6 +194,10 @@
++ extern size_t __wine_ps5_resident_bytes(void);
++ extern void *__wine_ps5_file_begin( void *base, size_t size, off_t offset, int fd, const char *path );
++ extern int __wine_ps5_file_fault( void *view, const void *address );
+++extern uint64_t __wine_ps5_fault_clock(void);
+++extern int __wine_ps5_file_fault_timed( void *view, const void *addr, pthread_mutex_t *vm,
+++                                        int (*valid)(void *, const void *), unsigned int tid,
+++                                        uint64_t request, uint64_t acquired );
++ extern void __wine_ps5_file_end( void *view );
++ extern void *__wine_ps5_growing_begin( void *base, size_t size, off_t offset, int fd, int writable );
++ extern void __wine_ps5_growing_end( void *view );
++@@ -6158,6 +6162,17 @@
++     return crosses;
++ }
++ 
+++#ifdef __PROSPERO__
+++/* Called under virtual_mutex after any lock handoff. The old file_view
+++ * may have been destroyed and its addresses reused during pread. */
+++static int ps5_same_file_view( void *cache, const void *addr )
+++{
+++    struct file_view *view = find_view( addr, 1 );
+++    return view && view->file_cache == cache &&
+++           (get_host_page_vprot( ROUND_ADDR( addr, host_page_mask ) ) & VPROT_READ);
+++}
+++#endif
+++
++ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack )
++ {
++     NTSTATUS ret = STATUS_ACCESS_VIOLATION;
++@@ -6167,7 +6182,14 @@
++     struct thread_stack_info stack_info;
++     BYTE vprot;
++ 
+++#ifdef __PROSPERO__
+++    uint64_t request = err == EXCEPTION_READ_FAULT ? __wine_ps5_fault_clock() : 0;
+++    uint64_t acquired;
+++#endif
++     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+++#ifdef __PROSPERO__
+++    acquired = request ? __wine_ps5_fault_clock() : 0;
+++#endif
++     vprot = get_host_page_vprot( page );
++     vm_stat_add( VM_STAT_FAULTS, 1 );
++ 
++@@ -6179,8 +6201,8 @@
++         if (view && (view->file_cache || view->growing_file))
++         {
++             NTSTATUS cause = STATUS_IO_DEVICE_ERROR;
++-            /* virtual_mutex serializes faults, eviction and unmapping. A
++-             * second fault queued before publication finds the block ready. */
+++            /* Only immutable private reads can leave virtual_mutex.
+++             * Never dereference the saved view after a possible handoff. */
++             if (view->growing_file)
++             {
++                 if (get_page_vprot( addr ) & VPROT_COMMITTED)
++@@ -6188,7 +6210,21 @@
++             }
++             else if (err == EXCEPTION_READ_FAULT)
++             {
++-                int fault = __wine_ps5_file_fault( view->file_cache, addr );
+++                int fault;
+++                if (process_exiting)
+++                    fault = __wine_ps5_file_fault( view->file_cache, addr );
+++                else
+++                    fault = __wine_ps5_file_fault_timed( view->file_cache, addr, &virtual_mutex,
+++                                                         ps5_same_file_view, data->tid, request, acquired );
+++                if (fault == -EAGAIN)
+++                {
+++                    /* Re-execute the faulting load against the replacement
+++                     * mapping. Let the normal handler check new protections. */
+++                    ret = find_view( addr, 1 ) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+++                    mutex_unlock( &virtual_mutex );
+++                    rec->ExceptionCode = ret;
+++                    return ret;
+++                }
++                 if (fault == -ENOMEM) cause = STATUS_NO_MEMORY;
++                 ret = fault ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
++             }

@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 07:00:00 +0700
+Subject: [PATCH] Wine: acquire published thread alert blocks once
+
+Use atomic accesses for both the first lookup and concurrent publication.
+Keep the selected mapping in a local pointer and unmap a losing allocation.
+
+diff --git a/wine/patches/1127-ntdll-ps5-alert-publication.patch b/wine/patches/1127-ntdll-ps5-alert-publication.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1127-ntdll-ps5-alert-publication.patch
+@@ -0,0 +1,41 @@
++Subject: [PATCH] ntdll: acquire published thread alert blocks once
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -4154,24 +4154,30 @@
++ static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
++ {
++     unsigned int block_idx, idx = handle_to_index( tid, &block_idx );
++-    union tid_alert_entry *entry;
+++    union tid_alert_entry *block, *entry;
++ 
++     if (block_idx >= ARRAY_SIZE(tid_alert_blocks))
++     {
++         FIXME( "tid %p is too high\n", tid );
++         return NULL;
++     }
++ 
++-    if (!tid_alert_blocks[block_idx])
+++    block = __atomic_load_n( &tid_alert_blocks[block_idx], __ATOMIC_ACQUIRE );
+++    if (!block)
++     {
++         static const size_t size = 65536;  /* a whole number of host pages, whatever the size of an entry */
++-        void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+++        union tid_alert_entry *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
++         if (ptr == MAP_FAILED) return NULL;
++-        if (InterlockedCompareExchangePointer( (void **)&tid_alert_blocks[block_idx], ptr, NULL ))
+++        /* The block is permanent. On failure the acquire CAS returns the
+++         * winner's mapping in block, so neither path reloads the table. */
+++        if (__atomic_compare_exchange_n( &tid_alert_blocks[block_idx], &block, ptr, 0,
+++                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+++            block = ptr;
+++        else
++             munmap( ptr, size ); /* someone beat us to it */
++     }
++ 
++-    entry = &tid_alert_blocks[block_idx][idx % TID_ALERT_BLOCK_SIZE];
+++    entry = &block[idx];
++ 
++ #if defined(__PROSPERO__) || defined(USE_FUTEX)
++     return entry;

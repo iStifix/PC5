@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 05:14:00 +0700
+Subject: [PATCH] Wine: isolate hot wait counters and sample signaling chains
+
+diff --git a/wine/patches/1128-ntdll-ps5-wait-path.patch b/wine/patches/1128-ntdll-ps5-wait-path.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1128-ntdll-ps5-wait-path.patch
+@@ -0,0 +1,213 @@
++Subject: [PATCH] ntdll: isolate per-thread wait writers and retain sampled dependencies
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -972,25 +972,129 @@
++ } ps5_wait_stats[PS5_WAIT_KINDS][64];
++ static int ps5_wait_enabled;
++ 
+++/* One thread_data owns the ordinary counter for a stripe. A reused
+++ * address is safe once its thread has exited. Other active owners use
+++ * the independent RMW fallback. No reporter ever dereferences owner. */
+++static struct __attribute__((aligned(64))) ps5_wait_writer
+++{
+++    uintptr_t owner;
+++    unsigned long long calls[PS5_WAIT_KINDS];
+++} ps5_wait_writers[256];
+++
+++struct ps5_wait_signal
+++{
+++    ULONGLONG stamp;
+++    unsigned int sender;
+++};
+++
+++struct ps5_wait_path
+++{
+++    unsigned long long thread, start, end, cpu0, cpu1, signal;
+++    unsigned int tid, sender, kind;
+++};
+++
+++/* Sampling shares the existing 1/32 timer decision. The consumer never
+++ * holds the producer gate across any I/O. Ignore simultaneous reporters. */
+++#define PS5_WAIT_PATHS 384
+++static struct ps5_wait_path ps5_paths[PS5_WAIT_PATHS];
+++static unsigned int ps5_path_write, ps5_path_read, ps5_path_gate, ps5_path_reporting, ps5_path_lost;
+++
+++static ULONGLONG ps5_wait_cpu_ns(void)
+++{
+++    struct timespec ts;
+++    if (clock_gettime( CLOCK_THREAD_CPUTIME_ID, &ts )) return ~(ULONGLONG)0;
+++    return (ULONGLONG)ts.tv_sec * 1000000000 + ts.tv_nsec;
+++}
+++
+++static void ps5_save_path( enum ps5_wait_kind kind, ULONGLONG start, ULONGLONG end,
+++                           ULONGLONG cpu, const struct ps5_wait_signal *note )
+++{
+++    struct ps5_wait_path item;
+++    unsigned int write;
+++
+++    if (end <= start || end - start < 100) return;
+++    /* Include a wait spanning the start of the RADV sample period. */
+++    if (end % 1000000 >= 200000 && start % 1000000 >= 200000 && start / 1000000 == end / 1000000) return;
+++    item.cpu1 = ps5_wait_cpu_ns();
+++    item.cpu0 = cpu;
+++    item.start = start;
+++    item.end = end;
+++    item.tid = get_thread_data()->tid;
+++    item.thread = (uintptr_t)pthread_self();
+++    item.kind = kind;
+++    item.signal = note && note->stamp > 1 ? note->stamp : 0;
+++    item.sender = item.signal ? note->sender : 0;
+++
+++    if (__atomic_exchange_n( &ps5_path_gate, 1, __ATOMIC_ACQUIRE ))
+++    {
+++        __atomic_fetch_add( &ps5_path_lost, 1, __ATOMIC_RELAXED );
+++        return;
+++    }
+++    write = __atomic_load_n( &ps5_path_write, __ATOMIC_RELAXED );
+++    if (write - __atomic_load_n( &ps5_path_read, __ATOMIC_ACQUIRE ) < PS5_WAIT_PATHS)
+++    {
+++        ps5_paths[write % PS5_WAIT_PATHS] = item;
+++        __atomic_store_n( &ps5_path_write, write + 1, __ATOMIC_RELEASE );
+++    }
+++    else __atomic_fetch_add( &ps5_path_lost, 1, __ATOMIC_RELAXED );
+++    __atomic_store_n( &ps5_path_gate, 0, __ATOMIC_RELEASE );
+++}
+++
+++static void ps5_report_paths(void)
+++{
+++    unsigned int end, read, lost;
+++    if (__atomic_exchange_n( &ps5_path_reporting, 1, __ATOMIC_ACQUIRE )) return;
+++    end = __atomic_load_n( &ps5_path_write, __ATOMIC_ACQUIRE );
+++    read = __atomic_load_n( &ps5_path_read, __ATOMIC_RELAXED );
+++    while (read != end)
+++    {
+++        struct ps5_wait_path p = ps5_paths[read % PS5_WAIT_PATHS];
+++        __atomic_store_n( &ps5_path_read, ++read, __ATOMIC_RELEASE );
+++        fprintf( stderr, "PC5 Wine wait_path thread=%llu tid=%u kind=%u start=%llu end=%llu"
+++                 " cpu0=%llu cpu1=%llu signal=%llu sender=%u\n",
+++                 p.thread, p.tid, p.kind, p.start, p.end, p.cpu0, p.cpu1, p.signal, p.sender );
+++    }
+++    lost = __atomic_exchange_n( &ps5_path_lost, 0, __ATOMIC_RELAXED );
+++    if (lost) fprintf( stderr, "PC5 Wine path_lost count=%u\n", lost );
+++    __atomic_store_n( &ps5_path_reporting, 0, __ATOMIC_RELEASE );
+++}
+++
++ static ULONGLONG ps5_wait_start( enum ps5_wait_kind kind, struct ps5_wait_bucket **bucket )
++ {
++-    unsigned int ordinal;
+++    struct thread_data *data;
+++    struct ps5_wait_writer *writer;
+++    uintptr_t owner;
+++    unsigned int ordinal, index;
++     if (!__atomic_load_n( &ps5_wait_enabled, __ATOMIC_RELAXED )) return 0;
++-    *bucket = &ps5_wait_stats[kind][(get_thread_data()->tid >> 2) & 63];
++-    ordinal = __atomic_add_fetch( &(*bucket)->calls, 1, __ATOMIC_RELAXED );
+++    data = get_thread_data();
+++    index = data->tid >> 2;
+++    *bucket = &ps5_wait_stats[kind][index & 63];
+++    writer = &ps5_wait_writers[index & 255];
+++    owner = __atomic_load_n( &writer->owner, __ATOMIC_ACQUIRE );
+++    if (!owner && __atomic_compare_exchange_n( &writer->owner, &owner, (uintptr_t)data, 0,
+++                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+++        owner = (uintptr_t)data;
+++    if (owner == (uintptr_t)data)
+++    {
+++        unsigned long long calls = __atomic_load_n( &writer->calls[kind], __ATOMIC_RELAXED ) + 1;
+++        __atomic_store_n( &writer->calls[kind], calls, __ATOMIC_RELAXED );
+++        ordinal = calls;
+++    }
+++    else ordinal = __atomic_add_fetch( &(*bucket)->calls, 1, __ATOMIC_RELAXED );
++     return ((ordinal * 2654435769u) >> 27) ? 0 : ps5_now_us();
++ }
++ 
++-static void ps5_wait_end( struct ps5_wait_bucket *bucket, ULONGLONG start )
+++static ULONGLONG ps5_wait_end( struct ps5_wait_bucket *bucket, ULONGLONG start )
++ {
++     ULONGLONG elapsed;
++     unsigned int bin;
++-    if (!start) return;
+++    if (!start) return 0;
++     elapsed = ps5_now_us() - start;
++     bin = (elapsed > 10) + (elapsed > 25) + (elapsed > 100) + (elapsed > 1000);
++     __atomic_fetch_add( &bucket->bins[bin], 1, __ATOMIC_RELAXED );
++     __atomic_fetch_add( &bucket->elapsed_us, elapsed, __ATOMIC_RELAXED );
++     __atomic_fetch_add( &bucket->samples, 1, __ATOMIC_RELAXED );
+++    return start + elapsed;
++ }
++ 
++ void ps5_report_wait_stats(void)
++@@ -1002,6 +1106,8 @@
++     for (i = 0; i < PS5_WAIT_KINDS; ++i)
++     {
++         unsigned long long calls = 0, samples = 0, elapsed = 0;
+++        for (j = 0; j < 256; ++j)
+++            calls += __atomic_load_n( &ps5_wait_writers[j].calls[i], __ATOMIC_RELAXED );
++         for (j = 0; j < 64; ++j)
++         {
++             struct ps5_wait_bucket *b = &ps5_wait_stats[i][j];
++@@ -1017,14 +1123,22 @@
++             bins[j] += __atomic_load_n( &ps5_wait_stats[PS5_WAKE][i].bins[j], __ATOMIC_RELAXED );
++     fprintf( stderr, "PC5 Wine wake_hist us0_10=%llu us11_25=%llu us26_100=%llu us101_1000=%llu us_gt1000=%llu\n",
++              bins[0], bins[1], bins[2], bins[3], bins[4] );
++-}
++-
++-#define PS5_TIME_WAIT(kind, operation) do { \
+++    ps5_report_paths();
+++}
+++
+++#define PS5_TIME_WAIT_NOTE(kind, operation, signal_note) do { \
++     struct ps5_wait_bucket *bucket = NULL; \
+++    struct ps5_wait_signal *note = (signal_note); \
++     ULONGLONG start_us = ps5_wait_start( kind, &bucket ); \
+++    ULONGLONG cpu = start_us ? ps5_wait_cpu_ns() : 0; \
+++    if (note) note->stamp = !!start_us; \
++     operation; \
++-    ps5_wait_end( bucket, start_us ); \
+++    if (start_us) { \
+++        ULONGLONG end_us = ps5_wait_end( bucket, start_us ); \
+++        ps5_save_path( kind, start_us, end_us, cpu, note ); \
+++    } \
++ } while (0)
+++#define PS5_TIME_WAIT(kind, operation) PS5_TIME_WAIT_NOTE( kind, operation, NULL )
++ 
++ #define PS5_FSEM_SLOTS 4096
++ #define PS5_FSEM_LOCKS 64
++@@ -4117,6 +4231,7 @@
++         LONG alerted;
++         ULONGLONG signal_us;
++         struct ps5_wait_bucket *bucket;
+++        struct ps5_wait_signal note;
++     } __attribute__((aligned(64))) p;
++ #elif defined(USE_FUTEX)
++     LONG futex;
++@@ -4283,6 +4398,11 @@
++                  * wake timestamp and signal before releasing the mutex. */
++                 __atomic_store_n( &entry->p.alerted, PS5_PENDING, __ATOMIC_RELEASE );
++                 entry->p.signal_us = ps5_wait_start( PS5_WAKE, &entry->p.bucket );
+++                if (entry->p.note.stamp == 1)
+++                {
+++                    entry->p.note.sender = get_thread_data()->tid;
+++                    entry->p.note.stamp = entry->p.signal_us ? entry->p.signal_us : ps5_now_us();
+++                }
++                 pthread_cond_signal( &entry->p.cond );
++             }
++             else
++@@ -4412,14 +4532,14 @@
++                 when.tv_sec += timeleft / (ULONGLONG)TICKSPERSEC;
++                 when.tv_nsec += (timeleft % TICKSPERSEC) * 100;
++                 if (when.tv_nsec >= 1000000000) { when.tv_sec++; when.tv_nsec -= 1000000000; }
++-                PS5_TIME_WAIT( PS5_ALERT, ret = pthread_cond_timedwait( &entry->p.cond, &entry->p.lock, &when ) );
+++                PS5_TIME_WAIT_NOTE( PS5_ALERT, ret = pthread_cond_timedwait( &entry->p.cond, &entry->p.lock, &when ), &entry->p.note );
++                 if (ret == ETIMEDOUT && __atomic_load_n( &entry->p.alerted, __ATOMIC_ACQUIRE ) == PS5_SLEEPING)
++                 {
++                     status = STATUS_TIMEOUT;
++                     break;
++                 }
++             }
++-            else PS5_TIME_WAIT( PS5_ALERT, pthread_cond_wait( &entry->p.cond, &entry->p.lock ) );
+++            else PS5_TIME_WAIT_NOTE( PS5_ALERT, pthread_cond_wait( &entry->p.cond, &entry->p.lock ), &entry->p.note );
++         }
++         if (entry->p.signal_us)
++         {

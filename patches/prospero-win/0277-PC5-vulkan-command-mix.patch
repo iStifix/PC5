@@ -1,0 +1,142 @@
+From ab41e4cbffba2124c030251eff0222bdc196a06b Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 22:42:02 +0700
+Subject: [PATCH] winevulkan: measure sampled engine draw and state traffic at
+ replay boundaries
+
+---
+ wine/ps5/vulkan/pw_vk_batch_pe.c | 104 +++++++++++++++++++++++++++++++
+ 1 file changed, 104 insertions(+)
+
+diff --git a/wine/ps5/vulkan/pw_vk_batch_pe.c b/wine/ps5/vulkan/pw_vk_batch_pe.c
+index ea0decf..9569519 100644
+--- a/wine/ps5/vulkan/pw_vk_batch_pe.c
++++ b/wine/ps5/vulkan/pw_vk_batch_pe.c
+@@ -500,6 +500,108 @@ static BOOL CALLBACK draw_init(INIT_ONCE *once_ptr, void *parameter, void **cont
+     return TRUE;
+ }
+ 
++/* Inspect only batches selected by the existing replay sampler, after
++ * timing the native call. No new per-command work in the hot encoder.
++ * These counters describe API records, not executed indirect draws. */
++enum draw_metric {
++    DRAW_DIRECT, DRAW_INDEXED, DRAW_INDIRECT, DRAW_DISPATCH, DRAW_PIPELINE,
++    DRAW_SETS, DRAW_VERTEX, DRAW_INDEX, DRAW_PUSH, DRAW_VIEWPORT, DRAW_SCISSOR,
++    DRAW_INSTANCES, DRAW_VERTICES, DRAW_INDICES, DRAW_PUSH_BYTES, DRAW_SET_COUNT,
++    DRAW_REPEAT_PIPELINE, DRAW_REPEAT_INDEX, DRAW_END, DRAW_BARRIER, DRAW_OTHER,
++    DRAW_LIMIT
++};
++static DECLSPEC_ALIGN(8) LONG64 draw_totals[DRAW_LIMIT];
++
++static void sample_draw_mix(const struct pw_vk_draw_list *list, unsigned int count,
++                            unsigned int boundary, BOOL recorded)
++{
++    UINT64 local[DRAW_LIMIT] = {0};
++    const struct vkCmdBindPipeline_params *pipeline = NULL;
++    const struct vkCmdBindIndexBuffer_params *index = NULL;
++    unsigned int i;
++
++    for (i = 0; i < count; ++i)
++    {
++        const struct pw_vk_draw_record *r = &list->records[i];
++        switch (r->code)
++        {
++        case unix_vkCmdDraw:
++            local[DRAW_DIRECT]++;
++            local[DRAW_INSTANCES] += r->args.draw.instanceCount;
++            local[DRAW_VERTICES] += (UINT64)r->args.draw.vertexCount * r->args.draw.instanceCount;
++            break;
++        case unix_vkCmdDrawIndexed:
++            local[DRAW_INDEXED]++;
++            local[DRAW_INSTANCES] += r->args.indexed.instanceCount;
++            local[DRAW_INDICES] += (UINT64)r->args.indexed.indexCount * r->args.indexed.instanceCount;
++            break;
++        case unix_vkCmdDrawIndirect:
++        case unix_vkCmdDrawIndexedIndirect:
++            local[DRAW_INDIRECT]++;
++            break;
++        case unix_vkCmdDispatch:
++            local[DRAW_DISPATCH]++;
++            break;
++        case unix_vkCmdBindPipeline:
++            if (pipeline && pipeline->pipelineBindPoint == r->args.pipeline.pipelineBindPoint &&
++                pipeline->pipeline == r->args.pipeline.pipeline)
++                local[DRAW_REPEAT_PIPELINE]++;
++            pipeline = &r->args.pipeline;
++            local[DRAW_PIPELINE]++;
++            break;
++        case unix_vkCmdBindIndexBuffer:
++            if (index && index->buffer == r->args.index.buffer && index->offset == r->args.index.offset &&
++                index->indexType == r->args.index.indexType)
++                local[DRAW_REPEAT_INDEX]++;
++            index = &r->args.index;
++            local[DRAW_INDEX]++;
++            break;
++        case unix_vkCmdBindDescriptorSets:
++            local[DRAW_SETS]++;
++            local[DRAW_SET_COUNT] += r->args.sets.descriptorSetCount;
++            break;
++        case unix_vkCmdBindVertexBuffers:
++            local[DRAW_VERTEX]++;
++            break;
++        case unix_vkCmdPushConstants:
++            local[DRAW_PUSH]++;
++            local[DRAW_PUSH_BYTES] += r->args.push.size;
++            break;
++        case unix_vkCmdSetViewport:
++            local[DRAW_VIEWPORT]++;
++            break;
++        case unix_vkCmdSetScissor:
++            local[DRAW_SCISSOR]++;
++            break;
++        }
++    }
++    if (!recorded)
++    {
++        if (boundary == unix_vkEndCommandBuffer) local[DRAW_END]++;
++        else if (boundary == unix_vkCmdPipelineBarrier || boundary == unix_vkCmdPipelineBarrier2 ||
++                 boundary == unix_vkCmdPipelineBarrier2KHR) local[DRAW_BARRIER]++;
++        else local[DRAW_OTHER]++;
++    }
++    for (i = 0; i < DRAW_LIMIT; ++i)
++        if (local[i]) InterlockedExchangeAdd64(&draw_totals[i], (LONG64)local[i]);
++}
++
++static void report_draw_mix(void)
++{
++#define METRIC(k) ((UINT64)InterlockedExchangeAdd64(&draw_totals[k], 0))
++    WINE_MESSAGE("PC5 Vulkan mix direct=%llu indexed=%llu indirect=%llu dispatch=%llu pipeline=%llu"
++                 " sets=%llu vertex=%llu index=%llu push=%llu viewport=%llu scissor=%llu\n",
++                 METRIC(DRAW_DIRECT), METRIC(DRAW_INDEXED), METRIC(DRAW_INDIRECT), METRIC(DRAW_DISPATCH),
++                 METRIC(DRAW_PIPELINE), METRIC(DRAW_SETS), METRIC(DRAW_VERTEX), METRIC(DRAW_INDEX),
++                 METRIC(DRAW_PUSH), METRIC(DRAW_VIEWPORT), METRIC(DRAW_SCISSOR));
++    WINE_MESSAGE("PC5 Vulkan payload instances=%llu vertices=%llu indices=%llu push_bytes=%llu set_count=%llu"
++                 " repeat_pipeline=%llu repeat_index=%llu ends=%llu barriers=%llu other=%llu\n",
++                 METRIC(DRAW_INSTANCES), METRIC(DRAW_VERTICES), METRIC(DRAW_INDICES), METRIC(DRAW_PUSH_BYTES),
++                 METRIC(DRAW_SET_COUNT), METRIC(DRAW_REPEAT_PIPELINE), METRIC(DRAW_REPEAT_INDEX),
++                 METRIC(DRAW_END), METRIC(DRAW_BARRIER), METRIC(DRAW_OTHER));
++#undef METRIC
++}
++
+ NTSTATUS pw_vk_draw_boundary(unsigned int code, void *params, BOOL recorded)
+ {
+     VkCommandBuffer buffer;
+@@ -547,6 +649,7 @@ NTSTATUS pw_vk_draw_boundary(unsigned int code, void *params, BOOL recorded)
+             LONG64 records = InterlockedExchangeAdd64(&draw_records, count) + count;
+             if (sampled)
+             {
++                sample_draw_mix(list, count, code, recorded);
+                 InterlockedExchangeAdd64(&sample_ticks, end.QuadPart - start.QuadPart);
+                 InterlockedExchangeAdd64(&sample_records, count);
+                 if (!recorded) InterlockedIncrement64(&sample_tails);
+@@ -560,6 +663,7 @@ NTSTATUS pw_vk_draw_boundary(unsigned int code, void *params, BOOL recorded)
+                              (UINT64)InterlockedExchangeAdd64(&sample_ticks, 0), (UINT64)draw_frequency.QuadPart,
+                              (UINT64)InterlockedExchangeAdd64(&sample_records, 0),
+                              (UINT64)InterlockedExchangeAdd64(&sample_tails, 0));
++                report_draw_mix();
+             }
+             return recorded ? STATUS_SUCCESS : list->tail_status;
+         }
+-- 
+2.43.0
+

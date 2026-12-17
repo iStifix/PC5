@@ -1,0 +1,134 @@
+From ab9804de37919000a1559252541067283d3bf5b1 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 02:31:03 +0700
+Subject: [PATCH] Wine: avoid broadcasts and linked locks when PS5 wait groups
+ are empty
+
+---
+ .../1118-ntdll-ps5-track-sleepers.patch       | 114 ++++++++++++++++++
+ 1 file changed, 114 insertions(+)
+ create mode 100644 wine/patches/1118-ntdll-ps5-track-sleepers.patch
+
+diff --git a/wine/patches/1118-ntdll-ps5-track-sleepers.patch b/wine/patches/1118-ntdll-ps5-track-sleepers.patch
+new file mode 100644
+index 0000000..f342146
+--- /dev/null
++++ b/wine/patches/1118-ntdll-ps5-track-sleepers.patch
+@@ -0,0 +1,114 @@
++Subject: [PATCH] ntdll: skip empty PS5 event and semaphore wake groups
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -979,6 +979,10 @@
++ static struct ps5_fast_sem ps5_fast_sems[PS5_FSEM_SLOTS];
++ static pthread_mutex_t ps5_fast_locks[PS5_FSEM_LOCKS];
++ static pthread_cond_t  ps5_fast_conds[PS5_FSEM_LOCKS];
+++/* A stripe may serve several objects. Its lock serializes count changes.
+++ * WaitAny registers before unlocking ANY of the participating stripes, so
+++ * a later setter of any member can safely skip an empty linked stripe. */
+++static struct __attribute__((aligned(64))) { unsigned int count; } ps5_sleepers[PS5_FSEM_LOCKS];
++ static pthread_once_t ps5_fast_sem_once = PTHREAD_ONCE_INIT;
++ 
++ static void ps5_fast_sem_init_all( void )
++@@ -1001,9 +1005,17 @@
++     return &ps5_fast_locks[ps5_fast_sem_stripe( s )];
++ }
++ 
++-static inline pthread_cond_t *ps5_fast_sem_cond( const struct ps5_fast_sem *s )
++-{
++-    return &ps5_fast_conds[ps5_fast_sem_stripe( s )];
+++static inline void ps5_fast_change_sleepers( unsigned int stripe, int delta )
+++{
+++    unsigned int *count = &ps5_sleepers[stripe].count;
+++    /* Writers already hold the stripe lock. Avoid a locked read-modify-write. */
+++    __atomic_store_n( count, __atomic_load_n( count, __ATOMIC_RELAXED ) + delta, __ATOMIC_RELAXED );
+++}
+++
+++static inline void ps5_fast_broadcast_locked( unsigned int stripe )
+++{
+++    if (__atomic_load_n( &ps5_sleepers[stripe].count, __ATOMIC_RELAXED ))
+++        pthread_cond_broadcast( &ps5_fast_conds[stripe] );
++ }
++ 
++ static inline struct ps5_fast_sem *ps5_fast_sem_slot( HANDLE h )
++@@ -1026,8 +1038,9 @@
++     for (i = 0; i < n; i++)
++     {
++         unsigned int st = links[i];
+++        if (!__atomic_load_n( &ps5_sleepers[st].count, __ATOMIC_RELAXED )) continue;
++         pthread_mutex_lock( &ps5_fast_locks[st] );
++-        pthread_cond_broadcast( &ps5_fast_conds[st] );
+++        ps5_fast_broadcast_locked( st );
++         pthread_mutex_unlock( &ps5_fast_locks[st] );
++     }
++ }
++@@ -1083,7 +1096,7 @@
++         s->handle = 0;
++         s->state = 0;
++         s->linked_cnt = 0;
++-        pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
+++        ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++     if (n > 0) ps5_fast_sem_wake_links( links, n );
++@@ -1133,7 +1146,7 @@
++         if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
++         s->state = 2;
++         s->linked_cnt = 0;
++-        pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
+++        ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++     if (n > 0) ps5_fast_sem_wake_links( links, n );
++@@ -1313,7 +1326,7 @@
++                 unsigned short links[PS5_FSEM_MAX_LINKS];
++                 int n = s->linked_cnt;
++                 s->count = prev + count;
++-                pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
+++                ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++                 if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
++                 pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++                 if (n > 0) ps5_fast_sem_wake_links( links, n );
++@@ -1478,7 +1491,7 @@
++                 n = s->linked_cnt;
++                 if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
++                 s->count = 1;
++-                pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
+++                ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++             }
++             pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++             if (n > 0) ps5_fast_sem_wake_links( links, n );
++@@ -2768,11 +2781,13 @@
++                     for (k = uniq_n; k > 0; k--) pthread_mutex_unlock( &ps5_fast_locks[uniq[k - 1]] );
++                     break;
++                 }
+++                ps5_fast_change_sleepers( s0, 1 );
++                 /* Unlock all unique stripes except s0, then wait on ps5_fast_conds[s0] */
++                 for (j = uniq_n; j > 0; j--)
++                     if (uniq[j - 1] != s0) pthread_mutex_unlock( &ps5_fast_locks[uniq[j - 1]] );
++                 if (tmode == 0) wrc = pthread_cond_wait( &ps5_fast_conds[s0], &ps5_fast_locks[s0] );
++                 else wrc = pthread_cond_timedwait( &ps5_fast_conds[s0], &ps5_fast_locks[s0], &ts );
+++                ps5_fast_change_sleepers( s0, -1 );
++                 if (ps5_fast_sem_matches( slots[0], handles[0] ) && slots[0]->state == 1 && slots[0]->count > 0)
++                 {
++                     if (slots[0]->kind != 2) slots[0]->count--;
++@@ -2841,8 +2856,13 @@
++                 pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++                 return STATUS_TIMEOUT;
++             }
++-            if (tmode == 0) wrc = pthread_cond_wait( ps5_fast_sem_cond( s ), ps5_fast_sem_lock( s ) );
++-            else wrc = pthread_cond_timedwait( ps5_fast_sem_cond( s ), ps5_fast_sem_lock( s ), &ts );
+++            {
+++                unsigned int stripe = ps5_fast_sem_stripe( s );
+++                ps5_fast_change_sleepers( stripe, 1 );
+++                if (tmode == 0) wrc = pthread_cond_wait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe] );
+++                else wrc = pthread_cond_timedwait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe], &ts );
+++                ps5_fast_change_sleepers( stripe, -1 );
+++            }
++             if (wrc == ETIMEDOUT)
++             {
++                 if (ps5_fast_sem_matches( s, handle ) && s->state == 1 && s->count > 0)
+-- 
+2.43.0
+

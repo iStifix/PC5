@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 00:48:00 +0700
+Subject: [PATCH] Wine: reuse the primary buffer in converted and result-bearing Vulkan tails
+
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -132,8 +132,33 @@
+     return handlers
+ 
+ 
++
++def resolved_recording_call(name):
++    """Keep the pinned conversion/trace code and reuse the primary buffer.
++
++    Secondary command buffers, their allocation context and output pointers
++    retain the conversion and cleanup performed by the original Wine thunk.
++    """
++    signature = f'thunk64_{name}(void *args)\n{{\n'
++    assert orig.count(signature) == 1, name
++    body = orig.split(signature, 1)[1].split('\n}', 1)[0]
++    receiver = 'vulkan_command_buffer_from_handle(params->commandBuffer)'
++    assert body.startswith(f'    struct {name}_params *params = args;'), name
++    assert body.count(receiver) == 2 and f'->device->p_{name}(' in body, name
++    assert not any(token in body for token in ('goto ', '#if', 'static ')), name
++    body = body.replace(receiver, 'cb')
++    call = '\n'.join('        ' + line if line else '' for line in body.splitlines())
++    return '        {\n' + call + '\n        }'
++
+ def native_dispatch():
+     handlers = stage_device_records()
++    converted = set(recording).intersection(void_names).difference(handlers)
++    assert converted == {'vkCmdExecuteCommands', 'vkCmdPreprocessGeneratedCommandsEXT',
++                         'vkCmdBindTileMemoryQCOM'}, converted
++    results = sorted(set(recording).difference(void_names))
++    assert len(results) == 6, results
++    for name in converted:
++        handlers[name] = resolved_recording_call(name)
+     lines = ['',
+              'NTSTATUS pw_vk_batch_dispatch_native(unsigned int code, void *args, struct vulkan_command_buffer *cb)',
+              '{',
+@@ -153,6 +178,15 @@
+         lines.extend([f'        case unix_{name}:', '#ifdef _WIN64'])
+         lines.append(handlers.get(name, f'            thunk64_{name}(args);\n').rstrip())
+         lines.extend(['#else', f'            thunk32_{name}(args);', '#endif', '            return STATUS_SUCCESS;'])
++    # A result must be written before returning to the caller. Only the
++    # synchronous tail can use the already resolved primary here.
++    lines.append('#ifdef _WIN64')
++    for name in results + ['vkEndCommandBuffer']:
++        body = resolved_recording_call(name)
++        assert 'params->result =' in body and 'return STATUS_SUCCESS;' in body, name
++        lines.extend([f'        case unix_{name}:',
++                      '            if (!cb) return __wine_unix_call_funcs[code](args);', body])
++    lines.append('#endif')
+     lines.extend(['        default: return __wine_unix_call_funcs[code](args);', '    }', '}', ''])
+     return '\n'.join(lines)
+ 

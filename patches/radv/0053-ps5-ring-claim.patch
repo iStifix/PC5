@@ -1,0 +1,45 @@
+Subject: [PATCH] radv: avoid duplicate PS5 marker polls and wait only for newest ring overlap
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -695,21 +695,25 @@
+    if (start + count > RADV_PS5_RING_WORDS)
+       start = 0;
+    const uint32_t end = start + count;
+-   /* Wait for every earlier stream still in the range to be run. */
+-   for (uint32_t i = 0; i < queue->in_flight_count; i++) {
++   /* The queue completes in order. The newest overlapping sequence covers
++    * all older overlaps. A disjoint claim needs no second marker flush. */
++   uint64_t wait_seq = 0;
++   for (uint32_t i = queue->in_flight_count; i > 0; --i) {
+       const struct radv_ps5_in_flight *const record =
+-         &queue->in_flight[(queue->in_flight_first + i) % RADV_PS5_MAX_IN_FLIGHT];
+-      if (record->dedicated.cpu || record->end <= start || end <= record->start)
+-         continue;
+-      if (!radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE))
++         &queue->in_flight[(queue->in_flight_first + i - 1) % RADV_PS5_MAX_IN_FLIGHT];
++      if (!record->dedicated.cpu && record->end > start && record->start < end) {
++         wait_seq = record->seq;
++         break;
++      }
++   }
++   if (wait_seq) {
++      if (!radv_ps5_queue_wait_seq(queue, wait_seq, OS_TIMEOUT_INFINITE))
+          return NULL;
+-   }
+-   radv_ps5_queue_retire(queue);
+-   /* The claim is recorded after the retire, which may have moved the first
+-    * record; rebuild it in place at the end of the list. */
+-   struct radv_ps5_in_flight *const slot =
+-      &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+-   *slot = (struct radv_ps5_in_flight){.seq = seq, .start = start, .end = end, .dedicated = {.physical = -1}};
++      radv_ps5_queue_retire(queue);
++   }
++   /* Retiring a prefix advances first and reduces count by the same
++    * amount, so the original free tail slot is still the free tail. */
++   *claim = (struct radv_ps5_in_flight){.seq = seq, .start = start, .end = end, .dedicated = {.physical = -1}};
+    queue->in_flight_count++;
+    queue->ring_head = end;
+    return (uint32_t *)queue->ring.cpu + start;

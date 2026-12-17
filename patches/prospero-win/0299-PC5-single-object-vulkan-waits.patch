@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 01:04:00 +0700
+Subject: [PATCH] Wine: resolve singleton Vulkan waits without array conversion scratch
+
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -2,7 +2,7 @@
+ """Stage reviewed batch runtime and update pinned Wine/generator consistently.
+ Use an isolated source tree. Generated changes mirror generator changes.
+ """
+-import argparse,pathlib,re,shutil,ast,subprocess,sys
++import argparse,pathlib,re,shutil,ast,subprocess,sys,inspect
+ ap=argparse.ArgumentParser();ap.add_argument('--source',required=True);ap.add_argument('--repo',default=str(pathlib.Path(__file__).resolve().parents[1]));a=ap.parse_args();repo=pathlib.Path(a.repo);d=pathlib.Path(a.source)/'dlls/winevulkan'
+ def edit(name,fn):
+  p=d/name;s=p.read_text();p.write_text(fn(s))
+@@ -191,11 +191,69 @@
+     return '\n'.join(lines)
+ 
+ 
++
++# A singleton still needs the live host handle. Keep all scratch storage
++# inside the cold conversion helper for arrays, extensions and validation.
++def singleton_waits(source):
++    for name in ('vkWaitForFences', 'vkResetFences', 'vkWaitSemaphores', 'vkWaitSemaphoresKHR'):
++        marker = f'thunk64_{name}(void *args)'
++        assert source.count(marker) == 1, name
++        start = source.index(marker)
++        start = source.rfind('\n', 0, start) + 1
++        if source.startswith(marker, start):
++            start = source.rfind('\n', 0, start - 1) + 1
++        end = source.index('\n}', start) + 2
++        original = source[start:end]
++        signature, body = original.split('\n{\n', 1)
++        assert signature.startswith('static ') and 'NTSTATUS' in signature, signature
++        assert body.count('    TRACE(') == 1 and body.count('    return STATUS_SUCCESS;') == 1
++        trace = next(line for line in body.splitlines() if line.startswith('    TRACE('))
++        assert trace.endswith(');')
++        fallback = f'pc5_many_{name}'
++        cold = original.replace('static ', 'static __attribute__((noinline)) ', 1)
++        cold = cold.replace('thunk64_' + name, fallback, 1).replace(trace + '\n\n', '')
++        call = next(line for line in body.splitlines() if line.startswith('    params->result = '))
++        assert f'->p_{name}(' in call and call.count('vulkan_device_from_handle(params->device)') == 2
++        call = call.replace('vulkan_device_from_handle(params->device)', 'device')
++        if name in ('vkWaitForFences', 'vkResetFences'):
++            assert 'convert_VkFence_array_win64_to_host(ctx, params->pFences, params->fenceCount)' in body
++            assert 'params->fenceCount, pFences_host' in call
++            call = call.replace('params->fenceCount, pFences_host', '1, &fence')
++            declarations = '    VkFence fence;'
++            prepare = [
++                '    if (params->fenceCount != 1 || !params->pFences)',
++                f'        return {fallback}(args);',
++                '    fence = vulkan_fence_from_handle(params->pFences[0])->host.fence;',
++            ]
++        else:
++            assert 'convert_VkSemaphoreWaitInfo_win64_to_host(ctx, params->pWaitInfo, &pWaitInfo_host)' in body
++            assert '&pWaitInfo_host, params->timeout' in call
++            declarations = '    VkSemaphoreWaitInfo pWaitInfo_host;\n    VkSemaphore semaphore;'
++            prepare = [
++                '    if (!params->pWaitInfo || params->pWaitInfo->semaphoreCount != 1 ||',
++                '        params->pWaitInfo->pNext || !params->pWaitInfo->pSemaphores || !params->pWaitInfo->pValues)',
++                f'        return {fallback}(args);',
++                '    pWaitInfo_host = *params->pWaitInfo;',
++                '    semaphore = vulkan_semaphore_from_handle(pWaitInfo_host.pSemaphores[0])->host.semaphore;',
++                '    pWaitInfo_host.pSemaphores = &semaphore;',
++            ]
++        fast = '\n'.join([signature, '{', f'    struct {name}_params *params = args;',
++                          '    struct vulkan_device *device;', declarations, '', trace, '',
++                          *prepare, '    device = vulkan_device_from_handle(params->device);',
++                          call, '    return STATUS_SUCCESS;', '}'])
++        source = source[:start] + cold + '\n\n' + fast + source[end:]
++    return source
++
++
+ native_helper = native_dispatch()
+ helper+=native_helper
+ edit('vulkan_thunks.c',lambda s:s.replace('};\nC_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_count);','    pw_vk_batch_unix,\n};\nC_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_count);')+helper)
++edit('vulkan_thunks.c', singleton_waits)
+ # Generator emits exactly the same additive enum/table and void-call classifier.
+ def generator(s):
++ wait_source = inspect.getsource(singleton_waits)
++ nested = ''.join('        ' + line if line.strip() else line for line in wait_source.splitlines(True))
++ s = once(s, '        f.write(thunks)\n', nested + '\n        f.write(singleton_waits(thunks))\n')
+  for bits in [32,64]:
+   needle='            f.write(f"    {func.unixlib_entry('+str(bits)+')},\\n")\n'
+   s=once(s,needle,needle+'        f.write("    pw_vk_batch_unix,\\n")\n')

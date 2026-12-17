@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 04:56:00 +0700
+Subject: [PATCH] Wine: isolate alert entries and avoid locked RMW on sleeping threads
+
+Check the actual state under the mutex before publishing the wake.
+Keep atomic exchange on the timeout and competing-sender fallback.
+
+diff --git a/wine/patches/1125-ntdll-ps5-alert-cache-lines.patch b/wine/patches/1125-ntdll-ps5-alert-cache-lines.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1125-ntdll-ps5-alert-cache-lines.patch
+@@ -0,0 +1,73 @@
++Subject: [PATCH] ntdll: avoid redundant locked operations on PS5 thread alerts
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -4118,5 +4118,5 @@
++         ULONGLONG signal_us;
++         struct ps5_wait_bucket *bucket;
++-    } p;
+++    } __attribute__((aligned(64))) p;
++ #elif defined(USE_FUTEX)
++     LONG futex;
++@@ -4129,5 +4129,11 @@
++ 
++ #define TID_ALERT_BLOCK_SIZE (65536 / sizeof(union tid_alert_entry))
+++#ifdef __PROSPERO__
+++/* Each 64 KiB mapping now holds fewer entries. Double the sparse pointer
+++ * table to retain the original supported thread-id range. */
+++static union tid_alert_entry *tid_alert_blocks[8192];
+++#else
++ static union tid_alert_entry *tid_alert_blocks[4096];
+++#endif
++ 
++ static unsigned int handle_to_index( HANDLE handle, unsigned int *block_idx )
++@@ -4143,5 +4149,5 @@
++ 
++     handle_to_index( tid, &block_idx );
++-    return block_idx <= ARRAY_SIZE(tid_alert_blocks);
+++    return block_idx < ARRAY_SIZE(tid_alert_blocks);
++ }
++ 
++@@ -4151,5 +4157,5 @@
++     union tid_alert_entry *entry;
++ 
++-    if (block_idx > ARRAY_SIZE(tid_alert_blocks))
+++    if (block_idx >= ARRAY_SIZE(tid_alert_blocks))
++     {
++         FIXME( "tid %p is too high\n", tid );
++@@ -4261,16 +4267,28 @@
++ #ifdef __PROSPERO__
++     {
++-        LONG previous = PS5_CLEAR;
++-        /* Only the target consumes pending alerts. A registered waiter needs
++-         * the mutex handshake so the signal cannot precede cond_wait. */
++-        if (!__atomic_compare_exchange_n( &entry->p.alerted, &previous, PS5_PENDING, 0,
++-                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED ) && previous == PS5_SLEEPING)
+++        LONG previous = __atomic_load_n( &entry->p.alerted, __ATOMIC_ACQUIRE );
+++
+++        /* Avoid taking exclusive cache-line ownership to discover a sleeper
+++         * or an already pending alert. A clear entry still races registration. */
+++        if (previous == PS5_CLEAR)
+++            __atomic_compare_exchange_n( &entry->p.alerted, &previous, PS5_PENDING, 0,
+++                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED );
+++        if (previous == PS5_SLEEPING)
++         {
++             pthread_mutex_lock( &entry->p.lock );
++-            previous = __atomic_exchange_n( &entry->p.alerted, PS5_PENDING, __ATOMIC_ACQ_REL );
+++            previous = __atomic_load_n( &entry->p.alerted, __ATOMIC_RELAXED );
++             if (previous == PS5_SLEEPING)
++             {
+++                /* Only lock holders can leave SLEEPING. Preserve the first
+++                 * wake timestamp and signal before releasing the mutex. */
+++                __atomic_store_n( &entry->p.alerted, PS5_PENDING, __ATOMIC_RELEASE );
++                 entry->p.signal_us = ps5_wait_start( PS5_WAKE, &entry->p.bucket );
++                 pthread_cond_signal( &entry->p.cond );
+++            }
+++            else
+++            {
+++                /* A timeout or another sender won the lock. The target can
+++                 * consume a pending alert without it, so retain the exchange. */
+++                previous = __atomic_exchange_n( &entry->p.alerted, PS5_PENDING, __ATOMIC_ACQ_REL );
++             }
++             pthread_mutex_unlock( &entry->p.lock );

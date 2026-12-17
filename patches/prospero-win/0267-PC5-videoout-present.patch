@@ -1,0 +1,61 @@
+From 9a18f25fb6f053e7717bf029c44893188a23f96b Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 00:16:43 +0700
+Subject: [PATCH] Wine: avoid redundant window geometry updates on PS5 VideoOut
+
+---
+ .../1117-win32u-ps5-videoout-present.patch    | 45 +++++++++++++++++++
+ 1 file changed, 45 insertions(+)
+ create mode 100644 wine/patches/1117-win32u-ps5-videoout-present.patch
+
+diff --git a/wine/patches/1117-win32u-ps5-videoout-present.patch b/wine/patches/1117-win32u-ps5-videoout-present.patch
+new file mode 100644
+index 0000000..f38d682
+--- /dev/null
++++ b/wine/patches/1117-win32u-ps5-videoout-present.patch
+@@ -0,0 +1,45 @@
++From 95fd2bbb6b6c9a2819ad74ac56fbe81d1b2d4f9a Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Wed, 16 Dec 2026 00:16:43 +0700
++Subject: [PATCH] win32u: skip desktop surface callbacks for PS5 Vulkan
++ presents
++
++The PS5 driver creates a display plane surface and inherits the empty
++client surface callbacks. Keep the independent HWND validation and
++resize checks after presentation, including per-swapchain status.
++---
++ dlls/win32u/vulkan.c | 7 +++++++
++ 1 file changed, 7 insertions(+)
++
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++index 7bb7d55..14a174d 100644
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -2046,12 +2046,17 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
++     client_swapchains = present_info->pSwapchains;
++     present_info->pSwapchains = swapchains;
++
+++#ifndef WINE_PS5_USER_DRIVER
+++    /* PS5 presents directly to VideoOut. Its default client surface has
+++     * empty update and present callbacks. Avoid recomputing the desktop
+++     * layout twice per frame, but still validate each HWND after present. */
++     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
++     {
++         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
++         struct surface *surface = swapchain->surface;
++         client_surface_update( surface->client );
++     }
+++#endif
++
++     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
++
++@@ -2062,7 +2067,9 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
++         struct surface *surface = swapchain->surface;
++         RECT client_rect;
++
+++#ifndef WINE_PS5_USER_DRIVER
++         client_surface_present( surface->client );
+++#endif
++
++         if (swapchain_res < VK_SUCCESS) continue;
++         if (!get_surface_rect( surface->hwnd, &client_rect, get_dpi_for_window( surface->hwnd ) ))

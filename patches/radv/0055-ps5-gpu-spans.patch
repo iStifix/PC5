@@ -1,0 +1,99 @@
+Subject: [PATCH] radv/ps5: account for gaps and retired GPU work by submission size
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -177,9 +177,61 @@
+ #undef READ
+ }
+ 
++/* Charge overlapping work once, using the same clock and clipping as
++ * busy_ticks. A gap is time between two adjacent, valid GPU intervals.
++ * The class is the size of the submitted stream in dwords. */
++struct ps5_gpu_span {
++   uint64_t submissions, words, busy_ticks, gap_ticks, barriers, submit_ns;
++};
++static struct ps5_gpu_span gpu_spans[3];
++static uint64_t last_stamped_seq;
++
++static struct ps5_gpu_span *
++radv_ps5_gpu_span(uint32_t words)
++{
++   return &gpu_spans[words < 4096 ? 0 : words < 65536 ? 1 : 2];
++}
++
++static void
++radv_ps5_account_span(struct radv_ps5_queue *queue, uint64_t seq, uint64_t start, uint64_t end)
++{
++   const unsigned slot = seq % RADV_PS5_MAX_IN_FLIGHT;
++   if (p_atomic_read(&queue->trace[slot].seq) != seq)
++      return;
++
++   const uint32_t words = p_atomic_read(&queue->trace[slot].words);
++   struct ps5_gpu_span *span = radv_ps5_gpu_span(words);
++   const uint64_t previous = queue->stamp_last_end;
++   const uint64_t from = MAX2(start, previous);
++   if (end > from)
++      p_atomic_set(&span->busy_ticks, p_atomic_read(&span->busy_ticks) + (end - from));
++   if (previous && last_stamped_seq + 1 == seq && start > previous)
++      p_atomic_set(&span->gap_ticks, p_atomic_read(&span->gap_ticks) + (start - previous));
++   p_atomic_set(&span->words, p_atomic_read(&span->words) + words);
++   p_atomic_set(&span->submissions, p_atomic_read(&span->submissions) + 1);
++   last_stamped_seq = seq;
++}
++
++static void
++radv_ps5_report_spans(void)
++{
++   /* Only submit_lock holders update these cumulative totals. The HUD
++    * can read them without stopping submission or polling the GPU. */
++   for (unsigned i = 0; i < 3; i++) {
++      const struct ps5_gpu_span *s = &gpu_spans[i];
++#define SPAN(field) ((unsigned long long)p_atomic_read_relaxed(&s->field))
++      fprintf(stderr, "radv/ps5: gpu_span size=%u retired=%llu words=%llu busy_us=%llu gap_us=%llu"
++              " barriers=%llu submit_us=%llu\n",
++              i, SPAN(submissions), SPAN(words), SPAN(busy_ticks) / 100, SPAN(gap_ticks) / 100,
++              SPAN(barriers), SPAN(submit_ns) / 1000);
++#undef SPAN
++   }
++}
++
+ static void
+ radv_ps5_report_phases(void)
+ {
++   radv_ps5_report_spans();
+    radv_ps5_report_latency();
+    radv_ps5_report_submit_cpu();
+    unsigned long long us[PS5_PHASES];
+@@ -641,6 +693,9 @@
+    const uint64_t start = slot[0], end = slot[1];
+    if (!start || !end || end < start)
+       return;
++#if PC5_TRACE
++   radv_ps5_account_span(queue, seq, start, end);
++#endif
+    const uint64_t from = MAX2(start, queue->stamp_last_end);
+    if (end > from)
+       p_atomic_set(&queue->busy_ticks, p_atomic_read(&queue->busy_ticks) + end - from);
+@@ -1162,6 +1217,10 @@
+    } else {
+       at = radv_ps5_assemble(submit, &layout, words, at, NULL, &value);
+    }
++#if PC5_TRACE
++   /* Barrier tokens skip zero at rollover. */
++   const uint32_t barriers = value - queue->barrier_value - (value < queue->barrier_value);
++#endif
+    queue->barrier_value = value;
+    if (stamped) {
+       radv_ps5_stamp_end_words(at, (uint64_t)(uintptr_t)&slot[1]);
+@@ -1208,6 +1267,9 @@
+ #if PC5_TRACE
+    if (submitted == 0) {
+       t[PS5_PHASES] = os_time_get_nano();
++      struct ps5_gpu_span *span = radv_ps5_gpu_span(count);
++      p_atomic_set(&span->barriers, p_atomic_read(&span->barriers) + barriers);
++      p_atomic_set(&span->submit_ns, p_atomic_read(&span->submit_ns) + (t[PS5_PHASES] - t[PS5_AGC]));
+       for (unsigned i = 0; i < PS5_PHASES; i++)
+          p_atomic_set(&submit_ns[i], p_atomic_read(&submit_ns[i]) + (t[i + 1] - t[i]));
+       if (idle_before)

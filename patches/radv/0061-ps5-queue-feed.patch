@@ -1,0 +1,260 @@
+Subject: [PATCH] radv/ps5: trim recording overhead and publish pending work before BO collection
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
+--- a/src/amd/vulkan/radv_radeon_winsys.h
++++ b/src/amd/vulkan/radv_radeon_winsys.h
+@@ -354,10 +354,18 @@
+ static inline void
+ radv_cs_add_buffer(struct radeon_winsys *ws, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
+ {
++#ifdef RADV_PS5
++   /* The PS5 winsys keeps BOs resident through retirement. Avoid a BO
++    * flag load and an indirect call to its empty cs_add_buffer callback. */
++   (void)ws;
++   (void)cs;
++   (void)bo;
++#else
+    if (radv_buffer_is_resident(bo))
+       return;
+ 
+    ws->cs_add_buffer(cs, bo);
++#endif
+ }
+ 
+ static inline void *
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -325,6 +325,7 @@
+  * The class is the size of the submitted stream in dwords. */
+ struct ps5_gpu_span {
+    uint64_t submissions, words, busy_ticks, gap_ticks, barriers, submit_ns;
++   uint64_t idle_gap_ticks, before_submit_ticks;
+ };
+ static struct ps5_gpu_span gpu_spans[3];
+ static uint64_t last_stamped_seq;
+@@ -348,8 +349,16 @@
+    const uint64_t from = MAX2(start, previous);
+    if (end > from)
+       p_atomic_set(&span->busy_ticks, p_atomic_read(&span->busy_ticks) + (end - from));
+-   if (previous && last_stamped_seq + 1 == seq && start > previous)
+-      p_atomic_set(&span->gap_ticks, p_atomic_read(&span->gap_ticks) + (start - previous));
++   if (previous && last_stamped_seq + 1 == seq && start > previous) {
++      const uint64_t gap = start - previous;
++      p_atomic_set(&span->gap_ticks, p_atomic_read(&span->gap_ticks) + gap);
++      if (queue->trace[slot].idle_at_claim) {
++         /* Compare durations, not epochs. GPU ticks are 10 ns each. */
++         const uint64_t before = MIN2(gap, queue->trace[slot].before_submit_ns / 10);
++         p_atomic_set(&span->idle_gap_ticks, p_atomic_read(&span->idle_gap_ticks) + gap);
++         p_atomic_set(&span->before_submit_ticks, p_atomic_read(&span->before_submit_ticks) + before);
++      }
++   }
+    p_atomic_set(&span->words, p_atomic_read(&span->words) + words);
+    p_atomic_set(&span->submissions, p_atomic_read(&span->submissions) + 1);
+    last_stamped_seq = seq;
+@@ -364,9 +373,9 @@
+       const struct ps5_gpu_span *s = &gpu_spans[i];
+ #define SPAN(field) ((unsigned long long)p_atomic_read_relaxed(&s->field))
+       fprintf(stderr, "radv/ps5: gpu_span size=%u retired=%llu words=%llu busy_us=%llu gap_us=%llu"
+-              " barriers=%llu submit_us=%llu\n",
++              " barriers=%llu submit_us=%llu empty_gap_us=%llu pre_submit_us=%llu\n",
+               i, SPAN(submissions), SPAN(words), SPAN(busy_ticks) / 100, SPAN(gap_ticks) / 100,
+-              SPAN(barriers), SPAN(submit_ns) / 1000);
++              SPAN(barriers), SPAN(submit_ns) / 1000, SPAN(idle_gap_ticks) / 100, SPAN(before_submit_ticks) / 100);
+ #undef SPAN
+    }
+ }
+@@ -415,7 +424,6 @@
+  * a split RADV asked for (cs_split), after which it re-emits its state -- and
+  * every part after the first starts with the preamble again. A stream asks for
+  * a split once it holds this many words past the last one. */
+-#define RADV_PS5_SPLIT_DUE_DW (512u * 1024)
+ 
+ static bool
+ radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw)
+@@ -579,12 +587,6 @@
+    (void)bo;
+ }
+ 
+-static uint64_t
+-radv_ps5_cs_words(const struct radv_ps5_cs *cs)
+-{
+-   return cs->words_in_chunks + cs->base.cdw;
+-}
+-
+ /* Appends count words as one span. A secondary keeps all local links;
+  * only the preceding tail in the parent needs to be joined to its head. */
+ static void
+@@ -613,13 +615,6 @@
+    assert(base->cdw + RADV_PS5_BARRIER_DW <= base->reserved_dw);
+    radv_ps5_barrier_record(&cs->barriers, base->buf, base->cdw, (uintptr_t)cs->ws->queue->barrier, event, actions);
+    base->cdw += RADV_PS5_BARRIER_DW;
+-}
+-
+-static bool
+-radv_ps5_cs_split_due(struct ac_cmdbuf *base)
+-{
+-   struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+-   return cs->status == VK_SUCCESS && radv_ps5_cs_words(cs) - cs->split_at > RADV_PS5_SPLIT_DUE_DW;
+ }
+ 
+ /* The words from here on may start an AGC submission: the current chunk ends
+@@ -1304,7 +1299,7 @@
+    t[0] = os_time_get_nano();
+ #endif
+    uint64_t depends = 0;
+-   VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &depends);
++   VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, submit->cs_count ? NULL : &depends);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -1368,7 +1363,6 @@
+    }
+    const uint64_t seq = queue->submitted_seq + 1;
+ #if PC5_TRACE
+-   const bool idle_before = p_atomic_read(&queue->completed_seq) == seq - 1;
+    t[PS5_TRACE_PLAN] = os_time_get_nano();
+ #endif
+    struct radv_ps5_trace_slot *points =
+@@ -1383,6 +1377,8 @@
+ #endif
+    uint32_t *const words = radv_ps5_queue_claim(queue, layout.claim, seq);
+ #if PC5_TRACE
++   /* Claim refreshes the marker as part of retiring old ring records. */
++   const bool idle_before = p_atomic_read(&queue->completed_seq) == seq - 1;
+    t[PS5_ASSEMBLE] = os_time_get_nano();
+ #endif
+    if (!words) {
+@@ -1460,6 +1456,17 @@
+    p_atomic_set(&queue->trace[audit].parts, parts);
+    p_atomic_set(&queue->trace[audit].streams, submit->cs_count);
+    p_atomic_set(&queue->trace[audit].waits, wait_count);
++#if PC5_TRACE
++   const unsigned prior = (seq - 1) % RADV_PS5_MAX_IN_FLIGHT;
++   const uint64_t observed = p_atomic_read(&queue->trace[prior].observed_ns);
++   /* Require a fresh observation of the immediate predecessor between
++    * the last successful submit and entry to this one. */
++   const bool seen_before = idle_before && last_submit_end && observed >= last_submit_end &&
++                            observed < t[0] && p_atomic_read(&queue->trace[prior].seq) == seq - 1;
++   queue->trace[audit].before_submit_ns = seen_before ? t[0] - observed : 0;
++   queue->trace[audit].idle_at_claim = idle_before;
++   p_atomic_set(&queue->trace[audit].observed_ns, 0);
++#endif
+    p_atomic_set(&queue->trace[audit].seq, seq);
+ #endif
+    p_atomic_set(&queue->submitted_seq, seq);
+@@ -1498,6 +1505,10 @@
+    }
+ #endif
+    simple_mtx_unlock(&queue->submit_lock);
++   /* Publish pending work before potentially expensive VM reclamation.
++    * Completion still requires the hardware marker for this sequence. */
++   if (!submitted && !p_atomic_read(&queue->lost))
++      radv_ps5_sync_signal_seq(signal_count, signals, seq);
+    radv_ps5_collect_buffers(queue);
+    if (submitted != 0) {
+       fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
+@@ -1505,7 +1516,6 @@
+    }
+    if (p_atomic_read(&queue->lost))
+       return VK_ERROR_DEVICE_LOST;
+-   radv_ps5_sync_signal_seq(signal_count, signals, seq);
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -194,9 +194,18 @@
+    if (lag > RADV_PS5_MAX_IN_FLIGHT || lag > submitted)
+       return known;
+    const uint64_t completed = submitted - lag;
++#if PC5_TRACE
++   /* Record only advances already seen by a normal marker poll. */
++   const uint64_t observed = completed > known ? os_time_get_nano() : 0;
++#endif
+    while (completed > known) {
+       const uint64_t seen = p_atomic_cmpxchg(&queue->completed_seq, known, completed);
+       if (seen == known) {
++#if PC5_TRACE
++         const unsigned slot = completed % RADV_PS5_MAX_IN_FLIGHT;
++         if (p_atomic_read(&queue->trace[slot].seq) == completed)
++            p_atomic_set(&queue->trace[slot].observed_ns, observed);
++#endif
+          known = completed;
+          break;
+       }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -67,6 +67,10 @@
+    struct {
+       uint64_t seq;
+       uint32_t words, parts, streams, waits;
++#if PC5_TRACE
++      uint64_t observed_ns, before_submit_ns;
++      bool idle_at_claim;
++#endif
+    } trace[RADV_PS5_MAX_IN_FLIGHT];
+ 
+    /* The tessellation factor ring AGC holds, and whether it holds RADV's
+@@ -196,6 +200,21 @@
+    return (struct radv_ps5_cs *)base;
+ }
+ 
++#define RADV_PS5_SPLIT_DUE_DW (512u * 1024)
++
++static inline uint64_t
++radv_ps5_cs_words(const struct radv_ps5_cs *cs)
++{
++   return cs->words_in_chunks + cs->base.cdw;
++}
++
++static inline bool
++radv_ps5_cs_split_due(struct ac_cmdbuf *base)
++{
++   struct radv_ps5_cs *const cs = radv_ps5_cs(base);
++   return cs->status == VK_SUCCESS && radv_ps5_cs_words(cs) - cs->split_at > RADV_PS5_SPLIT_DUE_DW;
++}
++
+ struct radv_ps5_ctx {
+    struct radv_ps5_winsys *ws;
+    enum radeon_ctx_priority priority;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -218,11 +218,14 @@
+ VkResult
+ radv_ps5_sync_wait_submitted(uint32_t wait_count, const struct vk_sync_wait *waits, uint64_t *seq)
+ {
+-   *seq = 0;
++   if (seq)
++      *seq = 0;
+    if (wait_count == 0)
+       return VK_SUCCESS;
+    const VkResult result = radv_ps5_sync_wait_many(NULL, wait_count, waits, VK_SYNC_WAIT_PENDING, OS_TIMEOUT_INFINITE);
+-   if (result != VK_SUCCESS)
++   /* A real submission follows every pending wait on this ordered queue.
++    * Only signal-only submissions and payload copies need the maximum. */
++   if (result != VK_SUCCESS || !seq)
+       return result;
+    struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
+    mtx_lock(&queue->sync_lock);
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -14094,8 +14094,13 @@
+    struct radv_cmd_state *state = &cmd_buffer->state;
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+ 
++#ifdef RADV_PS5
++   if (likely(!radv_ps5_cs_split_due(cs->b)))
++      return;
++#else
+    if (likely(!device->ws->cs_split_due) || !device->ws->cs_split_due(cs->b))
+       return;
++#endif
+    if (state->streamout.streamout_enabled || state->streamout.hw_enabled_mask || state->cond_render.enabled ||
+        state->active_occlusion_queries || state->active_pipeline_queries || state->active_emulated_pipeline_queries ||
+        state->active_pipeline_ace_queries || state->active_prims_gen_queries || state->active_prims_xfb_queries ||

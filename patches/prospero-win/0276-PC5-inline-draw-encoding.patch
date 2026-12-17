@@ -1,0 +1,355 @@
+From a3bcd9c4438bf6d7cb23dce3e520a6057c6ddc29 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 03:25:52 +0700
+Subject: [PATCH] winevulkan: specialize x64 draw encoders at loader entry
+ points
+
+---
+ tools/stage_vk_batch.py          |   2 +-
+ wine/ps5/vulkan/pw_vk_batch_pe.c | 176 +++++++------------------------
+ wine/ps5/vulkan/pw_vk_draw_pe.h  | 114 ++++++++++++++++++++
+ 3 files changed, 156 insertions(+), 136 deletions(-)
+ create mode 100644 wine/ps5/vulkan/pw_vk_draw_pe.h
+
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+index 6fd6659..36ba296 100644
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -11,7 +11,7 @@ def once(s,old,new):
+ for name in ['pw_vk_wire','pw_vk_template_cache','pw_vk_command_stream','pw_vk_spsc']:
+  for ext in ['c','h']:shutil.copyfile(repo/'wine/ps5'/f'{name}.{ext}',d/f'{name}.{ext}')
+ for p in (repo/'wine/ps5/vulkan').glob('*.[ch]'):shutil.copyfile(p,d/p.name)
+-draw_call = '/* The generated vkCmd entry points all start with their command buffer.\n * Leave unrelated calls, including queue operations, on the original path. */\nNTSTATUS pw_vk_draw_call(unsigned int code, void *params);\n#define UNIX_CALL(code, params) \\\n    (((unix_ ## code >= unix_vkCmdBeginConditionalRendering2EXT && unix_ ## code <= unix_vkCmdWriteTimestamp2KHR) || \\\n      unix_ ## code == unix_vkBeginCommandBuffer || unix_ ## code == unix_vkResetCommandBuffer || \\\n      unix_ ## code == unix_vkEndCommandBuffer) ? pw_vk_draw_call(unix_ ## code, params) : \\\n     (unix_ ## code == unix_vkQueuePresentKHR || unix_ ## code == unix_vkDestroyDevice) ? \\\n       pw_vk_present_call(unix_ ## code, params) : WINE_UNIX_CALL(unix_ ## code, params))'
++draw_call = '/* The generated vkCmd entry points all start with their command buffer.\n * Leave unrelated calls, including queue operations, on the original path. */\n#include "pw_vk_draw_pe.h"\n#define UNIX_CALL(code, params) \\\n    (((unix_ ## code >= unix_vkCmdBeginConditionalRendering2EXT && unix_ ## code <= unix_vkCmdWriteTimestamp2KHR) || \\\n      unix_ ## code == unix_vkBeginCommandBuffer || unix_ ## code == unix_vkResetCommandBuffer || \\\n      unix_ ## code == unix_vkEndCommandBuffer) ? pw_vk_draw_call(unix_ ## code, params) : \\\n     (unix_ ## code == unix_vkQueuePresentKHR || unix_ ## code == unix_vkDestroyDevice) ? \\\n       pw_vk_present_call(unix_ ## code, params) : WINE_UNIX_CALL(unix_ ## code, params))'
+ edit('vulkan_loader.h',lambda s:once(s,'#define UNIX_CALL(code, params) WINE_UNIX_CALL(unix_ ## code, params)', '#include "pw_vk_batch.h"\n#include "pw_vk_present_pe.h"\n#ifdef _WIN64\n' + draw_call + '\n#else\n#define UNIX_CALL(code, params) pw_vk_batch_call(unix_ ## code, params)\n#endif'))
+ edit('loader.c',lambda s:once(s,'            DisableThreadLibraryCalls(hinst);','#ifdef _WIN64\n            DisableThreadLibraryCalls(hinst);\n#else\n            /* Stream nodes survive teardown; notifications retire only. */\n#endif').replace('        case DLL_PROCESS_ATTACH:', '        case DLL_THREAD_DETACH:\n#ifndef _WIN64\n            pw_vk_batch_thread_detach();\n#endif\n            break;\n        case DLL_PROCESS_ATTACH:'))
+ # Restrict deferred CRT frees to the four manual destruction wrappers. Creation
+diff --git a/wine/ps5/vulkan/pw_vk_batch_pe.c b/wine/ps5/vulkan/pw_vk_batch_pe.c
+index b4f74e0..ea0decf 100644
+--- a/wine/ps5/vulkan/pw_vk_batch_pe.c
++++ b/wine/ps5/vulkan/pw_vk_batch_pe.c
+@@ -500,97 +500,12 @@ static BOOL CALLBACK draw_init(INIT_ONCE *once_ptr, void *parameter, void **cont
+     return TRUE;
+ }
+ 
+-/* Only copy fields with known lifetimes. Every pointer payload is owned
+- * by the record before the caller can reuse its data. */
+-static BOOL draw_encode(struct pw_vk_draw_list *list, unsigned int code, const void *params)
+-{
+-    struct pw_vk_draw_record *r = &list->records[list->count];
+-    UINT64 *storage = list->storage + list->used_words;
+-    unsigned int count;
+-    r->code = code;
+-    switch (code)
+-    {
+-    case unix_vkCmdBindPipeline: r->args.pipeline = *(const struct vkCmdBindPipeline_params *)params; break;
+-    case unix_vkCmdBindIndexBuffer: r->args.index = *(const struct vkCmdBindIndexBuffer_params *)params; break;
+-    case unix_vkCmdDraw: r->args.draw = *(const struct vkCmdDraw_params *)params; break;
+-    case unix_vkCmdDrawIndexed: r->args.indexed = *(const struct vkCmdDrawIndexed_params *)params; break;
+-    case unix_vkCmdDrawIndirect: r->args.indirect = *(const struct vkCmdDrawIndirect_params *)params; break;
+-    case unix_vkCmdDrawIndexedIndirect: r->args.indirect_indexed = *(const struct vkCmdDrawIndexedIndirect_params *)params; break;
+-    case unix_vkCmdDispatch: r->args.dispatch = *(const struct vkCmdDispatch_params *)params; break;
+-    case unix_vkCmdPushConstants:
+-    {
+-        const struct vkCmdPushConstants_params *p = params;
+-        if (!p->size || p->size > PW_VK_DRAW_BYTES || !p->pValues) return FALSE;
+-        list->used_words += (p->size + 7) / 8;
+-        r->args.push = *p;
+-        memcpy(storage, p->pValues, p->size);
+-        r->args.push.pValues = storage;
+-        break;
+-    }
+-    case unix_vkCmdBindDescriptorSets:
+-    {
+-        const struct vkCmdBindDescriptorSets_params *p = params;
+-        count = p->descriptorSetCount;
+-        if (!count || !p->pDescriptorSets || count > (PW_VK_DRAW_BYTES / sizeof(UINT64)) ||
+-            p->dynamicOffsetCount > 2 * ((PW_VK_DRAW_BYTES / sizeof(UINT64)) - count) ||
+-            (p->dynamicOffsetCount && !p->pDynamicOffsets)) return FALSE;
+-        list->used_words += count + (p->dynamicOffsetCount + 1) / 2;
+-        r->args.sets = *p;
+-        memcpy(storage, p->pDescriptorSets, count * sizeof(VkDescriptorSet));
+-        r->args.sets.pDescriptorSets = (const VkDescriptorSet *)storage;
+-        r->args.sets.pDynamicOffsets = NULL;
+-        if (p->dynamicOffsetCount)
+-        {
+-            memcpy(storage + count, p->pDynamicOffsets, p->dynamicOffsetCount * sizeof(UINT32));
+-            r->args.sets.pDynamicOffsets = (const UINT32 *)(storage + count);
+-        }
+-        break;
+-    }
+-    case unix_vkCmdBindVertexBuffers:
+-    {
+-        const struct vkCmdBindVertexBuffers_params *p = params;
+-        count = p->bindingCount;
+-        if (!count || !p->pBuffers || !p->pOffsets || count > (PW_VK_DRAW_BYTES / sizeof(UINT64)) / 2) return FALSE;
+-        list->used_words += count * 2;
+-        r->args.vertex = *p;
+-        memcpy(storage, p->pBuffers, count * sizeof(VkBuffer));
+-        memcpy(storage + count, p->pOffsets, count * sizeof(VkDeviceSize));
+-        r->args.vertex.pBuffers = (const VkBuffer *)storage;
+-        r->args.vertex.pOffsets = (const VkDeviceSize *)(storage + count);
+-        break;
+-    }
+-    case unix_vkCmdSetViewport:
+-    {
+-        const struct vkCmdSetViewport_params *p = params;
+-        if (!p->viewportCount || !p->pViewports || p->viewportCount > PW_VK_DRAW_BYTES / sizeof(VkViewport))
+-            return FALSE;
+-        list->used_words += p->viewportCount * sizeof(VkViewport) / sizeof(UINT64);
+-        r->args.viewport = *p;
+-        memcpy(storage, p->pViewports, p->viewportCount * sizeof(VkViewport));
+-        r->args.viewport.pViewports = (const VkViewport *)storage;
+-        break;
+-    }
+-    case unix_vkCmdSetScissor:
+-    {
+-        const struct vkCmdSetScissor_params *p = params;
+-        if (!p->scissorCount || !p->pScissors || p->scissorCount > PW_VK_DRAW_BYTES / sizeof(VkRect2D))
+-            return FALSE;
+-        list->used_words += p->scissorCount * sizeof(VkRect2D) / sizeof(UINT64);
+-        r->args.scissor = *p;
+-        memcpy(storage, p->pScissors, p->scissorCount * sizeof(VkRect2D));
+-        r->args.scissor.pScissors = (const VkRect2D *)storage;
+-        break;
+-    }
+-    default: return FALSE;
+-    }
+-    return TRUE;
+-}
+-
+-NTSTATUS pw_vk_draw_call(unsigned int code, void *params)
++NTSTATUS pw_vk_draw_boundary(unsigned int code, void *params, BOOL recorded)
+ {
+     VkCommandBuffer buffer;
+     struct pw_vk_draw_list *list;
+     NTSTATUS status;
++    unsigned int count;
+ 
+     memcpy(&buffer, params, sizeof(buffer));
+     if (code == unix_vkBeginCommandBuffer)
+@@ -612,62 +527,53 @@ NTSTATUS pw_vk_draw_call(unsigned int code, void *params)
+         list->used_words = 0;
+         return WINE_UNIX_CALL(code, params);
+     }
++    count = list->count;
++    if (count)
+     {
+-        BOOL recorded = draw_encode(list, code, params);
+-        unsigned int count;
+-        /* Reserve a full maximum-sized payload before the next encode.
+-         * This keeps the per-command path free of retries and extra crossings. */
+-        if (recorded && ++list->count < PW_VK_DRAW_MAX &&
+-            list->used_words <= ARRAY_SIZE(list->storage) - PW_VK_DRAW_BYTES / sizeof(UINT64))
+-            return STATUS_SUCCESS;
+-        count = list->count;
+-        if (count)
++        LARGE_INTEGER start, end;
++        LONG64 batches = InterlockedIncrement64(&draw_batches);
++        /* Mix the ordinal to avoid sampling a fixed slot in a repeated frame. */
++        UINT32 slot = (UINT32)batches * 2654435769u;
++        BOOL sampled = (slot >> 26) == 0 && draw_frequency.QuadPart && QueryPerformanceCounter(&start);
++        list->tail_code = code;
++        list->tail_args = recorded ? NULL : params;
++        status = WINE_UNIX_CALL(unix_pw_vk_batch, list);
++        if (sampled) sampled = QueryPerformanceCounter(&end) && end.QuadPart >= start.QuadPart;
++        list->tail_args = NULL;
++        list->count = 0;
++        list->used_words = 0;
++        if (!status)
+         {
+-            LARGE_INTEGER start, end;
+-            LONG64 batches = InterlockedIncrement64(&draw_batches);
+-            /* Mix the ordinal to avoid sampling a fixed slot in a repeated frame. */
+-            UINT32 slot = (UINT32)batches * 2654435769u;
+-            BOOL sampled = (slot >> 26) == 0 && draw_frequency.QuadPart && QueryPerformanceCounter(&start);
+-            list->tail_code = code;
+-            list->tail_args = recorded ? NULL : params;
+-            status = WINE_UNIX_CALL(unix_pw_vk_batch, list);
+-            if (sampled) sampled = QueryPerformanceCounter(&end) && end.QuadPart >= start.QuadPart;
+-            list->tail_args = NULL;
+-            list->count = 0;
+-            list->used_words = 0;
+-            if (!status)
++            LONG64 records = InterlockedExchangeAdd64(&draw_records, count) + count;
++            if (sampled)
+             {
+-                LONG64 records = InterlockedExchangeAdd64(&draw_records, count) + count;
+-                if (sampled)
+-                {
+-                    InterlockedExchangeAdd64(&sample_ticks, end.QuadPart - start.QuadPart);
+-                    InterlockedExchangeAdd64(&sample_records, count);
+-                    if (!recorded) InterlockedIncrement64(&sample_tails);
+-                    InterlockedIncrement64(&sample_calls);
+-                }
+-                if (!(batches & 65535))
+-                {
+-                    WINE_MESSAGE("PC5 Vulkan draw batch calls=%llu records=%llu\n", (UINT64)batches, (UINT64)records);
+-                    WINE_MESSAGE("PC5 Vulkan replay samples=%llu ticks=%llu frequency=%llu commands=%llu tails=%llu\n",
+-                                 (UINT64)InterlockedExchangeAdd64(&sample_calls, 0),
+-                                 (UINT64)InterlockedExchangeAdd64(&sample_ticks, 0), (UINT64)draw_frequency.QuadPart,
+-                                 (UINT64)InterlockedExchangeAdd64(&sample_records, 0),
+-                                 (UINT64)InterlockedExchangeAdd64(&sample_tails, 0));
+-                }
+-                return recorded ? STATUS_SUCCESS : list->tail_status;
++                InterlockedExchangeAdd64(&sample_ticks, end.QuadPart - start.QuadPart);
++                InterlockedExchangeAdd64(&sample_records, count);
++                if (!recorded) InterlockedIncrement64(&sample_tails);
++                InterlockedIncrement64(&sample_calls);
+             }
+-            else
++            if (!(batches & 65535))
+             {
+-                unsigned int i;
+-                /* A format refusal happens before any record is run. */
+-                if (status != STATUS_INVALID_PARAMETER) ExitProcess(3);
+-                InterlockedExchangeAdd64(&draw_batches, -1);
+-                for (i = 0; i < count; ++i)
+-                    WINE_UNIX_CALL(list->records[i].code, &list->records[i].args);
++                WINE_MESSAGE("PC5 Vulkan draw batch calls=%llu records=%llu\n", (UINT64)batches, (UINT64)records);
++                WINE_MESSAGE("PC5 Vulkan replay samples=%llu ticks=%llu frequency=%llu commands=%llu tails=%llu\n",
++                             (UINT64)InterlockedExchangeAdd64(&sample_calls, 0),
++                             (UINT64)InterlockedExchangeAdd64(&sample_ticks, 0), (UINT64)draw_frequency.QuadPart,
++                             (UINT64)InterlockedExchangeAdd64(&sample_records, 0),
++                             (UINT64)InterlockedExchangeAdd64(&sample_tails, 0));
+             }
++            return recorded ? STATUS_SUCCESS : list->tail_status;
++        }
++        else
++        {
++            unsigned int i;
++            /* A format refusal happens before any record is run. */
++            if (status != STATUS_INVALID_PARAMETER) ExitProcess(3);
++            InterlockedExchangeAdd64(&draw_batches, -1);
++            for (i = 0; i < count; ++i)
++                WINE_UNIX_CALL(list->records[i].code, &list->records[i].args);
+         }
+-        if (recorded) return STATUS_SUCCESS;
+     }
++    if (recorded) return STATUS_SUCCESS;
+     return WINE_UNIX_CALL(code, params);
+ }
+ #endif
+diff --git a/wine/ps5/vulkan/pw_vk_draw_pe.h b/wine/ps5/vulkan/pw_vk_draw_pe.h
+new file mode 100644
+index 0000000..6574abd
+--- /dev/null
++++ b/wine/ps5/vulkan/pw_vk_draw_pe.h
+@@ -0,0 +1,114 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef PW_VK_DRAW_PE_H
++#define PW_VK_DRAW_PE_H
++#include <string.h>
++
++NTSTATUS pw_vk_draw_boundary(unsigned int code, void *params, BOOL recorded);
++
++/* Only copy fields with known lifetimes. Every pointer payload is owned
++ * by the record before the caller can reuse its data. */
++static inline __attribute__((always_inline)) BOOL draw_encode(struct pw_vk_draw_list *list, unsigned int code, const void *params)
++{
++    struct pw_vk_draw_record *r = &list->records[list->count];
++    UINT64 *storage = list->storage + list->used_words;
++    unsigned int count;
++    switch (code)
++    {
++    case unix_vkCmdBindPipeline: r->args.pipeline = *(const struct vkCmdBindPipeline_params *)params; break;
++    case unix_vkCmdBindIndexBuffer: r->args.index = *(const struct vkCmdBindIndexBuffer_params *)params; break;
++    case unix_vkCmdDraw: r->args.draw = *(const struct vkCmdDraw_params *)params; break;
++    case unix_vkCmdDrawIndexed: r->args.indexed = *(const struct vkCmdDrawIndexed_params *)params; break;
++    case unix_vkCmdDrawIndirect: r->args.indirect = *(const struct vkCmdDrawIndirect_params *)params; break;
++    case unix_vkCmdDrawIndexedIndirect: r->args.indirect_indexed = *(const struct vkCmdDrawIndexedIndirect_params *)params; break;
++    case unix_vkCmdDispatch: r->args.dispatch = *(const struct vkCmdDispatch_params *)params; break;
++    case unix_vkCmdPushConstants:
++    {
++        const struct vkCmdPushConstants_params *p = params;
++        if (!p->size || p->size > PW_VK_DRAW_BYTES || !p->pValues) return FALSE;
++        list->used_words += (p->size + 7) / 8;
++        r->args.push = *p;
++        memcpy(storage, p->pValues, p->size);
++        r->args.push.pValues = storage;
++        break;
++    }
++    case unix_vkCmdBindDescriptorSets:
++    {
++        const struct vkCmdBindDescriptorSets_params *p = params;
++        count = p->descriptorSetCount;
++        if (!count || !p->pDescriptorSets || count > (PW_VK_DRAW_BYTES / sizeof(UINT64)) ||
++            p->dynamicOffsetCount > 2 * ((PW_VK_DRAW_BYTES / sizeof(UINT64)) - count) ||
++            (p->dynamicOffsetCount && !p->pDynamicOffsets)) return FALSE;
++        list->used_words += count + (p->dynamicOffsetCount + 1) / 2;
++        r->args.sets = *p;
++        memcpy(storage, p->pDescriptorSets, count * sizeof(VkDescriptorSet));
++        r->args.sets.pDescriptorSets = (const VkDescriptorSet *)storage;
++        r->args.sets.pDynamicOffsets = NULL;
++        if (p->dynamicOffsetCount)
++        {
++            memcpy(storage + count, p->pDynamicOffsets, p->dynamicOffsetCount * sizeof(UINT32));
++            r->args.sets.pDynamicOffsets = (const UINT32 *)(storage + count);
++        }
++        break;
++    }
++    case unix_vkCmdBindVertexBuffers:
++    {
++        const struct vkCmdBindVertexBuffers_params *p = params;
++        count = p->bindingCount;
++        if (!count || !p->pBuffers || !p->pOffsets || count > (PW_VK_DRAW_BYTES / sizeof(UINT64)) / 2) return FALSE;
++        list->used_words += count * 2;
++        r->args.vertex = *p;
++        memcpy(storage, p->pBuffers, count * sizeof(VkBuffer));
++        memcpy(storage + count, p->pOffsets, count * sizeof(VkDeviceSize));
++        r->args.vertex.pBuffers = (const VkBuffer *)storage;
++        r->args.vertex.pOffsets = (const VkDeviceSize *)(storage + count);
++        break;
++    }
++    case unix_vkCmdSetViewport:
++    {
++        const struct vkCmdSetViewport_params *p = params;
++        if (!p->viewportCount || !p->pViewports || p->viewportCount > PW_VK_DRAW_BYTES / sizeof(VkViewport))
++            return FALSE;
++        list->used_words += p->viewportCount * sizeof(VkViewport) / sizeof(UINT64);
++        r->args.viewport = *p;
++        memcpy(storage, p->pViewports, p->viewportCount * sizeof(VkViewport));
++        r->args.viewport.pViewports = (const VkViewport *)storage;
++        break;
++    }
++    case unix_vkCmdSetScissor:
++    {
++        const struct vkCmdSetScissor_params *p = params;
++        if (!p->scissorCount || !p->pScissors || p->scissorCount > PW_VK_DRAW_BYTES / sizeof(VkRect2D))
++            return FALSE;
++        list->used_words += p->scissorCount * sizeof(VkRect2D) / sizeof(UINT64);
++        r->args.scissor = *p;
++        memcpy(storage, p->pScissors, p->scissorCount * sizeof(VkRect2D));
++        r->args.scissor.pScissors = (const VkRect2D *)storage;
++        break;
++    }
++    default: return FALSE;
++    }
++    r->code = code;
++    return TRUE;
++}
++
++/* The loader supplies a constant opcode. Specialize each encoder here so
++ * the common append needs neither a dispatcher nor the replay stack frame. */
++static inline __attribute__((always_inline)) NTSTATUS pw_vk_draw_call(unsigned int code, void *params)
++{
++    VkCommandBuffer buffer;
++    struct pw_vk_draw_list *list;
++
++    memcpy(&buffer, params, sizeof(buffer));
++    list = buffer->draws;
++    if (list && code != unix_vkBeginCommandBuffer && code != unix_vkResetCommandBuffer &&
++        draw_encode(list, code, params))
++    {
++        /* Leave room for the largest possible next payload. */
++        if (++list->count < PW_VK_DRAW_MAX &&
++            list->used_words <= ARRAY_SIZE(list->storage) - PW_VK_DRAW_BYTES / sizeof(UINT64))
++            return STATUS_SUCCESS;
++        return pw_vk_draw_boundary(code, params, TRUE);
++    }
++    return pw_vk_draw_boundary(code, params, FALSE);
++}
++#endif
+-- 
+2.43.0
+

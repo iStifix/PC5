@@ -1,0 +1,141 @@
+From effbde4f3886ac652cd4119a8fb9bd9abaffe0fb Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 15 Dec 2026 02:13:20 +0700
+Subject: [PATCH] radv/ps5: complete large direct-memory buffers with a bounded
+ UMA tail
+
+Only extend ordinary split allocations at the exact next virtual address. On pressure, use the existing anonymous-memory GPU access grant with a shared cap and a reserve for libc. Leave sparse, replay and shader windows alone. The shader ABI and cache contents are unchanged.
+
+PC5-Cache-Compatible: yes
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 73 ++++++++++++++++---
+ 1 file changed, 64 insertions(+), 9 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index eaa8319..4d83481 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -23,9 +23,8 @@
+ #if defined(__PROSPERO__)
+ #include <ps5platform/agc.h>
+ #include <ps5platform/kernel.h>
+-#else
+-#include <sys/mman.h>
+ #endif
++#include <sys/mman.h>
+ 
+ /* A first-fit allocator over a range of fixed-size granules, one bit each. The
+  * console places buffers the GPU reaches through full addresses in a region it
+@@ -286,14 +285,57 @@ radv_ps5_memory_available_bytes(void)
+ /* At most this many blocks behind one buffer. */
+ #define RADV_PS5_MAX_BLOCKS 32
+ 
++/* Under direct-memory pressure, one ordinary multi-block buffer may
++ * finish with GPU-visible anonymous pages. No second buffer or copy.
++ * Never force an address: the granule map does not reserve kernel VA.
++ * Serialize only these rare tail allocations and protect libc headroom. */
++#define RADV_PS5_FLEX_RESERVE (UINT64_C(96) << 20)
++#define RADV_PS5_FLEX_LIMIT (UINT64_C(128) << 20)
++static simple_mtx_t radv_ps5_flex_lock = SIMPLE_MTX_INITIALIZER;
++static uint64_t radv_ps5_flex_bytes;
++
++static bool
++radv_ps5_flex_tail(void *hint, uint64_t bytes)
++{
++   size_t available;
++   bool ok = false;
++   if (!bytes || bytes > RADV_PS5_FLEX_LIMIT)
++      return false;
++
++   simple_mtx_lock(&radv_ps5_flex_lock);
++   if (bytes <= RADV_PS5_FLEX_LIMIT - radv_ps5_flex_bytes &&
++       !sceKernelAvailableFlexibleMemorySize(&available) && available >= RADV_PS5_FLEX_RESERVE + bytes) {
++      void *at = mmap(hint, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++      if (at != MAP_FAILED) {
++         /* Anonymous pages use the same GPU access grant as an imported
++          * host pointer. Recheck the reserve against other libc clients. */
++         if (at == hint && radv_ps5_memory_grant_gpu(at, bytes) &&
++             !sceKernelAvailableFlexibleMemorySize(&available) && available >= RADV_PS5_FLEX_RESERVE) {
++            radv_ps5_flex_bytes += bytes;
++            ok = true;
++         } else {
++            sceKernelMunmap(at, bytes);
++         }
++      }
++   }
++   simple_mtx_unlock(&radv_ps5_flex_lock);
++   return ok;
++}
++
+ /* Blocks taken for a buffer, given back: unmapped and released. */
+ static void
+ radv_ps5_blocks_give(uint8_t *base, const struct radv_ps5_block *blocks, uint32_t count)
+ {
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < count; i++) {
+-      sceKernelMunmap(base + at, blocks[i].bytes);
+-      sceKernelReleaseDirectMemory(blocks[i].physical, blocks[i].bytes);
++      int32_t rc = sceKernelMunmap(base + at, blocks[i].bytes);
++      if (blocks[i].physical >= 0) {
++         sceKernelReleaseDirectMemory(blocks[i].physical, blocks[i].bytes);
++      } else if (!rc) {
++         simple_mtx_lock(&radv_ps5_flex_lock);
++         radv_ps5_flex_bytes -= blocks[i].bytes;
++         simple_mtx_unlock(&radv_ps5_flex_lock);
++      }
+       at += blocks[i].bytes;
+    }
+ }
+@@ -312,7 +354,8 @@ radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5
+ {
+    const uint64_t unit = MAX2(alignment, RADV_PS5_LARGE_BYTES);
+    const int64_t pool = sceKernelGetDirectMemorySize();
+-   struct radv_ps5_block blocks[RADV_PS5_MAX_BLOCKS];
++   struct radv_ps5_block blocks[RADV_PS5_MAX_BLOCKS + 1];
++   bool map_failed = false;
+    uint32_t count = 0;
+    uint64_t done = 0, size = bytes / 2 / unit * unit;
+ 
+@@ -345,9 +388,10 @@ radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5
+          continue;
+       }
+       void *address = base + done;
+-      if (sceKernelMapDirectMemory(&address, size, RADV_PS5_PROTECTION, 0, physical, alignment) != 0 ||
+-          address != base + done) {
+-         if (address != NULL && address != base + done)
++      int32_t rc = sceKernelMapDirectMemory(&address, size, RADV_PS5_PROTECTION, 0, physical, alignment);
++      if (rc || address != base + done) {
++         map_failed = true;
++         if (!rc && address != NULL)
+             sceKernelMunmap(address, size);
+          sceKernelReleaseDirectMemory(physical, size);
+          break;
+@@ -355,8 +399,18 @@ radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5
+       blocks[count++] = (struct radv_ps5_block){.physical = physical, .bytes = size};
+       done += size;
+    }
++   /* Only extend a successfully mapped direct prefix. A placement error
++    * is not a shortage of physical memory. Never mask one by remapping. */
++   const uint64_t tail = bytes - done;
++   if (!map_failed && done && tail && bytes >= (UINT64_C(32) << 20) && radv_ps5_flex_tail(base + done, tail)) {
++      blocks[count++] = (struct radv_ps5_block){.physical = -1, .bytes = tail};
++      done += tail;
++   }
+    struct radv_ps5_block *kept = done == bytes ? malloc(count * sizeof(*kept)) : NULL;
+    if (!kept) {
++      if (bytes >= (UINT64_C(32) << 20))
++         fprintf(stderr, "radv/ps5: split refused bytes=%" PRIu64 " direct=%" PRIu64
++                         " blocks=%u map_failed=%d\n", bytes, bytes - tail, count, map_failed);
+       radv_ps5_blocks_give(base, blocks, count);
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       return false;
+@@ -371,7 +425,8 @@ radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5
+       .blocks = kept,
+       .block_count = count,
+    };
+-   fprintf(stderr, "radv/ps5: %" PRIu64 " bytes of device memory taken in %u blocks\n", bytes, (unsigned)count);
++   fprintf(stderr, "radv/ps5: %" PRIu64 " bytes of device memory taken in %u blocks flex_bytes=%" PRIu64 "\n",
++           bytes, (unsigned)count, tail);
+    return true;
+ }
+ 

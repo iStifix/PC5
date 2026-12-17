@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the two generated 64-bit Wine Vulkan halves with a mock native driver."""
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+
+def part(text, start, end):
+    i = text.index(start)
+    return text[i:text.index(end, i)]
+
+
+def main():
+    base = Path(sys.argv[1]) / "dlls/winevulkan"
+    thunks = (base / "loader_thunks.h").read_text()
+    pe = (base / "pw_vk_batch_pe.c").read_text()
+    encoder = (base / "pw_vk_draw_pe.h").read_text()
+    unix = (base / "pw_vk_batch_unix.c").read_text()
+    header = (base / "pw_vk_batch.h").read_text()
+    init = part(pe, "static BOOL CALLBACK draw_init(", "NTSTATUS pw_vk_draw_boundary(")
+    assert "GetModuleFileName" not in init and "PW_VK_DRAW_PROBE" in init
+    body = part(header, "#define PW_VK_DRAW_PROBE", "#endif")
+    names = re.findall(r"struct (vkCmd\w+)_params ", body)
+    assert len(names) == 136 and len(set(names)) == len(names)
+    native = (base / "vulkan_thunks.c").read_text().split("NTSTATUS pw_vk_batch_dispatch_native(")[1]
+    direct = re.findall(r"cb->device->p_(vkCmd\w+)\(", native)
+    commands = set(re.findall(r"^    unix_(vkCmd\w+),", thunks, re.M))
+    assert len(direct) == 311 and set(direct) == commands
+    assert set(names).issubset(direct)
+    original = (base / "vulkan_thunks.c").read_text().split("NTSTATUS pw_vk_batch_dispatch_native(")[0]
+    for name in commands | {"vkEndCommandBuffer"}:
+        signature = f"thunk64_{name}(void *args)\n{{"
+        thunk_body = part(original, signature, "\n}").removeprefix(signature).strip()
+        expected = thunk_body.replace("vulkan_command_buffer_from_handle(params->commandBuffer)", "cb")
+        branch = native.split("case unix_" + name + ":", 1)[1].split("case unix_", 1)[0]
+        if any(field in thunk_body for field in ("params->result =", "conversion_context", "params->stateCommandBuffer")):
+            assert " ".join(expected.split()) in " ".join(branch.split()), name
+        else:
+            assert expected.splitlines()[-1].strip() in branch, name
+    assert "vkCmdPipelineBarrier" not in names and "vkCmdBuildAccelerationStructuresKHR" not in names
+    # Exercise the staged native branches using the exact generated signatures.
+    types = set()
+    cases = []
+    samples = []
+    members = []
+    stubs = []
+    functions = []
+    for index, name in enumerate(names):
+        fields = part(thunks, "struct " + name + "_params\n", "};").split("{", 1)[1]
+        fields = [line.strip().replace(" DECLSPEC_ALIGN(8)", "").rstrip(";")
+                  for line in fields.splitlines() if line.strip()]
+        args = ", ".join(fields)
+        values = [re.search(r"(\w+)$", field)[1] for field in fields]
+        expected = "cb->device->p_" + name + "(cb->host.command_buffer" + "".join(
+            ", params->" + field for field in values[1:]) + ");"
+        branch = part(native, "case unix_" + name + ":", "#else").split("#ifdef _WIN64")[1]
+        assert expected in " ".join(branch.split()), name
+        if index < 12:
+            assert expected in " ".join(unix.split()), name
+        else:
+            assert all("*" not in field for field in fields), name
+            types.update(field.split()[0] for field in fields[1:] if field.startswith("Vk"))
+            cases.append(f"case unix_{name}:\n{branch}\nreturn STATUS_SUCCESS;")
+            samples.append(f"    struct {name}_params p{index} = {{.commandBuffer = x}};\n"
+                           f"    assert(!pw_vk_draw_call(unix_{name}, &p{index}));")
+        members.append(f"    void (*p_{name})({args});")
+        functions.append(f"    .p_{name} = mock_{name},")
+        init = ", ".join("." + field + " = " + field for field in values)
+        stubs.append(f"static void mock_{name}({args}) {{\n"
+                     f"    struct {name}_params params = {{{init}}};\n"
+                     f"    assert(!mock_device(unix_{name}, &params));\n}}")
+    known = {"VkBuffer", "VkPipeline", "VkPipelineLayout", "VkDeviceSize", "VkIndexType",
+             "VkShaderStageFlags", "VkPipelineBindPoint"}
+    wide = {"VkAccelerationStructureNV", "VkDeviceAddress", "VkEvent", "VkGpaSessionAMD",
+            "VkImageView", "VkMemoryDecompressionMethodFlagsEXT", "VkPipelineStageFlags2",
+            "VkQueryPool", "VkShaderInstrumentationARM"}
+    aliases = [f"typedef {'uint64_t' if t in wide else 'uint32_t'} {t};" for t in sorted(types - known)]
+    code = "\n".join([
+        '#include "draw_types.h"', *aliases,
+        part(thunks, "enum unix_call", "};") + "};",
+        *(part(thunks, "struct " + name + "_params\n", "};") + "};" for name in names),
+        body,
+        "static NTSTATUS mock_device(unsigned int, void *);",
+        "struct device {", *members, "};", *stubs,
+        "static struct device driver = {", *functions, "};",
+        "struct vulkan_command_buffer { struct device *device; struct { VkCommandBuffer command_buffer; } host; };",
+        "static _Thread_local struct vulkan_command_buffer resolved;",
+        "static struct vulkan_command_buffer *vulkan_command_buffer_from_handle(VkCommandBuffer handle) {",
+        "    resolved.device = &driver; resolved.host.command_buffer = handle; return &resolved; }",
+        "static NTSTATUS pw_vk_batch_dispatch_native(unsigned int code, void *args, struct vulkan_command_buffer *cb) {",
+        "    assert(cb && cb->host.command_buffer == *(VkCommandBuffer *)args);",
+        "    switch (code) {", *cases, "    default: return mock_device(code, args); } }",
+        part(unix, "static NTSTATUS replay_draws(", "#endif"),
+        "static NTSTATUS mock_unix(unsigned int, void *);",
+        encoder,
+        part(pe, "enum draw_metric {", "NTSTATUS pw_vk_draw_boundary("),
+        part(pe, "NTSTATUS pw_vk_draw_boundary(", "#endif"),
+        "static void emit_scalar_records(VkCommandBuffer x) {", *samples, "}",
+    ])
+    with tempfile.TemporaryDirectory(prefix="pc5-draw-") as td:
+        work = Path(td)
+        (work / "draw.inc").write_text(code)
+        source = Path(__file__).with_suffix(".c").read_text()
+        defs, fixture = source.split('/* Generated command records */')
+        (work / "draw_types.h").write_text(defs)
+        (work / "test.c").write_text(fixture)
+        binary = work / "test"
+        subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        *shlex.split(os.getenv("CFLAGS", "-O2")), "-UNDEBUG", "-pthread",
+                        work / "test.c", "-o", binary], check=True)
+        subprocess.run([binary], check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    main()

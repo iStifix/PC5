@@ -1,0 +1,350 @@
+From 4798427feec1cabef9b11f3f5c5e097698bbfbec Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 15 Dec 2026 23:31:17 +0700
+Subject: [PATCH] radv/ps5: keep packet capture opt-in and shorten frame fence
+ wakeups
+
+Time host sync, WSI, calibration and query waits separately while keeping GPU clocks and cache statistics. The fast path emits no progress packets. RADV_PS5_CHECKPOINTS=1 or dense retains the full diagnostic path.
+
+PC5-Cache-Compatible: yes
+---
+ src/amd/vulkan/radv_query.c                  | 11 +++++
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c      | 30 ++++++++++++-
+ src/amd/vulkan/winsys/ps5/radv_ps5_latency.h | 14 ++++++
+ src/amd/vulkan/winsys/ps5/radv_ps5_sync.c    | 17 ++++++-
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c  | 16 ++++---
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h  |  1 +
+ src/vulkan/wsi/wsi_common_videoout.c         | 47 +++++++++++++++++++-
+ 7 files changed, 126 insertions(+), 10 deletions(-)
+ create mode 100644 src/amd/vulkan/winsys/ps5/radv_ps5_latency.h
+
+diff --git a/src/amd/vulkan/radv_query.c b/src/amd/vulkan/radv_query.c
+index 32b8a5b..16cdf7b 100644
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -2194,6 +2194,10 @@ radv_get_rel_timeout_for_query(VkQueryType type)
+    }
+ }
+ 
++#ifdef RADV_PS5
++#include "winsys/ps5/radv_ps5_winsys.h"
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount,
+                          size_t dataSize, void *pData, VkDeviceSize stride, VkQueryResultFlags flags)
+@@ -2207,6 +2211,9 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
+    if (vk_device_is_lost(&device->vk))
+       return VK_ERROR_DEVICE_LOST;
+ 
++#if defined(RADV_PS5) && PC5_TRACE
++   const uint64_t start_ns = os_time_get_nano();
++#endif
+    for (unsigned query_idx = 0; query_idx < queryCount; ++query_idx, data += stride) {
+       char *dest = data;
+       unsigned query = firstQuery + query_idx;
+@@ -2595,6 +2602,10 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
+    if (result == VK_ERROR_DEVICE_LOST)
+       vk_device_set_lost(&device->vk, "GetQueryPoolResults timed out");
+ 
++#if defined(RADV_PS5) && PC5_TRACE
++   p_atomic_add(&radv_ps5_latency.query_ns, os_time_get_nano() - start_ns);
++   p_atomic_inc(&radv_ps5_latency.query_calls);
++#endif
+    return result;
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 5717cab..51d125f 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -17,6 +17,9 @@
+ #include "sid.h"
+ #include "radv_ps5_trace.h"
+ 
++struct radv_ps5_latency radv_ps5_latency;
++const bool radv_ps5_latency_enabled = PC5_TRACE;
++
+ #if PC5_TRACE
+ struct radv_ps5_rt_counts radv_ps5_rt;
+ 
+@@ -37,9 +40,24 @@ enum { PS5_DEP, PS5_LOCK, PS5_PLAN, PS5_TRACE_PLAN, PS5_CLAIM, PS5_ASSEMBLE, PS5
+ static uint64_t submit_ns[PS5_PHASES], submit_parts, submit_words;
+ static uint64_t submit_gap_ns, last_submit_end;
+ 
++static void
++radv_ps5_report_latency(void)
++{
++   /* Host threads can overlap. The flip wait is also a sync wait. */
++#define READ(field) ((unsigned long long)p_atomic_read_relaxed(&radv_ps5_latency.field))
++   fprintf(stderr, "radv/ps5: latency acquire_us=%llu acquire_calls=%llu present_us=%llu present_calls=%llu"
++           " flip_us=%llu sync_us=%llu sync_calls=%llu clock_us=%llu clock_calls=%llu"
++           " query_us=%llu query_calls=%llu idle_submits=%llu\n",
++           READ(acquire_ns) / 1000, READ(acquire_calls), READ(present_ns) / 1000, READ(present_calls),
++           READ(flip_ns) / 1000, READ(sync_ns) / 1000, READ(sync_calls), READ(clock_ns) / 1000,
++           READ(clock_calls), READ(query_ns) / 1000, READ(query_calls), READ(idle_submits));
++#undef READ
++}
++
+ static void
+ radv_ps5_report_phases(void)
+ {
++   radv_ps5_report_latency();
+    unsigned long long us[PS5_PHASES];
+    for (unsigned i = 0; i < PS5_PHASES; i++)
+       us[i] = p_atomic_read(&submit_ns[i]) / 1000;
+@@ -412,6 +430,9 @@ radv_ps5_read_gpu_clock(void)
+       simple_mtx_unlock(&queue->submit_lock);
+       return 0;
+    }
++#if PC5_TRACE
++   const uint64_t clock_begin = os_time_get_nano();
++#endif
+    *value = UINT64_MAX;
+    radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+    words[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
+@@ -433,6 +454,10 @@ radv_ps5_read_gpu_clock(void)
+          clock = 0;
+    }
+    simple_mtx_unlock(&queue->submit_lock);
++#if PC5_TRACE
++   p_atomic_add(&radv_ps5_latency.clock_ns, os_time_get_nano() - clock_begin);
++   p_atomic_inc(&radv_ps5_latency.clock_calls);
++#endif
+    return clock;
+ }
+ 
+@@ -959,6 +984,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    }
+    const uint64_t seq = queue->submitted_seq + 1;
+ #if PC5_TRACE
++   const bool idle_before = p_atomic_read(&queue->completed_seq) == seq - 1;
+    t[PS5_TRACE_PLAN] = os_time_get_nano();
+ #endif
+    struct radv_ps5_trace_slot *points =
+@@ -1056,6 +1082,8 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+       t[PS5_PHASES] = os_time_get_nano();
+       for (unsigned i = 0; i < PS5_PHASES; i++)
+          p_atomic_set(&submit_ns[i], p_atomic_read(&submit_ns[i]) + (t[i + 1] - t[i]));
++      if (idle_before)
++         p_atomic_inc(&radv_ps5_latency.idle_submits);
+       p_atomic_set(&submit_parts, p_atomic_read(&submit_parts) + parts);
+       p_atomic_set(&submit_words, p_atomic_read(&submit_words) + count);
+       /* Only the HUD can lower this maximum. No extra lock on submit. */
+@@ -1087,7 +1115,7 @@ radv_ps5_gpu_busy_ns(uint64_t *ns)
+    }
+ #endif
+ #if defined(ENABLE_SHADER_CACHE) && defined(RADV_PS5)
+-   if (queue && queue->checkpoints)
++   if (queue)
+       disk_cache_ps5_report();
+ #endif
+    if (!radv_ps5_platform_runs_gpu() || !queue || !queue->stamps.cpu)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_latency.h b/src/amd/vulkan/winsys/ps5/radv_ps5_latency.h
+new file mode 100644
+index 0000000..d78eb19
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_latency.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_LATENCY_H
++#define RADV_PS5_LATENCY_H
++#include <stdbool.h>
++#include <stdint.h>
++
++/* WSI is built separately from the AMD winsys and has no packet headers. */
++extern const bool radv_ps5_latency_enabled;
++struct radv_ps5_latency {
++   uint64_t acquire_ns, acquire_calls, present_ns, present_calls, flip_ns;
++   uint64_t sync_ns, sync_calls, clock_ns, clock_calls, query_ns, query_calls, idle_submits;
++};
++extern struct radv_ps5_latency radv_ps5_latency;
++#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+index 5e2db09..75d93fe 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -111,7 +111,7 @@ radv_ps5_wait_lost(struct vk_device *device)
+ }
+ 
+ static VkResult
+-radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
++radv_ps5_sync_wait_impl(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
+                         enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns)
+ {
+    struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
+@@ -187,6 +187,21 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
+    }
+ }
+ 
++static VkResult
++radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
++                        enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns)
++{
++#if PC5_TRACE
++   const uint64_t start = os_time_get_nano();
++#endif
++   VkResult result = radv_ps5_sync_wait_impl(device, wait_count, waits, flags, abs_timeout_ns);
++#if PC5_TRACE
++   p_atomic_add(&radv_ps5_latency.sync_ns, os_time_get_nano() - start);
++   p_atomic_inc(&radv_ps5_latency.sync_calls);
++#endif
++   return result;
++}
++
+ const struct vk_sync_type radv_ps5_sync_type = {
+    .size = sizeof(struct radv_ps5_sync),
+    .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_GPU_MULTI_WAIT |
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index d3156b6..81be719 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -72,17 +72,17 @@ radv_ps5_queue_create(void)
+    simple_mtx_init(&queue->reclaim_lock, mtx_plain);
+ #if PC5_TRACE
+    const char *mode = getenv("RADV_PS5_CHECKPOINTS");
+-   if (!mode)
+-      mode = "1";
++   /* Keep the queue clocks and disk stats for normal profiling. Only a
++    * packet capture should walk the whole stream and insert GPU writes. */
++#if defined(ENABLE_SHADER_CACHE) && defined(RADV_PS5)
++   disk_cache_ps5_enable_stats();
++#endif
+    if (mode && (!strcmp(mode, "1") || !strcmp(mode, "dense"))) {
+       const uint64_t bytes = (uint64_t)RADV_PS5_TRACE_SLOTS * RADV_PS5_TRACE_POINTS * sizeof(uint32_t);
+       struct radv_ps5_trace *trace = calloc(1, sizeof(*trace));
+       if (trace && radv_ps5_memory_alloc(bytes, RADV_PS5_PAGE_BYTES, true, &queue->point_memory)) {
+          trace->stride = !strcmp(mode, "dense") ? 1 : 16;
+          queue->checkpoints = trace;
+-#if defined(ENABLE_SHADER_CACHE) && defined(RADV_PS5)
+-         disk_cache_ps5_enable_stats();
+-#endif
+          fprintf(stderr, "radv/ps5: checkpoints enabled stride=%u slots=%u points=%u\n",
+                  trace->stride, RADV_PS5_TRACE_SLOTS, RADV_PS5_TRACE_POINTS);
+       } else {
+@@ -214,7 +214,10 @@ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
+  * rounding down so that a finite deadline never requests a longer nap. */
+ #define RADV_PS5_SPIN_NS UINT64_C(64000)
+ #define RADV_PS5_FIRST_SLEEP_US 64u
++/* A 1 ms polling interval consumes 6% of the 60 Hz frame period.
++ * Bound the last sleep for normal frames, then back off on long stalls. */
+ #define RADV_PS5_MAX_SLEEP_US 1000u
++#define RADV_PS5_FRAME_SLEEP_US 250u
+ 
+ /* Stall diagnostics use the existing per-submission timestamps. No new
+  * GPU packets, allocations or submit-lock acquisition on the wait path.
+@@ -306,7 +309,8 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
+          __builtin_ia32_pause();
+       } else {
+          radv_ps5_sleep_us((unsigned)MIN2(remaining_us, delay_us));
+-         delay_us = MIN2(2 * delay_us, RADV_PS5_MAX_SLEEP_US);
++         delay_us = MIN2(2 * delay_us, now - progress.since < UINT64_C(24000000) ?
++                                      RADV_PS5_FRAME_SLEEP_US : RADV_PS5_MAX_SLEEP_US);
+       }
+    }
+ }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 0d82e52..771683e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -229,6 +229,7 @@ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_cou
+                                      uint32_t signal_count, const struct vk_sync_signal *signals);
+ 
+ /* Direct memory held by every winsys in the process. */
++#include "radv_ps5_latency.h"
+ extern uint64_t radv_ps5_allocated_bytes;
+ #if PC5_TRACE
+ /* Successfully recorded commands across devices. Not submissions, GPU
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+index 7512d26..7e383d0 100644
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -73,6 +73,11 @@
+ #include "vk_util.h"
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
++
++#ifdef RADV_PS5
++#include "amd/vulkan/winsys/ps5/radv_ps5_latency.h"
++#include "util/u_atomic.h"
++#endif
+ #include "wsi_common_videoout_scale.h"
+ #include "wsi_common_videoout_takeover.h"
+ 
+@@ -643,6 +648,10 @@ videoout_flip_thread(void *data)
+       const uint64_t begin = os_time_get_nano();
+       const VkResult ready = wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
+       const uint64_t finished = os_time_get_nano();
++#ifdef RADV_PS5
++      if (radv_ps5_latency_enabled)
++         p_atomic_add(&radv_ps5_latency.flip_ns, finished - begin);
++#endif
+       if (finished - present.enqueued > UINT64_C(50000000) || ready != VK_SUCCESS) {
+          static uint64_t last_report;
+          if (ready != VK_SUCCESS || finished - last_report >= UINT64_C(500000000)) {
+@@ -1490,7 +1499,7 @@ videoout_hidden_out_of_date_locked(const struct wsi_videoout_swapchain *chain)
+ }
+ 
+ static VkResult
+-videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkAcquireNextImageInfoKHR *info,
++videoout_swapchain_acquire_next_image_impl(struct wsi_swapchain *wsi_chain, const VkAcquireNextImageInfoKHR *info,
+                                       uint32_t *image_index)
+ {
+    struct wsi_videoout_swapchain *chain = (struct wsi_videoout_swapchain *)wsi_chain;
+@@ -1562,6 +1571,23 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
+    }
+ }
+ 
++static VkResult
++videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkAcquireNextImageInfoKHR *info,
++                                      uint32_t *image_index)
++{
++#ifdef RADV_PS5
++   const uint64_t start = radv_ps5_latency_enabled ? os_time_get_nano() : 0;
++#endif
++   const VkResult result = videoout_swapchain_acquire_next_image_impl(wsi_chain, info, image_index);
++#ifdef RADV_PS5
++   if (radv_ps5_latency_enabled) {
++      p_atomic_add(&radv_ps5_latency.acquire_ns, os_time_get_nano() - start);
++      p_atomic_inc(&radv_ps5_latency.acquire_calls);
++   }
++#endif
++   return result;
++}
++
+ static VkResult
+ videoout_swapchain_release_images(struct wsi_swapchain *wsi_chain, uint32_t count, const uint32_t *indices)
+ {
+@@ -1578,7 +1604,7 @@ videoout_swapchain_release_images(struct wsi_swapchain *wsi_chain, uint32_t coun
+ }
+ 
+ static VkResult
+-videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image_index, uint64_t present_id,
++videoout_swapchain_queue_present_impl(struct wsi_swapchain *wsi_chain, uint32_t image_index, uint64_t present_id,
+                                  const VkPresentRegionKHR *damage)
+ {
+    struct wsi_videoout_swapchain *chain = (struct wsi_videoout_swapchain *)wsi_chain;
+@@ -1629,6 +1655,23 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image_index, uint64_t present_id,
++                                 const VkPresentRegionKHR *damage)
++{
++#ifdef RADV_PS5
++   const uint64_t start = radv_ps5_latency_enabled ? os_time_get_nano() : 0;
++#endif
++   const VkResult result = videoout_swapchain_queue_present_impl(wsi_chain, image_index, present_id, damage);
++#ifdef RADV_PS5
++   if (radv_ps5_latency_enabled) {
++      p_atomic_add(&radv_ps5_latency.present_ns, os_time_get_nano() - start);
++      p_atomic_inc(&radv_ps5_latency.present_calls);
++   }
++#endif
++   return result;
++}
++
+ static VkResult
+ videoout_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain, uint64_t present_id, uint64_t timeout)
+ {

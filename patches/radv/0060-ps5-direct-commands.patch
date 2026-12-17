@@ -1,0 +1,463 @@
+Subject: [PATCH] radv/ps5: dispatch common commands directly and consume buffer regions in place
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -8355,9 +8355,30 @@
+    }
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL
+-radv_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
+-                         VkIndexType indexType)
++static inline void
++radv_bind_index_range(struct radv_cmd_buffer *cmd_buffer, VkDeviceAddressRangeKHR range, VkIndexType index_type)
++{
++   struct radv_index_buffer_state *index_buffer = &cmd_buffer->state.index_buffer;
++
++   index_buffer->index_type = vk_to_index_type(index_type);
++   cmd_buffer->state.primitive_restart_index = radv_get_primitive_restart_index(index_type);
++
++   if (range.size) {
++      index_buffer->va = range.address;
++
++      const unsigned index_size = radv_get_vgt_index_size(index_buffer->index_type);
++      index_buffer->max_index_count = range.size / index_size;
++   } else {
++      index_buffer->va = 0;
++      index_buffer->max_index_count = 0;
++   }
++
++   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_INDEX_BUFFER;
++}
++
++static inline void
++radv_bind_index_buffer(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
++                       VkIndexType indexType)
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+    VK_FROM_HANDLE(radv_buffer, index_buffer, buffer);
+@@ -8371,36 +8392,29 @@
+       addr_range = vk_device_address_range(&index_buffer->vk, offset, size);
+    }
+ 
+-   const VkBindIndexBuffer3InfoKHR info = {
+-      .sType = VK_STRUCTURE_TYPE_BIND_INDEX_BUFFER_3_INFO_KHR,
+-      .addressRange = addr_range,
+-      .addressFlags = index_buffer ? index_buffer->vk.address_flags : 0,
+-      .indexType = indexType,
+-   };
+-
+-   radv_CmdBindIndexBuffer3KHR(commandBuffer, &info);
++   radv_bind_index_range(cmd_buffer, addr_range, indexType);
++}
++
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType)
++{
++   radv_bind_index_buffer(commandBuffer, buffer, offset, VK_WHOLE_SIZE, indexType);
++}
++#endif
++
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
++                         VkIndexType indexType)
++{
++   radv_bind_index_buffer(commandBuffer, buffer, offset, size, indexType);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer, const VkBindIndexBuffer3InfoKHR *pInfo)
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+-   struct radv_index_buffer_state *index_buffer = &cmd_buffer->state.index_buffer;
+-
+-   index_buffer->index_type = vk_to_index_type(pInfo->indexType);
+-   cmd_buffer->state.primitive_restart_index = radv_get_primitive_restart_index(pInfo->indexType);
+-
+-   if (pInfo->addressRange.size) {
+-      index_buffer->va = pInfo->addressRange.address;
+-
+-      int index_size = radv_get_vgt_index_size(vk_to_index_type(pInfo->indexType));
+-      index_buffer->max_index_count = pInfo->addressRange.size / index_size;
+-   } else {
+-      index_buffer->va = 0;
+-      index_buffer->max_index_count = 0;
+-   }
+-
+-   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_INDEX_BUFFER;
++   radv_bind_index_range(cmd_buffer, pInfo->addressRange, pInfo->indexType);
+ }
+ 
+ static void
+@@ -8601,6 +8615,25 @@
+    radv_flush_push_descriptors(cmd_buffer, descriptors_state);
+ }
+ 
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
++                             VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount,
++                             const VkWriteDescriptorSet *pDescriptorWrites)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   const VkPushDescriptorSetInfoKHR info = {
++      .sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR,
++      .layout = layout,
++      .set = set,
++      .descriptorWriteCount = descriptorWriteCount,
++      .pDescriptorWrites = pDescriptorWrites,
++   };
++
++   radv_push_descriptor_set(cmd_buffer, &info, pipelineBindPoint);
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo)
+ {
+@@ -8618,6 +8651,23 @@
+       radv_push_descriptor_set(cmd_buffer, pPushDescriptorSetInfo, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+    }
+ }
++
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
++                                         VkPipelineLayout layout, uint32_t set, const void *pData)
++{
++   const VkPushDescriptorSetWithTemplateInfoKHR info = {
++      .sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO_KHR,
++      .descriptorUpdateTemplate = descriptorUpdateTemplate,
++      .layout = layout,
++      .set = set,
++      .pData = pData,
++   };
++
++   radv_CmdPushDescriptorSetWithTemplate2KHR(commandBuffer, &info);
++}
++#endif
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdPushDescriptorSetWithTemplate2KHR(
+@@ -8646,13 +8696,30 @@
+    radv_flush_push_descriptors(cmd_buffer, descriptors_state);
+ }
+ 
++static inline void
++radv_push_constants(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags stages, uint32_t offset, uint32_t size,
++                    const void *values)
++{
++   memcpy(cmd_buffer->push_constants + offset, values, size);
++   cmd_buffer->push_constant_stages |= stages;
++}
++
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags,
++                      uint32_t offset, uint32_t size, const void *pValues)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   radv_push_constants(cmd_buffer, stageFlags, offset, size, pValues);
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *pPushConstantsInfo)
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+-   memcpy(cmd_buffer->push_constants + pPushConstantsInfo->offset, pPushConstantsInfo->pValues,
+-          pPushConstantsInfo->size);
+-   cmd_buffer->push_constant_stages |= pPushConstantsInfo->stageFlags;
++   radv_push_constants(cmd_buffer, pPushConstantsInfo->stageFlags, pPushConstantsInfo->offset, pPushConstantsInfo->size,
++                       pPushConstantsInfo->pValues);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -9989,6 +10056,23 @@
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+    radv_cmd_set_attachment_feedback_loop_enable(cmd_buffer, aspectMask);
+ }
++
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor, float depthBiasClamp,
++                     float depthBiasSlopeFactor)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   const struct radv_cmd_set_depth_bias_info info = {
++      .constant_factor = depthBiasConstantFactor,
++      .clamp = depthBiasClamp,
++      .slope_factor = depthBiasSlopeFactor,
++      .representation = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT,
++   };
++
++   radv_cmd_set_depth_bias(cmd_buffer, &info);
++}
++#endif
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdSetDepthBias2EXT(VkCommandBuffer commandBuffer, const VkDepthBiasInfoEXT *pDepthBiasInfo)
+@@ -16489,6 +16573,17 @@
+    radv_cmd_buffer_after_draw(cmd_buffer, RADV_CMD_FLAG_CS_PARTIAL_FLUSH);
+ }
+ 
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, uint32_t z)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct radv_dispatch_info info = {.blocks = {x, y, z}};
++
++   radv_compute_dispatch(cmd_buffer, &info);
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t base_x, uint32_t base_y, uint32_t base_z, uint32_t x,
+                      uint32_t y, uint32_t z)
+@@ -17547,6 +17642,26 @@
+ 
+    assert(cs->b->cdw <= cdw_max);
+ }
++
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdSetEvent(VkCommandBuffer commandBuffer, VkEvent _event, VkPipelineStageFlags stageMask)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   VK_FROM_HANDLE(radv_event, event, _event);
++
++   write_event(cmd_buffer, event, stageMask, 1);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdResetEvent(VkCommandBuffer commandBuffer, VkEvent _event, VkPipelineStageFlags stageMask)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   VK_FROM_HANDLE(radv_event, event, _event);
++
++   write_event(cmd_buffer, event, stageMask, 0);
++}
++#endif
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event, const VkDependencyInfo *pDependencyInfo)
+@@ -18263,6 +18378,15 @@
+ }
+ 
+ /* VK_AMD_buffer_marker */
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdWriteBufferMarkerAMD(VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage, VkBuffer dstBuffer,
++                             VkDeviceSize dstOffset, uint32_t marker)
++{
++   radv_CmdWriteBufferMarker2AMD(commandBuffer, pipelineStage, dstBuffer, dstOffset, marker);
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkBuffer dstBuffer,
+                               VkDeviceSize dstOffset, uint32_t marker)
+@@ -18345,6 +18469,26 @@
+    }
+ }
+ 
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
++                                      VkPipelineLayout layout, uint32_t firstSet, uint32_t setCount,
++                                      const uint32_t *pBufferIndices, const VkDeviceSize *pOffsets)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   const VkSetDescriptorBufferOffsetsInfoEXT info = {
++      .sType = VK_STRUCTURE_TYPE_SET_DESCRIPTOR_BUFFER_OFFSETS_INFO_EXT,
++      .layout = layout,
++      .firstSet = firstSet,
++      .setCount = setCount,
++      .pBufferIndices = pBufferIndices,
++      .pOffsets = pOffsets,
++   };
++
++   radv_set_descriptor_buffer_offsets(cmd_buffer, &info, pipelineBindPoint);
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
+                                        const VkSetDescriptorBufferOffsetsInfoEXT *pSetDescriptorBufferOffsetsInfo)
+@@ -18364,6 +18508,15 @@
+                                          VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+    }
+ }
++
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBindDescriptorBufferEmbeddedSamplersEXT(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
++                                                VkPipelineLayout layout, uint32_t set)
++{
++   /* As in the stage-based command, samplers are inlined at compile time. */
++}
++#endif
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
+diff --git a/src/amd/vulkan/radv_query.c b/src/amd/vulkan/radv_query.c
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -2837,6 +2837,27 @@
+    }
+ }
+ 
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags)
++{
++   radv_CmdBeginQueryIndexedEXT(commandBuffer, queryPool, query, flags, 0);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query)
++{
++   radv_CmdEndQueryIndexedEXT(commandBuffer, queryPool, query, 0);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdWriteTimestamp(VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage, VkQueryPool queryPool,
++                       uint32_t query)
++{
++   radv_CmdWriteTimestamp2(commandBuffer, pipelineStage, queryPool, query);
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
+                              VkQueryControlFlags flags, uint32_t index)
+diff --git a/src/amd/vulkan/meta/radv_meta_buffer.c b/src/amd/vulkan/meta/radv_meta_buffer.c
+--- a/src/amd/vulkan/meta/radv_meta_buffer.c
++++ b/src/amd/vulkan/meta/radv_meta_buffer.c
+@@ -379,12 +379,15 @@
+    }
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL
+-radv_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pCopyBufferInfo)
++/* Each entry point provides exactly one array. Specialize the loop on
++ * the caller's region layout and keep one meta scope per command. */
++static inline void
++radv_copy_buffer_regions(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkBuffer dstBuffer, uint32_t regionCount,
++                         const VkBufferCopy *regions, const VkBufferCopy2 *regions2)
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+-   VK_FROM_HANDLE(radv_buffer, src_buffer, pCopyBufferInfo->srcBuffer);
+-   VK_FROM_HANDLE(radv_buffer, dst_buffer, pCopyBufferInfo->dstBuffer);
++   VK_FROM_HANDLE(radv_buffer, src_buffer, srcBuffer);
++   VK_FROM_HANDLE(radv_buffer, dst_buffer, dstBuffer);
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+ 
+@@ -400,17 +403,35 @@
+    radv_cs_add_buffer(device->ws, cs->b, src_buffer->bo);
+    radv_cs_add_buffer(device->ws, cs->b, dst_buffer->bo);
+ 
+-   for (unsigned r = 0; r < pCopyBufferInfo->regionCount; r++) {
+-      const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[r];
+-      const uint64_t src_va = vk_buffer_address(&src_buffer->vk, region->srcOffset);
+-      const uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, region->dstOffset);
+-
+-      radv_copy_memory(cmd_buffer, src_va, dst_va, region->size, src_copy_flags, dst_copy_flags);
++   for (unsigned r = 0; r < regionCount; r++) {
++      const VkDeviceSize src_offset = regions ? regions[r].srcOffset : regions2[r].srcOffset;
++      const VkDeviceSize dst_offset = regions ? regions[r].dstOffset : regions2[r].dstOffset;
++      const VkDeviceSize size = regions ? regions[r].size : regions2[r].size;
++      const uint64_t src_va = vk_buffer_address(&src_buffer->vk, src_offset);
++      const uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, dst_offset);
++
++      radv_copy_memory(cmd_buffer, src_va, dst_va, size, src_copy_flags, dst_copy_flags);
+    }
+ 
+    radv_meta_end(cmd_buffer);
+ 
+    radv_resume_conditional_rendering(cmd_buffer);
++}
++
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdCopyBuffer(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkBuffer dstBuffer, uint32_t regionCount,
++                   const VkBufferCopy *pRegions)
++{
++   radv_copy_buffer_regions(commandBuffer, srcBuffer, dstBuffer, regionCount, pRegions, NULL);
++}
++#endif
++
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pCopyBufferInfo)
++{
++   radv_copy_buffer_regions(commandBuffer, pCopyBufferInfo->srcBuffer, pCopyBufferInfo->dstBuffer,
++                            pCopyBufferInfo->regionCount, NULL, pCopyBufferInfo->pRegions);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -800,6 +800,47 @@
+    add_entrypoints(b, &table, RADV_APP_DISPATCH_TABLE);
+ }
+ 
++#ifdef RADV_PS5
++/* Mesa's common commands dispatch through the outer device table. If a
++ * layer intercepts the newer command, keep the common path in each lower
++ * table too. Leave explicit interceptors of the legacy command intact. */
++static void
++radv_ps5_preserve_layer_dispatch(struct dispatch_table_builder *b)
++{
++   const struct vk_device_dispatch_table *outer = b->tables[RADV_DEVICE_DISPATCH_TABLE];
++
++   for (unsigned i = 0; i < RADV_DISPATCH_TABLE_COUNT; ++i) {
++      if (!b->initialized[i])
++         continue;
++
++      struct vk_device_dispatch_table *table = b->tables[i];
++#define KEEP_LAYER(legacy, target) \
++   if (outer->target != radv_##target && table->legacy == radv_##legacy) \
++      table->legacy = vk_common_##legacy
++
++      KEEP_LAYER(CmdBindVertexBuffers, CmdBindVertexBuffers2);
++      KEEP_LAYER(CmdBindDescriptorSets, CmdBindDescriptorSets2);
++      KEEP_LAYER(CmdBindIndexBuffer, CmdBindIndexBuffer2);
++      KEEP_LAYER(CmdDispatch, CmdDispatchBase);
++      KEEP_LAYER(CmdPushConstants, CmdPushConstants2);
++      KEEP_LAYER(CmdSetDepthBias, CmdSetDepthBias2EXT);
++      KEEP_LAYER(CmdPushDescriptorSetKHR, CmdPushDescriptorSet2KHR);
++      KEEP_LAYER(CmdPushDescriptorSetWithTemplateKHR, CmdPushDescriptorSetWithTemplate2KHR);
++      KEEP_LAYER(CmdSetDescriptorBufferOffsetsEXT, CmdSetDescriptorBufferOffsets2EXT);
++      KEEP_LAYER(CmdBindDescriptorBufferEmbeddedSamplersEXT, CmdBindDescriptorBufferEmbeddedSamplers2EXT);
++      KEEP_LAYER(CmdSetEvent, CmdSetEvent2);
++      KEEP_LAYER(CmdResetEvent, CmdResetEvent2);
++      KEEP_LAYER(CmdWriteBufferMarkerAMD, CmdWriteBufferMarker2AMD);
++      KEEP_LAYER(CmdBeginQuery, CmdBeginQueryIndexedEXT);
++      KEEP_LAYER(CmdEndQuery, CmdEndQueryIndexedEXT);
++      KEEP_LAYER(CmdWriteTimestamp, CmdWriteTimestamp2);
++      KEEP_LAYER(CmdCopyBuffer, CmdCopyBuffer2);
++
++#undef KEEP_LAYER
++   }
++}
++#endif
++
+ static void
+ init_dispatch_tables(struct radv_device *device, struct radv_physical_device *pdev)
+ {
+@@ -840,6 +881,9 @@
+    add_entrypoints(&b, &radv_device_entrypoints, RADV_DISPATCH_TABLE_COUNT);
+    add_entrypoints(&b, &wsi_device_entrypoints, RADV_DISPATCH_TABLE_COUNT);
+    add_entrypoints(&b, &vk_common_device_entrypoints, RADV_DISPATCH_TABLE_COUNT);
++#ifdef RADV_PS5
++   radv_ps5_preserve_layer_dispatch(&b);
++#endif
+ }
+ 
+ static VkResult

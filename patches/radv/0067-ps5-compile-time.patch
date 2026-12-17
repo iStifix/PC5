@@ -1,0 +1,213 @@
+Subject: [PATCH] radv/ps5: time completed shader backend calls on compiler threads
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -28,6 +28,9 @@
+ #include "radv_nir_to_llvm.h"
+ #include "radv_sdma.h"
+ #include "radv_shader_args.h"
++#ifdef RADV_PS5
++#include "winsys/ps5/radv_ps5_winsys.h"
++#endif
+ 
+ #include "ac_binary.h"
+ #include "ac_nir.h"
+@@ -3486,6 +3489,18 @@
+       key->vertex_robustness1 = 1u;
+ }
+ 
++/* Time the backend including its binary callback. Pipeline cache lookups,
++ * NIR preparation and GPU upload are separate stages. */
++#if defined(RADV_PS5) && PC5_TRACE
++#define RADV_TIME_BACKEND(call) do {                                      \
++   const struct radv_ps5_compile_start start = radv_ps5_begin_compile();   \
++   call;                                                                  \
++   radv_ps5_end_compile(start);                                           \
++} while (0)
++#else
++#define RADV_TIME_BACKEND(call) call
++#endif
++
+ struct radv_shader_binary *
+ radv_shader_nir_to_asm(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *pl_stage,
+                        struct nir_shader *const *shaders, int shader_count,
+@@ -3510,7 +3525,7 @@
+       radv_fill_llvm_compiler_options(&options, compiler_info, wgp_mode, dump_shader,
+                                       pl_stage->key.keep_executable_info);
+ 
+-      llvm_compile_shader(&options, info, shader_count, shaders, &binary, args);
++      RADV_TIME_BACKEND(llvm_compile_shader(&options, info, shader_count, shaders, &binary, args));
+ #else
+    if (false) {
+ #endif
+@@ -3519,8 +3534,8 @@
+       struct aco_compiler_options ac_opts;
+       radv_aco_fill_compiler_options(&ac_opts, compiler_info, &pl_stage->key, gfx_state, wgp_mode, dump_shader);
+       radv_aco_convert_shader_info(&ac_info, info, args, compiler_info);
+-      aco_compile_shader(&ac_opts, &ac_info, shader_count, shaders, &args->ac, &radv_aco_build_shader_binary,
+-                         (void **)&binary);
++      RADV_TIME_BACKEND(aco_compile_shader(&ac_opts, &ac_info, shader_count, shaders, &args->ac, &radv_aco_build_shader_binary,
++                         (void **)&binary));
+    }
+ 
+    binary->info = *info;
+@@ -3585,7 +3600,7 @@
+    bool wgp_mode = radv_should_use_wgp_mode(pdev->info.gfx_level, MESA_SHADER_COMPUTE, &stage.info);
+    radv_aco_fill_compiler_options(&ac_opts, &device->compiler_info, &stage_key, NULL, wgp_mode, dump_shader);
+ 
+-   aco_compile_trap_handler(&ac_opts, &ac_info, &stage.args.ac, &radv_aco_build_shader_binary, (void **)&binary);
++   RADV_TIME_BACKEND(aco_compile_trap_handler(&ac_opts, &ac_info, &stage.args.ac, &radv_aco_build_shader_binary, (void **)&binary));
+    binary->info = stage.info;
+ 
+    radv_postprocess_binary_config(&device->compiler_info, binary, &stage.args);
+@@ -3664,8 +3679,8 @@
+    stage_key.keep_executable_info = keep_shader_info;
+    radv_aco_convert_shader_info(&ac_info, &stage->info, &stage->args, compiler_info);
+    radv_aco_fill_compiler_options(&ac_opts, compiler_info, &stage_key, NULL, false, dump_shader);
+-   aco_compile_shader(&ac_opts, &ac_info, 1, &stage->nir, &stage->args.ac, &radv_aco_build_shader_binary,
+-                      (void **)&binary);
++   RADV_TIME_BACKEND(aco_compile_shader(&ac_opts, &ac_info, 1, &stage->nir, &stage->args.ac, &radv_aco_build_shader_binary,
++                      (void **)&binary));
+    binary->info = stage->info;
+ 
+    radv_postprocess_binary_config(compiler_info, binary, &stage->args);
+@@ -3730,8 +3745,8 @@
+    radv_aco_convert_shader_info(&ac_info, &stage.info, &stage.args, compiler_info);
+    radv_aco_fill_compiler_options(&ac_opts, compiler_info, &stage_key, &gfx_state, false, dump_shader);
+    radv_aco_convert_vs_prolog_key(&ac_prolog_info, key, &stage.args);
+-   aco_compile_vs_prolog(&ac_opts, &ac_info, &ac_prolog_info, &stage.args.ac, &radv_aco_build_shader_part,
+-                         (void **)&binary);
++   RADV_TIME_BACKEND(aco_compile_vs_prolog(&ac_opts, &ac_info, &ac_prolog_info, &stage.args.ac, &radv_aco_build_shader_part,
++                         (void **)&binary));
+ 
+    prolog = radv_shader_part_create(device, binary, stage.info.wave_size);
+    if (!prolog)
+@@ -3788,7 +3803,7 @@
+    radv_aco_convert_shader_info(&ac_info, &info, &args, compiler_info);
+    radv_aco_fill_compiler_options(&ac_opts, compiler_info, &stage_key, NULL, false, dump_shader);
+    radv_aco_convert_ps_epilog_key(&ac_epilog_info, key, &args);
+-   aco_compile_ps_epilog(&ac_opts, &ac_info, &ac_epilog_info, &args.ac, &radv_aco_build_shader_part, (void **)&binary);
++   RADV_TIME_BACKEND(aco_compile_ps_epilog(&ac_opts, &ac_info, &ac_epilog_info, &args.ac, &radv_aco_build_shader_part, (void **)&binary));
+ 
+    binary->info.spi_shader_col_format = key->spi_shader_col_format;
+    binary->info.cb_shader_mask = ac_get_cb_shader_mask(key->spi_shader_col_format);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -251,6 +251,89 @@
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
+       return UINT64_MAX;
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++/* Only the compiler backend touches these counters. Hash the native
++ * thread identity into cache-line-sized lanes. A registered thread owns
++ * its lane across calls. A pointer reused after thread exit is safe since
++ * all sums are process-wide and cumulative. */
++struct radv_ps5_compile_lane {
++   uintptr_t owner;
++   uint64_t calls, wall, cpu, invalid;
++} __attribute__((aligned(64)));
++
++static struct radv_ps5_compile_lane compile_lanes[128];
++static uint64_t compile_untracked;
++
++struct radv_ps5_compile_start
++radv_ps5_begin_compile(void)
++{
++   struct radv_ps5_compile_start start;
++   start.wall = os_time_get_nano();
++   start.cpu = radv_ps5_thread_clock();
++   return start;
++}
++
++static struct radv_ps5_compile_lane *
++radv_ps5_compile_lane(void)
++{
++   const uintptr_t self = (uintptr_t)pthread_self();
++   if (!self)
++      return NULL;
++   const unsigned first = (unsigned)((self >> 6) ^ (self >> 13));
++   for (unsigned i = 0; i < ARRAY_SIZE(compile_lanes); i++) {
++      struct radv_ps5_compile_lane *lane = &compile_lanes[(first + i) % ARRAY_SIZE(compile_lanes)];
++      uintptr_t owner = __atomic_load_n(&lane->owner, __ATOMIC_RELAXED);
++      if (owner == self || (!owner && __atomic_compare_exchange_n(&lane->owner, &owner, self, false,
++                                                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)))
++         return lane;
++   }
++   return NULL;
++}
++
++static inline void
++radv_ps5_compile_add(uint64_t *counter, uint64_t value)
++{
++   __atomic_store_n(counter, __atomic_load_n(counter, __ATOMIC_RELAXED) + value, __ATOMIC_RELAXED);
++}
++
++void
++radv_ps5_end_compile(struct radv_ps5_compile_start start)
++{
++   const uint64_t cpu = radv_ps5_thread_clock();
++   const uint64_t wall = os_time_get_nano();
++   struct radv_ps5_compile_lane *lane = radv_ps5_compile_lane();
++   if (!lane) {
++      __atomic_fetch_add(&compile_untracked, 1, __ATOMIC_RELAXED);
++      return;
++   }
++
++   if (wall < start.wall || cpu == UINT64_MAX || cpu < start.cpu || cpu - start.cpu > wall - start.wall) {
++      radv_ps5_compile_add(&lane->invalid, 1);
++      return;
++   }
++   radv_ps5_compile_add(&lane->wall, wall - start.wall);
++   radv_ps5_compile_add(&lane->cpu, cpu - start.cpu);
++   radv_ps5_compile_add(&lane->calls, 1);
++}
++
++/* HUD cadence only. Concurrent compiles can overlap in wall time.
++ * Failed clock pairs and exhausted lanes count as invalid, outside calls. */
++static void
++radv_ps5_report_compiles(void)
++{
++   uint64_t wall = 0, cpu = 0, calls = 0;
++   uint64_t invalid = __atomic_load_n(&compile_untracked, __ATOMIC_RELAXED);
++   for (unsigned i = 0; i < ARRAY_SIZE(compile_lanes); i++) {
++      const struct radv_ps5_compile_lane *lane = &compile_lanes[i];
++      calls += __atomic_load_n(&lane->calls, __ATOMIC_RELAXED);
++      wall += __atomic_load_n(&lane->wall, __ATOMIC_RELAXED);
++      cpu += __atomic_load_n(&lane->cpu, __ATOMIC_RELAXED);
++      invalid += __atomic_load_n(&lane->invalid, __ATOMIC_RELAXED);
++   }
++   fprintf(stderr, "radv/ps5: shader_compile calls=%llu wall_us=%llu cpu_us=%llu invalid=%llu\n",
++           (unsigned long long)calls, (unsigned long long)(wall / 1000), (unsigned long long)(cpu / 1000),
++           (unsigned long long)invalid);
+ }
+ 
+ void
+@@ -591,6 +674,7 @@
+ {
+    radv_ps5_report_spans();
+    radv_ps5_report_paths();
++   radv_ps5_report_compiles();
+    radv_ps5_report_cuts();
+    fprintf(stderr, "radv/ps5: buffer_transfers recorded=%llu\n",
+            (unsigned long long)p_atomic_read_relaxed(&radv_ps5_buffer_transfers));
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -44,6 +44,13 @@
+  * winsys of its own, but they all submit to the one queue, so the sequence
+  * numbers, the marker and the ring are the process's. */
+ #if PC5_TRACE
++struct radv_ps5_compile_start {
++   uint64_t wall, cpu;
++};
++
++struct radv_ps5_compile_start radv_ps5_begin_compile(void);
++void radv_ps5_end_compile(struct radv_ps5_compile_start start);
++
+ /* Disjoint portions of a confirmed pre-submit interval, in host ns. */
+ struct radv_ps5_feed {
+    uint64_t before_ready, same_thread, other_thread, cpu_min, cpu_max;

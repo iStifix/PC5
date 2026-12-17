@@ -1,0 +1,72 @@
+From 3262355a55cc6475b69c5d88d41545a7dee62241 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 15 Dec 2026 02:47:41 +0700
+Subject: [PATCH] radv/ps5: allow a whole small buffer in the remaining UMA
+ budget
+
+A 32 MiB allocation used a 2 MiB tail, then a 2.5 MiB request failed despite 202 MiB free in the flexible pool. Reuse the same lock, budget, GPU grant, exact address and lifetime management with or without a direct prefix. No changes to shader bytes or serialization.
+
+PC5-Cache-Compatible: yes
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 20 ++++++++++---------
+ 1 file changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 4d83481..d8f22be 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -285,8 +285,8 @@ radv_ps5_memory_available_bytes(void)
+ /* At most this many blocks behind one buffer. */
+ #define RADV_PS5_MAX_BLOCKS 32
+ 
+-/* Under direct-memory pressure, one ordinary multi-block buffer may
+- * finish with GPU-visible anonymous pages. No second buffer or copy.
++/* Under direct-memory pressure, an ordinary buffer can use GPU-visible
++ * anonymous pages for the remainder or the whole buffer. No copy.
+  * Never force an address: the granule map does not reserve kernel VA.
+  * Serialize only these rare tail allocations and protect libc headroom. */
+ #define RADV_PS5_FLEX_RESERVE (UINT64_C(96) << 20)
+@@ -357,9 +357,11 @@ radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5
+    struct radv_ps5_block blocks[RADV_PS5_MAX_BLOCKS + 1];
+    bool map_failed = false;
+    uint32_t count = 0;
+-   uint64_t done = 0, size = bytes / 2 / unit * unit;
++   /* The contiguous attempt already failed. Try a whole aligned prefix
++    * even for e.g. 2.5 MiB, where rounding half down would give zero. */
++   uint64_t done = 0, size = (bytes > unit && bytes < 2 * unit) ? unit : bytes / 2 / unit * unit;
+ 
+-   if (pool <= 0 || bytes <= unit)
++   if (pool <= 0 || !bytes || bytes > RADV_PS5_REGION_BYTES)
+       return false;
+    const uint32_t granules = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
+    const uint32_t granule =
+@@ -368,7 +370,7 @@ radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5
+       return false;
+    uint8_t *const base = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+ 
+-   while (done < bytes && count < RADV_PS5_MAX_BLOCKS) {
++   while (size && done < bytes && count < RADV_PS5_MAX_BLOCKS) {
+       const uint64_t left = bytes - done;
+       int64_t start = -1, physical = -1;
+       size_t largest = 0;
+@@ -399,16 +401,16 @@ radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5
+       blocks[count++] = (struct radv_ps5_block){.physical = physical, .bytes = size};
+       done += size;
+    }
+-   /* Only extend a successfully mapped direct prefix. A placement error
+-    * is not a shortage of physical memory. Never mask one by remapping. */
++   /* A direct prefix is optional. Placement failures remain fatal.
++    * The same accounting and rollback cover an all-flexible mapping. */
+    const uint64_t tail = bytes - done;
+-   if (!map_failed && done && tail && bytes >= (UINT64_C(32) << 20) && radv_ps5_flex_tail(base + done, tail)) {
++   if (!map_failed && tail && radv_ps5_flex_tail(base + done, tail)) {
+       blocks[count++] = (struct radv_ps5_block){.physical = -1, .bytes = tail};
+       done += tail;
+    }
+    struct radv_ps5_block *kept = done == bytes ? malloc(count * sizeof(*kept)) : NULL;
+    if (!kept) {
+-      if (bytes >= (UINT64_C(32) << 20))
++      if (bytes >= (UINT64_C(1) << 20))
+          fprintf(stderr, "radv/ps5: split refused bytes=%" PRIu64 " direct=%" PRIu64
+                          " blocks=%u map_failed=%d\n", bytes, bytes - tail, count, map_failed);
+       radv_ps5_blocks_give(base, blocks, count);

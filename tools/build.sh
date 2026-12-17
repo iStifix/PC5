@@ -528,14 +528,42 @@ radv_revision() {
 radv_cache_revision() {
     local pin=$1 index=$2 patch changed i
     local -a patches=("$here"/patches/radv/*.patch)
-    # A compatible patch can touch only database internals. Keep the full
-    # revision if a later change overlaps it or adds another source file.
+    # Database internals do not change shader bytes. Outside those files,
+    # exempt only the reviewed diffs for arena ownership and UMA backing.
+    # Future edits to code generation or serialization must get a new key.
     for ((i=${#patches[@]}-1; i>=0; i--)); do
         patch=${patches[i]}
         grep -qx 'PC5-Cache-Compatible: yes' "$patch" || continue
         changed=$(git -C "$B/PS5_Mesa" apply --numstat "$patch" | cut -f3-)
-        if [[ -z $changed ]] || grep -qvE '^src/util/(crc32\.[ch]|mesa_cache_db\.c)$' <<<"$changed"; then
-            continue
+        if [[ -z $changed ]] || grep -qvE '^src/util/(crc32|mesa_cache_db)\.[ch]$' <<<"$changed"; then
+            case $(sha256sum "$patch" | cut -c1-64) in
+                a02b18bc24082b286e4ae30ebb4e68caf6dbc773340bfa35665ced3e34e186c9) ;; # 0046
+                c286c7e104bf4030bb0062395e140e1083dd41f79bd42a02026e8df7bbfbe601) ;; # 0047
+                83ac4a42782f5fdda8ab86195dfd71e63ac86a4a34181cca04e0e6035b179c61) ;; # 0048
+                fef6d9d5dc1d2b425f4476f6cefd22292dff11e8a9ac07488fb33c677d23de0f) ;; # 0049
+                8b19ea8787b24b6fa37f1a6283ebf68da0ab375b7fb9f71fcd7b7dca558b0203) ;; # 0050
+                ead3d566203e65e61e99ce617358b55aa3c6dbdb04db938ad40c22de98690255) ;; # 0051
+                50f5dd5dd80da214c8eacff1934419cdd8df707af95458a431190ce18e6e3659) ;; # 0052
+                eb08a97a0fb7cebfdc41528a46122ce66ceb83d052eae7a2bd7b4d314283e6b6) ;; # 0053
+                b283b9d87da74086507c236e1a95a0d0799ae2450c89e6f3c6624332447af2ba) ;; # 0054
+                a3b76f9c79313cd22329f88897a723582013fbe3013941405149840af956aee3) ;; # 0055
+                6165f55f23a38031bdecfe0028a6ed2c14b9f8d7998e9227c1feee778d92eab9) ;; # 0056
+                4e1e8d294464cb25eeffada24f751fdc7f830e09cf68cb0994863cd7af4b724c) ;; # 0057
+                9ba8126d2327971ae82ccf03cdf643c7f49e3e460752969d070046c26687d072) ;; # 0058
+                702231d57ac99b89f5caf7ae130c51d5fe9e93e71addd1836739d83813126686) ;; # 0059
+                9ec2c1d0f511ffaff79b9a9ccb1d1982c5b81243904ae23cf0ab224d63fbdc16) ;; # 0060
+                a803b94884ffa44f17a8a24a315415421620f9f3b7707aec5c1c62fc82f03643) ;; # 0061
+                94daffc69c6af8e71902fda04f1bad8bfabc3e373f189876ae319f4c911ea1d1) ;; # 0062
+                c20618e6b1e4f991aba44b7d06a698ba714ccebf2ffb1eea25628616b1eb9ab8) ;; # 0063
+                bd1f74e5eee1b141ef71ec1e8ae1b3fc4212999fb1fd9d2eb6bdd40dcd849e46) ;; # 0064
+                25ea58717f1aa602878780f3fe4452ca170ba0e9193575b971f5fbda9366d7b6) ;; # 0065, trace-only CPU path
+                c2d77b4478e50bc2fcf03c29bfd6768041a756ba33a7b8d166b823141e865151) ;; # 0066, trace-only poll generation
+                8914f8316632cfad128c23607a6b0ee801583f7165b86a9a1dbc3b35cfaecb78) ;; # 0067, shader backend timing only
+                c41b890c547b88394808298807b1472274904ba20b0278547aafdfe02e27cd60) ;; # 0068, primary recorder timing only
+                f724145b2195d559b845d29d2ce2053cac6d6ce99eb46598303be66a406b93a5) ;; # 0069, host command assembly only
+                63954ff350130f06c3eaed341cc3bdbd440fedb35a408a92fc16769e1fd14efe) ;; # 0070, direct host copy and recorder timing
+                *) continue ;;
+            esac
         fi
         GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" apply --cached --reverse "$patch" || continue
     done

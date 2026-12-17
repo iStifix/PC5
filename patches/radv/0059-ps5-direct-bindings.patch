@@ -1,0 +1,137 @@
+Subject: [PATCH] radv/ps5: bind descriptor and vertex buffers directly from legacy commands
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -8251,10 +8251,10 @@
+    cmd_buffer->state.dirty |= RADV_CMD_DIRTY_VERTEX_BUFFER;
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL
+-radv_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+-                           const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes,
+-                           const VkDeviceSize *pStrides)
++static inline void
++radv_bind_vertex_buffers(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
++                         const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes,
++                         const VkDeviceSize *pStrides)
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+@@ -8276,6 +8276,23 @@
+       invalid |= radv_bind_vertex_range(cmd_buffer, firstBinding + i, addr_range, pStrides != NULL);
+    }
+    radv_finish_vertex_bindings(cmd_buffer, invalid);
++}
++
++#ifdef RADV_PS5
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
++                          const VkBuffer *pBuffers, const VkDeviceSize *pOffsets)
++{
++   radv_bind_vertex_buffers(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, NULL, NULL);
++}
++#endif
++
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
++                           const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes,
++                           const VkDeviceSize *pStrides)
++{
++   radv_bind_vertex_buffers(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -8403,6 +8420,14 @@
+       radv_cs_add_buffer(ws, cs->b, set->header.bo);
+ }
+ 
++static inline void
++radv_bind_set_if_needed(struct radv_cmd_buffer *cmd_buffer, struct radv_descriptor_state *state,
++                        VkPipelineBindPoint bind_point, struct radv_descriptor_set *set, unsigned idx)
++{
++   if (state->sets[idx] != set || !(state->valid & (1u << idx)))
++      radv_bind_descriptor_set(cmd_buffer, bind_point, set, idx);
++}
++
+ static void
+ radv_bind_descriptor_sets(struct radv_cmd_buffer *cmd_buffer, const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo,
+                           VkPipelineBindPoint bind_point)
+@@ -8424,12 +8449,18 @@
+ 
+       /* If the set is already bound we only need to update the
+        * (potentially changed) dynamic offsets. */
+-      if (descriptors_state->sets[set_idx] != set || !(descriptors_state->valid & (1u << set_idx))) {
+-         radv_bind_descriptor_set(cmd_buffer, bind_point, set, set_idx);
+-      }
+-
+-      for (unsigned j = 0; j < set->header.layout->dynamic_offset_count; ++j, ++dyn_idx) {
+-         const uint32_t dynamic_offset_start = layout->set[set_idx].dynamic_offset_start;
++      radv_bind_set_if_needed(cmd_buffer, descriptors_state, bind_point, set, set_idx);
++
++      /* All dynamic offsets are consumed in set order. Static trailing
++       * sets need only the normal handle and validity checks. */
++      if (dyn_idx == pBindDescriptorSetsInfo->dynamicOffsetCount)
++         continue;
++      const unsigned count = set->header.layout->dynamic_offset_count;
++      if (!count)
++         continue;
++
++      const uint32_t dynamic_offset_start = layout->set[set_idx].dynamic_offset_start;
++      for (unsigned j = 0; j < count; ++j, ++dyn_idx) {
+          unsigned idx = j + dynamic_offset_start;
+          uint32_t *dst = descriptors_state->dynamic_buffers + idx * 4;
+          assert(dyn_idx < pBindDescriptorSetsInfo->dynamicOffsetCount);
+@@ -8445,12 +8476,45 @@
+             ac_build_raw_buffer_descriptor(pdev->info.gfx_level, pdev->info.compiler_info.has_desc_resource_level, va,
+                                            size, dst);
+          }
+-
+-         descriptors_state->dynamic_descriptors_offsets[set_idx] = dynamic_offset_start;
+-         descriptors_state->dirty_dynamic = true;
+-      }
+-   }
+-}
++      }
++
++      descriptors_state->dynamic_descriptors_offsets[set_idx] = dynamic_offset_start;
++      descriptors_state->dirty_dynamic = true;
++   }
++}
++
++#ifdef RADV_PS5
++/* Legacy bind calls already identify a single pipeline bind point. Avoid
++ * converting it to a shader mask and dispatching through the device again. */
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
++                           VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
++                           const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount,
++                           const uint32_t *pDynamicOffsets)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++
++   if (descriptorSetCount == 1 && !dynamicOffsetCount) {
++      VK_FROM_HANDLE(radv_descriptor_set, set, pDescriptorSets[0]);
++      if (set) {
++         struct radv_descriptor_state *state = radv_get_descriptors_state(cmd_buffer, pipelineBindPoint);
++         radv_bind_set_if_needed(cmd_buffer, state, pipelineBindPoint, set, firstSet);
++      }
++      return;
++   }
++
++   const VkBindDescriptorSetsInfo info = {
++      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
++      .layout = layout,
++      .firstSet = firstSet,
++      .descriptorSetCount = descriptorSetCount,
++      .pDescriptorSets = pDescriptorSets,
++      .dynamicOffsetCount = dynamicOffsetCount,
++      .pDynamicOffsets = pDynamicOffsets,
++   };
++   radv_bind_descriptor_sets(cmd_buffer, &info, pipelineBindPoint);
++}
++#endif
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)

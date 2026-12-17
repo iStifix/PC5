@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 08:30:00 +0700
+Subject: [PATCH] Wine: learn short unbounded alert handoffs per waiting thread
+
+Probe before registering a sleeper. Only a pending alert observed during
+the probe raises the budget. Back off to direct parking after misses.
+
+diff --git a/wine/patches/1129-ntdll-ps5-adaptive-alerts.patch b/wine/patches/1129-ntdll-ps5-adaptive-alerts.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1129-ntdll-ps5-adaptive-alerts.patch
+@@ -0,0 +1,54 @@
++Subject: [PATCH] ntdll: probe unbounded PS5 alert waits before parking
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -4228,8 +4228,9 @@
++     {
++         pthread_mutex_t lock;
++         pthread_cond_t cond;
++         LONG alerted;
+++        int spin; /* Budget/cooldown hint, accessed only by the waiting thread. */
++         ULONGLONG signal_us;
++         struct ps5_wait_bucket *bucket;
++         struct ps5_wait_signal note;
++     } __attribute__((aligned(64))) p;
++@@ -4511,8 +4512,38 @@
++                 end = get_absolute_timeout( timeout );
++         }
++ 
+++        /* Probe only unbounded waits. The target remains CLEAR until the
+++         * usual registration CAS, so a sender can always leave a pending
+++         * alert, including in the interval between our last poll and CAS.
+++         * The hint occupies alignment padding. A recycled TID may inherit
+++         * a bounded probe or cooldown, never a wake decision. */
+++        if (!timeout)
+++        {
+++            int budget = entry->p.spin;
+++            if (budget < 0)
+++                entry->p.spin = budget + 1;
+++            else
+++            {
+++                int remaining = budget ? budget : 24;
+++
+++                do
+++                {
+++                    __asm__ __volatile__( "pause" );
+++                    if (__atomic_load_n( &entry->p.alerted, __ATOMIC_ACQUIRE ) == PS5_PENDING)
+++                    {
+++                        __atomic_store_n( &entry->p.alerted, PS5_CLEAR, __ATOMIC_RELEASE );
+++                        entry->p.spin = 48;
+++                        return STATUS_ALERTED;
+++                    }
+++                } while (--remaining);
+++                /* A successful run gets one more short attempt on a miss.
+++                 * Park directly on the next seven waits after a cold miss. */
+++                entry->p.spin = budget == 48 ? 0 : -7;
+++            }
+++        }
+++
++         pthread_mutex_lock( &entry->p.lock );
++         /* A sender may have published an alert while we acquired the lock. */
++         if (!__atomic_compare_exchange_n( &entry->p.alerted, &expected, PS5_SLEEPING, 0,
++                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
++         {

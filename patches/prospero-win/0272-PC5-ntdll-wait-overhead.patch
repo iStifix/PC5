@@ -1,0 +1,72 @@
+From 8bee00e3dbaacb0cae689ddc612539f1f0e41f68 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 02:33:23 +0700
+Subject: [PATCH] Wine: reduce shared cache line traffic in address waits and
+ avoid unused yield queries
+
+---
+ .../1119-ntdll-ps5-reduce-wait-overhead.patch | 52 +++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+ create mode 100644 wine/patches/1119-ntdll-ps5-reduce-wait-overhead.patch
+
+diff --git a/wine/patches/1119-ntdll-ps5-reduce-wait-overhead.patch b/wine/patches/1119-ntdll-ps5-reduce-wait-overhead.patch
+new file mode 100644
+index 0000000..a808be0
+--- /dev/null
++++ b/wine/patches/1119-ntdll-ps5-reduce-wait-overhead.patch
+@@ -0,0 +1,52 @@
++Subject: [PATCH] ntdll: reduce contended queue writes and skip unused yield accounting
++
++diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
++--- a/dlls/ntdll/sync.c
+++++ b/dlls/ntdll/sync.c
++@@ -829,7 +829,7 @@
++     DWORD tid;
++ };
++ 
++-struct futex_queue
+++struct DECLSPEC_ALIGN(64) futex_queue
++ {
++     struct list queue;
++     LONG lock;
++@@ -847,12 +847,15 @@
++ static void spin_lock( LONG *lock )
++ {
++     while (InterlockedCompareExchange( lock, -1, 0 ))
++-        YieldProcessor();
+++    {
+++        /* Poll with shared reads until a new acquisition can succeed. */
+++        do YieldProcessor(); while (ReadNoFence( lock ));
+++    }
++ }
++ 
++ static void spin_unlock( LONG *lock )
++ {
++-    InterlockedExchange( lock, 0 );
+++    WriteRelease( lock, 0 );
++ }
++ 
++ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -3035,8 +3035,14 @@
++ 
++         /* Note that we yield after establishing the desired timeout, but
++            we only care about the result of the yield for zero timeouts */
++-        status = NtYieldExecution();
++-        if (!when) return status;
+++        if (!when) return NtYieldExecution();
+++#if defined(__PROSPERO__) && defined(HAVE_SCHED_YIELD)
+++        /* The deadline is already fixed. Only zero delays use the switch
+++         * accounting returned by NtYieldExecution. */
+++        sched_yield();
+++#else
+++        NtYieldExecution();
+++#endif
++ 
++         for (;;)
++         {
+-- 
+2.43.0
+

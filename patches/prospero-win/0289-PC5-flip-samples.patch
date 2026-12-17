@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 05:40:00 +0700
+Subject: [PATCH] PC5: trace bounded flip intervals per HUD report
+
+Report microseconds between successful flip submissions in order. Keep the
+existing histogram for all intervals and expose overflow for offline checks.
+Format the snapshot only after releasing the flip lock.
+
+diff --git a/wine/ps5/pw_pc5_pacing.h b/wine/ps5/pw_pc5_pacing.h
+--- a/wine/ps5/pw_pc5_pacing.h
++++ b/wine/ps5/pw_pc5_pacing.h
+@@ -3,13 +3,22 @@
+ #define PW_PC5_PACING_H
+ 
+ #include <stdint.h>
+ #include <string.h>
++
++#if PC5_TRACE
++enum { PW_PC5_FLIP_CAPACITY = 256 };
++#endif
+ 
+ /* Count consecutive successful flips using one clock. A capped histogram
+  * preserves the real maximum and the number of long gaps independently. */
+ typedef struct PwPc5Pacing {
+     uint32_t ms[129];
+     uint32_t count, over25, over50, max_us;
++#if PC5_TRACE
++    /* Keep the first intervals in order. The histogram covers overflow too. */
++    uint32_t over33, lost;
++    uint64_t flip_us[PW_PC5_FLIP_CAPACITY];
++#endif
+ } PwPc5Pacing;
+ 
+ static inline void pw_pc5_pacing_note(PwPc5Pacing *s, uint64_t ns)
+@@ -17,7 +26,12 @@
+     uint64_t us = ns / 1000;
+     unsigned index = us >= 128000 ? 128 : (unsigned)((us + 500) / 1000);
+     ++s->ms[index];
++#if PC5_TRACE
++    if (s->count < PW_PC5_FLIP_CAPACITY) s->flip_us[s->count] = us;
++    else ++s->lost;
++    if (us > 33000) ++s->over33;
++#endif
+     ++s->count;
+     if (us > 25000) ++s->over25;
+     if (us > 50000) ++s->over50;
+     if (us > s->max_us) s->max_us = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -411,7 +411,7 @@
+     sceVideoOutCursorSetPosition(handle, 1, x, y);
+ }
+ 
+-/* RADV flips with its output's lock held, so only the count is kept here:
++/* RADV flips with its output's lock held. Only collect counters and intervals here:
+  * the counter is drawn from the title's loop (pw_pc5_hud_tick), which takes
+  * the cursor's lock before RADV's, as pw_videoout_cursor does. */
+ int __wrap_sceVideoOutSubmitFlip(int32_t handle, int32_t buffer_index, uint32_t mode, int64_t argument);
+@@ -491,7 +491,27 @@
+     return percent;
+ }
+ 
++#if PC5_TRACE
++/* One write per line. The zero-based offset lets readers reject partial reports. */
++static void pc5_log_flips(unsigned hud, const PwPc5Pacing *sample)
++{
++    const unsigned kept = sample->count - sample->lost;
++    enum { per_line = 10 };
++    for (unsigned first = 0; first < kept; first += per_line) {
++        char values[per_line * 21 + 1];  /* 20 decimal digits and a comma */
++        size_t used = 0;
++        for (unsigned i = first; i < kept && i < first + per_line; ++i) {
++            int n = snprintf(values + used, sizeof(values) - used, "%s%llu", i == first ? "" : ",",
++                             (unsigned long long)sample->flip_us[i]);
++            if (n < 0 || (size_t)n >= sizeof(values) - used) return;
++            used += (size_t)n;
++        }
++        fprintf(stderr, "pw_pc5_hud: flips hud=%u first=%u us=%s\n", hud, first, values);
++    }
++}
++#endif
++
+ /* From the title's loop: the overlay, once a second, with the frames shown
+  * since and their average time, the GPU's share of the second, and a line
+  * in the log with them. */
+ void pw_pc5_hud_tick(void);
+@@ -514,7 +534,11 @@
+         if (!pc5.second_at) {
+             pc5.second_at = now;
+             pc5.second_flips = pc5.flips;
++#if PC5_TRACE
++            /* Exclude intervals that ended before the first HUD baseline. */
++            memset(&pc5.pacing, 0, sizeof(pc5.pacing));
++#endif
+             show = pc5.hud_lines && !pc5.hud_enabled;
+             second = 2;   /* the GPU's time starts being counted */
+         } else if (now - pc5.second_at >= 1000000000u) {
+             uint64_t frames = pc5.flips - pc5.second_flips, elapsed = now - pc5.second_at;
+@@ -548,10 +572,13 @@
+                      (unsigned long long)fallbacks, (unsigned long long)other, (unsigned long long)submits,
+                      (unsigned long long)backing_us, (unsigned long long)clear_us);
+         fprintf(stderr, "pw_pc5_hud: second fps=%u frame_us=%u gpu=%d cpu=%d busiest_cpu=%d "
+-                        "p50_ms=%u p95_ms=%u p99_ms=%u max_us=%u over25=%u over50=%u%s\n",
++                        "p50_ms=%u p95_ms=%u p99_ms=%u max_us=%u over25=%u over50=%u "
++                        "hud=%u over33=%u flip_count=%u flip_lost=%u%s\n",
+                 stats.fps, (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent, stats.cpu_top_percent,
+                 pw_pc5_pacing_percentile(&sample, 50), pw_pc5_pacing_percentile(&sample, 95),
+-                pw_pc5_pacing_percentile(&sample, 99), sample.max_us, sample.over25, sample.over50, counters);
++                pw_pc5_pacing_percentile(&sample, 99), sample.max_us, sample.over25, sample.over50,
++                stats.seconds, sample.over33, sample.count, sample.lost, counters);
++        pc5_log_flips(stats.seconds, &sample);
+     }
+ #endif
+     if (show) {

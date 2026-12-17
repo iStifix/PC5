@@ -1,0 +1,193 @@
+Subject: [PATCH] radv/ps5: share large immutable command copies across active queue participants
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -253,6 +253,7 @@
+ 
+ /* Completion: the sequence the GPU has run up to, read from the marker. */
+ uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *queue);
++bool radv_ps5_help_copy(void);
+ /* Track progress only while an actual GPU submission is outstanding.
+  * A not-yet-submitted host signal has no GPU deadline. */
+ struct radv_ps5_progress {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -340,6 +340,10 @@
+       if (now - progress.since < RADV_PS5_SPIN_NS || !remaining_us) {
+          __builtin_ia32_pause();
+       } else {
++         /* A finite timeout must not inherit copy latency. Poll again
++          * immediately after helping instead of sleeping as well. */
++         if (abs_timeout_ns == OS_TIMEOUT_INFINITE && radv_ps5_help_copy())
++            continue;
+          radv_ps5_sleep_us((unsigned)MIN2(remaining_us, delay_us));
+          delay_us = MIN2(2 * delay_us, now - progress.since < UINT64_C(24000000) ?
+                                       RADV_PS5_FRAME_SLEEP_US : RADV_PS5_MAX_SLEEP_US);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -890,6 +890,8 @@
+       cs->base.cdw = 0;
+       return;
+    }
++   /* A natural scheduling point, outside the per-draw encoder. */
++   radv_ps5_help_copy();
+    /* The current chunk is finished as it stands: every packet RADV writes
+     * checks for its space first, so none straddles two chunks. */
+    const struct radv_ps5_cs_chunk done = {
+@@ -946,6 +948,8 @@
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    assert(cs->base.cdw <= cs->base.reserved_dw || cs->status != VK_SUCCESS);
++   if (!cs->is_secondary && cs->status == VK_SUCCESS)
++      radv_ps5_help_copy();
+ #if PC5_TRACE
+    if (!cs->is_secondary && cs->status == VK_SUCCESS) {
+       const bool fresh = !cs->ready_ns;
+@@ -1453,13 +1457,121 @@
+    return true;
+ }
+ 
++/* submit_lock serializes the single queue's copy producer. Helpers only
++ * touch immutable input and disjoint ranges of an unsubmitted claim.
++ * Low bits denote available slices. High bits pin both source and target
++ * until that helper has finished writing. No extra workers or wakeups. */
++#define PS5_COPY_SLICE_DW 16384u
++#define PS5_COPY_AVAILABLE 0xffffu
++static struct {
++   unsigned state;
++   uint32_t *dst;
++   const uint32_t *src;
++   unsigned cooldown;
++} __attribute__((aligned(64))) ps5_copy;
++
++#if PC5_TRACE
++static struct {
++   uint64_t offers, words, assisted, shared_words, wait_ns, delayed;
++} __attribute__((aligned(64))) ps5_copy_stats;
++
++/* Only the submit_lock owner writes these counters. */
++static inline void
++radv_ps5_copy_add(uint64_t *dst, uint64_t delta)
++{
++   __atomic_store_n(dst, __atomic_load_n(dst, __ATOMIC_RELAXED) + delta, __ATOMIC_RELAXED);
++}
++#endif
++
++/* A failed CAS costs one attempt. Even an identical mask on a later
++ * submission is safe: read the pointers only after pinning the CURRENT
++ * offer. All reservations are taken from the high end of the prefix. */
++bool
++radv_ps5_help_copy(void)
++{
++   unsigned state = __atomic_load_n(&ps5_copy.state, __ATOMIC_RELAXED);
++   const unsigned available = state & PS5_COPY_AVAILABLE;
++   if (!available)
++      return false;
++   const unsigned index = 31u - __builtin_clz(available);
++   const unsigned bit = 1u << index;
++   const unsigned busy = bit << 16;
++   if (!__atomic_compare_exchange_n(&ps5_copy.state, &state, (state ^ bit) | busy, false,
++                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++      return false;
++
++   const unsigned offset = index * PS5_COPY_SLICE_DW;
++   memcpy(ps5_copy.dst + offset, ps5_copy.src + offset, PS5_COPY_SLICE_DW * sizeof(uint32_t));
++   __atomic_fetch_and(&ps5_copy.state, ~busy, __ATOMIC_ACQ_REL);
++   return true;
++}
++
++static void
++radv_ps5_copy_large(uint32_t *dst, const uint32_t *src, uint32_t words)
++{
++   /* Keep at least half the copy on the owner. Align the offer to a
++    * destination cache line, leaving any tail to the owner. */
++   const unsigned tail = ((uintptr_t)(dst + words) >> 2) & 15u;
++   const unsigned slices = MIN2(16u, (words - tail) / (2u * PS5_COPY_SLICE_DW));
++   if (!slices || ps5_copy.cooldown) {
++      if (ps5_copy.cooldown)
++         ps5_copy.cooldown--;
++      memcpy(dst, src, (size_t)words * sizeof(uint32_t));
++      return;
++   }
++   const unsigned prefix = words - tail - slices * PS5_COPY_SLICE_DW;
++   ps5_copy.src = src + prefix;
++   ps5_copy.dst = dst + prefix;
++   __atomic_store_n(&ps5_copy.state, (1u << slices) - 1u, __ATOMIC_RELEASE);
++   memcpy(dst, src, (size_t)prefix * sizeof(uint32_t));
++   /* Close the offer in one RMW. Unclaimed pieces are contiguous. */
++   const unsigned pending = __atomic_fetch_and(&ps5_copy.state, ~PS5_COPY_AVAILABLE, __ATOMIC_ACQ_REL);
++   const unsigned remaining = __builtin_ctz(~(pending & PS5_COPY_AVAILABLE));
++   if (remaining)
++      memcpy(dst + prefix, src + prefix, (size_t)remaining * PS5_COPY_SLICE_DW * sizeof(uint32_t));
++   if (tail)
++      memcpy(dst + words - tail, src + words - tail, tail * sizeof(uint32_t));
++
++   /* Never allow a late helper to race barrier binding or the GPU.
++    * Only a helper already copying data can keep this offer pinned. */
++   if ((pending >> 16) && __atomic_load_n(&ps5_copy.state, __ATOMIC_ACQUIRE)) {
++#if PC5_TRACE
++      const uint64_t start = os_time_get_nano();
++#endif
++      unsigned spins = 0;
++      while (__atomic_load_n(&ps5_copy.state, __ATOMIC_ACQUIRE)) {
++         if (++spins < 128)
++            __builtin_ia32_pause();
++         else {
++            ps5_copy.cooldown = 64;
++            radv_ps5_sleep_us(1);
++         }
++      }
++#if PC5_TRACE
++      radv_ps5_copy_add(&ps5_copy_stats.wait_ns, os_time_get_nano() - start);
++      if (ps5_copy.cooldown)
++         radv_ps5_copy_add(&ps5_copy_stats.delayed, 1);
++#endif
++   }
++#if PC5_TRACE
++   radv_ps5_copy_add(&ps5_copy_stats.offers, 1);
++   radv_ps5_copy_add(&ps5_copy_stats.words, words);
++   if (remaining < slices) {
++      radv_ps5_copy_add(&ps5_copy_stats.assisted, 1);
++      radv_ps5_copy_add(&ps5_copy_stats.shared_words, (slices - remaining) * PS5_COPY_SLICE_DW);
++   }
++#endif
++}
++
+ /* Only links written by the PS5 recording path are followed. Normal
+  * submissions pay one copy per chunk plus two immediates and the cleared
+  * link per render barrier. The source stays reusable by other submissions. */
+ static inline uint32_t *
+ radv_ps5_copy_chunk(uint32_t *at, const struct radv_ps5_cs_chunk *piece, uint32_t *value)
+ {
+-   if (piece->cdw)
++   if (piece->cdw >= 2 * PS5_COPY_SLICE_DW)
++      radv_ps5_copy_large(at, piece->words, piece->cdw);
++   else if (piece->cdw)
+       memcpy(at, piece->words, (size_t)piece->cdw * sizeof(*at));
+    uint32_t link = piece->barriers.first;
+    while (link) {
+@@ -1734,6 +1846,8 @@
+ #if PC5_TRACE
+    t[1] = os_time_get_nano();
+ #endif
++   /* This submitter would otherwise queue behind the active producer. */
++   radv_ps5_help_copy();
+    simple_mtx_lock(&queue->submit_lock);
+ #if PC5_TRACE
+    t[2] = os_time_get_nano();
+@@ -1998,6 +2112,11 @@
+ #if PC5_TRACE
+    if (queue) {
+       radv_ps5_report_phases();
++#define COPY_STAT(field) ((unsigned long long)p_atomic_read_relaxed(&ps5_copy_stats.field))
++      fprintf(stderr, "radv/ps5: copy_work offers=%llu words=%llu assisted=%llu shared_words=%llu"
++              " wait_us=%llu delayed=%llu\n", COPY_STAT(offers), COPY_STAT(words), COPY_STAT(assisted),
++              COPY_STAT(shared_words), COPY_STAT(wait_ns) / 1000, COPY_STAT(delayed));
++#undef COPY_STAT
+       radv_ps5_report_rt();
+    }
+ #endif

@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 06:20:00 +0700
+Subject: [PATCH] Wine: give each recording its own batch ordinal and publish work in groups
+
+diff --git a/wine/ps5/vulkan/pw_vk_batch.h b/wine/ps5/vulkan/pw_vk_batch.h
+--- a/wine/ps5/vulkan/pw_vk_batch.h
++++ b/wine/ps5/vulkan/pw_vk_batch.h
+@@ -64,6 +64,9 @@
+     /* Descriptor and vertex payloads share the original 1536-byte
+      * budget. Flush independently when either records or payloads fill. */
+     UINT64 storage[192];
++    /* Private PE suffix. The negotiated Unix payload ends at storage. */
++    UINT32 pending_batches;
++    UINT32 sample_phase;
+ };
+ #endif
+ #ifndef _WIN64
+diff --git a/wine/ps5/vulkan/pw_vk_batch_pe.c b/wine/ps5/vulkan/pw_vk_batch_pe.c
+--- a/wine/ps5/vulkan/pw_vk_batch_pe.c
++++ b/wine/ps5/vulkan/pw_vk_batch_pe.c
+@@ -602,15 +602,28 @@
+ #undef METRIC
+ }
+ 
+-/* Only the externally synchronized recording thread owns this count.
+- * Publish at a threshold of 16 full packets. A global ordinal still selects
+- * exactly the same timed calls, including across command-buffer migration. */
++/* A command buffer can move between workers. Keep the sampling phase
++ * with the recording, not the thread. Publish bounded deltas only after
++ * successful replay. A publication may cross a reporting boundary. */
+ static void publish_draw_records(struct pw_vk_draw_list *list)
+ {
+-    if (list->pending_records)
++    UINT32 pending = list->pending_batches;
++    LONG64 previous;
++    if (!pending) return;
++    InterlockedExchangeAdd64(&draw_records, list->pending_records);
++    previous = InterlockedExchangeAdd64(&draw_batches, pending);
++    list->pending_batches = 0;
++    list->pending_records = 0;
++    if (((UINT64)previous & 65535u) + pending >= 65536u)
+     {
+-        InterlockedExchangeAdd64(&draw_records, list->pending_records);
+-        list->pending_records = 0;
++        UINT64 records = (UINT64)InterlockedExchangeAdd64(&draw_records, 0);
++        WINE_MESSAGE("PC5 Vulkan draw batch calls=%llu records=%llu\n", (UINT64)previous + pending, records);
++        WINE_MESSAGE("PC5 Vulkan replay samples=%llu ticks=%llu frequency=%llu commands=%llu tails=%llu\n",
++                     (UINT64)InterlockedExchangeAdd64(&sample_calls, 0),
++                     (UINT64)InterlockedExchangeAdd64(&sample_ticks, 0), (UINT64)draw_frequency.QuadPart,
++                     (UINT64)InterlockedExchangeAdd64(&sample_records, 0),
++                     (UINT64)InterlockedExchangeAdd64(&sample_tails, 0));
++        report_draw_mix();
+     }
+ }
+ 
+@@ -639,6 +652,8 @@
+             {
+                 buffer->draws->version = PW_VK_DRAW_LIST;
+                 buffer->draws->pending_records = 0;
++                buffer->draws->pending_batches = 0;
++                buffer->draws->sample_phase = (UINT32)((UINT64)buffer >> 4) * 2654435769u;
+             }
+         }
+     }
+@@ -657,10 +672,8 @@
+     if (count)
+     {
+         LARGE_INTEGER start = {0}, end = {0};
+-        LONG64 batches = InterlockedIncrement64(&draw_batches);
+-        /* Mix the ordinal to avoid sampling a fixed slot in a repeated frame. */
+-        UINT32 slot = (UINT32)batches * 2654435769u;
+-        BOOL sampled = (slot >> 26) == 0 && draw_frequency.QuadPart && QueryPerformanceCounter(&start);
++        UINT32 phase = list->sample_phase + 2654435769u;
++        BOOL sampled = (phase >> 26) == 0 && draw_frequency.QuadPart && QueryPerformanceCounter(&start);
+         list->tail_code = code;
+         list->tail_args = recorded ? NULL : params;
+         status = WINE_UNIX_CALL(unix_pw_vk_batch, list);
+@@ -670,10 +683,9 @@
+         list->used_words = 0;
+         if (!status)
+         {
++            list->sample_phase = phase;
++            list->pending_batches++;
+             list->pending_records += count;
+-            if (list->pending_records >= PW_VK_DRAW_MAX * 16 || code == unix_vkEndCommandBuffer ||
+-                !(batches & 65535))
+-                publish_draw_records(list);
+             if (sampled)
+             {
+                 sample_draw_mix(list, count, code, recorded);
+@@ -682,17 +694,9 @@
+                 if (!recorded) InterlockedIncrement64(&sample_tails);
+                 InterlockedIncrement64(&sample_calls);
+             }
+-            if (!(batches & 65535))
+-            {
+-                UINT64 records = (UINT64)InterlockedExchangeAdd64(&draw_records, 0);
+-                WINE_MESSAGE("PC5 Vulkan draw batch calls=%llu records=%llu\n", (UINT64)batches, records);
+-                WINE_MESSAGE("PC5 Vulkan replay samples=%llu ticks=%llu frequency=%llu commands=%llu tails=%llu\n",
+-                             (UINT64)InterlockedExchangeAdd64(&sample_calls, 0),
+-                             (UINT64)InterlockedExchangeAdd64(&sample_ticks, 0), (UINT64)draw_frequency.QuadPart,
+-                             (UINT64)InterlockedExchangeAdd64(&sample_records, 0),
+-                             (UINT64)InterlockedExchangeAdd64(&sample_tails, 0));
+-                report_draw_mix();
+-            }
++            if (list->pending_batches >= 32 || list->pending_records >= PW_VK_DRAW_MAX * 16 ||
++                code == unix_vkEndCommandBuffer)
++                publish_draw_records(list);
+             return recorded ? STATUS_SUCCESS : list->tail_status;
+         }
+         else
+@@ -700,7 +704,6 @@
+             unsigned int i;
+             /* A format refusal happens before any record is run. */
+             if (status != STATUS_INVALID_PARAMETER) ExitProcess(3);
+-            InterlockedExchangeAdd64(&draw_batches, -1);
+             for (i = 0; i < count; ++i)
+                 WINE_UNIX_CALL(list->records[i].code, &list->records[i].args);
+         }

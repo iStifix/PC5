@@ -1,0 +1,66 @@
+Subject: [PATCH] radv/ps5: avoid framebuffer waits for buffer-only copies and fills
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -17251,8 +17251,26 @@
+       for (uint32_t i = 0; i < dep_info->bufferMemoryBarrierCount; i++) {
+          const VkBufferMemoryBarrier2 *barrier = &dep_info->pBufferMemoryBarriers[i];
+          src_stage_mask |= barrier->srcStageMask;
+-         src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
+-                                                     NULL, barrier->pNext);
++         enum radv_cmd_flush_bits buffer_src =
++            radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL, NULL,
++                                      barrier->pNext);
++#ifdef RADV_PS5
++         /* Copy and clear to a VkBuffer use compute or CP DMA on this queue.
++          * Keep the stage waits and L2 actions, but avoid a color/depth
++          * release and parser wait for this buffer's transfer. Filter the
++          * local flags before combining them with other dependencies. */
++         const VkPipelineStageFlags2 transfer_stages =
++            VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++         if (cmd_buffer->qf == RADV_QUEUE_GENERAL && barrier->srcAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT &&
++             (barrier->srcStageMask & transfer_stages) && !(barrier->srcStageMask & ~transfer_stages) &&
++             barrier->srcQueueFamilyIndex == barrier->dstQueueFamilyIndex && !barrier->pNext) {
++            buffer_src &= ~RADV_CMD_FLUSH_AND_INV_FRAMEBUFFER;
++#if PC5_TRACE
++            p_atomic_inc(&radv_ps5_buffer_transfers);
++#endif
++         }
++#endif
++         src_flush_bits |= buffer_src;
+          dst_stage_mask |= barrier->dstStageMask;
+          dst_flush_bits |= radv_get_dst_access_flush(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask, NULL,
+                                                      NULL, barrier->pNext);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -240,6 +240,7 @@
+    uint64_t direct, indirect, indirect2;
+ };
+ extern struct radv_ps5_rt_counts radv_ps5_rt;
++extern uint64_t radv_ps5_buffer_transfers;
+ #endif
+ void radv_ps5_buffer_times(uint64_t *backing_us, uint64_t *clear_us);
+ bool radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -42,6 +42,7 @@
+ enum { PS5_DEP, PS5_LOCK, PS5_PLAN, PS5_TRACE_PLAN, PS5_CLAIM, PS5_ASSEMBLE, PS5_AGC, PS5_PHASES };
+ static uint64_t submit_ns[PS5_PHASES], submit_parts, submit_words;
+ static uint64_t submit_gap_ns, last_submit_end;
++uint64_t radv_ps5_buffer_transfers;
+ 
+ /* Compare consecutive successful submissions at the same point under
+  * submit_lock. Intervals include driver work and may overlap GPU execution.
+@@ -232,6 +233,8 @@
+ radv_ps5_report_phases(void)
+ {
+    radv_ps5_report_spans();
++   fprintf(stderr, "radv/ps5: buffer_transfers recorded=%llu\n",
++           (unsigned long long)p_atomic_read_relaxed(&radv_ps5_buffer_transfers));
+    radv_ps5_report_latency();
+    radv_ps5_report_submit_cpu();
+    unsigned long long us[PS5_PHASES];

@@ -1,0 +1,180 @@
+Subject: [PATCH] radv/ps5: sample the recorder and observer of accepted idle windows
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -76,6 +76,9 @@
+       uint32_t words, parts, streams, waits;
+ #if PC5_TRACE
+       uint64_t observed_ns, before_submit_ns;
++      uint64_t poll_seq, poll_ns, poll_cpu, poll_thread;
++      uint64_t begin_ns, recorder, finalizer, submitter, observer;
++      uint64_t observed_cpu, begin_cpu;
+       struct radv_ps5_feed feed;
+       struct radv_ps5_feed recording;
+       uint64_t earlier_ns, prefix_min_ns, prefix_max_ns;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -346,7 +346,7 @@
+    struct radv_ps5_feed feed;
+    struct radv_ps5_feed recording;
+    uint64_t unknown_ns, unmarked_ns;
+-   uint64_t earlier_ns, incomplete_ns, prefix_min_ns, prefix_max_ns;
++   uint64_t earlier_ns, incomplete_ns, prefix_min_ns, prefix_max_ns, prefix_count;
+ };
+ /* Intersect [ready, entry] with the confirmed idle window [observed,
+  * entry]. First split at finalization, then split that prefix at begin.
+@@ -441,6 +441,52 @@
+ radv_ps5_gpu_span(uint32_t words)
+ {
+    return &gpu_spans[words < 4096 ? 0 : words < 65536 ? 1 : 2];
++}
++
++/* One writer under submit_lock. A HUD tick drains a bounded snapshot.
++ * Release the read cursor before formatting so slow logging cannot block
++ * submission. Time is monotonic ns on both ends, CPU is per pthread. */
++struct ps5_path_sample {
++   uint64_t seq, size, observed, begin, ready, entry;
++   uint64_t observer, recorder, finalizer, submitter, cpu0, cpu1;
++};
++#define PS5_PATH_SLOTS 64
++static struct ps5_path_sample path_samples[PS5_PATH_SLOTS];
++static unsigned path_write, path_read, path_draining, path_lost;
++
++static void
++radv_ps5_push_path(struct ps5_path_sample sample)
++{
++   const unsigned write = __atomic_load_n(&path_write, __ATOMIC_RELAXED);
++   if (write - __atomic_load_n(&path_read, __ATOMIC_ACQUIRE) >= PS5_PATH_SLOTS) {
++      __atomic_fetch_add(&path_lost, 1, __ATOMIC_RELAXED);
++      return;
++   }
++   path_samples[write % PS5_PATH_SLOTS] = sample;
++   __atomic_store_n(&path_write, write + 1, __ATOMIC_RELEASE);
++}
++
++static void
++radv_ps5_report_paths(void)
++{
++   if (__atomic_exchange_n(&path_draining, 1, __ATOMIC_ACQUIRE))
++      return;
++   const unsigned end = __atomic_load_n(&path_write, __ATOMIC_ACQUIRE);
++   unsigned read = __atomic_load_n(&path_read, __ATOMIC_RELAXED);
++   while (read != end) {
++      const struct ps5_path_sample s = path_samples[read % PS5_PATH_SLOTS];
++      __atomic_store_n(&path_read, ++read, __ATOMIC_RELEASE);
++#define FIELD64(x) ((unsigned long long)s.x)
++      fprintf(stderr, "radv/ps5: cpu_path seq=%llu size=%llu observed=%llu begin=%llu ready=%llu entry=%llu"
++              " observer=%llu recorder=%llu finalizer=%llu submitter=%llu cpu0=%llu cpu1=%llu\n",
++              FIELD64(seq), FIELD64(size), FIELD64(observed), FIELD64(begin), FIELD64(ready), FIELD64(entry),
++              FIELD64(observer), FIELD64(recorder), FIELD64(finalizer), FIELD64(submitter), FIELD64(cpu0), FIELD64(cpu1));
++#undef FIELD64
++   }
++   const unsigned lost = __atomic_exchange_n(&path_lost, 0, __ATOMIC_RELAXED);
++   if (lost)
++      fprintf(stderr, "radv/ps5: path_lost count=%u\n", lost);
++   __atomic_store_n(&path_draining, 0, __ATOMIC_RELEASE);
+ }
+ 
+ static void
+@@ -477,6 +523,19 @@
+                   radv_ps5_accumulate_feed(&span->recording, r);
+                   if (r->before_ready) {
+                      const uint64_t earlier = queue->trace[slot].earlier_ns;
++                     const uint64_t begin = queue->trace[slot].begin_ns;
++                     p_atomic_add(&span->prefix_count, 1);
++                     /* Sample a common part of the monotonic second with Wine.
++                      * Retire only after checking both timestamp domains. */
++                     if (begin >= r->before_ready && begin % 1000000000ull < 200000000ull) {
++                        radv_ps5_push_path((struct ps5_path_sample){
++                           seq, (uint64_t)(span - gpu_spans), begin - r->before_ready, begin,
++                           begin + r->same_thread + r->other_thread, begin - r->before_ready + total,
++                           queue->trace[slot].observer, queue->trace[slot].recorder,
++                           queue->trace[slot].finalizer, queue->trace[slot].submitter,
++                           queue->trace[slot].observed_cpu, queue->trace[slot].begin_cpu
++                        });
++                     }
+                      if (earlier <= r->before_ready)
+                         p_atomic_add(&span->earlier_ns, earlier);
+                      else
+@@ -520,9 +579,9 @@
+               SPAN(recording.other_thread) / 1000, SPAN(recording.cpu_min) / 1000,
+               SPAN(recording.cpu_max) / 1000, SPAN(unmarked_ns) / 1000);
+       fprintf(stderr, "radv/ps5: gpu_prefix size=%u earlier_us=%llu incomplete_us=%llu"
+-              " cpu_min_us=%llu cpu_max_us=%llu\n",
++              " cpu_min_us=%llu cpu_max_us=%llu prefix_count=%llu\n",
+               i, SPAN(earlier_ns) / 1000, SPAN(incomplete_ns) / 1000,
+-              SPAN(prefix_min_ns) / 1000, SPAN(prefix_max_ns) / 1000);
++              SPAN(prefix_min_ns) / 1000, SPAN(prefix_max_ns) / 1000, SPAN(prefix_count));
+ #undef SPAN
+    }
+ }
+@@ -531,6 +590,7 @@
+ radv_ps5_report_phases(void)
+ {
+    radv_ps5_report_spans();
++   radv_ps5_report_paths();
+    radv_ps5_report_cuts();
+    fprintf(stderr, "radv/ps5: buffer_transfers recorded=%llu\n",
+            (unsigned long long)p_atomic_read_relaxed(&radv_ps5_buffer_transfers));
+@@ -1653,6 +1713,20 @@
+          const uint64_t prefix = queue->trace[audit].recording.before_ready;
+          if (prefix) {
+             queue->trace[audit].earlier_ns = radv_ps5_earlier_recording(submit, observed, latest->begin_ns);
++            queue->trace[audit].begin_ns = latest->begin_ns;
++            if (latest->begin_ns % 1000000000ull < 200000000ull) {
++               queue->trace[audit].recorder = latest->begin_thread;
++               queue->trace[audit].finalizer = latest->ready_thread;
++               queue->trace[audit].submitter = (uintptr_t)pthread_self();
++               queue->trace[audit].begin_cpu = latest->begin_cpu_ns;
++               queue->trace[audit].observer = 0;
++               queue->trace[audit].observed_cpu = UINT64_MAX;
++               if (p_atomic_read(&queue->trace[prior].poll_seq) == seq - 1 &&
++                   p_atomic_read(&queue->trace[prior].poll_ns) == observed) {
++                  queue->trace[audit].observer = p_atomic_read(&queue->trace[prior].poll_thread);
++                  queue->trace[audit].observed_cpu = p_atomic_read(&queue->trace[prior].poll_cpu);
++               }
++            }
+             /* The recorder may differ from the previous submitter. Reuse
+              * its own last sample, without changing the handoff history.
+              * These bounds overlap the recording union above. */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -5,6 +5,10 @@
+  */
+ 
+ #include "radv_ps5_winsys.h"
++#if PC5_TRACE
++#include <pthread.h>
++#include <time.h>
++#endif
+ 
+ #include <assert.h>
+ #include <stdio.h>
+@@ -203,8 +207,22 @@
+       if (seen == known) {
+ #if PC5_TRACE
+          const unsigned slot = completed % RADV_PS5_MAX_IN_FLIGHT;
+-         if (p_atomic_read(&queue->trace[slot].seq) == completed)
++         if (p_atomic_read(&queue->trace[slot].seq) == completed) {
++            /* Publish the identity with the observed generation. No extra
++             * marker polls. Include the preceding 50 ms across rollover. */
++            const uint64_t phase = observed % 1000000000ull;
++            if (phase < 200000000ull || phase >= 950000000ull) {
++               struct timespec ts;
++               uint64_t cpu = UINT64_MAX;
++               if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
++                  cpu = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++               p_atomic_set(&queue->trace[slot].poll_thread, (uintptr_t)pthread_self());
++               p_atomic_set(&queue->trace[slot].poll_cpu, cpu);
++               p_atomic_set(&queue->trace[slot].poll_ns, observed);
++               p_atomic_set(&queue->trace[slot].poll_seq, completed);
++            }
+             p_atomic_set(&queue->trace[slot].observed_ns, observed);
++         }
+ #endif
+          known = completed;
+          break;

@@ -1,0 +1,156 @@
+Subject: [PATCH] radv/ps5: refine expensive GPU intervals within the existing sample budget
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -47,16 +47,50 @@
+    uint64_t seq;
+    uint64_t *ticks;
+    uint32_t ordinal, releases;
++   unsigned focus, next_focus, reference_count;
++   uint32_t cut[PS5_CUTS];
+ } ps5_sample;
+ 
+ struct ps5_cut_result {
+    uint64_t seq;
+    uint32_t words, releases, draws, dispatches;
+    uint32_t offset[PS5_CUTS];
++   uint32_t cut[PS5_CUTS], draw_count[PS5_CUTS], dispatch_count[PS5_CUTS];
++   unsigned focus;
+    uint64_t ticks[PS5_CUTS + 1];
+ };
+ static struct ps5_cut_result ps5_cut_result;
+ static uint32_t ps5_cut_ready;
++
++/* Alternate whole submissions and a closer view of the slowest pair of
++ * adjacent groups. A change in layout falls back to the whole submission.
++ * Only points validated by the original walker are eligible. */
++static void
++radv_ps5_select_cuts(struct radv_ps5_record *plan, unsigned count)
++{
++   const unsigned focus = ps5_sample.next_focus;
++   ps5_sample.next_focus = 0;
++   ps5_sample.focus = 0;
++   unsigned first = 0, last = count;
++   if (focus && focus < PS5_CUTS && count >= 4 * PS5_CUTS &&
++       count + 4 >= ps5_sample.reference_count && count <= ps5_sample.reference_count + 4) {
++      first = (focus - 1) * count / PS5_CUTS;
++      last = (focus + 1) * count / PS5_CUTS;
++      ps5_sample.focus = focus;
++   }
++
++   /* If the range begins at the submission start its first timestamp
++    * already exists. Otherwise reserve one timestamp for the left edge. */
++   const unsigned prefix = first != 0;
++   for (unsigned i = 0; i < PS5_CUTS; i++) {
++      const unsigned cut = first + (i + 1 - prefix) * (last - first) / (PS5_CUTS - prefix);
++      assert(cut > i && cut <= count && (!i || cut > ps5_sample.cut[i - 1]));
++      ps5_sample.cut[i] = cut;
++      plan->points[i] = plan->points[cut - 1];
++   }
++   plan->count = PS5_CUTS;
++   ps5_sample.releases = count;
++}
+ 
+ /* A COPY_DATA timestamp measures parser progress across a group of
+  * commands, including dependencies. It does not isolate barrier cost. */
+@@ -81,10 +115,25 @@
+       if (tick < last || tick > end)
+          return;
+       result.offset[i] = plan->points[i].offset;
++      result.cut[i] = ps5_sample.cut[i];
++      result.draw_count[i] = plan->points[i].draws_seen - (i ? plan->points[i - 1].draws_seen : 0);
++      result.dispatch_count[i] = plan->points[i].dispatches_seen - (i ? plan->points[i - 1].dispatches_seen : 0);
+       result.ticks[i] = MAX2(tick, previous) - MAX2(last, previous);
+       last = tick;
+    }
+    result.ticks[PS5_CUTS] = end - MAX2(last, previous);
++   result.focus = ps5_sample.focus;
++   if (!result.focus && result.releases >= 4 * PS5_CUTS) {
++      uint64_t best = result.ticks[PS5_CUTS];
++      for (unsigned i = 1; i < PS5_CUTS; i++) {
++         const uint64_t cost = result.ticks[i - 1] + result.ticks[i];
++         if (cost > best) {
++            best = cost;
++            ps5_sample.next_focus = i;
++            ps5_sample.reference_count = result.releases;
++         }
++      }
++   }
+    ps5_cut_result = result;
+    p_atomic_set(&ps5_cut_ready, 1);
+ }
+@@ -97,14 +146,33 @@
+       return;
+    const struct ps5_cut_result r = ps5_cut_result;
+    p_atomic_set(&ps5_cut_ready, 0);
+-   fprintf(stderr, "radv/ps5: gpu_groups seqno=%llu words=%u releases=%u draws=%u dispatches=%u"
+-           " u0=%llu u1=%llu u2=%llu u3=%llu u4=%llu u5=%llu u6=%llu u7=%llu tail=%llu\n",
+-           (unsigned long long)r.seq, r.words, r.releases, r.draws, r.dispatches,
+-           (unsigned long long)r.ticks[0] / 100, (unsigned long long)r.ticks[1] / 100,
+-           (unsigned long long)r.ticks[2] / 100, (unsigned long long)r.ticks[3] / 100,
+-           (unsigned long long)r.ticks[4] / 100, (unsigned long long)r.ticks[5] / 100,
+-           (unsigned long long)r.ticks[6] / 100, (unsigned long long)r.ticks[7] / 100,
+-           (unsigned long long)r.ticks[8] / 100);
++   if (r.focus) {
++      fprintf(stderr, "radv/ps5: gpu_detail seqno=%llu first_group=%u releases=%u words=%u draws=%u dispatches=%u"
++              " u0=%llu u1=%llu u2=%llu u3=%llu u4=%llu u5=%llu u6=%llu u7=%llu tail=%llu\n",
++              (unsigned long long)r.seq, r.focus, r.releases, r.words, r.draws, r.dispatches,
++              (unsigned long long)r.ticks[0] / 100, (unsigned long long)r.ticks[1] / 100,
++              (unsigned long long)r.ticks[2] / 100, (unsigned long long)r.ticks[3] / 100,
++              (unsigned long long)r.ticks[4] / 100, (unsigned long long)r.ticks[5] / 100,
++              (unsigned long long)r.ticks[6] / 100, (unsigned long long)r.ticks[7] / 100,
++              (unsigned long long)r.ticks[8] / 100);
++      fprintf(stderr, "radv/ps5: gpu_work seqno=%llu c0=%u c1=%u c2=%u c3=%u c4=%u c5=%u c6=%u c7=%u"
++              " g0=%u g1=%u g2=%u g3=%u g4=%u g5=%u g6=%u g7=%u"
++              " x0=%u x1=%u x2=%u x3=%u x4=%u x5=%u x6=%u x7=%u\n",
++              (unsigned long long)r.seq, r.cut[0], r.cut[1], r.cut[2], r.cut[3], r.cut[4], r.cut[5], r.cut[6], r.cut[7],
++              r.draw_count[0], r.draw_count[1], r.draw_count[2], r.draw_count[3],
++              r.draw_count[4], r.draw_count[5], r.draw_count[6], r.draw_count[7],
++              r.dispatch_count[0], r.dispatch_count[1], r.dispatch_count[2], r.dispatch_count[3],
++              r.dispatch_count[4], r.dispatch_count[5], r.dispatch_count[6], r.dispatch_count[7]);
++   } else {
++      fprintf(stderr, "radv/ps5: gpu_groups seqno=%llu words=%u releases=%u draws=%u dispatches=%u"
++              " u0=%llu u1=%llu u2=%llu u3=%llu u4=%llu u5=%llu u6=%llu u7=%llu tail=%llu\n",
++              (unsigned long long)r.seq, r.words, r.releases, r.draws, r.dispatches,
++              (unsigned long long)r.ticks[0] / 100, (unsigned long long)r.ticks[1] / 100,
++              (unsigned long long)r.ticks[2] / 100, (unsigned long long)r.ticks[3] / 100,
++              (unsigned long long)r.ticks[4] / 100, (unsigned long long)r.ticks[5] / 100,
++              (unsigned long long)r.ticks[6] / 100, (unsigned long long)r.ticks[7] / 100,
++              (unsigned long long)r.ticks[8] / 100);
++   }
+    fprintf(stderr, "radv/ps5: gpu_offsets seqno=%llu d0=%u d1=%u d2=%u d3=%u d4=%u d5=%u d6=%u d7=%u\n",
+            (unsigned long long)r.seq, r.offset[0], r.offset[1], r.offset[2], r.offset[3],
+            r.offset[4], r.offset[5], r.offset[6], r.offset[7]);
+@@ -1125,10 +1193,7 @@
+    if (count < PS5_CUTS)
+       return false;
+ 
+-   for (unsigned i = 0; i < PS5_CUTS; i++)
+-      r->points[i] = r->points[(i + 1) * count / PS5_CUTS - 1];
+-   r->count = PS5_CUTS;
+-   ps5_sample.releases = count;
++   radv_ps5_select_cuts(r, count);
+    layout->words += extra;
+    layout->claim += extra;
+    return true;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h
+@@ -48,6 +48,7 @@
+    uint32_t offset, stream, unit, ordinal, ref;
+    uint8_t opcode, kind, source, function;
+    uint8_t prior, event;
++   uint32_t draws_seen, dispatches_seen;
+ };
+ 
+ /* Only explicitly assigned GFX10 registers. The bit order matches the
+@@ -142,6 +143,7 @@
+       .offset = offset, .stream = walk->stream, .unit = walk->unit, .ordinal = walk->ordinal,
+       .ref = ref, .opcode = op, .kind = kind, .source = source,
+       .function = function, .prior = walk->prior, .event = event,
++      .draws_seen = r->draws, .dispatches_seen = r->dispatches,
+    };
+ }
+ 

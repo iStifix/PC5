@@ -1,0 +1,130 @@
+From 7a4e64e39331c2c72d72a06c1bb877a38ca650aa Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 15 Dec 2026 03:11:15 +0700
+Subject: [PATCH] radv/ps5: sample cumulative recorded ray tracing commands in
+ Debug
+
+Count successfully recorded acceleration structure batches, structures and direct or indirect ray dispatches. The HUD samples them without reading GPU arguments or changing command streams. These are not GPU completion counters and cannot observe inline ray queries.
+
+PC5-Cache-Compatible: yes
+---
+ src/amd/vulkan/radv_acceleration_structure.c | 10 ++++++++++
+ src/amd/vulkan/radv_cmd_buffer.c             | 11 +++++++++++
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c      | 17 ++++++++++++++++-
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h  | 10 ++++++++++
+ 4 files changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/vulkan/radv_acceleration_structure.c b/src/amd/vulkan/radv_acceleration_structure.c
+index ba07c05..da08588 100644
+--- a/src/amd/vulkan/radv_acceleration_structure.c
++++ b/src/amd/vulkan/radv_acceleration_structure.c
+@@ -8,6 +8,10 @@
+ #include "radv_buffer.h"
+ #include "radv_entrypoints.h"
+ #include "radv_tracepoints.h"
++#ifdef RADV_PS5
++#include "winsys/ps5/radv_ps5_winsys.h"
++#include "util/u_atomic.h"
++#endif
+ 
+ #include "radix_sort/common/vk/barrier.h"
+ #include "radix_sort/radix_sort_u64.h"
+@@ -1290,6 +1294,12 @@ radv_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t i
+                                         ppBuildRangeInfos, &device->meta_state.accel_struct_build.build_args);
+ 
+    radv_meta_end(cmd_buffer);
++#if defined(RADV_PS5) && PC5_TRACE
++   if (infoCount && !vk_command_buffer_has_error(&cmd_buffer->vk)) {
++      p_atomic_add(&radv_ps5_rt.structures, infoCount);
++      p_atomic_inc(&radv_ps5_rt.builds);
++   }
++#endif
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 96657a6..f53ce85 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -25,6 +25,10 @@
+ #include "radv_pipeline_layout.h"
+ #include "radv_pipeline_rt.h"
+ #include "radv_radeon_winsys.h"
++#ifdef RADV_PS5
++#include "winsys/ps5/radv_ps5_winsys.h"
++#include "util/u_atomic.h"
++#endif
+ #include "radv_sdma.h"
+ #include "radv_shader.h"
+ #include "radv_shader_object.h"
+@@ -16643,6 +16647,13 @@ radv_trace_rays(struct radv_cmd_buffer *cmd_buffer, VkTraceRaysIndirectCommand2K
+    radv_after_trace_rays(cmd_buffer);
+ 
+    radv_resume_conditional_rendering(cmd_buffer);
++#if defined(RADV_PS5) && PC5_TRACE
++   if (!vk_command_buffer_has_error(&cmd_buffer->vk)) {
++      uint64_t *counter = mode == radv_rt_mode_direct ? &radv_ps5_rt.direct :
++                          mode == radv_rt_mode_indirect ? &radv_ps5_rt.indirect : &radv_ps5_rt.indirect2;
++      p_atomic_inc(counter);
++   }
++#endif
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 60e4ec1..5717cab 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -18,6 +18,19 @@
+ #include "radv_ps5_trace.h"
+ 
+ #if PC5_TRACE
++struct radv_ps5_rt_counts radv_ps5_rt;
++
++static void
++radv_ps5_report_rt(void)
++{
++   fprintf(stderr, "radv/ps5: rt_recorded builds=%llu structures=%llu direct=%llu indirect=%llu indirect2=%llu\n",
++           (unsigned long long)p_atomic_read_relaxed(&radv_ps5_rt.builds),
++           (unsigned long long)p_atomic_read_relaxed(&radv_ps5_rt.structures),
++           (unsigned long long)p_atomic_read_relaxed(&radv_ps5_rt.direct),
++           (unsigned long long)p_atomic_read_relaxed(&radv_ps5_rt.indirect),
++           (unsigned long long)p_atomic_read_relaxed(&radv_ps5_rt.indirect2));
++}
++
+ /* Writers hold submit_lock. Publish totals without making the HUD wait
+  * for the driver. These are host durations, independent of GPU ticks. */
+ enum { PS5_DEP, PS5_LOCK, PS5_PLAN, PS5_TRACE_PLAN, PS5_CLAIM, PS5_ASSEMBLE, PS5_AGC, PS5_PHASES };
+@@ -1068,8 +1081,10 @@ radv_ps5_gpu_busy_ns(uint64_t *ns)
+ {
+    struct radv_ps5_queue *const queue = radv_ps5_queue_peek();
+ #if PC5_TRACE
+-   if (queue)
++   if (queue) {
+       radv_ps5_report_phases();
++      radv_ps5_report_rt();
++   }
+ #endif
+ #if defined(ENABLE_SHADER_CACHE) && defined(RADV_PS5)
+    if (queue && queue->checkpoints)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 084aa8e..1ed4615 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -229,6 +229,16 @@ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_cou
+ 
+ /* Direct memory held by every winsys in the process. */
+ extern uint64_t radv_ps5_allocated_bytes;
++#if PC5_TRACE
++/* Successfully recorded commands across devices. Not submissions, GPU
++ * completions, ray counts or inline ray queries. A build may batch many
++ * acceleration structures, including updates. */
++struct radv_ps5_rt_counts {
++   uint64_t builds, structures;
++   uint64_t direct, indirect, indirect2;
++};
++extern struct radv_ps5_rt_counts radv_ps5_rt;
++#endif
+ void radv_ps5_buffer_times(uint64_t *backing_us, uint64_t *clear_us);
+ bool radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
+                             uint64_t *other, uint64_t *submits);

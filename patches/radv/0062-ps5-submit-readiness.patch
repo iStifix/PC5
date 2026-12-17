@@ -1,0 +1,251 @@
+Subject: [PATCH] radv/ps5: submit unchained streams directly and attribute pre-submit gaps to recording and handoff
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -1809,6 +1809,22 @@
+       if (radv_device_fault_detection_enabled(device))
+          device->trace_data->primary_id = 0;
+ 
++#ifdef RADV_PS5
++      /* This winsys assembles unchained streams into one ring allocation.
++       * Keep the follower immediately before its leader and preserve the
++       * video queue empty-stream rule. */
++      for (unsigned c = 0; c < advance; ++c) {
++         const struct radv_cmd_buffer *cmd_buffer = (const struct radv_cmd_buffer *)submission->command_buffers[j + c];
++         assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
++         if (cmd_buffer->gang.cs) {
++            cs_array[num_submitted_cs++] = cmd_buffer->gang.cs->b;
++            submit_ace = true;
++         }
++         struct ac_cmdbuf *cs = cmd_buffer->cs->b;
++         if ((submit.ip_type != AMD_IP_VCN_ENC && submit.ip_type != AMD_IP_UVD) || cs->cdw != 0)
++            cs_array[num_submitted_cs++] = cs;
++      }
++#else
+       struct ac_cmdbuf *chainable = NULL;
+       struct ac_cmdbuf *chainable_ace = NULL;
+ 
+@@ -1845,6 +1861,7 @@
+ 
+          chainable = can_chain_next ? cs->b : NULL;
+       }
++#endif
+ 
+       submit.cs_count = num_submitted_cs;
+       submit.initial_preamble_count = submit_ace ? num_initial_preambles : num_1q_initial_preambles;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -43,6 +43,13 @@
+ /* The GPU queue, shared by every winsys in the process: each VkDevice gets a
+  * winsys of its own, but they all submit to the one queue, so the sequence
+  * numbers, the marker and the ring are the process's. */
++#if PC5_TRACE
++/* Disjoint portions of a confirmed pre-submit interval, in host ns. */
++struct radv_ps5_feed {
++   uint64_t before_ready, same_thread, other_thread, cpu_min, cpu_max;
++};
++#endif
++
+ struct radv_ps5_queue {
+    /* Held while a submission claims ring space, writes its words and submits,
+     * so sequence numbers reach the GPU in order. */
+@@ -69,6 +76,7 @@
+       uint32_t words, parts, streams, waits;
+ #if PC5_TRACE
+       uint64_t observed_ns, before_submit_ns;
++      struct radv_ps5_feed feed;
+       bool idle_at_claim;
+ #endif
+    } trace[RADV_PS5_MAX_IN_FLIGHT];
+@@ -192,6 +200,11 @@
+     * split (or the start) is. */
+    bool buf_starts_submission;
+    uint64_t split_at;
++#if PC5_TRACE
++   /* Immutable during submission, including simultaneous and replay use. */
++   uint64_t ready_ns, ready_cpu_ns;
++   uintptr_t ready_thread;
++#endif
+ };
+ 
+ static inline struct radv_ps5_cs *
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -244,21 +244,29 @@
+    p_atomic_inc(&submit_handoff.count);
+ }
+ 
++static uint64_t
++radv_ps5_thread_clock(void)
++{
++   struct timespec ts;
++   if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
++      return UINT64_MAX;
++   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
+ static void
+ radv_ps5_track_submit_cpu(bool idle)
+ {
+    static uintptr_t previous_thread;
+    static uint64_t previous_cpu, previous_wall;
+    const uintptr_t thread = (uintptr_t)pthread_self();
+-   struct timespec ts;
+-   if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) {
++   const uint64_t cpu = radv_ps5_thread_clock();
++   if (cpu == UINT64_MAX) {
+       previous_wall = 0;
+       memset(recent, 0, sizeof(recent));
+       p_atomic_inc(&submit_invalid);
+       return;
+    }
+    const uint64_t wall = os_time_get_nano();
+-   const uint64_t cpu = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+    if (previous_wall && wall <= previous_wall) {
+       memset(recent, 0, sizeof(recent));
+       previous_wall = 0;
+@@ -326,7 +334,39 @@
+ struct ps5_gpu_span {
+    uint64_t submissions, words, busy_ticks, gap_ticks, barriers, submit_ns;
+    uint64_t idle_gap_ticks, before_submit_ticks;
++   struct radv_ps5_feed feed;
++   uint64_t unknown_ns;
+ };
++/* Intersect [ready, submit] with [observed, submit]. The thread CPU
++ * delta spans the first interval. If recording finished earlier, at
++ * most observed - ready of the delta can be outside the intersection.
++ * Never subtract different threads' clocks. */
++static struct radv_ps5_feed
++radv_ps5_feed_window(uint64_t observed, uint64_t entry, uint64_t ready, bool same, uint64_t cpu0, uint64_t cpu1)
++{
++   struct radv_ps5_feed f = {0};
++   if (!observed || observed >= entry || !ready || ready > entry)
++      return f;
++
++   const uint64_t from = MAX2(observed, ready);
++   const uint64_t elapsed = entry - from;
++   f.before_ready = from - observed;
++   if (!same) {
++      f.other_thread = elapsed;
++      return f;
++   }
++
++   f.same_thread = elapsed;
++   f.cpu_max = elapsed;
++   if (cpu0 != UINT64_MAX && cpu1 != UINT64_MAX && cpu1 >= cpu0 && cpu1 - cpu0 <= entry - ready) {
++      const uint64_t used = cpu1 - cpu0;
++      const uint64_t outside = from - ready;
++      f.cpu_min = used > outside ? used - outside : 0;
++      f.cpu_max = MIN2(elapsed, used);
++   }
++   return f;
++}
++
+ static struct ps5_gpu_span gpu_spans[3];
+ static uint64_t last_stamped_seq;
+ 
+@@ -357,6 +397,22 @@
+          const uint64_t before = MIN2(gap, queue->trace[slot].before_submit_ns / 10);
+          p_atomic_set(&span->idle_gap_ticks, p_atomic_read(&span->idle_gap_ticks) + gap);
+          p_atomic_set(&span->before_submit_ticks, p_atomic_read(&span->before_submit_ticks) + before);
++
++         /* Reject clipped or incomplete host samples rather than assigning
++          * the missing duration to recording or a particular thread. */
++         const struct radv_ps5_feed f = queue->trace[slot].feed;
++         const uint64_t total = f.before_ready + f.same_thread + f.other_thread;
++         if (before && total && total == queue->trace[slot].before_submit_ns && total / 10 == before) {
++#define ADD_FEED(field) p_atomic_set(&span->feed.field, p_atomic_read(&span->feed.field) + f.field)
++            ADD_FEED(before_ready);
++            ADD_FEED(same_thread);
++            ADD_FEED(other_thread);
++            ADD_FEED(cpu_min);
++            ADD_FEED(cpu_max);
++#undef ADD_FEED
++         } else if (before) {
++            p_atomic_set(&span->unknown_ns, p_atomic_read(&span->unknown_ns) + before * 10);
++         }
+       }
+    }
+    p_atomic_set(&span->words, p_atomic_read(&span->words) + words);
+@@ -376,6 +432,10 @@
+               " barriers=%llu submit_us=%llu empty_gap_us=%llu pre_submit_us=%llu\n",
+               i, SPAN(submissions), SPAN(words), SPAN(busy_ticks) / 100, SPAN(gap_ticks) / 100,
+               SPAN(barriers), SPAN(submit_ns) / 1000, SPAN(idle_gap_ticks) / 100, SPAN(before_submit_ticks) / 100);
++      fprintf(stderr, "radv/ps5: gpu_feed size=%u before_ready_us=%llu same_us=%llu other_us=%llu"
++              " cpu_min_us=%llu cpu_max_us=%llu unknown_us=%llu\n",
++              i, SPAN(feed.before_ready) / 1000, SPAN(feed.same_thread) / 1000, SPAN(feed.other_thread) / 1000,
++              SPAN(feed.cpu_min) / 1000, SPAN(feed.cpu_max) / 1000, SPAN(unknown_ns) / 1000);
+ #undef SPAN
+    }
+ }
+@@ -548,6 +608,13 @@
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    assert(cs->base.cdw <= cs->base.reserved_dw || cs->status != VK_SUCCESS);
++#if PC5_TRACE
++   if (!cs->is_secondary && cs->status == VK_SUCCESS) {
++      cs->ready_thread = (uintptr_t)pthread_self();
++      cs->ready_ns = os_time_get_nano();
++      cs->ready_cpu_ns = radv_ps5_thread_clock();
++   }
++#endif
+    return cs->status;
+ }
+ 
+@@ -561,6 +628,11 @@
+    cs->barriers = (struct radv_ps5_barriers){0};
+    cs->buf_starts_submission = false;
+    cs->split_at = 0;
++#if PC5_TRACE
++   cs->ready_ns = 0;
++   cs->ready_cpu_ns = UINT64_MAX;
++   cs->ready_thread = 0;
++#endif
+    cs->status = VK_SUCCESS;
+ }
+ 
+@@ -1288,15 +1360,27 @@
+ 
+    if (submit->ip_type != AMD_IP_GFX)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
++#if PC5_TRACE
++   const struct radv_ps5_cs *latest = NULL;
++   bool all_ready = true;
++#endif
+    for (unsigned i = 0; i < submit->cs_count; i++) {
+-      if (radv_ps5_cs(submit->cs_array[i])->status != VK_SUCCESS)
+-         return radv_ps5_cs(submit->cs_array[i])->status;
++      const struct radv_ps5_cs *cs = radv_ps5_cs(submit->cs_array[i]);
++      if (cs->status != VK_SUCCESS)
++         return cs->status;
++#if PC5_TRACE
++      all_ready &= cs->ready_ns != 0;
++      if (!latest || cs->ready_ns > latest->ready_ns)
++         latest = cs;
++#endif
+    }
+ 
+    /* Waits need only their signals submitted: this queue runs in order. */
+ #if PC5_TRACE
+    uint64_t t[PS5_PHASES + 1];
++   const bool same_thread = latest && latest->ready_thread == (uintptr_t)pthread_self();
+    t[0] = os_time_get_nano();
++   const uint64_t entry_cpu = same_thread ? radv_ps5_thread_clock() : UINT64_MAX;
+ #endif
+    uint64_t depends = 0;
+    VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, submit->cs_count ? NULL : &depends);
+@@ -1464,6 +1548,10 @@
+    const bool seen_before = idle_before && last_submit_end && observed >= last_submit_end &&
+                             observed < t[0] && p_atomic_read(&queue->trace[prior].seq) == seq - 1;
+    queue->trace[audit].before_submit_ns = seen_before ? t[0] - observed : 0;
++   queue->trace[audit].feed = (struct radv_ps5_feed){0};
++   if (seen_before && all_ready && latest)
++      queue->trace[audit].feed = radv_ps5_feed_window(observed, t[0], latest->ready_ns, same_thread,
++                                                     latest->ready_cpu_ns, entry_cpu);
+    queue->trace[audit].idle_at_claim = idle_before;
+    p_atomic_set(&queue->trace[audit].observed_ns, 0);
+ #endif

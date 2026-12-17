@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 01:02:00 +0700
+Subject: [PATCH] Wine: release address waits after unlink and skip settled waits
+
+---
+diff --git a/wine/patches/1124-ntdll-ps5-address-wait-handoff.patch b/wine/patches/1124-ntdll-ps5-address-wait-handoff.patch
+new file mode 100644
+index 0000000..99b7a94
+--- /dev/null
++++ b/wine/patches/1124-ntdll-ps5-address-wait-handoff.patch
+@@ -0,0 +1,76 @@
++Subject: [PATCH] ntdll: finish address wait removal before releasing the stack entry
++
++diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
++--- a/dlls/ntdll/sync.c
+++++ b/dlls/ntdll/sync.c
++@@ -897,12 +897,13 @@
++     if (size != 1 && size != 2 && size != 4 && size != 8)
++         return STATUS_INVALID_PARAMETER;
++ 
+++    /* Avoid a locked operation if the producer has already advanced the
+++     * word. A matching value must still be rechecked under the queue lock. */
+++    if (!compare_addr( addr, cmp, size )) return STATUS_SUCCESS;
+++
++     entry.addr = addr;
++     entry.tid = GetCurrentThreadId();
++-
++     spin_lock( &queue->lock );
++-
++-    /* Do the comparison inside of the spinlock, to reduce spurious wakeups. */
++ 
++     if (!compare_addr( addr, cmp, size ))
++     {
++@@ -918,11 +919,13 @@
++ 
++     ret = NtWaitForAlertByThreadId( NULL, timeout );
++ 
++-    /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
++-    if (entry.addr)
+++    /* The wake path releases the stack record after its last access.
+++     * A timeout racing a wake must either observe that release or take
+++     * the lock before allowing the record to go out of scope. */
+++    if (__atomic_load_n( &entry.addr, __ATOMIC_ACQUIRE ))
++     {
++         spin_lock( &queue->lock );
++-        if (entry.addr)
+++        if (__atomic_load_n( &entry.addr, __ATOMIC_RELAXED ))
++             list_remove( &entry.entry );
++         spin_unlock( &queue->lock );
++     }
++@@ -956,21 +959,23 @@
++     {
++         if (entry->addr == addr)
++         {
++-            entry->addr = NULL;
++-            list_remove( &entry->entry );
++             if (count == ARRAY_SIZE(tids))
++             {
++                 NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
++                 count = 0;
++             }
++             tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
+++            list_remove( &entry->entry );
+++            __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
++         }
++     }
++ 
++     /* Try not to make a system call while holding a spinlock (even if that can be responsible for spurious wake
++      * up scenario). */
++     spin_unlock( &queue->lock );
++-    if (count)
+++    if (count == 1)
+++        NtAlertThreadByThreadId( tids[0] );
+++    else if (count)
++         NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
++ }
++ 
++@@ -1003,8 +1008,8 @@
++             /* Remove this entry from the queue, so that a simultaneous call to
++              * RtlWakeAddressSingle() will not also wake it—two simultaneous
++              * calls must wake at least two waiters if they exist. */
++-            entry->addr = NULL;
++             list_remove( &entry->entry );
+++            __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
++             break;
++         }
++     }
+-- 
+2.43.0

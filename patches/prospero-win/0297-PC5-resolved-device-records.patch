@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 00:39:00 +0700
+Subject: [PATCH] Wine: stage direct x64 device calls and batch value-only commands
+
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -70,7 +70,94 @@
+ orig=(d/'vulkan_thunks.c').read_text()
+ void_names=re.findall(r'    \(void \*\)thunk32_(\w+),',orig)
+ helper='\nNTSTATUS pw_vk_batch_dispatch(unsigned int code,void *args)\n{\n    switch(code)\n    {\n'+''.join('        case unix_'+n+': thunk32_'+n+'(args); return STATUS_SUCCESS;\n' for n in void_names)+'        default:\n#ifdef _WIN64\n            return __wine_unix_call_wow64_funcs[code](args);\n#else\n            return __wine_unix_call_funcs[code](args);\n#endif\n    }\n}\n'
+-native_helper='\nNTSTATUS pw_vk_batch_dispatch_native(unsigned int code,void *args)\n{\n    switch(code)\n    {\n'+''.join('        case unix_'+n+':\n#ifdef _WIN64\n            thunk64_'+n+'(args);\n#else\n            thunk32_'+n+'(args);\n#endif\n            return STATUS_SUCCESS;\n' for n in void_names)+'        default: return __wine_unix_call_funcs[code](args);\n    }\n}\n'
++
++# Only a complete, conversion-free x64 thunk can use the resolved device.
++# Generate the PE encoder, the Unix preflight and the native calls together.
++def stage_device_records():
++    header = (d / 'pw_vk_batch.h').read_text()
++    handwritten = set(re.findall(r'struct (vkCmd\w+)_params \w+;', header))
++    fields = dict(re.findall(r'struct (vkCmd\w+)_params\n\{([^}]+)\};', declarations))
++    bodies = dict(re.findall(r'\bthunk64_(vkCmd\w+)\(void \*args\)\n\{([^{}]*)\n\}', orig))
++    receiver = 'vulkan_command_buffer_from_handle(params->commandBuffer)'
++    value_types = {
++        'float', 'int32_t', 'uint16_t', 'uint32_t', 'VkAccelerationStructureNV',
++        'VkBool32', 'VkBuffer', 'VkCompareOp', 'VkConservativeRasterizationModeEXT',
++        'VkCopyAccelerationStructureModeKHR', 'VkCoverageModulationModeNV',
++        'VkCoverageReductionModeNV', 'VkCullModeFlags', 'VkDeviceAddress', 'VkDeviceSize',
++        'VkDiscardRectangleModeEXT', 'VkEvent', 'VkFrontFace', 'VkGpaSessionAMD',
++        'VkImageAspectFlags', 'VkImageLayout', 'VkImageView', 'VkIndexType',
++        'VkLineRasterizationModeEXT', 'VkLogicOp', 'VkMemoryDecompressionMethodFlagsEXT',
++        'VkPipeline', 'VkPipelineBindPoint', 'VkPipelineLayout', 'VkPipelineStageFlagBits',
++        'VkPipelineStageFlags', 'VkPipelineStageFlags2', 'VkPolygonMode', 'VkPrimitiveTopology',
++        'VkProvokingVertexModeEXT', 'VkQueryControlFlags', 'VkQueryPool', 'VkQueryResultFlags',
++        'VkSampleCountFlagBits', 'VkShaderInstrumentationARM', 'VkStencilFaceFlags',
++        'VkStencilOp', 'VkSubpassContents', 'VkTessellationDomainOrigin',
++    }
++    members, encoders, checks, handlers = [], [], [], {}
++    for name in recording:
++        if name not in void_names or name not in bodies:
++            continue
++        args = fields[name].strip().splitlines()
++        if args[0].strip() != 'VkCommandBuffer commandBuffer;':
++            continue
++        matches = [re.search(r'(\w+);$', arg) for arg in args[1:]]
++        if not all(matches):
++            continue
++        suffix = ''.join(', params->' + m[1] for m in matches)
++        call = f'->device->p_{name}({receiver}->host.command_buffer{suffix});'
++        expected = f'struct {name}_params *params = args; {receiver}{call}'
++        if ' '.join(bodies[name].split()) != expected:
++            continue
++
++        if name not in handwritten and len(args) <= 8 and all(
++            re.fullmatch(r'\w+ (?:DECLSPEC_ALIGN\(8\) )?\w+;', arg.strip())
++            and arg.split()[0] in value_types for arg in args[1:]
++        ):
++            members.append(f'        struct {name}_params {name};')
++            encoders.append(f'    case unix_{name}: r->args.{name} = *(const struct {name}_params *)params; break;')
++            checks.append(f'        case unix_{name}:')
++        declaration = f'            const struct {name}_params *params = args;\n' if suffix else ''
++        handlers[name] = ('        {\n' + declaration +
++                          f'            cb->device->p_{name}(cb->host.command_buffer{suffix});\n'
++                          '        }\n')
++
++    # A new layout or a different opcode set needs a new negotiated version.
++    assert len(handwritten) == 12 and len(members) == 124, len(members)
++    assert len(handlers) == 302, len(handlers)
++    edit('pw_vk_batch.h', lambda s: once(s, '        /* Generated scalar members */', '\n'.join(members)))
++    edit('pw_vk_draw_pe.h', lambda s: once(s, '    /* Generated scalar encoders */', '\n'.join(encoders)))
++    edit('pw_vk_batch_unix.c', lambda s: once(s, '        /* Generated scalar preflight */', '\n'.join(checks)))
++    print(f'PC5 Vulkan x64: {len(handlers)} direct device calls, {len(members)} additional value records')
++
++    return handlers
++
++
++def native_dispatch():
++    handlers = stage_device_records()
++    lines = ['',
++             'NTSTATUS pw_vk_batch_dispatch_native(unsigned int code, void *args, struct vulkan_command_buffer *cb)',
++             '{',
++             '#ifdef _WIN64',
++             '    if (!cb && code >= unix_vkCmdBeginConditionalRendering2EXT && code <= unix_vkCmdWriteTimestamp2KHR)',
++             '    {',
++             '        VkCommandBuffer handle;',
++             '        memcpy(&handle, args, sizeof(handle));',
++             '        cb = vulkan_command_buffer_from_handle(handle);',
++             '    }',
++             '#else',
++             '    (void)cb;',
++             '#endif',
++             '    switch (code)',
++             '    {']
++    for name in void_names:
++        lines.extend([f'        case unix_{name}:', '#ifdef _WIN64'])
++        lines.append(handlers.get(name, f'            thunk64_{name}(args);\n').rstrip())
++        lines.extend(['#else', f'            thunk32_{name}(args);', '#endif', '            return STATUS_SUCCESS;'])
++    lines.extend(['        default: return __wine_unix_call_funcs[code](args);', '    }', '}', ''])
++    return '\n'.join(lines)
++
++
++native_helper = native_dispatch()
+ helper+=native_helper
+ edit('vulkan_thunks.c',lambda s:s.replace('};\nC_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_count);','    pw_vk_batch_unix,\n};\nC_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_count);')+helper)
+ # Generator emits exactly the same additive enum/table and void-call classifier.
+@@ -84,10 +171,8 @@
+  addition+='        for func in Type.all(Function, Function.needs_thunk):\n'
+  addition+='            if func.is_perf_critical(): f.write(f'+repr('        case unix_{func.name}: thunk32_{func.name}(args); return STATUS_SUCCESS;\n')+')\n'
+  addition+='        f.write('+repr('        default:\n#ifdef _WIN64\n            return __wine_unix_call_wow64_funcs[code](args);\n#else\n            return __wine_unix_call_funcs[code](args);\n#endif\n    }\n}\n')+')\n'
+- addition+='        f.write('+repr('\nNTSTATUS pw_vk_batch_dispatch_native(unsigned int code,void *args)\n{\n    switch(code)\n    {\n')+')\n'
+- addition+='        for func in Type.all(Function, Function.needs_thunk):\n'
+- addition+='            if func.is_perf_critical(): f.write(f'+repr('        case unix_{func.name}:\n#ifdef _WIN64\n            thunk64_{func.name}(args);\n#else\n            thunk32_{func.name}(args);\n#endif\n            return STATUS_SUCCESS;\n')+')\n'
+- addition+='        f.write('+repr('        default: return __wine_unix_call_funcs[code](args);\n    }\n}\n')+')\n'
++ # Reuse the exact x64 dispatcher verified against the pinned thunk bodies.
++ addition+='        f.write('+repr(native_helper)+')\n'
+  s=once(s,needle,needle+addition);ast.parse(s);return s
+ edit('make_vulkan',generator)
+ print(d)
+diff --git a/wine/ps5/vulkan/pw_vk_batch.h b/wine/ps5/vulkan/pw_vk_batch.h
+--- a/wine/ps5/vulkan/pw_vk_batch.h
++++ b/wine/ps5/vulkan/pw_vk_batch.h
+@@ -24,7 +24,7 @@
+ #define PW_VK_DRAW_PROBE 0x44525031u
+ /* Bump the negotiated layout when moving storage. A mismatched PE/PRX
+  * pair continues to use the single-command path after the initial probe. */
+-#define PW_VK_DRAW_LIST  0x44524c34u
++#define PW_VK_DRAW_LIST  0x44524c35u
+ #define PW_VK_DRAW_MAX 96
+ #define PW_VK_DRAW_BYTES 128
+ 
+@@ -45,8 +45,11 @@
+         struct vkCmdDispatch_params dispatch;
+         struct vkCmdSetViewport_params viewport;
+         struct vkCmdSetScissor_params scissor;
++        /* Generated scalar members */
+     } args;
+ };
++
++_Static_assert(sizeof(struct pw_vk_draw_record) == 64, "x64 command records must fit one cache line");
+ 
+ struct pw_vk_draw_list
+ {
+diff --git a/wine/ps5/vulkan/pw_vk_batch_pe.c b/wine/ps5/vulkan/pw_vk_batch_pe.c
+--- a/wine/ps5/vulkan/pw_vk_batch_pe.c
++++ b/wine/ps5/vulkan/pw_vk_batch_pe.c
+@@ -508,6 +508,7 @@
+     DRAW_SETS, DRAW_VERTEX, DRAW_INDEX, DRAW_PUSH, DRAW_VIEWPORT, DRAW_SCISSOR,
+     DRAW_INSTANCES, DRAW_VERTICES, DRAW_INDICES, DRAW_PUSH_BYTES, DRAW_SET_COUNT,
+     DRAW_REPEAT_PIPELINE, DRAW_REPEAT_INDEX, DRAW_END, DRAW_BARRIER, DRAW_OTHER,
++    DRAW_SCALAR, DRAW_SINGLE_SET, DRAW_DYNAMIC_SETS, DRAW_MULTI_SETS,
+     DRAW_LIMIT
+ };
+ static DECLSPEC_ALIGN(8) LONG64 draw_totals[DRAW_LIMIT];
+@@ -557,6 +558,9 @@
+             local[DRAW_INDEX]++;
+             break;
+         case unix_vkCmdBindDescriptorSets:
++            if (r->args.sets.dynamicOffsetCount) local[DRAW_DYNAMIC_SETS]++;
++            else if (r->args.sets.descriptorSetCount == 1) local[DRAW_SINGLE_SET]++;
++            else local[DRAW_MULTI_SETS]++;
+             local[DRAW_SETS]++;
+             local[DRAW_SET_COUNT] += r->args.sets.descriptorSetCount;
+             break;
+@@ -572,6 +576,10 @@
+             break;
+         case unix_vkCmdSetScissor:
+             local[DRAW_SCISSOR]++;
++            break;
++        default:
++            local[DRAW_SCALAR]++;
++            index = NULL;
+             break;
+         }
+     }
+@@ -599,6 +607,8 @@
+                  METRIC(DRAW_INSTANCES), METRIC(DRAW_VERTICES), METRIC(DRAW_INDICES), METRIC(DRAW_PUSH_BYTES),
+                  METRIC(DRAW_SET_COUNT), METRIC(DRAW_REPEAT_PIPELINE), METRIC(DRAW_REPEAT_INDEX),
+                  METRIC(DRAW_END), METRIC(DRAW_BARRIER), METRIC(DRAW_OTHER));
++    WINE_MESSAGE("PC5 Vulkan device scalar=%llu single_set=%llu dynamic_sets=%llu multi_sets=%llu\n",
++                 METRIC(DRAW_SCALAR), METRIC(DRAW_SINGLE_SET), METRIC(DRAW_DYNAMIC_SETS), METRIC(DRAW_MULTI_SETS));
+ #undef METRIC
+ }
+ 
+diff --git a/wine/ps5/vulkan/pw_vk_batch_unix.c b/wine/ps5/vulkan/pw_vk_batch_unix.c
+--- a/wine/ps5/vulkan/pw_vk_batch_unix.c
++++ b/wine/ps5/vulkan/pw_vk_batch_unix.c
+@@ -39,7 +39,7 @@
+ }
+ 
+ extern NTSTATUS pw_vk_batch_dispatch(unsigned int,void *);
+-extern NTSTATUS pw_vk_batch_dispatch_native(unsigned int,void *);
++extern NTSTATUS pw_vk_batch_dispatch_native(unsigned int, void *, struct vulkan_command_buffer *);
+ /* Each entry owns its arena, including recursive and concurrent invocations.
+  * Common records need no heap allocation; unusually large schemas retain the
+  * existing bound and grow at most once across preflight and replay. */
+@@ -73,7 +73,7 @@
+  struct replay_context *ctx=context;void *params;unsigned code;
+  if(r->opcode!=PW_VK_BATCH_GENERATED_OPCODE)return !pw_wine_vk_replay(r->opcode,r->payload,r->payload_bytes);
+  if(!generated_record(ctx,r,&params))return 1;
+- memcpy(&code,r->payload,4);return pw_vk_batch_dispatch_native(code,params)!=STATUS_SUCCESS;
++ memcpy(&code,r->payload,4);return pw_vk_batch_dispatch_native(code, params, NULL)!=STATUS_SUCCESS;
+ }
+ #ifdef _WIN64
+ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+@@ -88,6 +88,12 @@
+          list->tail_code > unix_vkCmdWriteTimestamp2KHR))
+         return STATUS_INVALID_PARAMETER;
+     memcpy(&handle, &list->records[0].args, sizeof(handle));
++    if (list->tail_args)
++    {
++        VkCommandBuffer tail;
++        memcpy(&tail, list->tail_args, sizeof(tail));
++        if (tail != handle) return STATUS_INVALID_PARAMETER;
++    }
+     for (i = 0; i < count; ++i)
+     {
+         const struct pw_vk_draw_record *record = &list->records[i];
+@@ -108,6 +114,7 @@
+         case unix_vkCmdBindVertexBuffers:
+         case unix_vkCmdSetViewport:
+         case unix_vkCmdSetScissor:
++        /* Generated scalar preflight */
+             break;
+         default:
+             return STATUS_INVALID_PARAMETER;
+@@ -131,8 +138,7 @@
+         case unix_vkCmdBindIndexBuffer:
+         {
+             const struct vkCmdBindIndexBuffer_params *params = &record->args.index;
+-            /* No other admitted opcode changes the index binding. Any
+-             * external command ends the batch and drops this local state. */
++            /* Generated commands invalidate this cache before dispatch. */
+             if (last_index && last_index->buffer == params->buffer && last_index->offset == params->offset &&
+                 last_index->indexType == params->indexType)
+                 break;
+@@ -213,11 +219,17 @@
+                     params->scissorCount, params->pScissors);
+             break;
+         }
++        default:
++            /* Preflight admits only value records with a void device call.
++             * BindIndexBuffer2 and its aliases can change the bound range. */
++            last_index = NULL;
++            pw_vk_batch_dispatch_native(record->code, (void *)&record->args, cb);
++            break;
+         }
+     }
+     /* A tail error belongs to the individual call. Never replay the prefix twice. */
+     if (list->tail_args)
+-        list->tail_status = pw_vk_batch_dispatch_native(list->tail_code, list->tail_args);
++        list->tail_status = pw_vk_batch_dispatch_native(list->tail_code, list->tail_args, cb);
+     return STATUS_SUCCESS;
+ }
+ #endif
+diff --git a/wine/ps5/vulkan/pw_vk_draw_pe.h b/wine/ps5/vulkan/pw_vk_draw_pe.h
+--- a/wine/ps5/vulkan/pw_vk_draw_pe.h
++++ b/wine/ps5/vulkan/pw_vk_draw_pe.h
+@@ -36,6 +36,21 @@
+     {
+         const struct vkCmdBindDescriptorSets_params *p = params;
+         count = p->descriptorSetCount;
++        if (count == 1 && !p->dynamicOffsetCount && p->pDescriptorSets)
++        {
++            /* Snapshot exactly one handle. Never store the guest pointers. */
++            memcpy(storage, p->pDescriptorSets, sizeof(VkDescriptorSet));
++            ++list->used_words;
++            r->args.sets.commandBuffer = p->commandBuffer;
++            r->args.sets.pipelineBindPoint = p->pipelineBindPoint;
++            r->args.sets.layout = p->layout;
++            r->args.sets.firstSet = p->firstSet;
++            r->args.sets.descriptorSetCount = 1;
++            r->args.sets.pDescriptorSets = (const VkDescriptorSet *)storage;
++            r->args.sets.dynamicOffsetCount = 0;
++            r->args.sets.pDynamicOffsets = NULL;
++            break;
++        }
+         if (!count || !p->pDescriptorSets || count > (PW_VK_DRAW_BYTES / sizeof(UINT64)) ||
+             p->dynamicOffsetCount > 2 * ((PW_VK_DRAW_BYTES / sizeof(UINT64)) - count) ||
+             (p->dynamicOffsetCount && !p->pDynamicOffsets)) return FALSE;
+@@ -106,6 +121,7 @@
+         r->args.scissor.pScissors = (const VkRect2D *)storage;
+         break;
+     }
++    /* Generated scalar encoders */
+     default: return FALSE;
+     }
+     r->code = code;

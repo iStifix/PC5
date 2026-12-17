@@ -1,0 +1,144 @@
+Subject: [PATCH] radv/ps5: track primary recording work by native thread
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -336,10 +336,116 @@
+            (unsigned long long)invalid);
+ }
+ 
++/* Count recordings at primary finalization, before submissions can reuse
++ * them. Slots stay bound to a native ID. A recycled ID continues the sums,
++ * but timing always uses the two stamps of this recording only. */
++struct radv_ps5_recorder {
++   uintptr_t thread;
++   uint64_t count, words, wall, cpu, invalid;
++   unsigned version;
++} __attribute__((aligned(64)));
++
++static struct radv_ps5_recorder recorders[256];
++static uint64_t recorder_lost;
++
++static struct radv_ps5_recorder *
++radv_ps5_recorder_for(uintptr_t thread)
++{
++   const unsigned first = (unsigned)((thread >> 6) ^ (thread >> 13));
++   for (unsigned i = 0; i < ARRAY_SIZE(recorders); ++i) {
++      struct radv_ps5_recorder *r = &recorders[(first + i) % ARRAY_SIZE(recorders)];
++      uintptr_t owner = __atomic_load_n(&r->thread, __ATOMIC_RELAXED);
++      if (!owner && __atomic_compare_exchange_n(&r->thread, &owner, thread, false,
++                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++         return r;
++      if (owner == thread)
++         return r;
++   }
++   return NULL;
++}
++
++static void
++radv_ps5_record_work(const struct radv_ps5_cs *cs)
++{
++   /* Internal streams have no matching primary begin. */
++   if (!cs->begin_thread)
++      return;
++   struct radv_ps5_recorder *r = radv_ps5_recorder_for(cs->begin_thread);
++   if (!r) {
++      __atomic_fetch_add(&recorder_lost, 1, __ATOMIC_RELAXED);
++      return;
++   }
++   if (cs->begin_thread != cs->ready_thread || !cs->begin_ns || cs->ready_ns < cs->begin_ns ||
++       cs->ready_cpu_ns == UINT64_MAX || cs->ready_cpu_ns < cs->begin_cpu_ns) {
++      /* A different finalizer may update this field concurrently. */
++      __atomic_fetch_add(&r->invalid, 1, __ATOMIC_RELAXED);
++      return;
++   }
++   const uint64_t wall = cs->ready_ns - cs->begin_ns;
++   const uint64_t cpu = cs->ready_cpu_ns - cs->begin_cpu_ns;
++   if (cpu > wall) {
++      __atomic_fetch_add(&r->invalid, 1, __ATOMIC_RELAXED);
++      return;
++   }
++
++   /* Exactly one native thread updates the four sums. A HUD tick sampling
++    * an in-progress write skips the row and catches up on the next tick. */
++   const unsigned version = __atomic_load_n(&r->version, __ATOMIC_RELAXED);
++   __atomic_store_n(&r->version, version + 1, __ATOMIC_RELAXED);
++   __atomic_thread_fence(__ATOMIC_RELEASE);
++   radv_ps5_compile_add(&r->count, 1);
++   radv_ps5_compile_add(&r->words, radv_ps5_cs_words(cs));
++   radv_ps5_compile_add(&r->wall, wall);
++   radv_ps5_compile_add(&r->cpu, cpu);
++   __atomic_store_n(&r->version, version + 2, __ATOMIC_RELEASE);
++}
++
++static void
++radv_ps5_report_recorders(void)
++{
++   static struct { uint64_t count, invalid; } last[ARRAY_SIZE(recorders)];
++   static uint64_t last_lost;
++   static unsigned reporting;
++   if (__atomic_exchange_n(&reporting, 1, __ATOMIC_ACQUIRE))
++      return;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(recorders); ++i) {
++      const struct radv_ps5_recorder *r = &recorders[i];
++      const uintptr_t thread = __atomic_load_n(&r->thread, __ATOMIC_RELAXED);
++      if (!thread)
++         continue;
++      const unsigned before = __atomic_load_n(&r->version, __ATOMIC_ACQUIRE);
++      if (before & 1)
++         continue;
++      const uint64_t count = __atomic_load_n(&r->count, __ATOMIC_RELAXED);
++      const uint64_t invalid = __atomic_load_n(&r->invalid, __ATOMIC_RELAXED);
++      if (count == last[i].count && invalid == last[i].invalid)
++         continue;
++      const uint64_t words = __atomic_load_n(&r->words, __ATOMIC_RELAXED);
++      const uint64_t wall = __atomic_load_n(&r->wall, __ATOMIC_RELAXED);
++      const uint64_t cpu = __atomic_load_n(&r->cpu, __ATOMIC_RELAXED);
++      __atomic_thread_fence(__ATOMIC_ACQUIRE);
++      if (before != __atomic_load_n(&r->version, __ATOMIC_RELAXED))
++         continue;
++      last[i].count = count;
++      last[i].invalid = invalid;
++      fprintf(stderr, "radv/ps5: recorder thread=%llu count=%llu words=%llu wall_us=%llu cpu_us=%llu invalid=%llu\n",
++              (unsigned long long)thread, (unsigned long long)count, (unsigned long long)words,
++              (unsigned long long)(wall / 1000), (unsigned long long)(cpu / 1000), (unsigned long long)invalid);
++   }
++   const uint64_t lost = __atomic_load_n(&recorder_lost, __ATOMIC_RELAXED);
++   if (lost != last_lost) {
++      fprintf(stderr, "radv/ps5: recorder_lost count=%llu\n", (unsigned long long)lost);
++      last_lost = lost;
++   }
++   __atomic_store_n(&reporting, 0, __ATOMIC_RELEASE);
++}
++
+ void
+ radv_ps5_record_begin(struct ac_cmdbuf *base)
+ {
+    struct radv_ps5_cs *cs = radv_ps5_cs(base);
++   cs->ready_ns = 0;
+    cs->begin_thread = (uintptr_t)pthread_self();
+    cs->begin_ns = os_time_get_nano();
+    cs->begin_cpu_ns = radv_ps5_thread_clock();
+@@ -675,6 +781,7 @@
+    radv_ps5_report_spans();
+    radv_ps5_report_paths();
+    radv_ps5_report_compiles();
++   radv_ps5_report_recorders();
+    radv_ps5_report_cuts();
+    fprintf(stderr, "radv/ps5: buffer_transfers recorded=%llu\n",
+            (unsigned long long)p_atomic_read_relaxed(&radv_ps5_buffer_transfers));
+@@ -841,9 +948,12 @@
+    assert(cs->base.cdw <= cs->base.reserved_dw || cs->status != VK_SUCCESS);
+ #if PC5_TRACE
+    if (!cs->is_secondary && cs->status == VK_SUCCESS) {
++      const bool fresh = !cs->ready_ns;
+       cs->ready_thread = (uintptr_t)pthread_self();
+       cs->ready_ns = os_time_get_nano();
+       cs->ready_cpu_ns = radv_ps5_thread_clock();
++      if (fresh)
++         radv_ps5_record_work(cs);
+    }
+ #endif
+    return cs->status;

@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 05:07:00 +0700
+Subject: [PATCH] Wine: spill large address-only reservations above the GPU arena
+
+A sequence of 16 GiB and repeated 32 GiB views can exhaust the lower
+arena. Try a reusable range above the device window and reserve the
+exact span before falling back to Wine's existing virtual-only placement.
+
+diff --git a/wine/patches/1126-ntdll-ps5-overflow-reservations.patch b/wine/patches/1126-ntdll-ps5-overflow-reservations.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1126-ntdll-ps5-overflow-reservations.patch
+@@ -0,0 +1,74 @@
++Subject: [PATCH] ntdll: use the upper VA arena after ordinary PS5 reservation growth stalls
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -2764,7 +2764,8 @@
++ #ifdef __PROSPERO__
++     /* A released large range remains available to the next large view.
++      * Small allocations only use the original kernel-backed areas. */
++-    if (ps5_large_reservation( size, unix_prot ))
+++    if (ps5_large_reservation( size, unix_prot ) ||
+++        (limit_low >= (void *)PS5_RADV_END && unix_prot == PROT_NONE && size >= PS5_HIGH_RESERVE))
++         limit_low = max( limit_low, (void *)PS5_RADV_END );
++     else
++         limit_high = min( limit_high, (void *)PS5_RADV_BEGIN );
++@@ -2958,7 +2959,8 @@
++     {
++         void *base = (void *)at;
++         if (!find_view_range( base, size ) && !mmap_is_in_reserved_area( base, size ) &&
++-            ps5_probe_virtual_hole( base, size ))
+++            ((size <= PS5_LARGE_THRESHOLD && !ps5_reserve_range( base, size, NULL, NULL )) ||
+++             ps5_probe_virtual_hole( base, size )))
++         {
++             mmap_add_reserved_area( base, size );
++             if (mmap_is_in_reserved_area( base, size ) != 1) return FALSE;
++@@ -3038,6 +3040,29 @@
++                  size, reserved >> 20, views, used >> 20, addr, top, tries );
++     }
++     return FALSE;
+++}
+++
+++/* Once the ordinary arena fills, a top-down search can retry the same
+++ * oversized reservation at every 64 KiB boundary while holding virtual_mutex.
+++ * Use the upper arena for address-only views of at least one growth unit.
+++ * Reuse a released view first. Fixed requests never enter this path. */
+++static void *ps5_map_overflow_area( void *low, void *high, size_t size, int top_down,
+++                                    int prot, size_t mask )
+++{
+++    UINT_PTR first, last, ceiling = (UINT_PTR)host_addr_space_limit;
+++    void *ptr;
+++
+++    if (prot != PROT_NONE || size < PS5_HIGH_RESERVE || size > PS5_LARGE_THRESHOLD ||
+++        ceiling <= PS5_HIGH_KEEP) return NULL;
+++    low = max( low, (void *)PS5_RADV_END );
+++    high = min( high, (void *)(ceiling - PS5_HIGH_KEEP) );
+++    if (!ps5_large_bounds( (UINT_PTR)low, (UINT_PTR)high, size, mask, &first, &last ))
+++        return NULL;
+++
+++    ptr = map_reserved_area( low, high, size, top_down, prot, mask );
+++    if (!ptr && ps5_grow_large_area( low, high, size, mask, top_down ))
+++        ptr = map_reserved_area( low, high, size, top_down, prot, mask );
+++    return ptr;
++ }
++ #endif
++ 
++@@ -3137,6 +3162,18 @@
++             goto done;
++         }
++ 
+++#ifdef __PROSPERO__
+++        if ((ptr = ps5_map_overflow_area( start, end, host_size, top_down, unix_prot, align_mask )))
+++        {
+++            TRACE( "got mem in the overflow area %p-%p\n", ptr, (char *)ptr + size );
+++            goto done;
+++        }
+++        /* A full-range large reservation has already exhausted both arenas.
+++         * Keep the generic fallback for applications with specific bounds. */
+++        if (unix_prot == PROT_NONE && host_size >= PS5_HIGH_RESERVE &&
+++            start == address_space_start && end == host_addr_space_limit)
+++            return STATUS_NO_MEMORY;
+++#endif
++         if (start > address_space_start || end < host_addr_space_limit || top_down)
++         {
++             if (!(ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask )))

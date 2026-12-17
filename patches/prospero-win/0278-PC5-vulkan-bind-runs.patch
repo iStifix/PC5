@@ -1,0 +1,109 @@
+From 9cd2115b1b7e7a713cb801576f346e9b695d8b5e Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 22:58:02 +0700
+Subject: [PATCH] winevulkan: combine adjacent descriptor binds and suppress
+ identical index rebinding in x64 replay
+
+---
+ wine/ps5/vulkan/pw_vk_batch_unix.c | 67 ++++++++++++++++++++++++++++++
+ 1 file changed, 67 insertions(+)
+
+diff --git a/wine/ps5/vulkan/pw_vk_batch_unix.c b/wine/ps5/vulkan/pw_vk_batch_unix.c
+index 466cd0e..39cfc46 100644
+--- a/wine/ps5/vulkan/pw_vk_batch_unix.c
++++ b/wine/ps5/vulkan/pw_vk_batch_unix.c
+@@ -76,10 +76,66 @@ static int replay(void *context,const struct pw_vk_stream_record *r)
+  memcpy(&code,r->payload,4);return pw_vk_batch_dispatch_native(code,params)!=STATUS_SUCCESS;
+ }
+ #ifdef _WIN64
++/* Batch storage contains each set array immediately followed by that
++ * call's offsets. Consecutive sets with no intervening offsets already
++ * form one array. Use scratch only when offsets separate the arrays. */
++static unsigned int replay_descriptor_run(struct vulkan_command_buffer *cb,
++        const struct pw_vk_draw_list *list, unsigned int first, unsigned int count)
++{
++    const struct vkCmdBindDescriptorSets_params *params = &list->records[first].args.sets;
++    unsigned int sets = params->descriptorSetCount, offsets = params->dynamicOffsetCount;
++    unsigned int end = first + 1;
++    const UINT32 *dynamic = params->pDynamicOffsets;
++    const VkDescriptorSet *descriptors = params->pDescriptorSets;
++    VkDescriptorSet set_data[PW_VK_DRAW_BYTES / sizeof(VkDescriptorSet)];
++    UINT32 offset_data[PW_VK_DRAW_BYTES / sizeof(UINT32)];
++    int packed = 0;
++
++    while (end < count && list->records[end].code == unix_vkCmdBindDescriptorSets)
++    {
++        const struct vkCmdBindDescriptorSets_params *next = &list->records[end].args.sets;
++        const unsigned int n = next->descriptorSetCount, m = next->dynamicOffsetCount;
++
++        if (next->layout != params->layout || next->pipelineBindPoint != params->pipelineBindPoint ||
++            next->firstSet < params->firstSet || next->firstSet - params->firstSet != sets ||
++            !sets || !n || sets > ARRAY_SIZE(set_data) || n > ARRAY_SIZE(set_data) - sets ||
++            offsets > ARRAY_SIZE(offset_data) || m > ARRAY_SIZE(offset_data) - offsets ||
++            n > UINT32_MAX - next->firstSet || !descriptors || !next->pDescriptorSets ||
++            (offsets && !dynamic) || (m && !next->pDynamicOffsets))
++            break;
++
++        if (!packed && !offsets && descriptors + sets == next->pDescriptorSets)
++        {
++            /* The last call may contribute offsets of its own. */
++            dynamic = next->pDynamicOffsets;
++        }
++        else
++        {
++            if (!packed)
++            {
++                memcpy(set_data, descriptors, sets * sizeof(*set_data));
++                if (offsets) memcpy(offset_data, dynamic, offsets * sizeof(*offset_data));
++                descriptors = set_data;
++                dynamic = offset_data;
++                packed = 1;
++            }
++            memcpy(set_data + sets, next->pDescriptorSets, n * sizeof(*set_data));
++            if (m) memcpy(offset_data + offsets, next->pDynamicOffsets, m * sizeof(*offset_data));
++        }
++        sets += n;
++        offsets += m;
++        ++end;
++    }
++    cb->device->p_vkCmdBindDescriptorSets(cb->host.command_buffer, params->pipelineBindPoint,
++            params->layout, params->firstSet, sets, descriptors, offsets, offsets ? dynamic : NULL);
++    return end - 1;
++}
++
+ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+ {
+     struct vulkan_command_buffer *cb;
+     VkCommandBuffer handle;
++    const struct vkCmdBindIndexBuffer_params *last_index = NULL;
+     unsigned int i, count = list->count;
+     if (!count || count > PW_VK_DRAW_MAX) return STATUS_INVALID_PARAMETER;
+     if (list->tail_args && list->tail_code != unix_vkEndCommandBuffer &&
+@@ -130,6 +186,12 @@ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+         case unix_vkCmdBindIndexBuffer:
+         {
+             const struct vkCmdBindIndexBuffer_params *params = &record->args.index;
++            /* No other admitted opcode changes the index binding. Any
++             * external command ends the batch and drops this local state. */
++            if (last_index && last_index->buffer == params->buffer && last_index->offset == params->offset &&
++                last_index->indexType == params->indexType)
++                break;
++            last_index = params;
+             cb->device->p_vkCmdBindIndexBuffer(cb->host.command_buffer, params->buffer, params->offset,
+                     params->indexType);
+             break;
+@@ -137,6 +199,11 @@ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+         case unix_vkCmdBindDescriptorSets:
+         {
+             const struct vkCmdBindDescriptorSets_params *params = &record->args.sets;
++            if (i + 1 < count && list->records[i + 1].code == unix_vkCmdBindDescriptorSets)
++            {
++                i = replay_descriptor_run(cb, list, i, count);
++                break;
++            }
+             cb->device->p_vkCmdBindDescriptorSets(cb->host.command_buffer, params->pipelineBindPoint,
+                     params->layout, params->firstSet, params->descriptorSetCount, params->pDescriptorSets,
+                     params->dynamicOffsetCount, params->pDynamicOffsets);
+-- 
+2.43.0
+

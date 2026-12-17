@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Compile Mesa's actual submission planner and PM4 walker with host-owned
  * command buffers. The fixture never pretends that it ran a shader. */
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -35,7 +36,18 @@ static struct radv_ps5_cs *radv_ps5_cs(struct ac_cmdbuf *base) { return (struct 
 static void radv_ps5_cpu_flush(const void *ptr, size_t size) { assert(ptr && size <= 4096); }
 
 #include "radv_ps5_trace.h"
+static unsigned copy_calls;
+static size_t copy_bytes;
+static void *fixture_copy(void *dst, const void *src, size_t bytes)
+{
+    ++copy_calls;
+    copy_bytes += bytes;
+    return memcpy(dst, src, bytes);
+}
+#define memcpy fixture_copy
+#define PC5_TRACE 1
 #include "submit.inc"
+#undef memcpy
 
 static struct radv_ps5_trace trace = { .stride = 16 };
 static uint32_t values[RADV_PS5_TRACE_SLOTS][RADV_PS5_TRACE_POINTS];
@@ -171,7 +183,7 @@ static void points(void)
     assert(r->points[8].kind == RADV_PS5_CONDITION && r->points[9].kind == RADV_PS5_CONDITION);
     assert(r->points[9].offset == r->points[8].offset + WORDS(conditional));
     assert(layout.words == original + RADV_PS5_POINT_DW * r->count);
-    struct radv_ps5_writer writer = { r, values[1], radv_ps5_trace_token(1), 0, 0, 0, 0 };
+    struct radv_ps5_writer writer = { .record = r, .values = values[1], .token = radv_ps5_trace_token(1) };
     assert(radv_ps5_assemble(&submit, &layout, output, output, &writer, &value) == output + layout.words - 8);
     unsigned from = 0, at = 0;
     for (unsigned i = 0; i < r->count; i++) {
@@ -282,11 +294,144 @@ static void render_barriers(void)
     puts("Queue barrier packets, nested buffers, wrap, replay and traced/untraced identity passed");
 }
 
+static void sample_groups(void)
+{
+    _Alignas(64) static uint64_t clock[PS5_CUTS];
+    _Alignas(64) static uint32_t marker[16];
+    enum { WORD_COUNT = 65536, END = 16 * RADV_PS5_BARRIER_DW };
+    static uint32_t payload[WORD_COUNT];
+    struct radv_ps5_cs stream = {.base = {payload, WORD_COUNT}};
+    struct ac_cmdbuf *buf[] = {&stream.base};
+    struct radv_winsys_submit_info submit = {NULL, buf, NULL, 0, 1, 0};
+    struct radv_ps5_layout layout;
+    for (unsigned i = 0; i < END; i += RADV_PS5_BARRIER_DW)
+        radv_ps5_barrier_record(&stream.barriers, payload, i, (uintptr_t)marker, 20, 0);
+    for (unsigned i = END; i < WORD_COUNT; ++i) payload[i] = PKT3_NOP_PAD;
+    queue.barrier = marker;
+    assert(radv_ps5_plan(&submit, 14, &layout));
+    uint32_t value = 0;
+    assert(radv_ps5_assemble(&submit, &layout, input, input, NULL, &value) == input + WORD_COUNT);
+    for (unsigned i = 0; i < 31; i++) assert(!radv_ps5_plan_cuts(&queue, &submit, &layout));
+    assert(radv_ps5_plan_cuts(&queue, &submit, &layout));
+    assert(layout.words == WORD_COUNT + 22 + PS5_CUTS * RADV_PS5_STAMP_START_WORDS);
+    struct radv_ps5_writer writer = {.record = &ps5_sample.plan, .ticks = clock};
+    value = 0;
+    const uint32_t *end = radv_ps5_assemble(&submit, &layout, output, output, &writer, &value);
+    assert(value == 16 && writer.next == PS5_CUTS);
+    unsigned at = 0, from = 0;
+    for (unsigned i = 0; i < PS5_CUTS; i++) {
+        for (unsigned j = 0; j < 2 * RADV_PS5_BARRIER_DW; j++) assert(output[at++] == input[from++]);
+        assert(output[at] == PKT3(PKT3_COPY_DATA, 4, 0));
+        assert(radv_ps5_address_pair(output + at + 4) == (uintptr_t)&clock[i]);
+        at += RADV_PS5_STAMP_START_WORDS;
+        clock[i] = 200 + 100 * i;
+    }
+    while (from < WORD_COUNT) assert(output[at++] == input[from++]);
+    assert(output + at == end);
+    ps5_sample.seq = 17;
+    ps5_sample.ticks = clock;
+    radv_ps5_finish_cuts(16, 100, 1000, 250);
+    assert(!ps5_cut_ready && ps5_sample.seq == 17);
+    radv_ps5_finish_cuts(17, 100, 1000, 250);
+    assert(ps5_cut_ready && !ps5_sample.seq);
+    assert(!ps5_cut_result.ticks[0] && ps5_cut_result.ticks[1] == 50);
+    assert(ps5_cut_result.ticks[8] == 100);
+    radv_ps5_report_cuts();
+    assert(!ps5_cut_ready);
+    clock[2] = 0;
+    ps5_sample.seq = 18;
+    radv_ps5_finish_cuts(18, 100, 1000, 0);
+    assert(!ps5_cut_ready && !ps5_sample.seq);
+    ps5_sample.ordinal = 31;
+    layout.peak = layout.room;
+    assert(!radv_ps5_plan_cuts(&queue, &submit, &layout));
+    puts("GPU groups: command identity, timestamp addresses, clipping, ownership and bounds passed");
+}
+
+static void adaptive_groups(void)
+{
+    struct radv_ps5_record *plan = &ps5_sample.plan;
+    for (unsigned count = PS5_CUTS; count <= RADV_PS5_TRACE_POINTS / 2; count++) {
+        for (unsigned focus = 0; focus < PS5_CUTS; focus++) {
+            for (unsigned i = 0; i < count; i++) plan->points[i].offset = 17 * (i + 1);
+            ps5_sample.reference_count = count;
+            ps5_sample.next_focus = focus;
+            radv_ps5_select_cuts(plan, count);
+            assert(ps5_sample.focus == (count >= 32 ? focus : 0));
+            assert(!ps5_sample.next_focus);
+            for (unsigned i = 0; i < PS5_CUTS; i++) {
+                assert(plan->points[i].offset == 17 * ps5_sample.cut[i]);
+                assert(ps5_sample.cut[i] <= count);
+                if (i) assert(ps5_sample.cut[i] > ps5_sample.cut[i-1]);
+            }
+            if (!ps5_sample.focus) assert(ps5_sample.cut[7] == count);
+        }
+    }
+    uint64_t ticks[8] = {200, 300, 400, 500, 600, 2000, 2900, 3000};
+    ps5_sample.ticks = ticks;
+    ps5_sample.seq = 29;
+    ps5_sample.focus = 0;
+    ps5_sample.releases = 228;
+    radv_ps5_finish_cuts(29, 100, 3100, 0);
+    assert(ps5_cut_ready && ps5_sample.next_focus == 6);
+    radv_ps5_report_cuts();
+    for (unsigned i = 0; i < 228; i++) {
+        plan->points[i].offset = 17 * (i + 1);
+        plan->points[i].draws_seen = i + 1;
+        plan->points[i].dispatches_seen = (i + 1) * 2;
+    }
+    radv_ps5_select_cuts(plan, 228);
+    assert(ps5_sample.focus == 6 && ps5_sample.cut[0] == 142 && ps5_sample.cut[7] == 199);
+    ps5_sample.seq = 30;
+    radv_ps5_finish_cuts(30, 100, 3100, 0);
+    assert(ps5_cut_ready && !ps5_sample.next_focus);
+    for (unsigned i = 1; i < 8; i++) {
+        assert(ps5_cut_result.draw_count[i] == ps5_sample.cut[i] - ps5_sample.cut[i-1]);
+        assert(ps5_cut_result.dispatch_count[i] == 2 * ps5_cut_result.draw_count[i]);
+    }
+    radv_ps5_report_cuts();
+    ps5_sample.next_focus = 6;
+    ps5_sample.reference_count = 228;
+    radv_ps5_select_cuts(plan, 180);
+    assert(!ps5_sample.focus && ps5_sample.cut[7] == 180);
+    puts("Adaptive GPU groups: 4040 layouts, selection, work deltas and fallback passed");
+}
+
+static void direct_copy(void)
+{
+    enum { SEGMENT = 16384 };
+    static _Alignas(64) uint32_t src[6 * SEGMENT + 16];
+    static _Alignas(64) uint32_t dst[6 * SEGMENT + 32];
+    static _Alignas(64) uint32_t reference[6 * SEGMENT + 16];
+    const unsigned words = 6 * SEGMENT + 7;
+    for (unsigned i = 0; i < words; ++i) src[i] = draw(UINT32_MAX - 1);
+    struct radv_ps5_cs_chunk chunk = {.words = src, .cdw = words};
+    const unsigned cut = 5 * SEGMENT - 8;
+    radv_ps5_barrier_record(&chunk.barriers, src, cut, 0x10000, 20, 0);
+    radv_ps5_barrier_record(&chunk.barriers, src, words - RADV_PS5_BARRIER_DW, 0x10000, 20, 0);
+    memcpy(reference, src, words * sizeof(*src));
+    radv_ps5_barrier_bind(reference + cut, UINT32_MAX);
+    radv_ps5_barrier_bind(reference + words - RADV_PS5_BARRIER_DW, 1);
+    for (unsigned shift = 0; shift < 16; ++shift) {
+        uint32_t value = UINT32_MAX - 1;
+        copy_calls = copy_bytes = 0;
+        dst[shift + words] = 0xdeadbeef;
+        assert(radv_ps5_copy_chunk(dst + shift, &chunk, &value) == dst + shift + words);
+        assert(copy_calls == 1 && copy_bytes == words * sizeof(*src));
+        assert(value == 1 && !memcmp(reference, dst + shift, words * sizeof(*dst)));
+        assert(dst[shift + words] == 0xdeadbeef);
+    }
+    puts("Single command copy, rollover, replay and alignment passed");
+}
+
 int main(void)
 {
     six_streams();
     bounds();
     points();
     render_barriers();
+    sample_groups();
+    adaptive_groups();
+    direct_copy();
     return 0;
 }

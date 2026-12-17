@@ -1,0 +1,52 @@
+From 3afd3001f6b02a75f725843926ddca0074de907b Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 15 Dec 2026 01:52:11 +0700
+Subject: [PATCH] Wine: avoid waking unrelated PS5 waiters on repeated SetEvent
+
+---
+ ...ntdll-ps5-skip-redundant-event-wakes.patch | 36 +++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+ create mode 100644 wine/patches/1116-ntdll-ps5-skip-redundant-event-wakes.patch
+
+diff --git a/wine/patches/1116-ntdll-ps5-skip-redundant-event-wakes.patch b/wine/patches/1116-ntdll-ps5-skip-redundant-event-wakes.patch
+new file mode 100644
+index 0000000..2c36566
+--- /dev/null
++++ b/wine/patches/1116-ntdll-ps5-skip-redundant-event-wakes.patch
+@@ -0,0 +1,36 @@
++From 9cae3b7f06eb3ecbe2403deaf531be305690b1b9 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Tue, 15 Dec 2026 01:52:11 +0700
++Subject: [PATCH] ntdll: skip redundant PS5 event broadcasts when already
++ signaled
++
++---
++ dlls/ntdll/unix/sync.c | 15 +++++++++++----
++ 1 file changed, 11 insertions(+), 4 deletions(-)
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++index 0980fa4..0e25480 100644
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1469,10 +1469,17 @@ NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
++         {
++             LONG prev = s->count;
++             unsigned short links[PS5_FSEM_MAX_LINKS];
++-            int n = s->linked_cnt;
++-            if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
++-            s->count = 1;
++-            pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
+++            int n = 0;
+++            /* Both single waits and WaitAny check count under this lock
+++             * before sleeping. Only the transition to signaled needs to
+++             * wake this stripe and the linked WaitAny stripes. */
+++            if (!prev)
+++            {
+++                n = s->linked_cnt;
+++                if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
+++                s->count = 1;
+++                pthread_cond_broadcast( ps5_fast_sem_cond( s ) );
+++            }
++             pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++             if (n > 0) ps5_fast_sem_wake_links( links, n );
++             if (prev_state) *prev_state = prev;

@@ -1,0 +1,223 @@
+Subject: [PATCH] radv/ps5: inline common split checks and measure recording within observed GPU gaps
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -7997,6 +7997,11 @@
+    if (cmd_buffer->qf == RADV_QUEUE_SPARSE)
+       return result;
+ 
++#if defined(RADV_PS5) && PC5_TRACE
++   /* vk_command_buffer_begin may have reset the previous recording. */
++   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
++      radv_ps5_record_begin(cmd_buffer->cs->b);
++#endif
+    cmd_buffer->usage_flags = pBeginInfo->flags;
+ 
+    radv_init_default_state(cmd_buffer);
+@@ -14158,6 +14163,18 @@
+       radv_emit_rendering_area(cmd_buffer);
+ }
+ 
++/* Keep the split and state re-emission out of the common draw path.
++ * The shared slow path also serves queries and meta operations. */
++ALWAYS_INLINE static void
++radv_check_stream_split(struct radv_cmd_buffer *cmd_buffer)
++{
++#ifdef RADV_PS5
++   if (likely(!radv_ps5_cs_split_due(cmd_buffer->cs->b)))
++      return;
++#endif
++   radv_split_cmd_stream_if_due(cmd_buffer);
++}
++
+ /* MUST inline this function to avoid massive perf loss in drawoverhead */
+ ALWAYS_INLINE static bool
+ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info, uint32_t drawCount, bool dgc)
+@@ -14167,7 +14184,7 @@
+    const bool has_prefetch = pdev->info.gfx_level >= GFX7;
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+ 
+-   radv_split_cmd_stream_if_due(cmd_buffer);
++   radv_check_stream_split(cmd_buffer);
+ 
+    ASSERTED const unsigned cdw_max = radeon_check_space(device->ws, cs->b, 4096 + 128 * (drawCount - 1));
+ 
+@@ -14248,7 +14265,7 @@
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+ 
+-   radv_split_cmd_stream_if_due(cmd_buffer);
++   radv_check_stream_split(cmd_buffer);
+ 
+    /* For direct draws, this makes sure we don't draw anything.
+     * For indirect draws, this is necessary to prevent a GPU hang (on MEC version < 100).
+@@ -16458,7 +16475,7 @@
+ static void
+ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pipeline *pipeline)
+ {
+-   radv_split_cmd_stream_if_due(cmd_buffer);
++   radv_check_stream_split(cmd_buffer);
+ 
+    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    struct radv_cmd_stream *cs = radv_get_pm4_cs(cmd_buffer);
+@@ -17566,7 +17583,7 @@
+       barrier_reason = RGP_BARRIER_EXTERNAL_CMD_PIPELINE_BARRIER;
+    }
+ 
+-   radv_split_cmd_stream_if_due(cmd_buffer);
++   radv_check_stream_split(cmd_buffer);
+ 
+    radv_barrier(cmd_buffer, 1, pDependencyInfo, barrier_reason);
+ }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -77,6 +77,7 @@
+ #if PC5_TRACE
+       uint64_t observed_ns, before_submit_ns;
+       struct radv_ps5_feed feed;
++      struct radv_ps5_feed recording;
+       bool idle_at_claim;
+ #endif
+    } trace[RADV_PS5_MAX_IN_FLIGHT];
+@@ -202,10 +203,16 @@
+    uint64_t split_at;
+ #if PC5_TRACE
+    /* Immutable during submission, including simultaneous and replay use. */
++   uint64_t begin_ns, begin_cpu_ns;
++   uintptr_t begin_thread;
+    uint64_t ready_ns, ready_cpu_ns;
+    uintptr_t ready_thread;
+ #endif
+ };
++
++#if PC5_TRACE
++void radv_ps5_record_begin(struct ac_cmdbuf *base);
++#endif
+ 
+ static inline struct radv_ps5_cs *
+ radv_ps5_cs(struct ac_cmdbuf *base)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -253,6 +253,15 @@
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+ }
+ 
++void
++radv_ps5_record_begin(struct ac_cmdbuf *base)
++{
++   struct radv_ps5_cs *cs = radv_ps5_cs(base);
++   cs->begin_thread = (uintptr_t)pthread_self();
++   cs->begin_ns = os_time_get_nano();
++   cs->begin_cpu_ns = radv_ps5_thread_clock();
++}
++
+ static void
+ radv_ps5_track_submit_cpu(bool idle)
+ {
+@@ -335,12 +344,13 @@
+    uint64_t submissions, words, busy_ticks, gap_ticks, barriers, submit_ns;
+    uint64_t idle_gap_ticks, before_submit_ticks;
+    struct radv_ps5_feed feed;
+-   uint64_t unknown_ns;
++   struct radv_ps5_feed recording;
++   uint64_t unknown_ns, unmarked_ns;
+ };
+-/* Intersect [ready, submit] with [observed, submit]. The thread CPU
+- * delta spans the first interval. If recording finished earlier, at
+- * most observed - ready of the delta can be outside the intersection.
+- * Never subtract different threads' clocks. */
++/* Intersect [ready, entry] with the confirmed idle window [observed,
++ * entry]. First split at finalization, then split that prefix at begin.
++ * Bound the CPU time outside the intersection and only compare clocks
++ * sampled on the same thread. */
+ static struct radv_ps5_feed
+ radv_ps5_feed_window(uint64_t observed, uint64_t entry, uint64_t ready, bool same, uint64_t cpu0, uint64_t cpu1)
+ {
+@@ -365,6 +375,18 @@
+       f.cpu_max = MIN2(elapsed, used);
+    }
+    return f;
++}
++
++static void
++radv_ps5_accumulate_feed(struct radv_ps5_feed *dst, const struct radv_ps5_feed *src)
++{
++#define ADD_FEED(field) p_atomic_set(&dst->field, p_atomic_read(&dst->field) + src->field)
++   ADD_FEED(before_ready);
++   ADD_FEED(same_thread);
++   ADD_FEED(other_thread);
++   ADD_FEED(cpu_min);
++   ADD_FEED(cpu_max);
++#undef ADD_FEED
+ }
+ 
+ static struct ps5_gpu_span gpu_spans[3];
+@@ -403,13 +425,14 @@
+          const struct radv_ps5_feed f = queue->trace[slot].feed;
+          const uint64_t total = f.before_ready + f.same_thread + f.other_thread;
+          if (before && total && total == queue->trace[slot].before_submit_ns && total / 10 == before) {
+-#define ADD_FEED(field) p_atomic_set(&span->feed.field, p_atomic_read(&span->feed.field) + f.field)
+-            ADD_FEED(before_ready);
+-            ADD_FEED(same_thread);
+-            ADD_FEED(other_thread);
+-            ADD_FEED(cpu_min);
+-            ADD_FEED(cpu_max);
+-#undef ADD_FEED
++            radv_ps5_accumulate_feed(&span->feed, &f);
++            if (f.before_ready) {
++               const struct radv_ps5_feed *r = &queue->trace[slot].recording;
++               if (r->before_ready + r->same_thread + r->other_thread == f.before_ready)
++                  radv_ps5_accumulate_feed(&span->recording, r);
++               else
++                  p_atomic_set(&span->unmarked_ns, p_atomic_read(&span->unmarked_ns) + f.before_ready);
++            }
+          } else if (before) {
+             p_atomic_set(&span->unknown_ns, p_atomic_read(&span->unknown_ns) + before * 10);
+          }
+@@ -436,6 +459,11 @@
+               " cpu_min_us=%llu cpu_max_us=%llu unknown_us=%llu\n",
+               i, SPAN(feed.before_ready) / 1000, SPAN(feed.same_thread) / 1000, SPAN(feed.other_thread) / 1000,
+               SPAN(feed.cpu_min) / 1000, SPAN(feed.cpu_max) / 1000, SPAN(unknown_ns) / 1000);
++      fprintf(stderr, "radv/ps5: gpu_record size=%u before_begin_us=%llu same_us=%llu other_us=%llu"
++              " cpu_min_us=%llu cpu_max_us=%llu unmarked_us=%llu\n",
++              i, SPAN(recording.before_ready) / 1000, SPAN(recording.same_thread) / 1000,
++              SPAN(recording.other_thread) / 1000, SPAN(recording.cpu_min) / 1000,
++              SPAN(recording.cpu_max) / 1000, SPAN(unmarked_ns) / 1000);
+ #undef SPAN
+    }
+ }
+@@ -629,6 +657,9 @@
+    cs->buf_starts_submission = false;
+    cs->split_at = 0;
+ #if PC5_TRACE
++   cs->begin_ns = 0;
++   cs->begin_cpu_ns = UINT64_MAX;
++   cs->begin_thread = 0;
+    cs->ready_ns = 0;
+    cs->ready_cpu_ns = UINT64_MAX;
+    cs->ready_thread = 0;
+@@ -1549,9 +1580,19 @@
+                             observed < t[0] && p_atomic_read(&queue->trace[prior].seq) == seq - 1;
+    queue->trace[audit].before_submit_ns = seen_before ? t[0] - observed : 0;
+    queue->trace[audit].feed = (struct radv_ps5_feed){0};
+-   if (seen_before && all_ready && latest)
++   queue->trace[audit].recording = (struct radv_ps5_feed){0};
++   if (seen_before && all_ready && latest) {
+       queue->trace[audit].feed = radv_ps5_feed_window(observed, t[0], latest->ready_ns, same_thread,
+                                                      latest->ready_cpu_ns, entry_cpu);
++      /* Attribute only the last finalized stream. Other streams may
++       * overlap this one, so summing their durations would overcount. */
++      if (queue->trace[audit].feed.before_ready) {
++         const bool same_recorder = latest->begin_thread == latest->ready_thread;
++         queue->trace[audit].recording = radv_ps5_feed_window(observed, latest->ready_ns, latest->begin_ns,
++                                                              same_recorder, latest->begin_cpu_ns,
++                                                              latest->ready_cpu_ns);
++      }
++   }
+    queue->trace[audit].idle_at_claim = idle_before;
+    p_atomic_set(&queue->trace[audit].observed_ns, 0);
+ #endif

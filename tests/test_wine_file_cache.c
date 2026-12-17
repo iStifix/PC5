@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,9 +90,43 @@ static int sceKernelReserveVirtualRange(void **at, size_t n, int flags, size_t a
     return mmap(*at, n, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0) != *at;
 }
 static int sceKernelMunmap(void *base, size_t size) { return munmap(base, size); }
+
+/* Stop only the requested preads. The main thread can then change the VM
+ * while a reader owns a private alias, before the first byte arrives. */
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+enum read_mode { NORMAL, BLOCK, SHORT, FAIL };
+static struct {
+    enum read_mode mode;
+    unsigned started, calls;
+    off_t limit;
+    int fd;
+} io;
+
+static ssize_t pager_pread(int fd, void *dst, size_t size, off_t offset)
+{
+    assert(!pthread_mutex_lock(&gate));
+    enum read_mode mode = io.mode;
+    unsigned call = ++io.calls;
+    if (mode == BLOCK && offset < io.limit) {
+        io.fd = fd;
+        assert(!pthread_cond_broadcast(&changed));
+        while (io.mode == BLOCK) assert(!pthread_cond_wait(&changed, &gate));
+    }
+    assert(!pthread_mutex_unlock(&gate));
+    if (mode == FAIL || (mode == SHORT && call == 1)) {
+        errno = mode == FAIL ? EIO : EINTR;
+        return -1;
+    }
+    if (mode == SHORT && call == 2 && size > 113) size = 113;
+    return pread(fd, dst, size, offset);
+}
+
 #define __real_open open
 #define __real_close close
+#define pread pager_pread
 #include "pw_wine_file_cache.h"
+#undef pread
 
 static void check_clock(void)
 {
@@ -278,6 +313,153 @@ static void test_map_pressure(unsigned char *base, int fd, const char *file)
     check_clock();
 }
 
+static pthread_mutex_t vm;
+static struct file_cache_view *current;
+static int readable;
+
+static int valid_view(void *opaque, const void *address)
+{
+    return current && current == opaque && readable &&
+           (uintptr_t)address - current->base < current->size;
+}
+
+struct fault_request {
+    const void *address;
+    int result;
+};
+
+static void *fault_worker(void *arg)
+{
+    struct fault_request *request = arg;
+    assert(!pthread_mutex_lock(&vm));
+    assert(!pthread_mutex_lock(&gate));
+    ++io.started;
+    assert(!pthread_cond_broadcast(&changed));
+    assert(!pthread_mutex_unlock(&gate));
+    errno = EDOM;
+    request->result = __wine_ps5_file_fault_parallel(current, request->address, &vm, valid_view);
+    assert(errno == EDOM);
+    assert(!pthread_mutex_unlock(&vm));
+    return NULL;
+}
+
+static void block_reads(void)
+{
+    io.mode = BLOCK;
+    io.limit = 8 * FILE_BLOCK;
+    io.started = io.calls = 0;
+    io.fd = -1;
+}
+
+static void await_reads(unsigned workers, unsigned reads)
+{
+    struct timespec until;
+    assert(!clock_gettime(CLOCK_REALTIME, &until));
+    until.tv_sec += 5;
+    assert(!pthread_mutex_lock(&gate));
+    while (io.started < workers || io.calls < reads)
+        assert(!pthread_cond_timedwait(&changed, &gate, &until));
+    assert(!pthread_mutex_unlock(&gate));
+}
+
+static void resume_reads(void)
+{
+    assert(!pthread_mutex_lock(&gate));
+    io.mode = NORMAL;
+    assert(!pthread_cond_broadcast(&changed));
+    assert(!pthread_mutex_unlock(&gate));
+}
+
+static void test_parallel_faults(unsigned char *base, int fd, const char *file)
+{
+    pthread_t workers[3];
+    pthread_mutexattr_t attr;
+    struct fault_request requests[] = {
+        {base + FILE_BLOCK, -1}, {base + 2 * FILE_BLOCK, -1}, {base + FILE_BLOCK + 37, -1}
+    };
+    /* An accidental wait for the reader during teardown is a deadlock. */
+    alarm(15);
+    assert(!pthread_mutexattr_init(&attr));
+    assert(!pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK));
+    assert(!pthread_mutex_init(&vm, &attr));
+    assert(!pthread_mutexattr_destroy(&attr));
+    available = 2u << 30;
+    file_limit = FILE_NORMAL_SLOTS;
+    readable = 1;
+    current = __wine_ps5_file_begin(base, 8 * FILE_BLOCK, 0, fd, file);
+    assert(current);
+
+    /* Two different blocks must both reach pread before either returns.
+     * A third reader requests a different byte in the first block. */
+    block_reads();
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!pthread_create(&workers[i], NULL, fault_worker, &requests[i]));
+        await_reads(i + 1, i == 0 ? 1 : 2);
+    }
+    assert(!pthread_mutex_lock(&vm));
+    assert(!file_slot_id(current, 1) && !file_slot_id(current, 2));
+    assert(!pthread_mutex_unlock(&vm));
+    resume_reads();
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(!pthread_join(workers[i], NULL));
+        assert(!requests[i].result);
+    }
+    assert(io.calls == 2 && file_used == 3);
+    assert(base[FILE_BLOCK] == 2 && base[3 * FILE_BLOCK - 1] == 3);
+    check_clock();
+
+    /* Revoking read access while I/O is pending must prevent publication. */
+    block_reads();
+    requests[0].address = base + 4 * FILE_BLOCK;
+    assert(!pthread_create(&workers[0], NULL, fault_worker, &requests[0]));
+    await_reads(1, 1);
+    assert(!pthread_mutex_lock(&vm));
+    readable = 0;
+    assert(!pthread_mutex_unlock(&vm));
+    resume_reads();
+    assert(!pthread_join(workers[0], NULL));
+    assert(requests[0].result == -EAGAIN && !file_slot_id(current, 4));
+    readable = 1;
+
+    /* Leave the old pread blocked until another view occupies the exact VA.
+     * The new view uses a disjoint file offset and bypasses the read gate. */
+    block_reads();
+    assert(!pthread_create(&workers[0], NULL, fault_worker, &requests[0]));
+    await_reads(1, 1);
+    assert(!pthread_mutex_lock(&vm));
+    __wine_ps5_file_end(current);
+    current = NULL;
+    assert(fcntl(io.fd, F_GETFD) >= 0);
+    current = __wine_ps5_file_begin(base, 8 * FILE_BLOCK, 8 * FILE_BLOCK, fd, file);
+    assert(current && !__wine_ps5_file_fault(current, requests[0].address));
+    assert(base[4 * FILE_BLOCK] == 13);
+    assert(!pthread_mutex_unlock(&vm));
+    resume_reads();
+    assert(!pthread_join(workers[0], NULL));
+    assert(requests[0].result == -EAGAIN);
+    assert(base[4 * FILE_BLOCK] == 13 && base[5 * FILE_BLOCK - 1] == 13);
+
+    assert(!pthread_mutex_lock(&vm));
+    io.mode = FAIL;
+    assert(__wine_ps5_file_fault_parallel(current, base + FILE_BLOCK, &vm, valid_view) < 0);
+    assert(!file_slot_id(current, 1));
+    io.mode = SHORT;
+    io.calls = 0;
+    assert(!__wine_ps5_file_fault_parallel(current, base + FILE_BLOCK, &vm, valid_view));
+    assert(io.calls == 3 && base[FILE_BLOCK] == 10 && base[2 * FILE_BLOCK - 1] == 10);
+    io.mode = NORMAL;
+    __wine_ps5_file_end(current);
+    current = NULL;
+    assert(!pthread_mutex_unlock(&vm));
+    assert(!pthread_mutex_destroy(&vm));
+    assert(fcntl(io.fd, F_GETFD) == -1 && errno == EBADF);
+    assert(!file_views && !file_used && !count && !cache_bytes);
+    for (unsigned i = 0; i < FILE_HANDLES; ++i) assert(!file_handles[i]);
+    check_clock();
+    alarm(0);
+    puts("parallel faults: independent reads, shared fill, revocation, remap, I/O retry and teardown passed");
+}
+
 int main(void)
 {
     test_budget();
@@ -413,6 +595,7 @@ int main(void)
     test_map_pressure(base, fd, file);
     /* A same-size rewrite in the same second invalidates a parked fd. */
     test_parked(base, fd, file);
+    test_parallel_faults(base, fd, file);
     struct timespec when[2] = {{.tv_sec = 100}, {.tv_sec = 100, .tv_nsec = 1}};
     assert(!futimens(fd, when));
     view = __wine_ps5_file_begin(base, LENGTH, 0, fd, file);
@@ -434,7 +617,7 @@ int main(void)
     assert(!count && !file_used && !cache_bytes);
     check_clock();
 #if PC5_TRACE
-    assert(pager_open_fail == 2 && !pager_read_fail);
+    assert(pager_open_fail == 2 && pager_read_fail == 1);
 #elif defined(PC5_TRACE)
     assert(!cache_slow && !cache_time_us && !cache_worst_us);
 #endif

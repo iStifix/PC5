@@ -1,0 +1,171 @@
+Subject: [PATCH] radv: resolve and apply vertex buffer bindings in one pass
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -8206,84 +8206,40 @@
+    return result;
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL
+-radv_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+-                           const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes,
+-                           const VkDeviceSize *pStrides)
+-{
+-   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+-   struct radv_cmd_stream *cs = cmd_buffer->cs;
+-
+-   STACK_ARRAY(VkBindVertexBuffer3InfoKHR, bindings, bindingCount);
+-
+-   for (uint32_t i = 0; i < bindingCount; i++) {
+-      VK_FROM_HANDLE(radv_buffer, buffer, pBuffers[i]);
+-      VkStridedDeviceAddressRangeKHR addr_range = {0};
+-
+-      if (buffer) {
+-         radv_cs_add_buffer(device->ws, cs->b, buffer->bo);
+-
+-         addr_range = vk_strided_device_address_range(
+-            &buffer->vk, pOffsets[i], pSizes != NULL ? pSizes[i] : VK_WHOLE_SIZE, pStrides != NULL ? pStrides[i] : 0);
+-      }
+-
+-      bindings[i] = (VkBindVertexBuffer3InfoKHR){
+-         .sType = VK_STRUCTURE_TYPE_BIND_VERTEX_BUFFER_3_INFO_KHR,
+-         .addressRange = addr_range,
+-         .addressFlags = buffer ? buffer->vk.address_flags : 0,
+-         .setStride = pStrides != NULL,
+-      };
+-   }
+-
+-   radv_CmdBindVertexBuffers3KHR(commandBuffer, firstBinding, bindingCount, bindingCount > 0 ? bindings : NULL);
+-
+-   STACK_ARRAY_FINISH(bindings);
+-}
+-
+-VKAPI_ATTR void VKAPI_CALL
+-radv_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+-                              const VkBindVertexBuffer3InfoKHR *pBindingInfos)
+-{
+-   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++/* Update each binding as its address is resolved. Both entry points defer
++ * the prolog invalidation until the whole binding range has been visited. */
++static inline uint32_t
++radv_bind_vertex_range(struct radv_cmd_buffer *cmd_buffer, uint32_t idx,
++                       VkStridedDeviceAddressRangeKHR range, bool set_stride)
++{
+    struct radv_vertex_buffer_state *vertex_buffer = &cmd_buffer->state.vertex_buffer;
+    struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
+-
+-   /* We have to defer setting up vertex buffer since we need the buffer
+-    * stride from the pipeline. */
+-
+-   assert(firstBinding + bindingCount <= MAX_VBS);
+-
+-   uint32_t misaligned_mask_invalid = 0;
+-
+-   for (uint32_t i = 0; i < bindingCount; i++) {
+-      const VkBindVertexBuffer3InfoKHR *binding_info = &pBindingInfos[i];
+-      uint32_t idx = firstBinding + i;
+-
+-      VkDeviceSize size = binding_info->addressRange.size;
+-      VkDeviceSize stride = binding_info->setStride ? binding_info->addressRange.stride : 0;
+-      uint64_t addr = size ? binding_info->addressRange.address : 0;
+-
+-      if (!!vertex_buffer->bindings[idx].addr != !!addr ||
+-          (addr && ((vertex_buffer->bindings[idx].addr & 0x3) != (addr & 0x3) ||
+-                    (d->vk.vi_binding_strides[idx] & 0x3) != (stride & 0x3)))) {
+-         misaligned_mask_invalid |= d->vertex_input.bindings_match_attrib ? BITFIELD_BIT(idx) : 0xffffffff;
+-      }
+-
+-      vertex_buffer->bindings[idx].addr = addr;
+-      vertex_buffer->bindings[idx].size = size;
+-
+-      /* If setStride=false, it shouldn't overwrite the strides specified by CmdSetVertexInputEXT */
+-      if (binding_info->setStride)
+-         radv_cmd_set_vertex_binding_strides(cmd_buffer, idx, 1, (uint16_t *)&stride);
+-
+-      uint32_t bit = BITFIELD_BIT(idx);
+-      if (size) {
+-         vertex_buffer->bound_mask |= bit;
+-      } else {
+-         vertex_buffer->bound_mask &= ~bit;
+-      }
+-   }
++   const uint64_t addr = range.size ? range.address : 0;
++   const uint16_t stride = set_stride ? (uint16_t)range.stride : 0;
++   const uint32_t bit = BITFIELD_BIT(idx);
++   uint32_t invalid = 0;
++
++   if (!!vertex_buffer->bindings[idx].addr != !!addr ||
++       (addr && ((vertex_buffer->bindings[idx].addr & 0x3) != (addr & 0x3) ||
++                 (d->vk.vi_binding_strides[idx] & 0x3) != (stride & 0x3))))
++      invalid = d->vertex_input.bindings_match_attrib ? bit : 0xffffffff;
++
++   vertex_buffer->bindings[idx].addr = addr;
++   vertex_buffer->bindings[idx].size = range.size;
++   if (set_stride)
++      radv_cmd_set_vertex_binding_strides(cmd_buffer, idx, 1, &stride);
++
++   if (range.size)
++      vertex_buffer->bound_mask |= bit;
++   else
++      vertex_buffer->bound_mask &= ~bit;
++   return invalid;
++}
++
++static inline void
++radv_finish_vertex_bindings(struct radv_cmd_buffer *cmd_buffer, uint32_t misaligned_mask_invalid)
++{
++   struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
+ 
+    if (misaligned_mask_invalid & ~d->vertex_input.vbo_misaligned_mask_invalid) {
+       d->vertex_input.vbo_misaligned_mask_invalid |= misaligned_mask_invalid;
+@@ -8293,6 +8249,47 @@
+    }
+ 
+    cmd_buffer->state.dirty |= RADV_CMD_DIRTY_VERTEX_BUFFER;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
++                           const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes,
++                           const VkDeviceSize *pStrides)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   struct radv_cmd_stream *cs = cmd_buffer->cs;
++
++   assert(firstBinding + bindingCount <= MAX_VBS);
++   uint32_t invalid = 0;
++   for (uint32_t i = 0; i < bindingCount; ++i) {
++      VK_FROM_HANDLE(radv_buffer, buffer, pBuffers[i]);
++      VkStridedDeviceAddressRangeKHR addr_range = {0};
++
++      if (buffer) {
++         radv_cs_add_buffer(device->ws, cs->b, buffer->bo);
++
++         addr_range = vk_strided_device_address_range(
++            &buffer->vk, pOffsets[i], pSizes != NULL ? pSizes[i] : VK_WHOLE_SIZE, pStrides != NULL ? pStrides[i] : 0);
++      }
++
++      invalid |= radv_bind_vertex_range(cmd_buffer, firstBinding + i, addr_range, pStrides != NULL);
++   }
++   radv_finish_vertex_bindings(cmd_buffer, invalid);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
++                              const VkBindVertexBuffer3InfoKHR *pBindingInfos)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   assert(firstBinding + bindingCount <= MAX_VBS);
++   uint32_t invalid = 0;
++   for (uint32_t i = 0; i < bindingCount; ++i) {
++      const VkBindVertexBuffer3InfoKHR *binding = &pBindingInfos[i];
++      invalid |= radv_bind_vertex_range(cmd_buffer, firstBinding + i, binding->addressRange, binding->setStride);
++   }
++   radv_finish_vertex_bindings(cmd_buffer, invalid);
+ }
+ 
+ static uint32_t

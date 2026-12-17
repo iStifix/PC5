@@ -1,0 +1,118 @@
+From e5e3129e00f0f24b74c163f233146b651b091ef2 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 15 Dec 2026 01:56:18 +0700
+Subject: [PATCH] radv/ps5: skip impossible disk lookups on populated shader
+ cache parts
+
+Keep a small monotonic Bloom filter in each exclusively held part. A negative result avoids blocking behind unrelated reads, appends and compaction. A positive result still requires the complete key and CRC. The index and payload formats stay unchanged.
+
+PC5-Cache-Compatible: yes
+---
+ src/util/mesa_cache_db.c | 39 +++++++++++++++++++++++++++++++++++++++
+ src/util/mesa_cache_db.h |  2 ++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/src/util/mesa_cache_db.c b/src/util/mesa_cache_db.c
+index e9b5212..c1b6607 100644
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -186,6 +186,32 @@ static uint64_t to_mesa_cache_db_hash(const uint8_t *cache_key_160bit)
+    return hash;
+ }
+ 
++/* A miss in a multipart database visits every open part. Avoid queueing
++ * behind unrelated file I/O for keys that cannot be present. Test three
++ * bits in a single word of the uniformly hashed key's 4 KiB filter. */
++#define MESA_DB_BLOOM_WORDS 512
++
++static inline uint64_t
++mesa_db_bloom_mask(uint64_t hash)
++{
++   return (UINT64_C(1) << ((hash >> 9) & 63)) |
++          (UINT64_C(1) << ((hash >> 15) & 63)) |
++          (UINT64_C(1) << ((hash >> 21) & 63));
++}
++
++static void
++mesa_db_bloom_add(struct mesa_cache_db *db, uint64_t hash)
++{
++   if (!db->bloom)
++      return;
++
++   /* Writers hold the part mutex. Publish after both streams are flushed
++    * and before unlocking. Readers can run during compaction, so never
++    * clear a bit until close. Evictions can only cause extra probes. */
++   uint64_t *word = &db->bloom[hash % MESA_DB_BLOOM_WORDS];
++   p_atomic_set(word, p_atomic_read_relaxed(word) | mesa_db_bloom_mask(hash));
++}
++
+ static uint64_t
+ mesa_db_generate_uuid(void)
+ {
+@@ -370,6 +396,7 @@ mesa_db_update_index(struct mesa_cache_db *db)
+       hash_entry->size = index_entry->size;
+ 
+       _mesa_hash_table_u64_insert(db->index_db, index_entry->hash, hash_entry);
++      mesa_db_bloom_add(db, index_entry->hash);
+ 
+       db->index.offset += sizeof(*index_entry);
+    }
+@@ -885,12 +912,16 @@ mesa_cache_db_open_impl(struct mesa_cache_db *db, const char *cache_path, bool o
+    if (!db->index_db)
+       goto destroy_mtx;
+ 
++   /* Shared files can change outside this process. A failed allocation
++    * also falls back to the ordinary locked lookup. */
++   db->bloom = own ? calloc(MESA_DB_BLOOM_WORDS, sizeof(*db->bloom)) : NULL;
+    if (!mesa_db_load(db, false))
+       goto destroy_hash;
+ 
+    return true;
+ 
+ destroy_hash:
++   free(db->bloom);
+    _mesa_hash_table_u64_destroy(db->index_db);
+ destroy_mtx:
+    simple_mtx_destroy(&db->flock_mtx);
+@@ -942,6 +973,7 @@ mesa_cache_db_close(struct mesa_cache_db *db)
+       simple_mtx_unlock(&db->flock_mtx);
+    }
+ 
++   free(db->bloom);
+    _mesa_hash_table_u64_destroy(db->index_db);
+    simple_mtx_destroy(&db->flock_mtx);
+    ralloc_free(db->mem_ctx);
+@@ -976,6 +1008,12 @@ mesa_cache_db_read_entry(struct mesa_cache_db *db,
+    struct mesa_index_db_hash_entry *hash_entry;
+    void *data = NULL;
+ 
++   if (db->bloom) {
++      uint64_t mask = mesa_db_bloom_mask(hash);
++      if ((p_atomic_read(&db->bloom[hash % MESA_DB_BLOOM_WORDS]) & mask) != mask)
++         return NULL;
++   }
++
+    if (!mesa_db_lock(db))
+       return NULL;
+ 
+@@ -1225,6 +1263,7 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+          goto fail_append;
+    }
+    _mesa_hash_table_u64_insert(db->index_db, hash, hash_entry);
++   mesa_db_bloom_add(db, hash);
+ 
+    mesa_db_unlock(db);
+ 
+diff --git a/src/util/mesa_cache_db.h b/src/util/mesa_cache_db.h
+index 81caae8..7f06068 100644
+--- a/src/util/mesa_cache_db.h
++++ b/src/util/mesa_cache_db.h
+@@ -42,6 +42,8 @@ struct mesa_cache_db {
+    bool owned;
+    /* Access times read hits changed in memory but not yet in the index file. */
+    unsigned dirty_times;
++   /* Optional per-part Bloom filter for exclusive handles. */
++   uint64_t *bloom;
+ };
+ 
+ enum mesa_db_write_result {

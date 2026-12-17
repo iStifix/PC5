@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 05:30:00 +0700
+Subject: [PATCH] Wine: replace persistent wait links with active queue masks
+
+diff --git a/wine/patches/1131-ntdll-ps5-active-wait-queues.patch b/wine/patches/1131-ntdll-ps5-active-wait-queues.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1131-ntdll-ps5-active-wait-queues.patch
+@@ -0,0 +1,338 @@
++Subject: [PATCH] ntdll: track active WaitAny registrations with a per-object mask
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -995,7 +995,7 @@
++ 
++ /* Sampling shares the existing 1/32 timer decision. The consumer never
++  * holds the producer gate across any I/O. Ignore simultaneous reporters. */
++-#define PS5_WAIT_PATHS 384
+++#define PS5_WAIT_PATHS 512
++ static struct ps5_wait_path ps5_paths[PS5_WAIT_PATHS];
++ static unsigned int ps5_path_write, ps5_path_read, ps5_path_gate, ps5_path_reporting, ps5_path_lost;
++ 
++@@ -1007,7 +1007,7 @@
++ }
++ 
++ static void ps5_save_path( enum ps5_wait_kind kind, ULONGLONG start, ULONGLONG end,
++-                           ULONGLONG cpu, const struct ps5_wait_signal *note )
+++                           ULONGLONG cpu, ULONGLONG cpu_end, const struct ps5_wait_signal *note )
++ {
++     struct ps5_wait_path item;
++     unsigned int write;
++@@ -1015,7 +1015,7 @@
++     if (end <= start || end - start < 100) return;
++     /* Include a wait spanning the start of the RADV sample period. */
++     if (end % 1000000 >= 200000 && start % 1000000 >= 200000 && start / 1000000 == end / 1000000) return;
++-    item.cpu1 = ps5_wait_cpu_ns();
+++    item.cpu1 = cpu_end;
++     item.cpu0 = cpu;
++     item.start = start;
++     item.end = end;
++@@ -1084,12 +1084,13 @@
++     return ((ordinal * 2654435769u) >> 27) ? 0 : ps5_now_us();
++ }
++ 
++-static ULONGLONG ps5_wait_end( struct ps5_wait_bucket *bucket, ULONGLONG start )
+++static ULONGLONG ps5_wait_end( struct ps5_wait_bucket *bucket, ULONGLONG start, ULONGLONG *cpu_end )
++ {
++     ULONGLONG elapsed;
++     unsigned int bin;
++     if (!start) return 0;
++     elapsed = ps5_now_us() - start;
+++    if (cpu_end) *cpu_end = ps5_wait_cpu_ns();
++     bin = (elapsed > 10) + (elapsed > 25) + (elapsed > 100) + (elapsed > 1000);
++     __atomic_fetch_add( &bucket->bins[bin], 1, __ATOMIC_RELAXED );
++     __atomic_fetch_add( &bucket->elapsed_us, elapsed, __ATOMIC_RELAXED );
++@@ -1134,27 +1135,29 @@
++     if (note) note->stamp = !!start_us; \
++     operation; \
++     if (start_us) { \
++-        ULONGLONG end_us = ps5_wait_end( bucket, start_us ); \
++-        ps5_save_path( kind, start_us, end_us, cpu, note ); \
+++        ULONGLONG cpu_end, end_us = ps5_wait_end( bucket, start_us, &cpu_end ); \
+++        ps5_save_path( kind, start_us, end_us, cpu, cpu_end, note ); \
++     } \
++ } while (0)
++ #define PS5_TIME_WAIT(kind, operation) PS5_TIME_WAIT_NOTE( kind, operation, NULL )
++ 
++ #define PS5_FSEM_SLOTS 4096
++ #define PS5_FSEM_LOCKS 64
++-#define PS5_FSEM_MAX_LINKS 32
++-struct ps5_fast_sem
+++struct __attribute__((aligned(64))) ps5_fast_sem
++ {
++     HANDLE          handle;
++     int             state;   /* 0 = free, 1 = fast in-process, 2 = demoted */
++     int             kind;    /* 0 = semaphore, 1 = auto-reset event, 2 = manual-reset event */
++     LONG            count;
++     LONG            max;
++-    int             linked_cnt;
++-    unsigned short  linked[PS5_FSEM_MAX_LINKS]; /* stripe indices (0..PS5_FSEM_LOCKS-1) */
+++    ULONGLONG       generation;
+++    ULONGLONG       linked;  /* only stripes with active secondary waits */
++ };
++ 
++ static struct ps5_fast_sem ps5_fast_sems[PS5_FSEM_SLOTS];
+++/* Counts are cold: a setter reads just one mask, even with 64 destinations.
+++ * A clear bit invalidates its count, including after close or demotion. */
+++static unsigned int ps5_link_users[PS5_FSEM_SLOTS][PS5_FSEM_LOCKS];
++ static pthread_mutex_t ps5_fast_locks[PS5_FSEM_LOCKS];
++ static pthread_cond_t  ps5_fast_conds[PS5_FSEM_LOCKS];
++ /* A stripe may serve several objects. Its lock serializes count changes.
++@@ -1210,12 +1213,12 @@
++     return s->handle == (HANDLE)((ULONG_PTR)h & ~(ULONG_PTR)3);
++ }
++ 
++-static void ps5_fast_sem_wake_links( const unsigned short *links, int n )
++-{
++-    int i;
++-    for (i = 0; i < n; i++)
++-    {
++-        unsigned int st = links[i];
+++static void ps5_fast_sem_wake_links( ULONGLONG links )
+++{
+++    while (links)
+++    {
+++        unsigned int st = __builtin_ctzll( links );
+++        links &= links - 1;
++         if (!__atomic_load_n( &ps5_sleepers[st].count, __ATOMIC_RELAXED )) continue;
++         pthread_mutex_lock( &ps5_fast_locks[st] );
++         ps5_fast_broadcast_locked( st );
++@@ -1223,16 +1226,27 @@
++     }
++ }
++ 
++-static BOOL ps5_fast_sem_add_link_locked( struct ps5_fast_sem *s, const struct ps5_fast_sem *target )
++-{
++-    unsigned short st = (unsigned short)ps5_fast_sem_stripe( target );
++-    int i;
++-    if (st == (unsigned short)ps5_fast_sem_stripe( s )) return TRUE;
++-    for (i = 0; i < s->linked_cnt; i++)
++-        if (s->linked[i] == st) return TRUE;
++-    if (s->linked_cnt >= PS5_FSEM_MAX_LINKS) return FALSE;
++-    s->linked[s->linked_cnt++] = st;
++-    return TRUE;
+++/* The caller holds every participating stripe in ascending order. Each
+++ * secondary links to the first waiter's stripe while the wait is parked.
+++ * Multiple callers can independently register the same pair of stripes. */
+++static void ps5_fast_link_locked( struct ps5_fast_sem *s, unsigned int stripe )
+++{
+++    ULONGLONG bit = (ULONGLONG)1 << stripe;
+++    unsigned int *users = &ps5_link_users[s - ps5_fast_sems][stripe];
+++    if (stripe == ps5_fast_sem_stripe( s )) return;
+++    if (s->linked & bit) ++*users;
+++    else
+++    {
+++        *users = 1;
+++        s->linked |= bit;
+++    }
+++}
+++
+++static void ps5_fast_unlink_locked( struct ps5_fast_sem *s, unsigned int stripe, ULONGLONG generation )
+++{
+++    ULONGLONG bit = (ULONGLONG)1 << stripe;
+++    if (s->generation != generation || !(s->linked & bit)) return;
+++    if (!--ps5_link_users[s - ps5_fast_sems][stripe]) s->linked &= ~bit;
++ }
++ 
++ static int ps5_fast_sem_to_timespec( const LARGE_INTEGER *timeout, struct timespec *ts )
++@@ -1261,30 +1275,27 @@
++ void ps5_fast_sem_close( HANDLE h )
++ {
++     struct ps5_fast_sem *s;
++-    unsigned short links[PS5_FSEM_MAX_LINKS];
++-    int n = 0;
+++    ULONGLONG links = 0;
++     if (!h) return;
++     pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++     s = ps5_fast_sem_slot( h );
++     pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++     if (s->handle && ps5_fast_sem_matches( s, h ))
++     {
++-        n = s->linked_cnt;
++-        if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
+++        links = s->linked;
++         s->handle = 0;
++         s->state = 0;
++-        s->linked_cnt = 0;
+++        s->linked = 0;
++         ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++-    if (n > 0) ps5_fast_sem_wake_links( links, n );
+++    if (links) ps5_fast_sem_wake_links( links );
++ }
++ 
++ void ps5_fast_sem_demote( HANDLE h )
++ {
++     struct ps5_fast_sem *s;
++-    unsigned short links[PS5_FSEM_MAX_LINKS];
++-    int n = 0;
+++    ULONGLONG links = 0;
++ 
++     if (!h) return;
++     pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++@@ -1320,14 +1331,13 @@
++                 SERVER_END_REQ;
++             }
++         }
++-        n = s->linked_cnt;
++-        if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
+++        links = s->linked;
++         s->state = 2;
++-        s->linked_cnt = 0;
+++        s->linked = 0;
++         ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++-    if (n > 0) ps5_fast_sem_wake_links( links, n );
+++    if (links) ps5_fast_sem_wake_links( links );
++ }
++ #endif
++ 
++@@ -1384,7 +1394,8 @@
++             s->kind   = 0;
++             s->count  = initial;
++             s->max    = max;
++-            s->linked_cnt = 0;
+++            ++s->generation;
+++            s->linked = 0;
++             installed = TRUE;
++         }
++         pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++@@ -1501,13 +1512,11 @@
++             }
++             if (count)
++             {
++-                unsigned short links[PS5_FSEM_MAX_LINKS];
++-                int n = s->linked_cnt;
+++                ULONGLONG links = s->linked;
++                 s->count = prev + count;
++                 ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++-                if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
++                 pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++-                if (n > 0) ps5_fast_sem_wake_links( links, n );
+++                if (links) ps5_fast_sem_wake_links( links );
++             }
++             else pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++             if (previous) *previous = (ULONG)prev;
++@@ -1593,7 +1602,8 @@
++             s->kind   = (type == NotificationEvent) ? 2 : 1;
++             s->count  = state ? 1 : 0;
++             s->max    = 1;
++-            s->linked_cnt = 0;
+++            ++s->generation;
+++            s->linked = 0;
++             installed = TRUE;
++         }
++         pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++@@ -1659,20 +1669,18 @@
++         if (ps5_fast_sem_matches( s, handle ) && s->state == 1 && (s->kind == 1 || s->kind == 2))
++         {
++             LONG prev = s->count;
++-            unsigned short links[PS5_FSEM_MAX_LINKS];
++-            int n = 0;
+++            ULONGLONG links = 0;
++             /* Both single waits and WaitAny check count under this lock
++              * before sleeping. Only the transition to signaled needs to
++              * wake this stripe and the linked WaitAny stripes. */
++             if (!prev)
++             {
++-                n = s->linked_cnt;
++-                if (n > 0) memcpy( links, s->linked, n * sizeof(links[0]) );
+++                links = s->linked;
++                 s->count = 1;
++                 ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++             }
++             pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++-            if (n > 0) ps5_fast_sem_wake_links( links, n );
+++            if (links) ps5_fast_sem_wake_links( links );
++             if (prev_state) *prev_state = prev;
++             return STATUS_SUCCESS;
++         }
++@@ -2894,9 +2902,17 @@
++     }
++ 
++ #ifdef __PROSPERO__
+++    /* Pseudo handles have already been rejected above. A single WaitAll
+++     * consumes exactly the same one object, including an auto-reset event. */
+++    if (!alertable && count == 1 && (type == WaitAny || type == WaitAll))
+++        return NtWaitForSingleObject( handles[0], FALSE, timeout );
+++
++     if (!alertable && type == WaitAny && count >= 2 && count <= 4)
++     {
++         struct ps5_fast_sem *slots[4];
+++        ULONGLONG generation[4];
+++        BOOL registered = FALSE;
+++        int wrc = 0;
++         struct timespec ts;
++         int tmode = ps5_fast_sem_to_timespec( timeout, &ts );
++         unsigned int stripes[4], uniq[4], uniq_n = 0, s0;
++@@ -2928,9 +2944,15 @@
++ 
++             for (;;)
++             {
++-                int wrc;
++                 BOOL all_fast = TRUE;
++                 for (j = 0; j < uniq_n; j++) pthread_mutex_lock( &ps5_fast_locks[uniq[j]] );
+++                if (registered)
+++                {
+++                    for (j = 1; j < count; j++)
+++                        ps5_fast_unlink_locked( slots[j], s0, generation[j] );
+++                    for (j = 0; j < count; j++)
+++                        if (slots[j]->generation != generation[j]) all_fast = FALSE;
+++                }
++                 for (j = 0; j < count; j++)
++                     if (!ps5_fast_sem_matches( slots[j], handles[j] ) || slots[j]->state != 1) { all_fast = FALSE; break; }
++                 if (!all_fast)
++@@ -2947,18 +2969,14 @@
++                         return STATUS_WAIT_0 + j;
++                     }
++                 }
++-                if (tmode < 0)
+++                if (tmode < 0 || wrc == ETIMEDOUT)
++                 {
++                     for (k = uniq_n; k > 0; k--) pthread_mutex_unlock( &ps5_fast_locks[uniq[k - 1]] );
++                     return STATUS_TIMEOUT;
++                 }
++-                for (j = 1; j < count; j++)
++-                    if (!ps5_fast_sem_add_link_locked( slots[j], slots[0] )) { all_fast = FALSE; break; }
++-                if (!all_fast)
++-                {
++-                    for (k = uniq_n; k > 0; k--) pthread_mutex_unlock( &ps5_fast_locks[uniq[k - 1]] );
++-                    break;
++-                }
+++                for (j = 0; j < count; j++) generation[j] = slots[j]->generation;
+++                for (j = 1; j < count; j++) ps5_fast_link_locked( slots[j], s0 );
+++                registered = TRUE;
++                 ps5_fast_change_sleepers( s0, 1 );
++                 /* Unlock all unique stripes except s0, then wait on ps5_fast_conds[s0] */
++                 for (j = uniq_n; j > 0; j--)
++@@ -2966,14 +2984,9 @@
++                 if (tmode == 0) PS5_TIME_WAIT( PS5_MULTI, wrc = pthread_cond_wait( &ps5_fast_conds[s0], &ps5_fast_locks[s0] ) );
++                 else PS5_TIME_WAIT( PS5_MULTI, wrc = pthread_cond_timedwait( &ps5_fast_conds[s0], &ps5_fast_locks[s0], &ts ) );
++                 ps5_fast_change_sleepers( s0, -1 );
++-                if (ps5_fast_sem_matches( slots[0], handles[0] ) && slots[0]->state == 1 && slots[0]->count > 0)
++-                {
++-                    if (slots[0]->kind != 2) slots[0]->count--;
++-                    pthread_mutex_unlock( &ps5_fast_locks[s0] );
++-                    return STATUS_WAIT_0;
++-                }
+++                /* Never reacquire a lower stripe under s0. Recheck the
+++                 * entire array in original order, even on a timeout race. */
++                 pthread_mutex_unlock( &ps5_fast_locks[s0] );
++-                if (wrc == ETIMEDOUT) return STATUS_TIMEOUT;
++             }
++         }
++     }
++@@ -4549,7 +4562,7 @@
++         }
++         if (entry->p.signal_us)
++         {
++-            ps5_wait_end( entry->p.bucket, entry->p.signal_us );
+++            ps5_wait_end( entry->p.bucket, entry->p.signal_us, NULL );
++             entry->p.signal_us = 0;
++         }
++         __atomic_store_n( &entry->p.alerted, PS5_CLEAR, __ATOMIC_RELEASE );

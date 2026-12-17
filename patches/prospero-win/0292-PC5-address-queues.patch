@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 06:03:00 +0700
+Subject: [PATCH] Wine: skip empty internal wakes and signal groups outside queue locks
+
+diff --git a/wine/patches/1130-ntdll-ps5-address-queues.patch b/wine/patches/1130-ntdll-ps5-address-queues.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1130-ntdll-ps5-address-queues.patch
+@@ -0,0 +1,318 @@
++Subject: [PATCH] ntdll: publish wait queue occupancy and detach large wake groups
++
++diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
++--- a/dlls/ntdll/sync.c
+++++ b/dlls/ntdll/sync.c
++@@ -324,10 +324,12 @@
++ }
++ 
++ 
+++static BOOL address_waiters( const void *addr );
+++
++ /******************************************************************************
++  *      RtlpUnWaitCriticalSection   (NTDLL.@)
++  */
++ NTSTATUS WINAPI RtlpUnWaitCriticalSection( RTL_CRITICAL_SECTION *crit )
++ {
++     NTSTATUS ret;
++     HANDLE sem = get_semaphore( crit );
++@@ -337,7 +339,7 @@
++     {
++         LONG *lock = (LONG *)&crit->LockSemaphore;
++         InterlockedExchange( lock, 1 );
++-        RtlWakeAddressSingle( lock );
+++        if (address_waiters( lock )) RtlWakeAddressSingle( lock );
++         ret = STATUS_SUCCESS;
++     }
++     if (ret) RtlRaiseStatus( ret );
++@@ -604,10 +606,12 @@
++         new.s.exclusive_waiters &= ~1;
++     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++ 
++     if (new.s.exclusive_waiters)
++-        RtlWakeAddressSingle( &u.s->owners );
++-    else
+++    {
+++        if (address_waiters( &u.s->owners )) RtlWakeAddressSingle( &u.s->owners );
+++    }
+++    else if (address_waiters( u.s ))
++         RtlWakeAddressAll( u.s );
++ }
++ 
++ /***********************************************************************
++@@ -629,8 +633,8 @@
++         --new.s.owners;
++     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++ 
++-    if (!new.s.owners)
+++    if (!new.s.owners && address_waiters( &u.s->owners ))
++         RtlWakeAddressSingle( &u.s->owners );
++ }
++ 
++ /***********************************************************************
++@@ -731,7 +735,7 @@
++ void WINAPI RtlWakeConditionVariable( RTL_CONDITION_VARIABLE *variable )
++ {
++     InterlockedIncrement( (LONG *)&variable->Ptr );
++-    RtlWakeAddressSingle( variable );
+++    if (address_waiters( variable )) RtlWakeAddressSingle( variable );
++ }
++ 
++ /***********************************************************************
++@@ -742,7 +746,7 @@
++ void WINAPI RtlWakeAllConditionVariable( RTL_CONDITION_VARIABLE *variable )
++ {
++     InterlockedIncrement( (LONG *)&variable->Ptr );
++-    RtlWakeAddressAll( variable );
+++    if (address_waiters( variable )) RtlWakeAddressAll( variable );
++ }
++ 
++ /***********************************************************************
++@@ -851,19 +855,28 @@
++     return &futex_queues[val % ARRAY_SIZE(futex_queues)];
++ }
++ 
++-static void spin_lock( LONG *lock )
++-{
++-    while (InterlockedCompareExchange( lock, -1, 0 ))
++-    {
++-        /* Poll with shared reads until a new acquisition can succeed. */
++-        do YieldProcessor(); while (ReadNoFence( lock ));
++-    }
++-}
++-
++-static void spin_unlock( LONG *lock )
++-{
++-    WriteRelease( lock, 0 );
+++/* The same word publishes both queue occupancy and registration in progress.
+++ * A notifier which already issued an interlocked update may inspect it without
+++ * another locked instruction. A racing waiter locks before rechecking the
+++ * address, so either its registration is visible or it sees that update.
+++ * Public wake calls may follow plain stores and must still take the lock. */
+++static BOOL address_waiters( const void *addr )
+++{
+++    return __atomic_load_n( &get_futex_queue( addr )->lock, __ATOMIC_ACQUIRE ) != 0;
+++}
+++
+++static void lock_futex_queue( struct futex_queue *queue )
+++{
+++    while (__atomic_exchange_n( &queue->lock, -1, __ATOMIC_SEQ_CST ) == -1)
+++    {
+++        do YieldProcessor(); while (ReadNoFence( &queue->lock ) == -1);
+++    }
+++}
+++
+++static void unlock_futex_queue( struct futex_queue *queue )
+++{
+++    WriteRelease( &queue->lock, queue->queue.next && !list_empty( &queue->queue ) );
++ }
++ 
++ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
++ {
++@@ -901,34 +914,34 @@
++      * word. A matching value must still be rechecked under the queue lock. */
++     if (!compare_addr( addr, cmp, size )) return STATUS_SUCCESS;
++ 
++     entry.addr = addr;
++     entry.tid = GetCurrentThreadId();
++-    spin_lock( &queue->lock );
++-
++-    if (!compare_addr( addr, cmp, size ))
++-    {
++-        spin_unlock( &queue->lock );
++-        return STATUS_SUCCESS;
++-    }
++-
++-    if (!queue->queue.next)
++-        list_init( &queue->queue );
++-    list_add_tail( &queue->queue, &entry.entry );
++-
++-    spin_unlock( &queue->lock );
++-
++-    ret = NtWaitForAlertByThreadId( NULL, timeout );
++-
++-    /* The wake path releases the stack record after its last access.
++-     * A timeout racing a wake must either observe that release or take
++-     * the lock before allowing the record to go out of scope. */
++-    if (__atomic_load_n( &entry.addr, __ATOMIC_ACQUIRE ))
++-    {
++-        spin_lock( &queue->lock );
++-        if (__atomic_load_n( &entry.addr, __ATOMIC_RELAXED ))
++-            list_remove( &entry.entry );
++-        spin_unlock( &queue->lock );
+++    lock_futex_queue( queue );
+++
+++    if (!compare_addr( addr, cmp, size ))
+++    {
+++        unlock_futex_queue( queue );
+++        return STATUS_SUCCESS;
+++    }
+++
+++    if (!queue->queue.next)
+++        list_init( &queue->queue );
+++    list_add_tail( &queue->queue, &entry.entry );
+++
+++    unlock_futex_queue( queue );
+++
+++    ret = NtWaitForAlertByThreadId( NULL, timeout );
+++
+++    /* The wake path releases the stack record after its last access.
+++     * A timeout racing a wake must either observe that release or take
+++     * the lock before allowing the record to go out of scope. */
+++    if (__atomic_load_n( &entry.addr, __ATOMIC_ACQUIRE ))
+++    {
+++        lock_futex_queue( queue );
+++        if (__atomic_load_n( &entry.addr, __ATOMIC_RELAXED ))
+++            list_remove( &entry.entry );
+++        unlock_futex_queue( queue );
++     }
++ 
++     TRACE("returning %#lx\n", ret);
++ 
++@@ -942,41 +955,55 @@
++ void WINAPI RtlWakeAddressAll( const void *addr )
++ {
++     struct futex_queue *queue = get_futex_queue( addr );
++     struct futex_entry *entry, *next;
++-    unsigned int count = 0;
++-    HANDLE tids[256];
++-
++-    TRACE("%p\n", addr);
++-
++-    if (!addr) return;
++-
++-    spin_lock( &queue->lock );
++-
++-    if (!queue->queue.next)
++-        list_init(&queue->queue);
++-
++-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &queue->queue, struct futex_entry, entry )
++-    {
++-        if (entry->addr == addr)
++-        {
++-            if (count == ARRAY_SIZE(tids))
++-            {
++-                NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
++-                count = 0;
++-            }
++-            tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
++-            list_remove( &entry->entry );
++-            __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
++-        }
++-    }
++-
++-    /* Try not to make a system call while holding a spinlock (even if that can be responsible for spurious wake
++-     * up scenario). */
++-    spin_unlock( &queue->lock );
++-    if (count == 1)
++-        NtAlertThreadByThreadId( tids[0] );
++-    else if (count)
++-        NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
+++    struct list overflow;
+++    unsigned int count = 0;
+++    HANDLE tids[256];
+++
+++    TRACE("%p\n", addr);
+++
+++    if (!addr) return;
+++
+++    list_init( &overflow );
+++    lock_futex_queue( queue );
+++    if (queue->queue.next)
+++    {
+++        LIST_FOR_EACH_ENTRY_SAFE( entry, next, &queue->queue, struct futex_entry, entry )
+++        {
+++            if (entry->addr != addr) continue;
+++            list_remove( &entry->entry );
+++            if (count == ARRAY_SIZE(tids))
+++            {
+++                /* Keep the remaining snapshot on a private list protected by
+++                 * the same lock. A timeout can still unlink its own entry. */
+++                list_add_tail( &overflow, &entry->entry );
+++                continue;
+++            }
+++            tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
+++            __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
+++        }
+++    }
+++
+++    for (;;)
+++    {
+++        BOOL done = list_empty( &overflow );
+++        unlock_futex_queue( queue );
+++        if (count == 1)
+++            NtAlertThreadByThreadId( tids[0] );
+++        else if (count)
+++            NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
+++        if (done) break;
+++
+++        lock_futex_queue( queue );
+++        count = 0;
+++        LIST_FOR_EACH_ENTRY_SAFE( entry, next, &overflow, struct futex_entry, entry )
+++        {
+++            tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
+++            list_remove( &entry->entry );
+++            __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
+++            if (count == ARRAY_SIZE(tids)) break;
+++        }
+++    }
++ }
++ 
++ /***********************************************************************
++@@ -992,31 +1019,33 @@
++ 
++     if (!addr) return;
++ 
++-    spin_lock( &queue->lock );
++-
++-    if (!queue->queue.next)
++-        list_init(&queue->queue);
++-
++-    LIST_FOR_EACH_ENTRY( entry, &queue->queue, struct futex_entry, entry )
++-    {
++-        if (entry->addr == addr)
++-        {
++-            /* Try to buffer wakes, so that we don't make a system call while
++-             * holding a spinlock. */
++-            tid = entry->tid;
++-
++-            /* Remove this entry from the queue, so that a simultaneous call to
++-             * RtlWakeAddressSingle() will not also wake it—two simultaneous
++-             * calls must wake at least two waiters if they exist. */
++-            list_remove( &entry->entry );
++-            __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
++-            break;
++-        }
++-    }
++-
++-    spin_unlock( &queue->lock );
+++    lock_futex_queue( queue );
+++    if (!queue->queue.next)
+++    {
+++        unlock_futex_queue( queue );
+++        return;
+++    }
+++
+++    LIST_FOR_EACH_ENTRY( entry, &queue->queue, struct futex_entry, entry )
+++    {
+++        if (entry->addr == addr)
+++        {
+++            /* Try to buffer wakes, so that we don't make a system call while
+++             * holding a spinlock. */
+++            tid = entry->tid;
+++
+++            /* Remove this entry from the queue, so that a simultaneous call to
+++             * RtlWakeAddressSingle() will not also wake it—two simultaneous
+++             * calls must wake at least two waiters if they exist. */
+++            list_remove( &entry->entry );
+++            __atomic_store_n( &entry->addr, NULL, __ATOMIC_RELEASE );
+++            break;
+++        }
+++    }
+++
+++    unlock_futex_queue( queue );
++ 
++     if (tid) NtAlertThreadByThreadId( (HANDLE)(DWORD_PTR)tid );
++ }
++ 
++ /*************************************************************************

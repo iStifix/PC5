@@ -1,0 +1,63 @@
+From 20a8260b5daea6c21b9b63a7039fe8d1f6311a5d Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 00:32:39 +0700
+Subject: [PATCH] winevulkan: inline small descriptor, offset and vertex
+ snapshots
+
+---
+ wine/ps5/vulkan/pw_vk_draw_pe.h | 28 ++++++++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/wine/ps5/vulkan/pw_vk_draw_pe.h b/wine/ps5/vulkan/pw_vk_draw_pe.h
+index 6574abd..3cb408f 100644
+--- a/wine/ps5/vulkan/pw_vk_draw_pe.h
++++ b/wine/ps5/vulkan/pw_vk_draw_pe.h
+@@ -40,12 +40,24 @@ static inline __attribute__((always_inline)) BOOL draw_encode(struct pw_vk_draw_
+             (p->dynamicOffsetCount && !p->pDynamicOffsets)) return FALSE;
+         list->used_words += count + (p->dynamicOffsetCount + 1) / 2;
+         r->args.sets = *p;
+-        memcpy(storage, p->pDescriptorSets, count * sizeof(VkDescriptorSet));
++        /* Common small binds have exact sizes. The source array can
++         * end on the last byte of a readable page. */
++        if (count == 1)
++            memcpy(storage, p->pDescriptorSets, sizeof(VkDescriptorSet));
++        else if (count == 2)
++            memcpy(storage, p->pDescriptorSets, 2 * sizeof(VkDescriptorSet));
++        else
++            memcpy(storage, p->pDescriptorSets, count * sizeof(VkDescriptorSet));
+         r->args.sets.pDescriptorSets = (const VkDescriptorSet *)storage;
+         r->args.sets.pDynamicOffsets = NULL;
+         if (p->dynamicOffsetCount)
+         {
+-            memcpy(storage + count, p->pDynamicOffsets, p->dynamicOffsetCount * sizeof(UINT32));
++            if (p->dynamicOffsetCount == 1)
++                memcpy(storage + count, p->pDynamicOffsets, sizeof(UINT32));
++            else if (p->dynamicOffsetCount == 2)
++                memcpy(storage + count, p->pDynamicOffsets, 2 * sizeof(UINT32));
++            else
++                memcpy(storage + count, p->pDynamicOffsets, p->dynamicOffsetCount * sizeof(UINT32));
+             r->args.sets.pDynamicOffsets = (const UINT32 *)(storage + count);
+         }
+         break;
+@@ -57,8 +69,16 @@ static inline __attribute__((always_inline)) BOOL draw_encode(struct pw_vk_draw_
+         if (!count || !p->pBuffers || !p->pOffsets || count > (PW_VK_DRAW_BYTES / sizeof(UINT64)) / 2) return FALSE;
+         list->used_words += count * 2;
+         r->args.vertex = *p;
+-        memcpy(storage, p->pBuffers, count * sizeof(VkBuffer));
+-        memcpy(storage + count, p->pOffsets, count * sizeof(VkDeviceSize));
++        if (count == 1)
++        {
++            memcpy(storage, p->pBuffers, sizeof(VkBuffer));
++            memcpy(storage + 1, p->pOffsets, sizeof(VkDeviceSize));
++        }
++        else
++        {
++            memcpy(storage, p->pBuffers, count * sizeof(VkBuffer));
++            memcpy(storage + count, p->pOffsets, count * sizeof(VkDeviceSize));
++        }
+         r->args.vertex.pBuffers = (const VkBuffer *)storage;
+         r->args.vertex.pOffsets = (const VkDeviceSize *)(storage + count);
+         break;
+-- 
+2.43.0
+

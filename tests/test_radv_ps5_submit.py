@@ -40,7 +40,9 @@ def run_fixtures(targets, report=None):
         section(cs, "#define RADV_PS5_SUBMIT_MAX_DW", "/* Each AGC submission"),
         section(cs, "#define RADV_PS5_COMPLETION_WORDS", "static void\nradv_ps5_completion_words"),
         section(cs, "#define RADV_PS5_STAMP_START_WORDS", "static volatile uint64_t *"),
-        section(cs, "static uint64_t\nradv_ps5_cs_words", "/* Appends count words"),
+        section(ws, "static inline uint64_t\nradv_ps5_cs_words", "static inline bool\nradv_ps5_cs_split_due"),
+        section(cs, "static void\nradv_ps5_stamp_start_words(", "static void\nradv_ps5_stamp_end_words("),
+        section(cs, "#if PC5_TRACE\n/* One queue, one outstanding sample", "/* Writers hold submit_lock."),
         section(cs, "struct radv_ps5_unit {", "static VkResult\nradv_ps5_cs_submit("),
         section(queue, "static void\nradv_ps5_trace_report(", "uint64_t\nradv_ps5_queue_poll("),
     ]

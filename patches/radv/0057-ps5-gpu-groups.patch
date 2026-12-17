@@ -1,0 +1,275 @@
+Subject: [PATCH] radv/ps5: sample command processor progress after render dependencies
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -36,6 +36,80 @@
+            (unsigned long long)p_atomic_read_relaxed(&radv_ps5_rt.indirect),
+            (unsigned long long)p_atomic_read_relaxed(&radv_ps5_rt.indirect2));
+ }
++
++#if PC5_TRACE
++/* One queue, one outstanding sample, protected by submit_lock. Use a
++ * private cache line beyond the marker, barriers and clock scratch. */
++#define PS5_CUTS 8u
++#define PS5_CUT_OFFSET 4096u
++static struct {
++   struct radv_ps5_record plan;
++   uint64_t seq;
++   uint64_t *ticks;
++   uint32_t ordinal, releases;
++} ps5_sample;
++
++struct ps5_cut_result {
++   uint64_t seq;
++   uint32_t words, releases, draws, dispatches;
++   uint32_t offset[PS5_CUTS];
++   uint64_t ticks[PS5_CUTS + 1];
++};
++static struct ps5_cut_result ps5_cut_result;
++static uint32_t ps5_cut_ready;
++
++/* A COPY_DATA timestamp measures parser progress across a group of
++ * commands, including dependencies. It does not isolate barrier cost. */
++static void
++radv_ps5_finish_cuts(uint64_t seq, uint64_t start, uint64_t end, uint64_t previous)
++{
++   if (!ps5_sample.seq || ps5_sample.seq != seq)
++      return;
++   ps5_sample.seq = 0;
++   if (!start || end <= start || previous >= end || p_atomic_read(&ps5_cut_ready))
++      return;
++
++   radv_ps5_cpu_flush(ps5_sample.ticks, PS5_CUTS * sizeof(uint64_t));
++   const struct radv_ps5_record *plan = &ps5_sample.plan;
++   struct ps5_cut_result result = {
++      .seq = seq, .words = plan->part_words, .releases = ps5_sample.releases,
++      .draws = plan->draws, .dispatches = plan->dispatches,
++   };
++   uint64_t last = start;
++   for (unsigned i = 0; i < PS5_CUTS; i++) {
++      const uint64_t tick = ((volatile uint64_t *)ps5_sample.ticks)[i];
++      if (tick < last || tick > end)
++         return;
++      result.offset[i] = plan->points[i].offset;
++      result.ticks[i] = MAX2(tick, previous) - MAX2(last, previous);
++      last = tick;
++   }
++   result.ticks[PS5_CUTS] = end - MAX2(last, previous);
++   ps5_cut_result = result;
++   p_atomic_set(&ps5_cut_ready, 1);
++}
++
++/* The HUD copies a completed result before releasing the mailbox. */
++static void
++radv_ps5_report_cuts(void)
++{
++   if (p_atomic_cmpxchg(&ps5_cut_ready, 1, 2) != 1)
++      return;
++   const struct ps5_cut_result r = ps5_cut_result;
++   p_atomic_set(&ps5_cut_ready, 0);
++   fprintf(stderr, "radv/ps5: gpu_groups seqno=%llu words=%u releases=%u draws=%u dispatches=%u"
++           " u0=%llu u1=%llu u2=%llu u3=%llu u4=%llu u5=%llu u6=%llu u7=%llu tail=%llu\n",
++           (unsigned long long)r.seq, r.words, r.releases, r.draws, r.dispatches,
++           (unsigned long long)r.ticks[0] / 100, (unsigned long long)r.ticks[1] / 100,
++           (unsigned long long)r.ticks[2] / 100, (unsigned long long)r.ticks[3] / 100,
++           (unsigned long long)r.ticks[4] / 100, (unsigned long long)r.ticks[5] / 100,
++           (unsigned long long)r.ticks[6] / 100, (unsigned long long)r.ticks[7] / 100,
++           (unsigned long long)r.ticks[8] / 100);
++   fprintf(stderr, "radv/ps5: gpu_offsets seqno=%llu d0=%u d1=%u d2=%u d3=%u d4=%u d5=%u d6=%u d7=%u\n",
++           (unsigned long long)r.seq, r.offset[0], r.offset[1], r.offset[2], r.offset[3],
++           r.offset[4], r.offset[5], r.offset[6], r.offset[7]);
++}
++#endif
+ 
+ /* Writers hold submit_lock. Publish totals without making the HUD wait
+  * for the driver. These are host durations, independent of GPU ticks. */
+@@ -233,6 +307,7 @@
+ radv_ps5_report_phases(void)
+ {
+    radv_ps5_report_spans();
++   radv_ps5_report_cuts();
+    fprintf(stderr, "radv/ps5: buffer_transfers recorded=%llu\n",
+            (unsigned long long)p_atomic_read_relaxed(&radv_ps5_buffer_transfers));
+    radv_ps5_report_latency();
+@@ -694,6 +769,9 @@
+    volatile uint64_t *const slot = radv_ps5_stamp_slot(queue, seq);
+    radv_ps5_cpu_flush((const void *)slot, 16);
+    const uint64_t start = slot[0], end = slot[1];
++#if PC5_TRACE
++   radv_ps5_finish_cuts(seq, start, end, queue->stamp_last_end);
++#endif
+    if (!start || !end || end < start)
+       return;
+ #if PC5_TRACE
+@@ -930,37 +1008,18 @@
+    return at;
+ }
+ 
+-/* Called only for opt-in diagnostics. On wrap, let the old slot owner
+- * finish. Never throttle a submission just to get a diagnostic slot. */
+-static struct radv_ps5_trace_slot *
+-radv_ps5_trace_plan(struct radv_ps5_queue *queue, const struct radv_winsys_submit_info *submit,
+-                    struct radv_ps5_layout *layout, uint64_t seq)
+-{
+-   struct radv_ps5_trace *trace = queue->checkpoints;
+-   struct radv_ps5_trace_slot *slot = &trace->slots[seq % RADV_PS5_TRACE_SLOTS];
+-   if (p_atomic_cmpxchg(&slot->busy, 0, 1))
+-      return NULL;
+-   struct radv_ps5_record *r = &slot->record;
+-   if (r->seq && r->seq > p_atomic_read(&queue->completed_seq)) {
+-      p_atomic_set(&slot->busy, 0);
+-      return NULL;
+-   }
+-
+-   /* Bound insertions by the tightest part. The original split decisions
+-    * remain valid even if every checkpoint falls in that same part. */
+-   uint32_t spare = MIN2(layout->room - layout->peak, UINT32_MAX - layout->claim);
+-   if (layout->claim <= RADV_PS5_RING_WORDS / 2)
+-      spare = MIN2(spare, RADV_PS5_RING_WORDS / 2 - layout->claim);
+-   const unsigned limit = MIN2(RADV_PS5_TRACE_POINTS, spare / RADV_PS5_POINT_DW);
+-   /* An ME write before a wait must be in the same AGC part as the wait.
+-    * Split units can share a stream and a payload offset. */
++static void
++radv_ps5_walk_submission(struct radv_ps5_queue *queue, const struct radv_winsys_submit_info *submit,
++                         const struct radv_ps5_layout *layout, struct radv_ps5_record *r, unsigned limit,
++                         unsigned stride)
++{
+    memset(r, 0, offsetof(struct radv_ps5_record, points));
+-   r->sample_stride = trace->stride;
++   r->sample_stride = stride;
+    r->part_words = layout->words;
+    r->preamble_dw = layout->preamble;
+    r->first_dw = layout->preamble + (queue->stamps.cpu ? RADV_PS5_STAMP_START_WORDS : 0);
+    struct radv_ps5_walk walk = {
+-      .record = r, .limit = limit, .stride = trace->stride, .barrier_va = (uintptr_t)queue->barrier,
++      .record = r, .limit = limit, .stride = stride, .barrier_va = (uintptr_t)queue->barrier,
+    };
+    struct radv_ps5_cursor cursor = {0};
+    struct radv_ps5_unit unit;
+@@ -1006,16 +1065,83 @@
+       } else if (unit.words)
+          radv_ps5_add_point(&walk, walk.offset, 0, RADV_PS5_BOUNDARY, 0, 0, 0, 0);
+    }
++}
++
++/* Called only for opt-in diagnostics. On wrap, let the old slot owner
++ * finish. Never throttle a submission just to get a diagnostic slot. */
++static struct radv_ps5_trace_slot *
++radv_ps5_trace_plan(struct radv_ps5_queue *queue, const struct radv_winsys_submit_info *submit,
++                    struct radv_ps5_layout *layout, uint64_t seq)
++{
++   struct radv_ps5_trace *trace = queue->checkpoints;
++   struct radv_ps5_trace_slot *slot = &trace->slots[seq % RADV_PS5_TRACE_SLOTS];
++   if (p_atomic_cmpxchg(&slot->busy, 0, 1))
++      return NULL;
++   struct radv_ps5_record *r = &slot->record;
++   if (r->seq && r->seq > p_atomic_read(&queue->completed_seq)) {
++      p_atomic_set(&slot->busy, 0);
++      return NULL;
++   }
++
++   /* Bound insertions by the tightest part. The original split decisions
++    * remain valid even if every checkpoint falls in that same part. */
++   uint32_t spare = MIN2(layout->room - layout->peak, UINT32_MAX - layout->claim);
++   if (layout->claim <= RADV_PS5_RING_WORDS / 2)
++      spare = MIN2(spare, RADV_PS5_RING_WORDS / 2 - layout->claim);
++   const unsigned limit = MIN2(RADV_PS5_TRACE_POINTS, spare / RADV_PS5_POINT_DW);
++   /* An ME write before a wait must be in the same AGC part as the wait.
++    * Split units can share a stream and a payload offset. */
++   radv_ps5_walk_submission(queue, submit, layout, r, limit, trace->stride);
+    const uint32_t extra = r->count * RADV_PS5_POINT_DW;
+    layout->words += extra;
+    layout->claim += extra;
+    return slot;
+ }
+ 
++#if PC5_TRACE
++static bool
++radv_ps5_plan_cuts(struct radv_ps5_queue *queue, const struct radv_winsys_submit_info *submit,
++                   struct radv_ps5_layout *layout)
++{
++   const unsigned extra = PS5_CUTS * RADV_PS5_STAMP_START_WORDS;
++   if (layout->parts != 1 || layout->words < 65536 || (++ps5_sample.ordinal & 31) ||
++       ps5_sample.seq || p_atomic_read(&ps5_cut_ready) || layout->room - layout->peak < extra ||
++       layout->claim > RADV_PS5_RING_WORDS / 2 - extra)
++      return false;
++
++   struct radv_ps5_record *r = &ps5_sample.plan;
++   radv_ps5_walk_submission(queue, submit, layout, r, RADV_PS5_TRACE_POINTS, 256);
++   if (r->rejected || r->skipped)
++      return false;
++
++   /* Only sample complete driver-owned release/wait pairs, outside
++    * conditional spans and merged draws. Keep the final tail separate. */
++   unsigned count = 0;
++   for (unsigned i = 0; i < r->count; i++) {
++      const struct radv_ps5_point *p = &r->points[i];
++      if (p->source == RADV_PS5_QUEUE_RELEASE && p->kind == RADV_PS5_AFTER)
++         r->points[count++] = *p;
++   }
++   if (count < PS5_CUTS)
++      return false;
++
++   for (unsigned i = 0; i < PS5_CUTS; i++)
++      r->points[i] = r->points[(i + 1) * count / PS5_CUTS - 1];
++   r->count = PS5_CUTS;
++   ps5_sample.releases = count;
++   layout->words += extra;
++   layout->claim += extra;
++   return true;
++}
++#endif
++
+ struct radv_ps5_writer {
+    struct radv_ps5_record *record;
+    uint32_t *values;
+    uint32_t token, next, offset, stream, unit;
++#if PC5_TRACE
++   uint64_t *ticks;
++#endif
+ };
+ 
+ static inline uint32_t *
+@@ -1051,6 +1177,13 @@
+          break;
+       if (point->opcode == PKT3_WAIT_REG_MEM64 && point->source == RADV_PS5_QUEUE_RELEASE)
+          point->ref = point->kind == RADV_PS5_BEFORE ? radv_ps5_barrier_next(*value) : *value;
++#if PC5_TRACE
++      if (writer->ticks) {
++         radv_ps5_stamp_start_words(at, (uint64_t)(uintptr_t)&writer->ticks[writer->next++]);
++         at += RADV_PS5_STAMP_START_WORDS;
++         continue;
++      }
++#endif
+       at = radv_ps5_point_words(at, (uint64_t)(uintptr_t)&writer->values[writer->next++], writer->token);
+    }
+    assert(!link);
+@@ -1175,6 +1308,10 @@
+ #endif
+    struct radv_ps5_trace_slot *points =
+       queue->checkpoints ? radv_ps5_trace_plan(queue, submit, &layout, seq) : NULL;
++#if PC5_TRACE
++   _Static_assert(PS5_CUT_OFFSET + PS5_CUTS * sizeof(uint64_t) <= RADV_PS5_PAGE_BYTES, "sample page");
++   const bool sample = stamped && !queue->checkpoints && radv_ps5_plan_cuts(queue, submit, &layout);
++#endif
+    const uint32_t count = layout.words;
+ #if PC5_TRACE
+    t[PS5_CLAIM] = os_time_get_nano();
+@@ -1217,6 +1354,15 @@
+       points->record.final_barrier = value;
+       points->record.seq = seq;
+       p_atomic_set(&points->busy, 0);
++#if PC5_TRACE
++   } else if (sample) {
++      ps5_sample.ticks = (uint64_t *)(queue->marker_memory.cpu + PS5_CUT_OFFSET);
++      memset(ps5_sample.ticks, 0, PS5_CUTS * sizeof(uint64_t));
++      radv_ps5_cpu_flush(ps5_sample.ticks, PS5_CUTS * sizeof(uint64_t));
++      struct radv_ps5_writer writer = {.record = &ps5_sample.plan, .ticks = ps5_sample.ticks};
++      at = radv_ps5_assemble(submit, &layout, words, at, &writer, &value);
++      ps5_sample.seq = seq;
++#endif
+    } else {
+       at = radv_ps5_assemble(submit, &layout, words, at, NULL, &value);
+    }

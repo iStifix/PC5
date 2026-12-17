@@ -1,0 +1,129 @@
+From 217da3f6591e30a51e71c2a7c9b629565c41f9e6 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 01:58:04 +0700
+Subject: [PATCH] winevulkan: issue the boundary command in the same transition
+ and sample replay time
+
+---
+ wine/ps5/vulkan/pw_vk_batch.h      |  6 +++++-
+ wine/ps5/vulkan/pw_vk_batch_pe.c   | 26 +++++++++++++++++++++++++-
+ wine/ps5/vulkan/pw_vk_batch_unix.c |  7 +++++++
+ 3 files changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/wine/ps5/vulkan/pw_vk_batch.h b/wine/ps5/vulkan/pw_vk_batch.h
+index ff3ac04..2422a7f 100644
+--- a/wine/ps5/vulkan/pw_vk_batch.h
++++ b/wine/ps5/vulkan/pw_vk_batch.h
+@@ -22,7 +22,7 @@ NTSTATUS pw_vk_batch_unix(void *);
+ /* Synchronous 64-bit recording. Keep the existing 32-bit codec separate.
+  * No new dispatcher index. Probe before use so older PRXs still work. */
+ #define PW_VK_DRAW_PROBE 0x44525031u
+-#define PW_VK_DRAW_LIST  0x44524c32u
++#define PW_VK_DRAW_LIST  0x44524c33u
+ #define PW_VK_DRAW_MAX 48
+ #define PW_VK_DRAW_BYTES 128
+ 
+@@ -50,6 +50,10 @@ struct pw_vk_draw_list
+ {
+     UINT32 version, count;
+     UINT32 used_words;
++    /* Last synchronous call borrows its arguments only until return. */
++    UINT32 tail_code;
++    void *tail_args;
++    NTSTATUS tail_status;
+     /* Keep the hot command stream dense. Payloads share a separate arena
+      * and never move while a native thunk can still reference them. */
+     struct pw_vk_draw_record records[PW_VK_DRAW_MAX];
+diff --git a/wine/ps5/vulkan/pw_vk_batch_pe.c b/wine/ps5/vulkan/pw_vk_batch_pe.c
+index 6c4240f..181074a 100644
+--- a/wine/ps5/vulkan/pw_vk_batch_pe.c
++++ b/wine/ps5/vulkan/pw_vk_batch_pe.c
+@@ -482,6 +482,8 @@ synchronous:
+ static INIT_ONCE draw_once = INIT_ONCE_STATIC_INIT;
+ static BOOL draw_enabled;
+ static DECLSPEC_ALIGN(8) LONG64 draw_batches, draw_records;
++static DECLSPEC_ALIGN(8) LONG64 sample_ticks, sample_records, sample_tails, sample_calls;
++static LARGE_INTEGER draw_frequency;
+ 
+ static BOOL CALLBACK draw_init(INIT_ONCE *once_ptr, void *parameter, void **context)
+ {
+@@ -491,6 +493,7 @@ static BOOL CALLBACK draw_init(INIT_ONCE *once_ptr, void *parameter, void **cont
+     (void)context;
+     if (!WINE_UNIX_CALL(unix_pw_vk_batch, &probe) && probe.status == PW_VK_DRAW_LIST)
+     {
++        QueryPerformanceFrequency(&draw_frequency);
+         draw_enabled = TRUE;
+         WINE_MESSAGE("PC5 Vulkan draw batch enabled capacity=%u\n", PW_VK_DRAW_MAX);
+     }
+@@ -620,21 +623,42 @@ NTSTATUS pw_vk_draw_call(unsigned int code, void *params)
+         count = list->count;
+         if (count)
+         {
++            LARGE_INTEGER start, end;
++            LONG64 batches = InterlockedIncrement64(&draw_batches);
++            BOOL sampled = !(batches & 63) && draw_frequency.QuadPart && QueryPerformanceCounter(&start);
++            list->tail_code = code;
++            list->tail_args = recorded ? NULL : params;
+             status = WINE_UNIX_CALL(unix_pw_vk_batch, list);
++            list->tail_args = NULL;
+             list->count = 0;
+             list->used_words = 0;
+             if (!status)
+             {
+                 LONG64 records = InterlockedExchangeAdd64(&draw_records, count) + count;
+-                LONG64 batches = InterlockedIncrement64(&draw_batches);
++                if (sampled && QueryPerformanceCounter(&end) && end.QuadPart >= start.QuadPart)
++                {
++                    InterlockedExchangeAdd64(&sample_ticks, end.QuadPart - start.QuadPart);
++                    InterlockedExchangeAdd64(&sample_records, count);
++                    if (!recorded) InterlockedIncrement64(&sample_tails);
++                    InterlockedIncrement64(&sample_calls);
++                }
+                 if (!(batches & 65535))
++                {
+                     WINE_MESSAGE("PC5 Vulkan draw batch calls=%llu records=%llu\n", (UINT64)batches, (UINT64)records);
++                    WINE_MESSAGE("PC5 Vulkan replay samples=%llu ticks=%llu frequency=%llu commands=%llu tails=%llu\n",
++                                 (UINT64)InterlockedExchangeAdd64(&sample_calls, 0),
++                                 (UINT64)InterlockedExchangeAdd64(&sample_ticks, 0), (UINT64)draw_frequency.QuadPart,
++                                 (UINT64)InterlockedExchangeAdd64(&sample_records, 0),
++                                 (UINT64)InterlockedExchangeAdd64(&sample_tails, 0));
++                }
++                return recorded ? STATUS_SUCCESS : list->tail_status;
+             }
+             else
+             {
+                 unsigned int i;
+                 /* A format refusal happens before any record is run. */
+                 if (status != STATUS_INVALID_PARAMETER) ExitProcess(3);
++                InterlockedExchangeAdd64(&draw_batches, -1);
+                 for (i = 0; i < count; ++i)
+                     WINE_UNIX_CALL(list->records[i].code, &list->records[i].args);
+             }
+diff --git a/wine/ps5/vulkan/pw_vk_batch_unix.c b/wine/ps5/vulkan/pw_vk_batch_unix.c
+index 278dc01..7e06ac0 100644
+--- a/wine/ps5/vulkan/pw_vk_batch_unix.c
++++ b/wine/ps5/vulkan/pw_vk_batch_unix.c
+@@ -80,6 +80,10 @@ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+ {
+     unsigned int i, count = list->count;
+     if (!count || count > PW_VK_DRAW_MAX) return STATUS_INVALID_PARAMETER;
++    if (list->tail_args && list->tail_code != unix_vkEndCommandBuffer &&
++        (list->tail_code < unix_vkCmdBeginConditionalRendering2EXT ||
++         list->tail_code > unix_vkCmdWriteTimestamp2KHR))
++        return STATUS_INVALID_PARAMETER;
+     for (i = 0; i < count; ++i)
+     {
+         struct pw_vk_draw_record *record = &list->records[i];
+@@ -107,6 +111,9 @@ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+     for (i = 0; i < count; ++i)
+         if (pw_vk_batch_dispatch_native(list->records[i].code, &list->records[i].args))
+             return STATUS_UNSUCCESSFUL;
++    /* A tail error belongs to the individual call. Never replay the prefix twice. */
++    if (list->tail_args)
++        list->tail_status = pw_vk_batch_dispatch_native(list->tail_code, list->tail_args);
+     return STATUS_SUCCESS;
+ }
+ #endif
+-- 
+2.43.0
+

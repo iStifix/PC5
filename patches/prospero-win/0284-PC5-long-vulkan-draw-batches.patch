@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 03:44:00 +0700
+Subject: [PATCH] winevulkan: batch long recording runs with a fixed payload budget
+
+Keep the per-command payload and flush boundaries. Negotiate the new
+layout with the existing probe so mismatched modules fall back safely.
+
+diff --git a/wine/ps5/vulkan/pw_vk_batch.h b/wine/ps5/vulkan/pw_vk_batch.h
+--- a/wine/ps5/vulkan/pw_vk_batch.h
++++ b/wine/ps5/vulkan/pw_vk_batch.h
+@@ -22,8 +22,10 @@
+ /* Synchronous 64-bit recording. Keep the existing 32-bit codec separate.
+  * No new dispatcher index. Probe before use so older PRXs still work. */
+ #define PW_VK_DRAW_PROBE 0x44525031u
+-#define PW_VK_DRAW_LIST  0x44524c33u
+-#define PW_VK_DRAW_MAX 48
++/* Bump the negotiated layout when moving storage. A mismatched PE/PRX
++ * pair continues to use the single-command path after the initial probe. */
++#define PW_VK_DRAW_LIST  0x44524c34u
++#define PW_VK_DRAW_MAX 96
+ #define PW_VK_DRAW_BYTES 128
+ 
+ struct pw_vk_draw_record
+@@ -57,7 +59,9 @@
+     /* Keep the hot command stream dense. Payloads share a separate arena
+      * and never move while a native thunk can still reference them. */
+     struct pw_vk_draw_record records[PW_VK_DRAW_MAX];
+-    UINT64 storage[PW_VK_DRAW_MAX * 4];
++    /* Descriptor and vertex payloads share the original 1536-byte
++     * budget. Flush independently when either records or payloads fill. */
++    UINT64 storage[192];
+ };
+ #endif
+ #ifndef _WIN64

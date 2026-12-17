@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 00:39:00 +0700
+Subject: [PATCH] wine: refresh stale loader dependencies in incremental PS5 builds
+
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -325,6 +325,11 @@
+         $gnutls_args --with-wine-tools="$host_tools" > "$work/configure.log" 2>&1) ||
+         fail "configure failed; see $work/configure.log"
+     echo "$stamp" > "$build/.prospero-stamp"
++elif ! grep -Fq '/dlls/winevulkan/pw_vk_draw_pe.h' "$build/Makefile"; then
++    # Existing trees can predate this include in vulkan_loader.h. Teach
++    # makedep about it before reusing the PE loader objects.
++    (cd "$build" && ./config.status Makefile) ||
++        fail "cannot refresh Wine Vulkan header dependencies"
+ fi
+ 
+ # The SDK's libc carries the math functions, but win32u links -lm by name;

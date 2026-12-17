@@ -1,0 +1,112 @@
+Subject: [PATCH] radv: account for queue submitter changes and bound CPU time
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -52,6 +52,55 @@
+ static struct submit_window idle_window, busy_window;
+ static uint64_t submit_switches, submit_invalid;
+ 
++/* Only submit_lock holders access the history. Keep cost and storage bounded
++ * even if an application creates many recording threads. */
++struct submit_sample {
++   uintptr_t thread;
++   uint64_t wall, cpu;
++};
++static struct submit_sample recent[8];
++static struct {
++   uint64_t count, wall_ns, cpu_min_ns, cpu_max_ns, unknown, busy_count, busy_ns;
++} submit_handoff;
++
++static struct submit_sample *
++radv_ps5_submit_sample(uintptr_t thread)
++{
++   struct submit_sample *oldest = recent;
++   for (unsigned i = 0; i < 8; ++i) {
++      if (!recent[i].wall || recent[i].thread == thread)
++         return &recent[i];
++      if (recent[i].wall < oldest->wall)
++         oldest = &recent[i];
++   }
++   /* A replacement has no baseline for the incoming thread. */
++   oldest->wall = 0;
++   return oldest;
++}
++
++/* Interval A -> B, ending in an empty queue. B's clock delta also includes
++ * the time from its own preceding submission up to A. At most that much
++ * CPU time can lie outside A -> B. Without a baseline use the full range. */
++static void
++radv_ps5_track_handoff(const struct submit_sample *sample, uint64_t prior, uint64_t wall, uint64_t cpu)
++{
++   const uint64_t elapsed = wall - prior;
++   uint64_t lower = 0, upper = elapsed;
++   if (sample->wall && sample->wall <= prior && cpu >= sample->cpu &&
++       cpu - sample->cpu <= wall - sample->wall) {
++      const uint64_t used = cpu - sample->cpu;
++      const uint64_t overlap = prior - sample->wall;
++      lower = used > overlap ? used - overlap : 0;
++      upper = used < elapsed ? used : elapsed;
++   } else {
++      p_atomic_inc(&submit_handoff.unknown);
++   }
++   p_atomic_add(&submit_handoff.wall_ns, elapsed);
++   p_atomic_add(&submit_handoff.cpu_min_ns, lower);
++   p_atomic_add(&submit_handoff.cpu_max_ns, upper);
++   p_atomic_inc(&submit_handoff.count);
++}
++
+ static void
+ radv_ps5_track_submit_cpu(bool idle)
+ {
+@@ -61,15 +110,28 @@
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) {
+       previous_wall = 0;
++      memset(recent, 0, sizeof(recent));
+       p_atomic_inc(&submit_invalid);
+       return;
+    }
+    const uint64_t wall = os_time_get_nano();
+    const uint64_t cpu = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++   if (previous_wall && wall <= previous_wall) {
++      memset(recent, 0, sizeof(recent));
++      previous_wall = 0;
++      p_atomic_inc(&submit_invalid);
++   }
++   struct submit_sample *sample = radv_ps5_submit_sample(thread);
+    if (previous_wall) {
+       if (thread != previous_thread) {
+          p_atomic_inc(&submit_switches);
+-      } else if (cpu < previous_cpu || wall <= previous_wall) {
++         if (idle) {
++            radv_ps5_track_handoff(sample, previous_wall, wall, cpu);
++         } else {
++            p_atomic_add(&submit_handoff.busy_ns, wall - previous_wall);
++            p_atomic_inc(&submit_handoff.busy_count);
++         }
++      } else if (cpu < previous_cpu) {
+          p_atomic_inc(&submit_invalid);
+       } else {
+          struct submit_window *window = idle ? &idle_window : &busy_window;
+@@ -78,6 +140,7 @@
+          p_atomic_inc(&window->count);
+       }
+    }
++   *sample = (struct submit_sample){thread, wall, cpu};
+    previous_thread = thread;
+    previous_wall = wall;
+    previous_cpu = cpu;
+@@ -92,6 +155,11 @@
+            TOTAL(idle_window.count), TOTAL(idle_window.wall_ns) / 1000, TOTAL(idle_window.cpu_ns) / 1000,
+            TOTAL(busy_window.count), TOTAL(busy_window.wall_ns) / 1000, TOTAL(busy_window.cpu_ns) / 1000,
+            TOTAL(submit_switches), TOTAL(submit_invalid));
++   fprintf(stderr, "radv/ps5: handoff idle_count=%llu idle_wall_us=%llu cpu_min_us=%llu cpu_max_us=%llu"
++           " unknown=%llu busy_count=%llu busy_wall_us=%llu\n",
++           TOTAL(submit_handoff.count), TOTAL(submit_handoff.wall_ns) / 1000,
++           TOTAL(submit_handoff.cpu_min_ns) / 1000, TOTAL(submit_handoff.cpu_max_ns) / 1000,
++           TOTAL(submit_handoff.unknown), TOTAL(submit_handoff.busy_count), TOTAL(submit_handoff.busy_ns) / 1000);
+ #undef TOTAL
+ }
+ 

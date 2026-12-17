@@ -1,0 +1,91 @@
+Subject: [PATCH] radv: measure submit thread CPU time between consecutive submissions
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -21,6 +21,9 @@
+ const bool radv_ps5_latency_enabled = PC5_TRACE;
+ 
+ #if PC5_TRACE
++#include <pthread.h>
++#include <time.h>
++
+ struct radv_ps5_rt_counts radv_ps5_rt;
+ 
+ static void
+@@ -39,6 +42,58 @@
+ enum { PS5_DEP, PS5_LOCK, PS5_PLAN, PS5_TRACE_PLAN, PS5_CLAIM, PS5_ASSEMBLE, PS5_AGC, PS5_PHASES };
+ static uint64_t submit_ns[PS5_PHASES], submit_parts, submit_words;
+ static uint64_t submit_gap_ns, last_submit_end;
++
++/* Compare consecutive successful submissions at the same point under
++ * submit_lock. Intervals include driver work and may overlap GPU execution.
++ * CPU clocks from different threads must never be subtracted. */
++struct submit_window {
++   uint64_t count, wall_ns, cpu_ns;
++};
++static struct submit_window idle_window, busy_window;
++static uint64_t submit_switches, submit_invalid;
++
++static void
++radv_ps5_track_submit_cpu(bool idle)
++{
++   static uintptr_t previous_thread;
++   static uint64_t previous_cpu, previous_wall;
++   const uintptr_t thread = (uintptr_t)pthread_self();
++   struct timespec ts;
++   if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) {
++      previous_wall = 0;
++      p_atomic_inc(&submit_invalid);
++      return;
++   }
++   const uint64_t wall = os_time_get_nano();
++   const uint64_t cpu = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++   if (previous_wall) {
++      if (thread != previous_thread) {
++         p_atomic_inc(&submit_switches);
++      } else if (cpu < previous_cpu || wall <= previous_wall) {
++         p_atomic_inc(&submit_invalid);
++      } else {
++         struct submit_window *window = idle ? &idle_window : &busy_window;
++         p_atomic_add(&window->wall_ns, wall - previous_wall);
++         p_atomic_add(&window->cpu_ns, cpu - previous_cpu);
++         p_atomic_inc(&window->count);
++      }
++   }
++   previous_thread = thread;
++   previous_wall = wall;
++   previous_cpu = cpu;
++}
++
++static void
++radv_ps5_report_submit_cpu(void)
++{
++#define TOTAL(field) ((unsigned long long)p_atomic_read_relaxed(&(field)))
++   fprintf(stderr, "radv/ps5: submit_cpu idle_count=%llu idle_wall_us=%llu idle_cpu_us=%llu"
++           " busy_count=%llu busy_wall_us=%llu busy_cpu_us=%llu switches=%llu invalid=%llu\n",
++           TOTAL(idle_window.count), TOTAL(idle_window.wall_ns) / 1000, TOTAL(idle_window.cpu_ns) / 1000,
++           TOTAL(busy_window.count), TOTAL(busy_window.wall_ns) / 1000, TOTAL(busy_window.cpu_ns) / 1000,
++           TOTAL(submit_switches), TOTAL(submit_invalid));
++#undef TOTAL
++}
+ 
+ static void
+ radv_ps5_report_latency(void)
+@@ -58,6 +113,7 @@
+ radv_ps5_report_phases(void)
+ {
+    radv_ps5_report_latency();
++   radv_ps5_report_submit_cpu();
+    unsigned long long us[PS5_PHASES];
+    for (unsigned i = 0; i < PS5_PHASES; i++)
+       us[i] = p_atomic_read(&submit_ns[i]) / 1000;
+@@ -1090,6 +1146,7 @@
+       if (last_submit_end && t[PS5_AGC] > last_submit_end && t[PS5_AGC] - last_submit_end > p_atomic_read(&submit_gap_ns))
+          p_atomic_set(&submit_gap_ns, t[PS5_AGC] - last_submit_end);
+       last_submit_end = t[PS5_PHASES];
++      radv_ps5_track_submit_cpu(idle_before);
+    }
+ #endif
+    simple_mtx_unlock(&queue->submit_lock);

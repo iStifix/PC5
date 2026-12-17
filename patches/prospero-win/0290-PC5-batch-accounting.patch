@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 17 Dec 2026 05:52:00 +0700
+Subject: [PATCH] winevulkan: accumulate successful record counts per command buffer
+
+Keep the global replay ordinal and timing sampler. Flush local record deltas
+at lifecycle boundaries, on the reporting buffer and at a bounded threshold.
+Other active recordings may contribute their remaining records to the next
+report. No replayed commands or pending command payloads are retained.
+
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -24,7 +24,7 @@
+  return s
+ edit('loader.c',retire_loader)
+ edit('loader.c',lambda s:once(s, '        free(buffers[i]);\n        #else',
+-                               '        free(buffers[i]->draws);\n        free(buffers[i]);\n        #else'))
++                               '        pw_vk_draw_free(buffers[i]->draws);\n        free(buffers[i]);\n        #else'))
+ # This PE-only tail field associates push-template command records with metadata.
+ # Unix unwraps only the unchanged client-object prefix, never this PE list/tail.
+ edit('vulkan_loader.h',lambda s:once(s,'    struct list pool_link;\n};','    struct list pool_link;\n    VkDevice device;\n#ifdef _WIN64\n    struct pw_vk_draw_list *draws;\n#endif\n};'))
+diff --git a/wine/ps5/vulkan/pw_vk_batch.h b/wine/ps5/vulkan/pw_vk_batch.h
+--- a/wine/ps5/vulkan/pw_vk_batch.h
++++ b/wine/ps5/vulkan/pw_vk_batch.h
+@@ -55,7 +55,9 @@
+     /* Last synchronous call borrows its arguments only until return. */
+     UINT32 tail_code;
+     void *tail_args;
+     NTSTATUS tail_status;
++    /* PE accounting uses the alignment gap before the 64-bit records. */
++    UINT32 pending_records;
+     /* Keep the hot command stream dense. Payloads share a separate arena
+      * and never move while a native thunk can still reference them. */
+     struct pw_vk_draw_record records[PW_VK_DRAW_MAX];
+diff --git a/wine/ps5/vulkan/pw_vk_draw_pe.h b/wine/ps5/vulkan/pw_vk_draw_pe.h
+--- a/wine/ps5/vulkan/pw_vk_draw_pe.h
++++ b/wine/ps5/vulkan/pw_vk_draw_pe.h
+@@ -3,7 +3,8 @@
+ #define PW_VK_DRAW_PE_H
+ #include <string.h>
+ 
++void pw_vk_draw_free(struct pw_vk_draw_list *list);
+ NTSTATUS pw_vk_draw_boundary(unsigned int code, void *params, BOOL recorded);
+ 
+ /* Only copy fields with known lifetimes. Every pointer payload is owned
+  * by the record before the caller can reuse its data. */
+diff --git a/wine/ps5/vulkan/pw_vk_batch_pe.c b/wine/ps5/vulkan/pw_vk_batch_pe.c
+--- a/wine/ps5/vulkan/pw_vk_batch_pe.c
++++ b/wine/ps5/vulkan/pw_vk_batch_pe.c
+@@ -602,7 +602,26 @@
+ #undef METRIC
+ }
+ 
++/* Only the externally synchronized recording thread owns this count.
++ * Publish at a threshold of 16 full packets. A global ordinal still selects
++ * exactly the same timed calls, including across command-buffer migration. */
++static void publish_draw_records(struct pw_vk_draw_list *list)
++{
++    if (list->pending_records)
++    {
++        InterlockedExchangeAdd64(&draw_records, list->pending_records);
++        list->pending_records = 0;
++    }
++}
++
++void pw_vk_draw_free(struct pw_vk_draw_list *list)
++{
++    if (!list) return;
++    publish_draw_records(list);
++    free(list);
++}
++
+ NTSTATUS pw_vk_draw_boundary(unsigned int code, void *params, BOOL recorded)
+ {
+     VkCommandBuffer buffer;
+     struct pw_vk_draw_list *list;
+@@ -616,7 +635,11 @@
+         if (draw_enabled && !buffer->draws)
+         {
+             buffer->draws = malloc(sizeof(*buffer->draws));
+-            if (buffer->draws) buffer->draws->version = PW_VK_DRAW_LIST;
++            if (buffer->draws)
++            {
++                buffer->draws->version = PW_VK_DRAW_LIST;
++                buffer->draws->pending_records = 0;
++            }
+         }
+     }
+     list = buffer->draws;
+@@ -625,14 +648,15 @@
+      * vkResetCommandPool. Free and pool destruction never replay it. */
+     if (code == unix_vkBeginCommandBuffer || code == unix_vkResetCommandBuffer)
+     {
++        publish_draw_records(list);
+         list->count = 0;
+         list->used_words = 0;
+         return WINE_UNIX_CALL(code, params);
+     }
+     count = list->count;
+     if (count)
+     {
+-        LARGE_INTEGER start, end;
++        LARGE_INTEGER start = {0}, end = {0};
+         LONG64 batches = InterlockedIncrement64(&draw_batches);
+         /* Mix the ordinal to avoid sampling a fixed slot in a repeated frame. */
+         UINT32 slot = (UINT32)batches * 2654435769u;
+@@ -646,7 +670,10 @@
+         list->used_words = 0;
+         if (!status)
+         {
+-            LONG64 records = InterlockedExchangeAdd64(&draw_records, count) + count;
++            list->pending_records += count;
++            if (list->pending_records >= PW_VK_DRAW_MAX * 16 || code == unix_vkEndCommandBuffer ||
++                !(batches & 65535))
++                publish_draw_records(list);
+             if (sampled)
+             {
+                 sample_draw_mix(list, count, code, recorded);
+@@ -657,7 +684,8 @@
+             }
+             if (!(batches & 65535))
+             {
+-                WINE_MESSAGE("PC5 Vulkan draw batch calls=%llu records=%llu\n", (UINT64)batches, (UINT64)records);
++                UINT64 records = (UINT64)InterlockedExchangeAdd64(&draw_records, 0);
++                WINE_MESSAGE("PC5 Vulkan draw batch calls=%llu records=%llu\n", (UINT64)batches, records);
+                 WINE_MESSAGE("PC5 Vulkan replay samples=%llu ticks=%llu frequency=%llu commands=%llu tails=%llu\n",
+                              (UINT64)InterlockedExchangeAdd64(&sample_calls, 0),
+                              (UINT64)InterlockedExchangeAdd64(&sample_ticks, 0), (UINT64)draw_frequency.QuadPart,
+@@ -677,7 +705,9 @@
+                 WINE_UNIX_CALL(list->records[i].code, &list->records[i].args);
+         }
+     }
+     if (recorded) return STATUS_SUCCESS;
++    /* End can follow an exactly full packet or a declined final packet. */
++    if (code == unix_vkEndCommandBuffer) publish_draw_records(list);
+     return WINE_UNIX_CALL(code, params);
+ }
+ #endif

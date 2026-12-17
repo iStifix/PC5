@@ -1,0 +1,199 @@
+Subject: [PATCH] radv/ps5: skip redundant vertex uploads, fast-path static sets and measure earlier primary recordings
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -8267,6 +8267,9 @@
+ 
+    assert(firstBinding + bindingCount <= MAX_VBS);
+    uint32_t invalid = 0;
++#ifdef RADV_PS5
++   bool changed = false;
++#endif
+    for (uint32_t i = 0; i < bindingCount; ++i) {
+       VK_FROM_HANDLE(radv_buffer, buffer, pBuffers[i]);
+       VkStridedDeviceAddressRangeKHR addr_range = {0};
+@@ -8278,8 +8281,23 @@
+             &buffer->vk, pOffsets[i], pSizes != NULL ? pSizes[i] : VK_WHOLE_SIZE, pStrides != NULL ? pStrides[i] : 0);
+       }
+ 
++#ifdef RADV_PS5
++      /* A repeated binding leaves pending pipeline and prolog invalidations
++       * intact. Explicit strides and unbinds always take the normal path. */
++      const unsigned idx = firstBinding + i;
++      const struct radv_vertex_buffer_state *vb = &cmd_buffer->state.vertex_buffer;
++      if (!pStrides && addr_range.size && (vb->bound_mask & BITFIELD_BIT(idx)) &&
++          vb->bindings[idx].addr == addr_range.address && vb->bindings[idx].size == addr_range.size &&
++          !(cmd_buffer->state.dynamic.vk.vi_binding_strides[idx] & 3))
++         continue;
++      changed = true;
++#endif
+       invalid |= radv_bind_vertex_range(cmd_buffer, firstBinding + i, addr_range, pStrides != NULL);
+    }
++#ifdef RADV_PS5
++   if (!changed)
++      return;
++#endif
+    radv_finish_vertex_bindings(cmd_buffer, invalid);
+ }
+ 
+@@ -8513,11 +8531,20 @@
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
+-   if (descriptorSetCount == 1 && !dynamicOffsetCount) {
+-      VK_FROM_HANDLE(radv_descriptor_set, set, pDescriptorSets[0]);
+-      if (set) {
+-         struct radv_descriptor_state *state = radv_get_descriptors_state(cmd_buffer, pipelineBindPoint);
+-         radv_bind_set_if_needed(cmd_buffer, state, pipelineBindPoint, set, firstSet);
++   /* Static sets need only the slot and validity check. Keep the common
++    * single-set call straight-line and share the state across a range. */
++   if (!dynamicOffsetCount) {
++      struct radv_descriptor_state *state = radv_get_descriptors_state(cmd_buffer, pipelineBindPoint);
++      if (descriptorSetCount == 1) {
++         VK_FROM_HANDLE(radv_descriptor_set, set, pDescriptorSets[0]);
++         if (set)
++            radv_bind_set_if_needed(cmd_buffer, state, pipelineBindPoint, set, firstSet);
++         return;
++      }
++      for (unsigned i = 0; i < descriptorSetCount; ++i) {
++         VK_FROM_HANDLE(radv_descriptor_set, set, pDescriptorSets[i]);
++         if (set)
++            radv_bind_set_if_needed(cmd_buffer, state, pipelineBindPoint, set, firstSet + i);
+       }
+       return;
+    }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -78,6 +78,7 @@
+       uint64_t observed_ns, before_submit_ns;
+       struct radv_ps5_feed feed;
+       struct radv_ps5_feed recording;
++      uint64_t earlier_ns, prefix_min_ns, prefix_max_ns;
+       bool idle_at_claim;
+ #endif
+    } trace[RADV_PS5_MAX_IN_FLIGHT];
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -346,6 +346,7 @@
+    struct radv_ps5_feed feed;
+    struct radv_ps5_feed recording;
+    uint64_t unknown_ns, unmarked_ns;
++   uint64_t earlier_ns, incomplete_ns, prefix_min_ns, prefix_max_ns;
+ };
+ /* Intersect [ready, entry] with the confirmed idle window [observed,
+  * entry]. First split at finalization, then split that prefix at begin.
+@@ -387,6 +388,50 @@
+    ADD_FEED(cpu_min);
+    ADD_FEED(cpu_max);
+ #undef ADD_FEED
++}
++
++/* Measure the union of the other primary recordings in this submit
++ * before the last recorder started. A missing mark or over-budget submit
++ * makes the interval unknown. Bound the trace work under submit_lock. */
++static uint64_t
++radv_ps5_earlier_recording(const struct radv_winsys_submit_info *submit, uint64_t start, uint64_t end)
++{
++   struct interval {
++      uint64_t begin, finish;
++   } spans[16];
++   unsigned count = 0;
++
++   if (submit->cs_count == 1)
++      return 0;
++   if (submit->cs_count > ARRAY_SIZE(spans))
++      return UINT64_MAX;
++
++   for (unsigned i = 0; i < submit->cs_count; ++i) {
++      const struct radv_ps5_cs *cs = radv_ps5_cs(submit->cs_array[i]);
++      if (cs->ready_ns <= start)
++         continue;
++      if (!cs->begin_ns || cs->begin_ns > cs->ready_ns)
++         return UINT64_MAX;
++      if (cs->begin_ns >= end)
++         continue;
++
++      const uint64_t begin = MAX2(start, cs->begin_ns);
++      unsigned pos = count++;
++      while (pos && spans[pos - 1].begin > begin) {
++         spans[pos] = spans[pos - 1];
++         --pos;
++      }
++      spans[pos] = (struct interval){begin, MIN2(end, cs->ready_ns)};
++   }
++
++   uint64_t covered = 0, cursor = start;
++   for (unsigned i = 0; i < count; ++i) {
++      if (spans[i].finish > cursor) {
++         covered += spans[i].finish - MAX2(cursor, spans[i].begin);
++         cursor = spans[i].finish;
++      }
++   }
++   return covered;
+ }
+ 
+ static struct ps5_gpu_span gpu_spans[3];
+@@ -428,10 +473,20 @@
+             radv_ps5_accumulate_feed(&span->feed, &f);
+             if (f.before_ready) {
+                const struct radv_ps5_feed *r = &queue->trace[slot].recording;
+-               if (r->before_ready + r->same_thread + r->other_thread == f.before_ready)
++               if (r->before_ready + r->same_thread + r->other_thread == f.before_ready) {
+                   radv_ps5_accumulate_feed(&span->recording, r);
+-               else
++                  if (r->before_ready) {
++                     const uint64_t earlier = queue->trace[slot].earlier_ns;
++                     if (earlier <= r->before_ready)
++                        p_atomic_add(&span->earlier_ns, earlier);
++                     else
++                        p_atomic_add(&span->incomplete_ns, r->before_ready);
++                     p_atomic_add(&span->prefix_min_ns, queue->trace[slot].prefix_min_ns);
++                     p_atomic_add(&span->prefix_max_ns, queue->trace[slot].prefix_max_ns);
++                  }
++               } else {
+                   p_atomic_set(&span->unmarked_ns, p_atomic_read(&span->unmarked_ns) + f.before_ready);
++               }
+             }
+          } else if (before) {
+             p_atomic_set(&span->unknown_ns, p_atomic_read(&span->unknown_ns) + before * 10);
+@@ -464,6 +519,10 @@
+               i, SPAN(recording.before_ready) / 1000, SPAN(recording.same_thread) / 1000,
+               SPAN(recording.other_thread) / 1000, SPAN(recording.cpu_min) / 1000,
+               SPAN(recording.cpu_max) / 1000, SPAN(unmarked_ns) / 1000);
++      fprintf(stderr, "radv/ps5: gpu_prefix size=%u earlier_us=%llu incomplete_us=%llu"
++              " cpu_min_us=%llu cpu_max_us=%llu\n",
++              i, SPAN(earlier_ns) / 1000, SPAN(incomplete_ns) / 1000,
++              SPAN(prefix_min_ns) / 1000, SPAN(prefix_max_ns) / 1000);
+ #undef SPAN
+    }
+ }
+@@ -1591,6 +1650,25 @@
+          queue->trace[audit].recording = radv_ps5_feed_window(observed, latest->ready_ns, latest->begin_ns,
+                                                               same_recorder, latest->begin_cpu_ns,
+                                                               latest->ready_cpu_ns);
++         const uint64_t prefix = queue->trace[audit].recording.before_ready;
++         if (prefix) {
++            queue->trace[audit].earlier_ns = radv_ps5_earlier_recording(submit, observed, latest->begin_ns);
++            /* The recorder may differ from the previous submitter. Reuse
++             * its own last sample, without changing the handoff history.
++             * These bounds overlap the recording union above. */
++            queue->trace[audit].prefix_min_ns = 0;
++            queue->trace[audit].prefix_max_ns = prefix;
++            for (unsigned i = 0; i < ARRAY_SIZE(recent); ++i) {
++               const struct submit_sample *s = &recent[i];
++               if (s->thread != latest->begin_thread || !s->wall || s->wall > observed)
++                  continue;
++               const struct radv_ps5_feed cpu = radv_ps5_feed_window(observed, latest->begin_ns, s->wall, true,
++                                                                    s->cpu, latest->begin_cpu_ns);
++               queue->trace[audit].prefix_min_ns = cpu.cpu_min;
++               queue->trace[audit].prefix_max_ns = cpu.cpu_max;
++               break;
++            }
++         }
+       }
+    }
+    queue->trace[audit].idle_at_claim = idle_before;

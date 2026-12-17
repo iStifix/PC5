@@ -1,0 +1,108 @@
+From 50b589576cf183328901f10d931b0c90c1e48dc3 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 16 Dec 2026 02:44:40 +0700
+Subject: [PATCH] Wine: avoid redundant thread signals and time wakeups on PS5
+
+---
+ .../1121-ntdll-ps5-thread-alerts.patch        | 89 +++++++++++++++++++
+ 1 file changed, 89 insertions(+)
+ create mode 100644 wine/patches/1121-ntdll-ps5-thread-alerts.patch
+
+diff --git a/wine/patches/1121-ntdll-ps5-thread-alerts.patch b/wine/patches/1121-ntdll-ps5-thread-alerts.patch
+new file mode 100644
+index 0000000..9f0c91d
+--- /dev/null
++++ b/wine/patches/1121-ntdll-ps5-thread-alerts.patch
+@@ -0,0 +1,89 @@
++Subject: [PATCH] ntdll: coalesce thread alerts and sample signal-to-resume latency
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -964,7 +964,7 @@
++ #ifdef __PROSPERO__
++ /* Sampling starts on the first periodic stats request. Use separate
++  * cache lines for writers, with no global counter on the wait path. */
++-enum ps5_wait_kind { PS5_SINGLE, PS5_MULTI, PS5_ALERT, PS5_SERVER, PS5_WAIT_KINDS };
+++enum ps5_wait_kind { PS5_SINGLE, PS5_MULTI, PS5_ALERT, PS5_SERVER, PS5_WAKE, PS5_PRESIGNAL, PS5_COALESCED, PS5_WAIT_KINDS };
++ static struct __attribute__((aligned(64))) ps5_wait_bucket
++ {
++     unsigned long long calls, samples, elapsed_us;
++@@ -989,7 +989,7 @@
++ 
++ void ps5_report_wait_stats(void)
++ {
++-    static const char *const names[] = { "single", "multi", "alert", "server" };
+++    static const char *const names[] = { "single", "multi", "alert", "server", "wake", "presignal", "coalesced" };
++     unsigned int i, j;
++     __atomic_store_n( &ps5_wait_enabled, 1, __ATOMIC_RELAXED );
++     for (i = 0; i < PS5_WAIT_KINDS; ++i)
++@@ -4098,7 +4098,15 @@
++      * EMFILE), as did Java's files for lack of the slots. A mutex, a condition variable and a flag cost
++      * no descriptor, and the zeroed blocks they live in are what PTHREAD_MUTEX_INITIALIZER and
++      * PTHREAD_COND_INITIALIZER are on this libc. */
++-    struct { pthread_mutex_t lock; pthread_cond_t cond; LONG alerted; } p;
+++    struct
+++    {
+++        pthread_mutex_t lock;
+++        pthread_cond_t cond;
+++        LONG alerted;
+++        LONG sleeping;
+++        ULONGLONG signal_us;
+++        struct ps5_wait_bucket *bucket;
+++    } p;
++ #elif defined(USE_FUTEX)
++     LONG futex;
++ #elif defined(HAVE_KQUEUE)
++@@ -4241,8 +4249,21 @@
++ 
++ #ifdef __PROSPERO__
++     pthread_mutex_lock( &entry->p.lock );
+++    /* The pending bit retains the first alert until the target consumes it.
+++     * Only that thread can wait on this entry. A repeated alert must not
+++     * overwrite the first signal timestamp or request another wakeup. */
+++    if (!entry->p.alerted && entry->p.sleeping)
+++    {
+++        entry->p.signal_us = ps5_wait_start( PS5_WAKE, &entry->p.bucket );
+++        pthread_cond_signal( &entry->p.cond );
+++    }
+++    else if (__atomic_load_n( &ps5_wait_enabled, __ATOMIC_RELAXED ))
+++    {
+++        enum ps5_wait_kind kind = entry->p.alerted ? PS5_COALESCED : PS5_PRESIGNAL;
+++        unsigned int stripe = (wine_server_obj_handle(tid) >> 2) & 63;
+++        __atomic_fetch_add( &ps5_wait_stats[kind][stripe].calls, 1, __ATOMIC_RELAXED );
+++    }
++     entry->p.alerted = 1;
++-    pthread_cond_signal( &entry->p.cond );
++     pthread_mutex_unlock( &entry->p.lock );
++     return STATUS_SUCCESS;
++ #elif defined(USE_FUTEX)
++@@ -4322,6 +4343,7 @@
++         }
++ 
++         pthread_mutex_lock( &entry->p.lock );
+++        entry->p.sleeping = 1;
++         while (!entry->p.alerted)
++         {
++             int ret;
++@@ -4345,7 +4367,16 @@
++             }
++             else PS5_TIME_WAIT( PS5_ALERT, pthread_cond_wait( &entry->p.cond, &entry->p.lock ) );
++         }
++-        if (status == STATUS_ALERTED) entry->p.alerted = 0;
+++        entry->p.sleeping = 0;
+++        if (status == STATUS_ALERTED)
+++        {
+++            if (entry->p.signal_us)
+++            {
+++                ps5_wait_end( entry->p.bucket, entry->p.signal_us );
+++                entry->p.signal_us = 0;
+++            }
+++            entry->p.alerted = 0;
+++        }
++         pthread_mutex_unlock( &entry->p.lock );
++         return status;
++     }
+-- 
+2.43.0
+

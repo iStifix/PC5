@@ -1,0 +1,110 @@
+From 9c13045b90a4a937ca71d85ffe0f17a536c64a00 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 15 Dec 2026 02:12:29 +0700
+Subject: [PATCH] radv/ps5: read immutable shader code from its mapped arena
+
+Keep the CPU-readable code of ordinary vertex, fragment and compute shaders in the existing default arena. Preserve independent storage for DMA uploads, replay and RT shaders. Guard invalid capture records before relocation. Code bytes, serialized shader layout and cache keys are unchanged.
+
+PC5-Cache-Compatible: yes
+---
+ src/amd/vulkan/radv_pipeline_cache.c |  4 ++++
+ src/amd/vulkan/radv_pipeline_rt.c    |  8 ++++++++
+ src/amd/vulkan/radv_shader.c         | 28 ++++++++++++++++++++++++++++
+ src/amd/vulkan/radv_shader.h         |  4 ++++
+ 4 files changed, 44 insertions(+)
+
+diff --git a/src/amd/vulkan/radv_pipeline_cache.c b/src/amd/vulkan/radv_pipeline_cache.c
+index fd27b7b..3ee6e12 100644
+--- a/src/amd/vulkan/radv_pipeline_cache.c
++++ b/src/amd/vulkan/radv_pipeline_cache.c
+@@ -48,6 +48,10 @@ radv_shader_destroy(struct vk_device *_device, struct vk_pipeline_cache_object *
+       radv_shader_wait_for_upload(device, shader->upload_seq);
+    }
+ 
++#ifdef RADV_PS5
++   if (shader->code_in_arena)
++      shader->code = NULL;
++#endif
+    radv_free_shader_memory(device, shader->alloc);
+ 
+    free(shader->code);
+diff --git a/src/amd/vulkan/radv_pipeline_rt.c b/src/amd/vulkan/radv_pipeline_rt.c
+index 017bc3b..559ee8c 100644
+--- a/src/amd/vulkan/radv_pipeline_rt.c
++++ b/src/amd/vulkan/radv_pipeline_rt.c
+@@ -189,6 +189,14 @@ radv_rt_init_capture_replay(struct radv_device *device, const VkRayTracingPipeli
+          simple_mtx_lock(&library_shader->replay_mtx);
+          /* If arena_va is 0, the pipeline is monolithic and the shader was inlined into raygen */
+          if (!library_shader->has_replay_alloc && handle->recursive_shader_alloc.arena_va) {
++#ifdef RADV_PS5
++            /* A malformed library must never relocate an ordinary shader
++             * whose only code copy lives in the original arena block. */
++            if (library_shader->code_in_arena) {
++               result = VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
++               goto reloc_out;
++            }
++#endif
+             union radv_shader_arena_block *new_block =
+                radv_replay_shader_arena_block(device, &handle->recursive_shader_alloc, library_shader);
+             if (!new_block) {
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index ef303e4..9508938 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -2722,6 +2722,30 @@ static bool
+ radv_shader_binary_upload(struct radv_device *device, const struct radv_shader_binary *binary,
+                           struct radv_shader *shader, void *dest_ptr)
+ {
++#ifdef RADV_PS5
++   /* The default PS5 shader arena is CPU-readable until the final shader
++    * reference is dropped. Only ordinary, immutable code can use that
++    * mapping for serialization and profiling. A DMA staging pointer or a
++    * relocatable RT library would not have the necessary lifetime. */
++   if (binary->type == RADV_BINARY_TYPE_LEGACY && !device->shader_use_invisible_vram &&
++       !shader->has_replay_alloc && shader->info.type == RADV_SHADER_TYPE_DEFAULT &&
++       (shader->info.stage == MESA_SHADER_VERTEX || shader->info.stage == MESA_SHADER_FRAGMENT ||
++        shader->info.stage == MESA_SHADER_COMPUTE)) {
++      const union radv_shader_arena_block *block = shader->alloc;
++      const struct radv_shader_arena *arena = block->arena;
++      struct radv_shader_binary_legacy *bin = (struct radv_shader_binary_legacy *)binary;
++      if (!bin->code_size || bin->code_size != shader->code_size || bin->code_size > block->size ||
++          block->offset > arena->size || block->size > arena->size - block->offset)
++         return false;
++      if (arena->type == RADV_SHADER_ARENA_DEFAULT && arena->ptr && dest_ptr == arena->ptr + block->offset &&
++          !((uintptr_t)dest_ptr % RADV_SHADER_ALLOC_ALIGNMENT)) {
++         memcpy(dest_ptr, radv_shader_binary_get_layout(bin).code, bin->code_size);
++         shader->code = dest_ptr;
++         shader->code_in_arena = true;
++         return true;
++      }
++   }
++#endif
+    shader->code = calloc(shader->code_size, 1);
+    /* radv_shader_create_uncached owns the shader until upload succeeds. */
+    if (!shader->code)
+@@ -3140,6 +3164,10 @@ out:
+ bool
+ radv_shader_reupload(struct radv_device *device, struct radv_shader *shader)
+ {
++#ifdef RADV_PS5
++   if (shader->code_in_arena)
++      return !device->shader_use_invisible_vram && shader->code == shader->alloc->arena->ptr + shader->alloc->offset;
++#endif
+    if (device->shader_use_invisible_vram) {
+       struct radv_shader_dma_submission *submission =
+          radv_shader_dma_get_submission(device, shader->bo, shader->va, shader->code_size);
+diff --git a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+index 5e87f0c..75c239e 100644
+--- a/src/amd/vulkan/radv_shader.h
++++ b/src/amd/vulkan/radv_shader.h
+@@ -497,6 +497,10 @@ struct radv_shader {
+ 
+    simple_mtx_t replay_mtx;
+    bool has_replay_alloc;
++#ifdef RADV_PS5
++   /* Runtime ownership only. The serialized shader contains the code bytes. */
++   bool code_in_arena;
++#endif
+ 
+    struct radeon_winsys_bo *bo;
+    union radv_shader_arena_block *alloc;

@@ -1,0 +1,100 @@
+From d9dd165d0df854f63bd7a928ca263b83ca588e67 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 15 Dec 2026 01:51:52 +0700
+Subject: [PATCH] radv/ps5: reuse committed shader database offsets on owned
+ appends
+
+Owned parts serialize appends and keep the index positioned after the last committed record. Seek only the payload stream and advance both offsets after both flushes. Keep shared parts and the on-disk format unchanged.
+
+PC5-Cache-Compatible: yes
+---
+ src/util/mesa_cache_db.c | 40 +++++++++++++++++++++++++++++-----------
+ 1 file changed, 29 insertions(+), 11 deletions(-)
+
+diff --git a/src/util/mesa_cache_db.c b/src/util/mesa_cache_db.c
+index 7fd07dd..e9b5212 100644
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -12,6 +12,7 @@
+ #if DETECT_OS_WINDOWS == 0
+ 
+ #include <fcntl.h>
++#include <limits.h>
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1107,7 +1108,7 @@ mesa_cache_db_has_space_locked(struct mesa_cache_db *db, size_t blob_size)
+    off_t end = db->owned ? db->cache.offset : ftell(db->cache.file);
+    return end >= (off_t)sizeof(struct mesa_db_file_header) &&
+           blob_size <= UINT32_MAX - sizeof(struct mesa_cache_db_file_entry) &&
+-          end + blob_file_size(blob_size) - sizeof(struct mesa_db_file_header) <= db->max_cache_size;
++          (uint64_t)end + blob_file_size(blob_size) - sizeof(struct mesa_db_file_header) <= db->max_cache_size;
+ }
+ 
+ static size_t
+@@ -1170,9 +1171,22 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+    if (!db->owned && _mesa_hash_table_u64_search(db->index_db, hash))
+       goto fail;
+ 
+-   if (!mesa_db_seek_end(db->cache.file) ||
+-       !mesa_db_seek_end(db->index.file))
++   if (db->owned) {
++      /* Open and compaction finish mesa_db_update_index with the index
++       * positioned at its committed end. Owned reads never move it and
++       * recency is written only at close. The payload can be anywhere
++       * after a lookup or recovery of a torn tail. Reposition it even
++       * after a read of the last entry to switch stdio back to writing. */
++      if (db->cache.offset < 0 || db->index.offset < 0 ||
++          (uint64_t)db->cache.offset + blob_file_size(blob_size) > LONG_MAX ||
++          (uint64_t)db->index.offset + sizeof(index_entry) > LONG_MAX)
++         goto fail;
++      if (!mesa_db_seek(db->cache.file, db->cache.offset))
++         goto fail_append;
++   } else if (!mesa_db_seek_end(db->cache.file) ||
++              !mesa_db_seek_end(db->index.file)) {
+       goto fail_fatal;
++   }
+ 
+    memcpy(cache_entry.key, cache_key_160bit, sizeof(cache_entry.key));
+    cache_entry.crc = util_hash_crc32(blob, blob_size);
+@@ -1181,14 +1195,14 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+    index_entry.hash = hash;
+    index_entry.size = blob_size;
+    index_entry.last_access_time = os_time_get_nano();
+-   index_entry.cache_db_file_offset = ftell(db->cache.file);
++   index_entry.cache_db_file_offset = db->owned ? db->cache.offset : ftell(db->cache.file);
+ 
+    hash_entry = rzalloc(db->mem_ctx, struct mesa_index_db_hash_entry);
+    if (!hash_entry)
+       goto fail;
+ 
+    hash_entry->cache_db_file_offset = index_entry.cache_db_file_offset;
+-   hash_entry->index_db_file_offset = ftell(db->index.file);
++   hash_entry->index_db_file_offset = db->owned ? db->index.offset : ftell(db->index.file);
+    hash_entry->last_access_time = index_entry.last_access_time;
+    hash_entry->size = index_entry.size;
+ 
+@@ -1199,13 +1213,17 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+        fflush(db->index.file))
+       goto fail_append;
+ 
+-   db->cache.offset = ftell(db->cache.file);
+-   db->index.offset = ftell(db->index.file);
+-   if (db->cache.offset < 0 || db->index.offset < 0)
+-      goto fail_append;
+-
+-   if (db->owned)
++   if (db->owned) {
++      /* Publish both ends together under the part lock after both flushes. */
++      db->cache.offset += blob_file_size(blob_size);
++      db->index.offset += sizeof(index_entry);
+       mesa_db_verify_key(hash_entry, cache_key_160bit);
++   } else {
++      db->cache.offset = ftell(db->cache.file);
++      db->index.offset = ftell(db->index.file);
++      if (db->cache.offset < 0 || db->index.offset < 0)
++         goto fail_append;
++   }
+    _mesa_hash_table_u64_insert(db->index_db, hash, hash_entry);
+ 
+    mesa_db_unlock(db);
