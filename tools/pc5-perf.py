@@ -542,6 +542,37 @@ def pager_overlap(faults, waits):
     return totals
 
 
+def recorder_cpu_bounds(window, waits, cpu):
+    """Bound recorder runtime from same-thread clock samples bracketing the left edge."""
+    left, right = window["observed"], window["begin"]
+    duration = right - left
+    if cpu is not None:
+        return cpu, cpu
+    if window["observer"] == window["recorder"] or window["cpu1"] == (1 << 64) - 1:
+        return 0, duration
+
+    # At an anchor inside the window, all CPU time since the anchor is
+    # inside, and the unmeasured prefix could have been entirely on CPU.
+    # An earlier anchor instead bounds how much CPU could precede left.
+    lower, upper = 0, duration
+    anchors = set()
+    for _, _, wait in waits:
+        for wall_key, cpu_key in (("start", "cpu0"), ("end", "cpu1")):
+            wall = wait[wall_key] * 1000
+            stamp = wait.get(cpu_key)
+            if wall <= right and stamp is not None and stamp != (1 << 64) - 1:
+                anchors.add((wall, stamp))
+    later_wall, later_cpu = right, window["cpu1"]
+    for wall, stamp in sorted(anchors, reverse=True):
+        if not 0 <= later_cpu - stamp <= later_wall - wall:
+            return 0, duration
+        used = window["cpu1"] - stamp
+        lower = max(lower, used - max(0, left - wall))
+        upper = min(upper, used + max(0, wall - left))
+        later_wall, later_cpu = wall, stamp
+    return lower, upper
+
+
 def path_summary(records):
     """Compare wall clocks in ns. A sampled wait can contain CPU work and another wait."""
     windows = {}
@@ -622,7 +653,7 @@ def path_summary(records):
         signals = {(wait["sender"], wait["signal"]) for a, b, wait in hits if wait["kind"] == 2
                    and wait["sender"] and a <= wait["signal"] * 1000 < b}
         # Even when the poller differs, the last sampled return and begin
-        # are on the recorder. Only this suffix has a usable CPU delta.
+        # are on the recorder. Keep this measured suffix separate from the bounds.
         tail_wall = tail_cpu = None
         if hits:
             last_wait = max((w for _, _, w in hits), key=lambda w: w["end"])
@@ -630,7 +661,9 @@ def path_summary(records):
             used = v["cpu1"] - last_wait.get("cpu1", 1 << 64)
             if v["cpu1"] < (1 << 64) - 1 and 0 <= used <= elapsed:
                 tail_wall, tail_cpu = elapsed, used
+        lower, upper = recorder_cpu_bounds(v, hits, cpu)
         result.append(dict(v, cpu=cpu, tail_wall=tail_wall, tail_cpu=tail_cpu,
+                           recorder_cpu_min=lower, recorder_cpu_max=upper,
                            pager_ns=pager_overlap(pages, hits), pager_kinds=[p["kind"] for _, _, p in pages],
                            wait_ns=interval_union((a, b) for a, b, _ in hits),
                            waits_by_kind=by_kind, signals=signals, tid=next(iter(tids)) if len(tids) == 1 else None))
@@ -744,6 +777,14 @@ def path_report(records):
                        f"alert_us={kinds[2]} server_us={kinds[3]} signals={sum(len(p['signals']) for p in group)} "
                        f"return_samples={len(tails)} return_to_begin_us={tail_wall // 1000} "
                        f"return_cpu_us={tail_cpu // 1000} return_off_cpu_us={(tail_wall - tail_cpu) // 1000}")
+        lower = sum(p["recorder_cpu_min"] for p in group)
+        upper = sum(p["recorder_cpu_max"] for p in group)
+        duration = sum(p["begin"] - p["observed"] for p in group)
+        constrained = sum(p["recorder_cpu_min"] > 0 or
+                          p["recorder_cpu_max"] < p["begin"] - p["observed"] for p in group)
+        reports.append(f"Recorder runtime bounds  constrained={constrained}/{len(group)} "
+                       f"recorder_cpu_min_ns={lower} recorder_cpu_max_ns={upper} "
+                       f"recorder_off_cpu_min_ns={duration - upper} unresolved_ns={upper - lower}")
         if have_pager:
             counts = [kind for path in group for kind in path["pager_kinds"]]
             kinds = " ".join(f"pager_{label}={counts.count(k)}" for k, label in PAGER_KINDS.items())

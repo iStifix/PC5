@@ -353,6 +353,33 @@ class PerfTests(unittest.TestCase):
         self.assertEqual(rows[2]["flip_lost"], "1")
         self.assertIn("Complete flip intervals  samples=21", run.stderr)
 
+    def test_recorder_runtime_bounds_with_different_gpu_observer(self):
+        from runpy import run_path
+        summarize = run_path(str(TOOL))["path_summary"]
+        window = dict(seq=1, size=0, observer=7, recorder=21, finalizer=21, submitter=21,
+                      observed=1000000, begin=7000000, ready=7010000, entry=7020000,
+                      cpu0=900000000, cpu1=10000000)
+        wait = dict(thread=21, tid=44, kind=2, signal=0, sender=0, start=500, end=3000,
+                    cpu0=8000000, cpu1=8100000)
+
+        def bounds(*events, **update):
+            records = [(8000000, b"radv/ps5: cpu_path", dict(window, **update))]
+            records.extend((8000000, b"PC5 Wine wait_path", event) for event in events)
+            rows, _, _ = summarize(records)
+            return rows[0]["recorder_cpu_min"], rows[0]["recorder_cpu_max"]
+
+        self.assertEqual(bounds(wait, wait), (1900000, 2000000))
+        self.assertEqual(bounds(dict(wait, start=1500)), (2000000, 2500000))
+        self.assertEqual(bounds(dict(wait, thread=7)), (0, 6000000))
+        self.assertEqual(bounds(wait, dict(wait, tid=88)), (0, 6000000))
+        self.assertEqual(bounds(dict(wait, cpu0=8300000)), (0, 6000000))
+        self.assertEqual(bounds(dict(wait, cpu0=0, cpu1=0)), (0, 6000000))
+        self.assertEqual(bounds(wait, cpu1=(1 << 64) - 1), (0, 6000000))
+        self.assertEqual(bounds(wait, observer=21, cpu0=8100000), (1900000, 1900000))
+        self.assertEqual(bounds(wait, observer=21, cpu0=11000000), (0, 6000000))
+        self.assertEqual(bounds(dict(wait, start=1000, end=7000, cpu1=10000000)), (2000000, 2000000))
+        self.assertEqual(bounds({k: v for k, v in wait.items() if not k.startswith("cpu")}), (0, 6000000))
+
     def test_path_union_native_identity_and_clock_domain(self):
         self.log.write_text(
             "REC seq=1 t=11 WINESERVER radv/ps5: cpu_path seq=9 size=0 observed=10000000000 "
