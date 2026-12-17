@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise Wine's actual routing predicate and fixed-size query handlers."""
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+
+def function(text, signature):
+    start = text.index(signature)
+    return text[start:text.index("\n}", start) + 2]
+
+
+def main():
+    source = Path(sys.argv[1])
+    server = source / "server"
+    protocol = (source / "include/wine/server_protocol.h").read_text()
+    request = (server / "request.c").read_text()
+    gate = function(request, "static int is_direct_request(")
+    assert "if (!is_direct_request( req, info )) return 1;" in request
+    names = sorted(set(re.findall(r"\bREQ_\w+", gate)) |
+                   {"REQ_get_file_info", "REQ_get_thread_completion", "REQ_get_thread_context"})
+    code = ["enum request { " + ", ".join(names) + " };", gate]
+    for module, name in (("completion", "query_completion"), ("timer", "get_timer_info"),
+                         ("thread", "get_thread_times")):
+        for kind in ("request", "reply"):
+            definition = function(protocol, "struct " + name + "_" + kind + "\n{")
+            assert "VARARG" not in definition
+            code.append(definition + ";")
+        code.append(function((server / (module + ".c")).read_text(), "DECL_HANDLER(" + name + ")"))
+
+    with tempfile.TemporaryDirectory(prefix="pc5-object-") as tmp:
+        folder = Path(tmp)
+        (folder / "queries.inc").write_text("\n\n".join(code))
+        binary = folder / ("queries.exe" if os.name == "nt" else "queries")
+        flags = shlex.split(os.getenv("CFLAGS", "-O2"))
+        subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        *flags, "-UNDEBUG", "-I", tmp, str(Path(__file__).with_suffix(".c")),
+                        "-o", str(binary)], check=True, timeout=20)
+        subprocess.run([binary], check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    main()

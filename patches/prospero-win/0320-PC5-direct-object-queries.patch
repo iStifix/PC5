@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 04:50:00 +0700
+Subject: [PATCH] Wine: dispatch three fixed-size object queries on the client thread
+
+diff --git a/wine/patches/1150-ntdll-ps5-direct-object-queries.patch b/wine/patches/1150-ntdll-ps5-direct-object-queries.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1150-ntdll-ps5-direct-object-queries.patch
+@@ -0,0 +1,33 @@
++Subject: [PATCH] server: dispatch fixed timer, completion and thread time queries in process
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -543,9 +543,17 @@
++  * create_file's open() of the Unix file and get_handle_fd's sendmsg() of
++  * the descriptor are what the server thread would do for the same request.
++  * Everything else goes through the server thread. */
++-static int is_direct_request( enum request req )
+++static int is_direct_request( enum request req, const struct __server_request_info *info )
++ {
++     switch (req)
++     {
+++    /* The normal handlers take a temporary reference under the server
+++     * lock, check access and read scalar fields. Keep variable data and
+++     * any future extended versions on the request channel. */
+++    case REQ_get_timer_info:
+++    case REQ_query_completion:
+++    case REQ_get_thread_times:
+++        return !info->data_count && !info->u.req.request_header.request_size &&
+++               !info->u.req.request_header.reply_size;
++     case REQ_select:
++     case REQ_create_event:
++@@ -710,7 +718,7 @@
++     }
++     else
++     {
++-        if (!is_direct_request( req )) return 1;
+++        if (!is_direct_request( req, info )) return 1;
++         if (info->data_count)
++         {
++             /* server_select owns the result until the synchronous reply.
