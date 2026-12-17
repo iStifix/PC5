@@ -25,6 +25,7 @@ INSN = re.compile(r"^\s*([0-9a-f]+):\s+(\S.*)$")
 TRANSFER = re.compile(r"(?:(?:addr32|bnd|notrack|data16)\s+)*(callq?|jmpq?)\s+(.+)")
 ORDER = re.compile(r"(?:lock|[sml]fence|clflush(?:opt)?|clwb|xchg\s+.*\[)\b")
 DRIVER_PREFIXES = ("sceAgc", "sceGnm", "sceVideoOut")
+SUBMIT_HELPER = "radv_ps5_submit_dcb"
 
 
 def command(*args):
@@ -45,7 +46,7 @@ def describe_transfer(transfer, function, imports):
     return kind
 
 
-def audit(elf, function, imports, full):
+def audit(elf, function, imports, full, follow=None):
     lines = command("objdump", "-d", "-Mintel", "--no-show-raw-insn",
                     "--disassemble=" + function, elf)
     instructions = [match.groups() for line in lines if (match := INSN.match(line))]
@@ -58,6 +59,10 @@ def audit(elf, function, imports, full):
         kind = ""
         if transfer := TRANSFER.fullmatch(asm):
             kind = describe_transfer(transfer, function, imports) or ""
+            if follow is not None and asm.endswith(f"<{SUBMIT_HELPER}>") and SUBMIT_HELPER not in follow:
+                follow.append(SUBMIT_HELPER)
+        elif asm.startswith("lea ") and asm.endswith("<radv_ps5_submit>"):
+            kind = "target address"
         elif ORDER.match(asm):
             kind = "ordering/cache"
         if kind or full:
@@ -87,7 +92,12 @@ def main():
             names = sorted(name for name in imports if name.startswith(prefix))
             print(f"{prefix} imports ({len(names)}):", " ".join(names))
         print("Static instruction sites only. Addresses are ELF virtual addresses.")
-        results = [audit(elf, symbol, imports, args.full) for symbol in args.symbols or PATHS]
+        # Only trace-enabled builds may have a separate sampled submit function.
+        # Respect explicit symbol selections and follow the helper once by default.
+        follow = [] if not args.symbols else None
+        results = [audit(elf, symbol, imports, args.full, follow) for symbol in args.symbols or PATHS]
+        if follow:
+            results.extend(audit(elf, symbol, imports, args.full) for symbol in follow)
         return 0 if all(results) else 1
     except (OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
