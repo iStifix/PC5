@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:04:00 +0700
+Subject: [PATCH] Wine: avoid allocation for empty alertable polls under the server lock
+
+diff --git a/wine/patches/1136-ntdll-ps5-empty-alert-poll.patch b/wine/patches/1136-ntdll-ps5-empty-alert-poll.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1136-ntdll-ps5-empty-alert-poll.patch
+@@ -0,0 +1,24 @@
++Subject: [PATCH] avoid allocation for empty alertable polls under the server lock
++
++diff --git a/server/thread.c b/server/thread.c
++--- a/server/thread.c
+++++ b/server/thread.c
++@@ -1448,6 +1448,18 @@
++     switch (select_op->op)
++     {
++     case SELECT_NONE:
+++#ifdef WINE_INPROCESS_SERVER
+++        /* NtTestAlert and alertable NtContinueEx poll with no objects.
+++         * The server mutex covers both APC queues and suspension. A queued
+++         * APC or a nested wait still needs check_wait and the normal reply. */
+++        if (!op_size && !when && flags == (SELECT_INTERRUPTIBLE | SELECT_ALERTABLE) &&
+++            thread_can_fast_mutex( current ))
+++        {
+++            start_wait_watchdog();
+++            set_error( STATUS_TIMEOUT );
+++            return 1;
+++        }
+++#endif
++         if (!wait_on( select_op, 0, NULL, flags, when )) return 1;
++         break;
++ 
