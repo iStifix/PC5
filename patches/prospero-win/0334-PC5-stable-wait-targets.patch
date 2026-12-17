@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 18:30:00 +0700
+Subject: [PATCH] Wine: Pin stable sync targets once per wait registration
+
+diff --git a/wine/patches/1163-server-ps5-stable-wait-targets.patch b/wine/patches/1163-server-ps5-stable-wait-targets.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1163-server-ps5-stable-wait-targets.patch
+@@ -0,0 +1,182 @@
++Subject: [PATCH] Pin stable sync targets once per wait registration
++
++diff --git a/server/object.h b/server/object.h
++--- a/server/object.h
+++++ b/server/object.h
++@@ -127,6 +127,8 @@
++     int (*close_handle)(struct object *,struct process *,obj_handle_t);
++     /* destroy on refcount == 0 */
++     void (*destroy)(struct object *);
+++    /* get_sync returns a fixed object owned until destruction. */
+++    bool stable_wait_sync;
++ };
++
++ struct object
++@@ -157,6 +159,7 @@
++     struct list         entry;
++     struct object      *obj;
++     struct thread_wait *wait;
+++    struct object      *wait_sync;  /* reference held while registered, or NULL */
++ };
++
++ extern void mark_block_noaccess( void *ptr, size_t size );
++diff --git a/server/event.c b/server/event.c
++--- a/server/event.c
+++++ b/server/event.c
++@@ -330,6 +330,7 @@
++     .init                = event_init,
++     .signal              = event_signal,
++     .get_sync            = event_get_sync,
+++    .stable_wait_sync = true,
++     .get_kernel_obj_list = event_get_kernel_obj_list,
++     .destroy             = event_destroy,
++ #ifdef WINE_INPROCESS_SERVER
++diff --git a/server/semaphore.c b/server/semaphore.c
++--- a/server/semaphore.c
+++++ b/server/semaphore.c
++@@ -195,6 +195,7 @@
++     .init     = semaphore_init,
++     .signal   = semaphore_signal,
++     .get_sync = semaphore_get_sync,
+++    .stable_wait_sync = true,
++     .destroy  = semaphore_destroy,
++ #ifdef WINE_INPROCESS_SERVER
++     .close_handle = ps5_semaphore_close_handle,
++diff --git a/server/mutex.c b/server/mutex.c
++--- a/server/mutex.c
+++++ b/server/mutex.c
++@@ -375,6 +375,7 @@
++     .init     = mutex_init,
++     .signal   = mutex_signal,
++     .get_sync = mutex_get_sync,
+++    .stable_wait_sync = true,
++     .destroy  = mutex_destroy,
++ #ifdef WINE_INPROCESS_SERVER
++     .close_handle = ps5_mutex_close_handle,
++diff --git a/server/thread.c b/server/thread.c
++--- a/server/thread.c
+++++ b/server/thread.c
++@@ -106,6 +106,7 @@
++     .type     = &no_type,
++     .dump     = thread_apc_dump,
++     .get_sync = thread_apc_get_sync,
+++    .stable_wait_sync = true,
++     .destroy  = thread_apc_destroy,
++ };
++
++@@ -136,6 +137,7 @@
++     .type     = &no_type,
++     .dump     = context_dump,
++     .get_sync = context_get_sync,
+++    .stable_wait_sync = true,
++     .destroy  = context_destroy,
++ };
++
++@@ -170,6 +172,7 @@
++     .type                = &thread_type,
++     .dump                = thread_dump,
++     .get_sync            = thread_get_sync,
+++    .stable_wait_sync = true,
++     .map_access          = thread_map_access,
++     .get_kernel_obj_list = thread_get_kernel_obj_list,
++     .destroy             = thread_destroy,
++@@ -1047,16 +1050,21 @@
++     entry->wait->status = status;
++ }
++
+++/* Resolve fixed targets once. Dynamic getters can select a different
+++ * target or perform work on each invocation, so keep their normal calls. */
++ static void object_sync_satisfied( struct object *obj, struct wait_queue_entry *entry )
++ {
++-    struct object *sync = get_obj_sync( obj );
+++    struct object *held = entry->wait_sync;
+++    struct object *sync = held ? held : get_obj_sync( obj );
++     if (sync->ops->satisfied) sync->ops->satisfied( sync, entry );
++-    release_object( sync );
+++    if (!held) release_object( sync );
++ }
++
++ static void object_sync_remove_queue( struct object *obj, struct wait_queue_entry *entry )
++ {
++-    struct object *sync = get_obj_sync( obj );
+++    struct object *sync = entry->wait_sync;
+++    if (!sync) sync = get_obj_sync( obj );
+++    entry->wait_sync = NULL;
++     sync->ops->remove_queue( sync, entry );
++     release_object( sync );
++ }
++@@ -1066,16 +1074,22 @@
++     struct object *sync = get_obj_sync( obj );
++     int ret = 0;
++
+++    entry->wait_sync = NULL;
++     if (sync->ops->add_queue) ret = sync->ops->add_queue( sync, entry );
++     else set_error( STATUS_OBJECT_TYPE_MISMATCH );
++-    release_object( sync );
+++    if (ret && obj->ops->stable_wait_sync) entry->wait_sync = sync;
+++    else release_object( sync );
++     return ret;
++ }
++
++ static int object_sync_signaled( struct object *obj, struct wait_queue_entry *entry )
++ {
++-    struct object *sync = get_obj_sync( obj );
++-    int ret = sync->ops->signaled( sync, entry );
+++    struct object *sync = entry->wait_sync;
+++    int ret;
+++
+++    if (sync) return sync->ops->signaled( sync, entry );
+++    sync = get_obj_sync( obj );
+++    ret = sync->ops->signaled( sync, entry );
++     release_object( sync );
++     return ret;
++ }
++diff --git a/server/timer.c b/server/timer.c
++--- a/server/timer.c
+++++ b/server/timer.c
++@@ -80,6 +80,7 @@
++     .dump     = timer_dump,
++     .init     = timer_init,
++     .get_sync = timer_get_sync,
+++    .stable_wait_sync = true,
++     .destroy  = timer_destroy,
++ };
++
++diff --git a/server/process.c b/server/process.c
++--- a/server/process.c
+++++ b/server/process.c
++@@ -103,6 +103,7 @@
++     .type                = &process_type,
++     .dump                = process_dump,
++     .get_sync            = process_get_sync,
+++    .stable_wait_sync = true,
++     .map_access          = process_map_access,
++     .get_sd              = process_get_sd,
++     .get_kernel_obj_list = process_get_kernel_obj_list,
++@@ -136,6 +137,7 @@
++     .type     = &no_type,
++     .dump     = startup_info_dump,
++     .get_sync = startup_info_get_sync,
+++    .stable_wait_sync = true,
++     .destroy  = startup_info_destroy,
++ };
++
++@@ -184,6 +186,7 @@
++     .dump         = job_dump,
++     .init         = job_init,
++     .get_sync     = job_get_sync,
+++    .stable_wait_sync = true,
++     .close_handle = job_close_handle,
++     .destroy      = job_destroy,
++ };
++diff --git a/server/completion.c b/server/completion.c
++--- a/server/completion.c
+++++ b/server/completion.c
++@@ -159,6 +159,7 @@
++     .dump         = completion_dump,
++     .init         = completion_init,
++     .get_sync     = completion_get_sync,
+++    .stable_wait_sync = true,
++     .close_handle = completion_close_handle,
++     .destroy      = completion_destroy,
++ };
