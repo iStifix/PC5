@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 00:30:00 +0700
+Subject: [PATCH] Wine: apply homogeneous protections once for complete host pages
+
+Preserve the page table update, subpage invalidation and host protection call.
+Avoid walking the same newly written bytes and looking up each host page.
+
+diff --git a/wine/patches/1135-ntdll-ps5-uniform-protection.patch b/wine/patches/1135-ntdll-ps5-uniform-protection.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1135-ntdll-ps5-uniform-protection.patch
+@@ -0,0 +1,21 @@
++Subject: [PATCH] ntdll: avoid rescanning uniform whole host pages on PS5
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -2614,6 +2614,15 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
++         if (enable_write_exceptions && is_vprot_exec_write( vprot )) vprot |= VPROT_WRITEWATCH;
++         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
++         set_page_vprot( base, size, vprot );
+++#ifdef __PROSPERO__
+++        /* Every constituent Windows page now has this byte. A complete
+++         * host page has no outside neighbour to restrict its permissions.
+++         * Keep the ordinary mprotect wrapper and its failure semantics. */
+++        if (size && !(((UINT_PTR)base | size) & host_page_mask) &&
+++            (vprot & (VPROT_COMMITTED | VPROT_GUARD | VPROT_WRITEWATCH)) == VPROT_COMMITTED &&
+++            !(view->protect & VPROT_WRITEWATCH))
+++            return !mprotect_exec( base, size, get_unix_prot( vprot ) );
+++#endif
++     }
++     return !mprotect_range( base, size, 0, 0 );
++ }
