@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,63 @@ import tempfile
 def part(text, start, end):
     i = text.index(start)
     return text[i:text.index(end, i)]
+
+
+def benchmark_code(entries, replay):
+    """Rebuild the old packed-parameter path from the pinned loader fallbacks."""
+    before = []
+    names = {"vkCmdDrawIndexed", "vkCmdBindPipeline", "vkCmdBindDescriptorSets",
+             "vkCmdBindVertexBuffers", "vkCmdSetCullMode", "vkCmdSetFrontFace",
+             "vkCmdSetDepthTestEnable", "vkCmdSetPrimitiveTopology"}
+    for entry in entries:
+        signature, body = entry.split("\n{\n", 1)
+        name = signature.split("(", 1)[0].split()[-1]
+        if name not in names:
+            continue
+        fallback = body.split("#endif\n", 1)[1]
+        fallback = re.sub(r"#ifdef _WIN64\n.*?\n#else\n(.*?)\n#endif", r"\1", fallback, flags=re.S)
+        assert f"UNIX_CALL({name}," in fallback and "record->" not in fallback, name
+        before.append(signature.replace(name + "(", "old_" + name + "(") + "\n{\n" + fallback)
+    assert len(before) == len(names)
+    # The old Unix path redispatched all scalar commands after preflight.
+    first = replay.rindex("        case unix_vkCmdSetScissor:")
+    start = replay.index("\n        }", first) + len("\n        }")
+    end = replay.index("\n        }\n    }\n    /* A tail error", start)
+    assert replay[start:end].count("cb->device->p_") == 124
+    previous = replay[:start] + """
+        default:
+            last_index = NULL;
+            pw_vk_batch_dispatch_native(record->code, (void *)&record->args, cb);
+            break;""" + replay[end:]
+    before.append(previous.replace("replay_draws(", "before_replay("))
+    return "\n".join(before)
+
+
+def run_benchmark(work, code, entries, replay):
+    source = Path(__file__).with_name("bench_wine_vk_draw.c").read_text()
+    start = source.index("static void emit_commands(")
+    end = source.index("\n}", start) + 2
+    emit = source[start:end]
+    old = re.sub(r"\b(vkCmd\w+)\(", r"old_\1(", emit.replace("emit_commands(", "emit_before("))
+    (work / "draw.inc").write_text(code + "\n" + benchmark_code(entries, replay))
+    (work / "bench.c").write_text(source[:start] + old + "\n" + source[start:])
+    binary = work / "bench"
+    subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-function", *shlex.split(os.getenv("CFLAGS", "-O2")),
+                    "-DPC5_TRACE=0", "-UNDEBUG", "-pthread", work / "bench.c", "-o", binary],
+                   check=True, timeout=30)
+    rows = {}
+    for line in subprocess.check_output([binary], text=True, timeout=45).splitlines():
+        threads, profile, length, old_ns, new_ns = line.split()
+        rows.setdefault((threads, profile, length), []).append((float(old_ns), float(new_ns)))
+    assert len(rows) == 18
+    print("threads workload size before_ns after_ns time_change wins")
+    for (threads, profile, length), pairs in rows.items():
+        assert len(pairs) == 9
+        old_ns, new_ns = map(statistics.median, zip(*pairs))
+        label = ("draw", "mixed", "state")[int(profile)]
+        wins = sum(b < a for a, b in pairs)
+        print(threads, label, length, f"{old_ns:.3f} {new_ns:.3f} {100 * (new_ns / old_ns - 1):+.2f}% {wins}/9")
 
 
 def main():
@@ -92,6 +150,7 @@ def main():
             "VkImageView", "VkMemoryDecompressionMethodFlagsEXT", "VkPipelineStageFlags2",
             "VkQueryPool", "VkShaderInstrumentationARM"}
     aliases = [f"typedef {'uint64_t' if t in wide else 'uint32_t'} {t};" for t in sorted(types - known)]
+    replay = part(unix, "static NTSTATUS replay_draws(", "#endif")
     code = "\n".join([
         '#include "draw_types.h"', *aliases,
         part(thunks, "enum unix_call", "};") + "};",
@@ -107,7 +166,7 @@ def main():
         "static NTSTATUS pw_vk_batch_dispatch_native(unsigned int code, void *args, struct vulkan_command_buffer *cb) {",
         "    assert(cb && cb->host.command_buffer == *(VkCommandBuffer *)args);",
         "    switch (code) {", *cases, "    default: return mock_device(code, args); } }",
-        part(unix, "static NTSTATUS replay_draws(", "#endif"),
+        replay,
         "static NTSTATUS mock_unix(unsigned int, void *);",
         encoder,
         part(pe, "#if PC5_TRACE\n/* Inspect only batches", "NTSTATUS pw_vk_draw_boundary("),
@@ -125,6 +184,9 @@ def main():
         source = Path(__file__).with_suffix(".c").read_text()
         defs, fixture = source.split('/* Generated command records */')
         (work / "draw_types.h").write_text(defs)
+        if sys.argv[2:] == ["--bench"]:
+            run_benchmark(work, code, entries, replay)
+            return
         (work / "test.c").write_text(fixture)
         for trace in (0, 1):
             binary = work / "test"
