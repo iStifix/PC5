@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 04:20:00 +0700
+Subject: [PATCH] Wine: bypass unrelated local event and semaphore locks
+
+diff --git a/wine/patches/1146-ntdll-ps5-private-slot-lookup.patch b/wine/patches/1146-ntdll-ps5-private-slot-lookup.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1146-ntdll-ps5-private-slot-lookup.patch
+@@ -0,0 +1,290 @@
++Subject: [PATCH] ntdll: publish private slot ownership before returning handles
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1176,6 +1176,9 @@
++ };
++ 
++ static struct ps5_fast_sem ps5_fast_sems[PS5_FSEM_SLOTS];
+++/* Zero is vacant. A published handle names a private object until a successful
+++ * transfer sets bit zero. Only close needs to lock a transferred slot. */
+++static ULONG_PTR ps5_slot_owners[PS5_FSEM_SLOTS];
++ /* Counts are cold: a setter reads just one mask, even with 64 destinations.
++  * A clear bit invalidates its count, including after close or demotion. */
++ static unsigned int ps5_link_users[PS5_FSEM_SLOTS][PS5_FSEM_LOCKS];
++@@ -1232,6 +1235,25 @@
++ static inline BOOL ps5_fast_sem_matches( const struct ps5_fast_sem *s, HANDLE h )
++ {
++     return s->handle == (HANDLE)((ULONG_PTR)h & ~(ULONG_PTR)3);
+++}
+++
+++/* Acquire pairs with the creator's release after pthread_once and slot setup.
+++ * Only reject misses here. The stripe still protects all slot data, including
+++ * the full identity and state checks after a concurrent handoff or reuse. */
+++static inline BOOL ps5_slot_matches( HANDLE h, BOOL closing )
+++{
+++    ULONG_PTR key = (ULONG_PTR)h & ~(ULONG_PTR)3;
+++    ULONG_PTR owner = __atomic_load_n( &ps5_slot_owners[ps5_fast_sem_slot( h ) - ps5_fast_sems],
+++                                       __ATOMIC_ACQUIRE );
+++    if (closing) owner &= ~(ULONG_PTR)1;
+++    return key && owner == key;
+++}
+++
+++static inline void ps5_publish_slot( struct ps5_fast_sem *s )
+++{
+++    ULONG_PTR owner = (ULONG_PTR)s->handle;
+++    if (s->state == 2) owner |= 1;
+++    __atomic_store_n( &ps5_slot_owners[s - ps5_fast_sems], owner, __ATOMIC_RELEASE );
++ }
++ 
++ static void ps5_fast_sem_wake_links( ULONGLONG links )
++@@ -1421,8 +1443,7 @@
++ {
++     struct ps5_fast_sem *s;
++     ULONGLONG links = 0;
++-    if (!h) return;
++-    pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
+++    if (!ps5_slot_matches( h, TRUE )) return;
++     s = ps5_fast_sem_slot( h );
++     pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++     if (s->handle && ps5_fast_sem_matches( s, h ))
++@@ -1431,6 +1452,7 @@
++         s->handle = 0;
++         s->state = 0;
++         s->linked = 0;
+++        ps5_publish_slot( s );
++         ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++@@ -1443,8 +1465,7 @@
++     ULONGLONG links = 0;
++     NTSTATUS status = STATUS_SUCCESS;
++ 
++-    if (!h) return STATUS_SUCCESS;
++-    pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
+++    if (!ps5_slot_matches( h, FALSE )) return STATUS_SUCCESS;
++     s = ps5_fast_sem_slot( h );
++     pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++     if (ps5_fast_sem_matches( s, h ) && s->state == 1)
++@@ -1487,6 +1508,7 @@
++         links = s->linked;
++         s->state = 2;
++         s->linked = 0;
+++        ps5_publish_slot( s );
++         ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++@@ -1502,6 +1524,7 @@
++                                    LONG initial, LONG max )
++ {
++     unsigned int ret;
+++    HANDLE created;
++     data_size_t len;
++     struct object_attributes *objattr;
++ #ifdef __PROSPERO__
++@@ -1528,22 +1551,22 @@
++         req->max     = max;
++         wine_server_add_data( req, objattr, len );
++         ret = wine_server_call( req );
++-        *handle = wine_server_ptr_handle( reply->handle );
+++        created = wine_server_ptr_handle( reply->handle );
++     }
++     SERVER_END_REQ;
++ 
++     free( objattr );
++ #ifdef __PROSPERO__
++-    if (!ret && *handle && try_fast)
+++    if (!ret && created && try_fast)
++     {
++         struct ps5_fast_sem *s;
++         BOOL installed = FALSE;
++         pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++-        s = ps5_fast_sem_slot( *handle );
+++        s = ps5_fast_sem_slot( created );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++         if (s->state == 0)
++         {
++-            s->handle = *handle;
+++            s->handle = created;
++             s->state  = 1;
++             s->kind   = 0;
++             s->count  = initial;
++@@ -1551,6 +1574,7 @@
++             s->queryable = !!(access & SEMAPHORE_QUERY_STATE) && !(access & MAXIMUM_ALLOWED);
++             ++s->generation;
++             s->linked = 0;
+++            ps5_publish_slot( s );
++             installed = TRUE;
++         }
++         pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++@@ -1558,19 +1582,20 @@
++         {
++             SERVER_START_REQ( release_semaphore )
++             {
++-                req->handle = wine_server_obj_handle( *handle );
+++                req->handle = wine_server_obj_handle( created );
++                 req->count  = initial;
++                 ret = wine_server_call( req );
++             }
++             SERVER_END_REQ;
++             if (ret)
++             {
++-                NtClose( *handle );
++-                *handle = 0;
+++                NtClose( created );
+++                created = 0;
++             }
++         }
++     }
++ #endif
+++    *handle = created;
++     return ret;
++ }
++ 
++@@ -1622,11 +1647,10 @@
++     if (len != sizeof(SEMAPHORE_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
++ 
++ #ifdef __PROSPERO__
++-    if (handle)
+++    if (ps5_slot_matches( handle, FALSE ))
++     {
++         struct ps5_fast_sem *s;
++         SEMAPHORE_BASIC_INFORMATION snapshot;
++-        pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++         if (s->state == 1 && ps5_fast_sem_matches( s, handle ) && s->kind == 0 && s->queryable)
++@@ -1678,10 +1702,9 @@
++     TRACE( "handle %p, count %u, prev_count %p\n", handle, count, previous );
++ 
++ #ifdef __PROSPERO__
++-    if (handle)
+++    if (ps5_slot_matches( handle, FALSE ))
++     {
++         struct ps5_fast_sem *s;
++-        pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++         if (ps5_fast_sem_matches( s, handle ) && s->state == 1 && s->kind == 0)
++@@ -1738,6 +1761,7 @@
++                                EVENT_TYPE type, BOOLEAN state )
++ {
++     unsigned int ret;
+++    HANDLE created;
++     data_size_t len;
++     struct object_attributes *objattr;
++ #ifdef __PROSPERO__
++@@ -1764,22 +1788,22 @@
++ #endif
++         wine_server_add_data( req, objattr, len );
++         ret = wine_server_call( req );
++-        *handle = wine_server_ptr_handle( reply->handle );
+++        created = wine_server_ptr_handle( reply->handle );
++     }
++     SERVER_END_REQ;
++ 
++     free( objattr );
++ #ifdef __PROSPERO__
++-    if (!ret && *handle && try_fast)
+++    if (!ret && created && try_fast)
++     {
++         struct ps5_fast_sem *s;
++         BOOL installed = FALSE;
++         pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++-        s = ps5_fast_sem_slot( *handle );
+++        s = ps5_fast_sem_slot( created );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++         if (s->state == 0)
++         {
++-            s->handle = *handle;
+++            s->handle = created;
++             s->state  = 1;
++             s->kind   = (type == NotificationEvent) ? 2 : 1;
++             s->count  = state ? 1 : 0;
++@@ -1787,6 +1811,7 @@
++             s->queryable = !!(access & EVENT_QUERY_STATE) && !(access & MAXIMUM_ALLOWED);
++             ++s->generation;
++             s->linked = 0;
+++            ps5_publish_slot( s );
++             installed = TRUE;
++         }
++         pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++@@ -1794,19 +1819,20 @@
++         {
++             SERVER_START_REQ( event_op )
++             {
++-                req->handle = wine_server_obj_handle( *handle );
+++                req->handle = wine_server_obj_handle( created );
++                 req->op     = SET_EVENT;
++                 ret = wine_server_call( req );
++             }
++             SERVER_END_REQ;
++             if (ret)
++             {
++-                NtClose( *handle );
++-                *handle = 0;
+++                NtClose( created );
+++                created = 0;
++             }
++         }
++     }
++ #endif
+++    *handle = created;
++     return ret;
++ }
++ 
++@@ -1848,10 +1874,9 @@
++     TRACE( "handle %p, prev_state %p\n", handle, prev_state );
++ 
++ #ifdef __PROSPERO__
++-    if (handle)
+++    if (ps5_slot_matches( handle, FALSE ))
++     {
++         struct ps5_fast_sem *s;
++-        pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++         if (ps5_fast_sem_matches( s, handle ) && s->state == 1 && (s->kind == 1 || s->kind == 2))
++@@ -1916,10 +1941,9 @@
++     TRACE( "handle %p, prev_state %p\n", handle, prev_state );
++ 
++ #ifdef __PROSPERO__
++-    if (handle)
+++    if (ps5_slot_matches( handle, FALSE ))
++     {
++         struct ps5_fast_sem *s;
++-        pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++         if (ps5_fast_sem_matches( s, handle ) && s->state == 1 && (s->kind == 1 || s->kind == 2))
++@@ -2013,11 +2037,10 @@
++     if (len != sizeof(EVENT_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
++ 
++ #ifdef __PROSPERO__
++-    if (handle)
+++    if (ps5_slot_matches( handle, FALSE ))
++     {
++         struct ps5_fast_sem *s;
++         EVENT_BASIC_INFORMATION snapshot;
++-        pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         pthread_mutex_lock( ps5_fast_sem_lock( s ) );
++         if (s->state == 1 && ps5_fast_sem_matches( s, handle ) && s->kind != 0 && s->queryable)
++@@ -3163,7 +3186,7 @@
++     {
++         if ((ret = ps5_fast_sem_demote( handle ))) return ret;
++     }
++-    else if (handle)
+++    else if (ps5_slot_matches( handle, FALSE ))
++     {
++         struct ps5_fast_sem *s;
++         struct timespec ts;
++@@ -3173,7 +3196,6 @@
++         const BOOL relative = local.QuadPart < 0;
++         int tmode = 0;
++ 
++-        pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++         lazy = relative && !pthread_mutex_trylock( ps5_fast_sem_lock( s ) );
++         if (!lazy)

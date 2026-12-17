@@ -123,7 +123,21 @@ static ULONGLONG monotonic_counter(void)
     return fake_start ? fake_start : (ULONGLONG)monotonic_ticks();
 }
 #define pthread_cond_timedwait publish_on_wait
+static _Thread_local pthread_mutex_t *pause_before_lock;
+static unsigned lock_phase;
+static int observe_slot_lock(pthread_mutex_t *lock)
+{
+    if (pause_before_lock == lock) {
+        pause_before_lock = NULL;
+        __atomic_store_n(&lock_phase, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&lock_phase, __ATOMIC_ACQUIRE) != 2)
+            sched_yield();
+    }
+    return pthread_mutex_lock(lock);
+}
+#define pthread_mutex_lock observe_slot_lock
 #include "sync.inc"
+#undef pthread_mutex_lock
 #undef pthread_cond_timedwait
 #undef pthread_cond_signal
 #undef pthread_cond_broadcast
@@ -816,8 +830,115 @@ static void test_rejected_handoff(void)
     puts("Rejected transfers preserved private signals, links, mixed ownership and colliding handles");
 }
 
-int main(void)
+static void *set_across_handoff(void *arg)
 {
+    pause_before_lock = ps5_fast_sem_lock(ps5_fast_sem_slot(arg));
+    assert(NtSetEvent(arg, NULL) == SERVER_PATH);
+    assert(!pause_before_lock);
+    return NULL;
+}
+
+static void test_slot_ownership(void)
+{
+    HANDLE event, sem;
+    const LARGE_INTEGER poll = {0};
+    LARGE_INTEGER timeout = {-100000};
+    HANDLE foreign = H(4 + 4 * PS5_FSEM_SLOTS);
+    const uintptr_t saved = next_handle;
+    next_handle = 4;
+    assert(!NtCreateEvent(&event, ACCESS | EVENT_QUERY_STATE, NULL, SynchronizationEvent, TRUE));
+    struct ps5_fast_sem *s = ps5_fast_sem_slot(event);
+    assert(s == ps5_fast_sem_slot(foreign));
+    EVENT_BASIC_INFORMATION info;
+    assert(!pthread_mutex_lock(ps5_fast_sem_lock(s)));
+    /* Holding the colliding stripe makes any unnecessary acquisition hang
+     * until the harness timeout. No timing-dependent assertions are needed. */
+    assert(NtSetEvent(foreign, NULL) == SERVER_PATH);
+    assert(NtResetEvent(H((uintptr_t)foreign | 3), NULL) == SERVER_PATH);
+    assert(NtQueryEvent(foreign, 0, &info, sizeof(info), NULL) == SERVER_PATH);
+    assert(NtReleaseSemaphore(foreign, 1, NULL) == SERVER_PATH);
+    assert(NtWaitForSingleObject(foreign, FALSE, &timeout) == SERVER_PATH);
+    assert(server_budget == timeout.QuadPart);
+    assert(!ps5_fast_sem_demote(foreign));
+    ps5_fast_sem_close(foreign);
+    assert(!pthread_mutex_unlock(ps5_fast_sem_lock(s)));
+
+    assert(!NtWaitForSingleObject(H(7), FALSE, &poll));
+    pthread_t setter;
+    /* Stop a setter after the owner lookup. The transfer commits before
+     * the setter can lock, so it must recheck state and use the server. */
+    assert(!pthread_create(&setter, NULL, set_across_handoff, H(6)));
+    while (__atomic_load_n(&lock_phase, __ATOMIC_ACQUIRE) != 1)
+        sched_yield();
+    assert(!ps5_fast_sem_demote(H(5)));
+    __atomic_store_n(&lock_phase, 2, __ATOMIC_RELEASE);
+    assert(!pthread_join(setter, NULL));
+    assert(!s->count);
+    assert(!pthread_mutex_lock(ps5_fast_sem_lock(s)));
+    assert(NtWaitForSingleObject(H(6), FALSE, &poll) == SERVER_PATH);
+    assert(NtSetEvent(event, NULL) == SERVER_PATH);
+    assert(!ps5_fast_sem_demote(H(7)));
+    assert(!pthread_mutex_unlock(ps5_fast_sem_lock(s)));
+    ps5_fast_sem_close(H(6));
+    assert(!NtCreateSemaphore(&sem, ACCESS, NULL, 1, 2));
+    assert(sem == event);
+    assert(!NtWaitForSingleObject(H(5), FALSE, &poll));
+    assert(NtWaitForSingleObject(sem, FALSE, &poll) == STATUS_TIMEOUT);
+    ps5_fast_sem_close(sem);
+    next_handle = saved;
+}
+
+/* Time just the local decision. The harness stops at the server boundary. */
+static void measure_slot(const char *kind, HANDLE base, BOOL local)
+{
+    const unsigned int rounds = 300000;
+    LARGE_INTEGER poll = {0};
+    unsigned int done = 0;
+    LONGLONG start = monotonic_ticks();
+
+    for (unsigned int i = 0; i < rounds; ++i) {
+        HANDLE tagged = H((uintptr_t)base | (i & 3));
+        done += NtSetEvent(tagged, NULL) == (local ? STATUS_SUCCESS : SERVER_PATH);
+        done += NtWaitForSingleObject(tagged, FALSE, &poll) == (local ? STATUS_WAIT_0 : SERVER_PATH);
+        done += NtResetEvent(tagged, NULL) == (local ? STATUS_SUCCESS : SERVER_PATH);
+        if (!local) done += !ps5_fast_sem_demote(tagged);
+    }
+    LONGLONG elapsed = monotonic_ticks() - start;
+    assert(done == rounds * (local ? 3u : 4u));
+    printf("%s %.3f ns/op\n", kind, 100.0 * elapsed / (rounds * (local ? 3 : 4)));
+}
+
+static void *enter_threaded_mode(void *arg)
+{
+    return arg;
+}
+
+static void benchmark_slots(void)
+{
+    HANDLE event;
+    pthread_t worker;
+    assert(!pthread_create(&worker, NULL, enter_threaded_mode, NULL));
+    assert(!pthread_join(worker, NULL));
+    next_handle = 4;
+    assert(!NtCreateEvent(&event, ACCESS, NULL, SynchronizationEvent, FALSE));
+    measure_slot("empty", H(8), FALSE);
+    measure_slot("collision", H(4 + 4 * PS5_FSEM_SLOTS), FALSE);
+    measure_slot("private", event, TRUE);
+    LONGLONG start = monotonic_ticks();
+    for (unsigned int i = 0; i < 300000; ++i)
+        ps5_fast_sem_close(H(4 + 4 * PS5_FSEM_SLOTS + (i & 3)));
+    printf("foreign_close %.3f ns/op\n", (monotonic_ticks() - start) / 3000.0);
+    assert(!ps5_fast_sem_demote(event));
+    measure_slot("server", event, FALSE);
+    ps5_fast_sem_close(event);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--bench-slots")) {
+        benchmark_slots();
+        return 0;
+    }
     LARGE_INTEGER poll = {0};
     OBJECT_ATTRIBUTES attr = {NULL, OBJ_PROTECT_CLOSE};
     HANDLE h, pair[2];
@@ -902,6 +1023,7 @@ int main(void)
     test_ready_wait_clock();
     test_handoff_budget();
     test_rejected_handoff();
+    test_slot_ownership();
     test_local_sets();
     puts("Local event/semaphore queries, 64-object WaitAny/WaitAll and contended claims passed");
     puts("PS5 alert publication, TID bounds, thread alerts, event transfer, repeated sets, tagged reuse, access and semaphore bounds passed");
