@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:04:00 +0700
+Subject: [PATCH] Wine: poll empty APC queues through a typed in-process call
+
+diff --git a/wine/patches/1140-ntdll-ps5-direct-empty-alert.patch b/wine/patches/1140-ntdll-ps5-direct-empty-alert.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1140-ntdll-ps5-direct-empty-alert.patch
+@@ -0,0 +1,144 @@
++Subject: [PATCH] poll empty APC queues through a typed in-process call
++
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -320,6 +320,7 @@
++ #ifdef WINE_INPROCESS_SERVER
++ /* the in-process server runs some requests on the calling thread */
++ static int (*call_server_direct)( unsigned int tid, client_ptr_t teb, struct __server_request_info *req );
+++static int (*try_empty_alert)( unsigned int tid, client_ptr_t teb );
++ static int (*try_server_mutex)( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
++                                 int release, unsigned int *status, unsigned int *prev_count );
++ /* Advisory only: a full handle observed to have another type skips the
++@@ -1240,11 +1241,29 @@
++         struct context_data context[2];
++     } reply_data;
++ 
+++#ifdef WINE_INPROCESS_SERVER
+++    /* Only the entry poll may omit request framing. A later select can
+++     * carry the handle and result of a system APC. */
+++    int poll_empty = !select_op && !size && !context && !abs_timeout && user_apc &&
+++                     flags == (SELECT_INTERRUPTIBLE | SELECT_ALERTABLE) && try_empty_alert && data->tid;
+++#endif
+++
++     memset( &result, 0, sizeof(result) );
++ 
++     do
++     {
++         pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+++#ifdef WINE_INPROCESS_SERVER
+++        if (poll_empty)
+++        {
+++            poll_empty = 0;
+++            if (try_empty_alert( data->tid, inprocess_teb() ))
+++            {
+++                pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+++                return STATUS_TIMEOUT;
+++            }
+++        }
+++#endif
++         for (;;)
++         {
++             SERVER_START_REQ( select )
++@@ -2081,6 +2100,7 @@
++     /* WINE_PS5_SERVER_DIRECT=0 sends every request through the server thread */
++     p = getenv( "WINE_PS5_SERVER_DIRECT" );
++     if (!p || strcmp( p, "0" )) call_server_direct = dlsym( module, "pw_wineserver_call_direct" );
+++    if (call_server_direct) try_empty_alert = dlsym( module, "pw_wineserver_try_empty_alert" );
++     if (call_server_direct && server_mutex_switch_enabled( "WINE_PS5_MUTEX_FAST", "pw_mutex_fast", 0 ))
++         try_server_mutex = dlsym( module, "pw_wineserver_try_fast_mutex" );
++     if (call_server_direct && server_mutex_switch_enabled( "WINE_PS5_MUTEX_SHARED", "pw_mutex_shared", 1 ))
++diff --git a/server/request.h b/server/request.h
++--- a/server/request.h
+++++ b/server/request.h
++@@ -79,6 +79,7 @@
++                               unsigned int *token, unsigned int *access );
++ extern int inprocess_wake_fd;
++ extern int thread_can_fast_mutex( struct thread *thread );
+++extern int thread_try_empty_alert(void);
++ extern int try_fast_mutex( struct thread *thread, obj_handle_t handle, int release, unsigned int *prev_count );
++ #endif
++ extern void open_master_socket(void);
++diff --git a/server/thread.c b/server/thread.c
++--- a/server/thread.c
+++++ b/server/thread.c
++@@ -1224,6 +1224,18 @@
++     if (getenv( "WINE_PS5_WAIT_WATCHDOG" )) add_timeout_user( -2 * TICKS_PER_SEC, wait_watchdog, NULL );
++ }
++ 
+++#ifdef WINE_INPROCESS_SERVER
+++/* Call only with the server lock and current established. The same gate
+++ * protects the direct poll and the regular SELECT_NONE handler. */
+++int thread_try_empty_alert(void)
+++{
+++    if (!thread_can_fast_mutex( current )) return 0;
+++    start_wait_watchdog();
+++    set_error( STATUS_TIMEOUT );
+++    return 1;
+++}
+++#endif
+++
++ static int wait_on( const union select_op *select_op, unsigned int count, struct object *objects[],
++                     int flags, abstime_t when )
++ {
++@@ -1453,12 +1465,7 @@
++          * The server mutex covers both APC queues and suspension. A queued
++          * APC or a nested wait still needs check_wait and the normal reply. */
++         if (!op_size && !when && flags == (SELECT_INTERRUPTIBLE | SELECT_ALERTABLE) &&
++-            thread_can_fast_mutex( current ))
++-        {
++-            start_wait_watchdog();
++-            set_error( STATUS_TIMEOUT );
++-            return 1;
++-        }
+++            thread_try_empty_alert()) return 1;
++ #endif
++         if (!wait_on( select_op, 0, NULL, flags, when )) return 1;
++         break;
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -320,6 +320,42 @@
++ }
++ 
++ #ifdef WINE_INPROCESS_SERVER
+++/* A nonblocking alert poll with no select operation, timeout, context or
+++ * outstanding APC result. The caller has blocked the server signals.
+++ * Returning zero leaves delivery and suspension to the full select path. */
+++DECLSPEC_EXPORT int pw_wineserver_try_empty_alert( unsigned int tid, client_ptr_t teb )
+++{
+++    struct thread *thread;
+++    unsigned int saved_error;
+++    int empty = 0;
+++
+++    if (!teb || !__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE )) return 0;
+++    if (pthread_mutex_trylock( &inprocess_server_mutex )) return 0;
+++    saved_error = global_error;
+++    if (!__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ) || current || debug_level) goto unlock;
+++    if (!(thread = get_thread_from_id( tid ))) goto unlock;
+++    if (thread->teb == teb && thread->state != TERMINATED && thread->reply_fd &&
+++        !thread->req_toread && !thread->reply_towrite && !thread->req_data && !thread->reply_data)
+++    {
+++        current = thread;
+++        ps5_mutex_server_begin();
+++        empty = thread_try_empty_alert();
+++        if (empty)
+++        {
+++            thread->ps5_last_req = REQ_select;
+++            thread->ps5_last_req_time = monotonic_counter();
+++        }
+++        current = NULL;
+++        ps5_mutex_server_end();
+++    }
+++    release_object( thread );
+++unlock:
+++    global_error = saved_error;
+++    ps5_mutex_server_reconcile();
+++    pthread_mutex_unlock( &inprocess_server_mutex );
+++    return empty;
+++}
+++
++ /* The caller blocks server signals, just as wine_server_call does. Return
++  * 0 only after an immediately successful operation, 2 for an observed
++  * non-mutex type, otherwise 1. Fallback never mutates a mutex. Try once:
