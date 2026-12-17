@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 05:10:00 +0700
+Subject: [PATCH] Wine: reuse immutable empty APC results on the select client
+
+diff --git a/wine/patches/1155-ntdll-ps5-select-client.patch b/wine/patches/1155-ntdll-ps5-select-client.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1155-ntdll-ps5-select-client.patch
+@@ -0,0 +1,44 @@
++Subject: [PATCH] ntdll: share the empty select result until the first system APC
++
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -1231,7 +1231,12 @@
++     struct thread_data *data = get_thread_data();
++     obj_handle_t apc_handle = 0;
++     BOOL suspend_context = !!context;
+++    /* The first request always carries an empty result. Its immutable
+++     * bytes can be shared across threads and nested calls. Only a system
+++     * APC needs writable result storage, owned by this invocation. */
+++    static const union apc_result no_apc = {0};
++     union apc_result result;
+++    const union apc_result *previous = &no_apc;
++     sigset_t old_set;
++     int signaled;
++     data_size_t reply_size;
++@@ -1248,8 +1253,6 @@
++                      flags == (SELECT_INTERRUPTIBLE | SELECT_ALERTABLE) && try_empty_alert && data->tid;
++ #endif
++ 
++-    memset( &result, 0, sizeof(result) );
++-
++     do
++     {
++         pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++@@ -1273,7 +1276,7 @@
++                 req->prev_apc = apc_handle;
++                 req->timeout  = abs_timeout;
++                 req->size     = size;
++-                wine_server_add_data( req, &result, sizeof(result) );
+++                wine_server_add_data( req, previous, sizeof(*previous) );
++                 wine_server_add_data( req, select_op, size );
++                 if (suspend_context)
++                 {
++@@ -1292,6 +1295,7 @@
++ 
++             if (ret != STATUS_KERNEL_APC) break;
++             invoke_system_apc( &reply_data.call, &result, FALSE );
+++            previous = &result;
++ 
++             /* don't signal multiple times */
++             if (size >= sizeof(select_op->signal_and_wait) && select_op->op == SELECT_SIGNAL_AND_WAIT)
