@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:04:00 +0700
+Subject: [PATCH] Wine: resolve scalar mapping queries under the in-process server lock
+
+diff --git a/wine/patches/1145-ntdll-ps5-direct-mapping-queries.patch b/wine/patches/1145-ntdll-ps5-direct-mapping-queries.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1145-ntdll-ps5-direct-mapping-queries.patch
+@@ -0,0 +1,18 @@
++Subject: [PATCH] resolve scalar mapping queries under the in-process server lock
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -564,6 +564,12 @@
++     case REQ_compare_objects:
++     case REQ_get_object_info:
++     case REQ_set_handle_info:
+++    /* These queries compare address values with server-owned views and
+++     * return scalars. No guest memory is dereferenced while holding the
+++     * server lock. Keep the original per-process access checks. */
+++    case REQ_get_image_view_info:
+++    case REQ_get_mapping_committed_range:
+++    case REQ_is_same_mapping:
++     case REQ_close_handle:
++     case REQ_dup_handle:
++     case REQ_create_file:
