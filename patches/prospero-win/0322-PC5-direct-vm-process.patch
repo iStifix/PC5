@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:04:00 +0700
+Subject: [PATCH] Wine: Handle scalar VM, process and thread requests under the server lock
+
+diff --git a/wine/patches/1152-ntdll-ps5-direct-vm-process.patch b/wine/patches/1152-ntdll-ps5-direct-vm-process.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1152-ntdll-ps5-direct-vm-process.patch
+@@ -0,0 +1,23 @@
++Subject: [PATCH] Handle scalar VM, process and thread requests under the server lock
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -547,9 +547,14 @@
++ {
++     switch (req)
++     {
++-    /* The normal handlers take a temporary reference under the server
++-     * lock, check access and read scalar fields. Keep variable data and
++-     * any future extended versions on the request channel. */
+++    /* Run the existing handlers with the same server lock, access checks
+++     * and address space as their pipe callers. Process image information
+++     * and thread descriptions require a variable reply and use the pipe.
+++     * The mapping handlers update only server-owned ranges and image state. */
+++    case REQ_get_thread_info:
+++    case REQ_get_process_info:
+++    case REQ_get_image_map_address:
+++    case REQ_add_mapping_committed_range:
++     case REQ_get_timer_info:
++     case REQ_query_completion:
++     case REQ_get_thread_times:

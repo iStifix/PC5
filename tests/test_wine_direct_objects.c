@@ -58,7 +58,11 @@ static void release_object(void *object)
 
 int main(void)
 {
-    const enum request queries[] = {REQ_get_timer_info, REQ_query_completion, REQ_get_thread_times};
+    const enum request queries[] = {
+        REQ_get_timer_info, REQ_query_completion, REQ_get_thread_times,
+        REQ_get_thread_info, REQ_get_process_info, REQ_get_image_map_address,
+        REQ_add_mapping_committed_range
+    };
     struct __server_request_info info = {0};
     for (unsigned i = 0; i < sizeof(queries) / sizeof(queries[0]); ++i) {
         assert(is_direct_request(queries[i], &info));
