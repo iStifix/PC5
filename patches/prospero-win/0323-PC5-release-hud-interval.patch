@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 04:25:00 +0700
+Subject: [PATCH] Display: retain successful flip totals from the existing release HUD sample
+
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -521,6 +521,8 @@
+     PwPc5HudStats stats;
+ #if PC5_TRACE
+     PwPc5Pacing sample;
++#else
++    uint64_t shown = 0, interval = 0;
+ #endif
+     uint64_t now = pc5_now_ns();
+ 
+@@ -552,6 +554,9 @@
+ #if PC5_TRACE
+             sample = pc5.pacing;
+             memset(&pc5.pacing, 0, sizeof(pc5.pacing));
++#else
++            shown = frames;
++            interval = elapsed;
+ #endif
+         }
+     }
+@@ -580,6 +585,15 @@
+                 stats.seconds, sample.over33, sample.count, sample.lost, counters);
+         pc5_log_flips(stats.seconds, &sample);
+     }
++#else
++    /* Report the existing successful-flip delta outside both display locks.
++     * The exact interval keeps rounding out of multi-second rates. */
++    if (second == 1 && show)
++        fprintf(stderr, "pw_pc5_hud: second fps=%u frame_us=%u gpu=%d cpu=%d busiest_cpu=%d "
++                        "hud=%u presented=%llu elapsed_ns=%llu\n",
++                stats.fps, (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent,
++                stats.cpu_top_percent, stats.seconds, (unsigned long long)shown,
++                (unsigned long long)interval);
+ #endif
+     if (show) {
+         cursor_lock();
