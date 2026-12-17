@@ -1,0 +1,92 @@
+Subject: [PATCH] radv/ps5: capture the submitted sequence under the original wait lock
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -112,7 +112,7 @@
+ 
+ static VkResult
+ radv_ps5_sync_wait_impl(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
+-                        enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns)
++                        enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns, uint64_t *submitted_seq)
+ {
+    struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
+    const bool any = flags & VK_SYNC_WAIT_ANY;
+@@ -128,6 +128,7 @@
+       /* All submissions use the same ordered queue. One marker sample
+        * suffices for every pending sync, even for a wait-any set. */
+       uint32_t ready = 0;
++      uint64_t pending_max = 0;
+       uint64_t need = 0, completed = p_atomic_read(&queue->completed_seq);
+       bool sampled = false, all_pending = true;
+       for (uint32_t i = 0; i < wait_count; i++) {
+@@ -136,6 +137,8 @@
+             all_pending = false;
+             continue;
+          }
++         if (submitted_seq)
++            pending_max = MAX2(pending_max, sync->seq);
+          if (sync->seq && !(flags & VK_SYNC_WAIT_PENDING)) {
+             if (!sampled && sync->seq > completed) {
+                completed = radv_ps5_queue_poll(queue);
+@@ -151,6 +154,10 @@
+             break;
+       }
+       if (any ? ready > 0 || wait_count == 0 : ready == wait_count) {
++         /* Payload copies must observe the same signals that satisfied
++          * this wait. A reset or move can replace them after unlock. */
++         if (submitted_seq)
++            *submitted_seq = pending_max;
+          mtx_unlock(&queue->sync_lock);
+          return VK_SUCCESS;
+       }
+@@ -188,18 +195,25 @@
+ }
+ 
+ static VkResult
+-radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
+-                        enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns)
++radv_ps5_sync_wait_timed(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
++                        enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns, uint64_t *submitted_seq)
+ {
+ #if PC5_TRACE
+    const uint64_t start = os_time_get_nano();
+ #endif
+-   VkResult result = radv_ps5_sync_wait_impl(device, wait_count, waits, flags, abs_timeout_ns);
++   VkResult result = radv_ps5_sync_wait_impl(device, wait_count, waits, flags, abs_timeout_ns, submitted_seq);
+ #if PC5_TRACE
+    p_atomic_add(&radv_ps5_latency.sync_ns, os_time_get_nano() - start);
+    p_atomic_inc(&radv_ps5_latency.sync_calls);
+ #endif
+    return result;
++}
++
++static VkResult
++radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
++                        enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns)
++{
++   return radv_ps5_sync_wait_timed(device, wait_count, waits, flags, abs_timeout_ns, NULL);
+ }
+ 
+ const struct vk_sync_type radv_ps5_sync_type = {
+@@ -222,17 +236,8 @@
+       *seq = 0;
+    if (wait_count == 0)
+       return VK_SUCCESS;
+-   const VkResult result = radv_ps5_sync_wait_many(NULL, wait_count, waits, VK_SYNC_WAIT_PENDING, OS_TIMEOUT_INFINITE);
+-   /* A real submission follows every pending wait on this ordered queue.
+-    * Only signal-only submissions and payload copies need the maximum. */
+-   if (result != VK_SUCCESS || !seq)
+-      return result;
+-   struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
+-   mtx_lock(&queue->sync_lock);
+-   for (uint32_t i = 0; i < wait_count; i++)
+-      *seq = MAX2(*seq, radv_ps5_sync(waits[i].sync)->seq);
+-   mtx_unlock(&queue->sync_lock);
+-   return VK_SUCCESS;
++   return radv_ps5_sync_wait_timed(NULL, wait_count, waits, VK_SYNC_WAIT_PENDING,
++                                   OS_TIMEOUT_INFINITE, seq);
+ }
+ 
+ void

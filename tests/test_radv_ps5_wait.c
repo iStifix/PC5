@@ -75,14 +75,31 @@ static const struct vk_sync_wait waits[2] = { { &syncs[0] }, { &syncs[1] } };
 static uint64_t radv_ps5_allocated_bytes = UINT64_C(321) << 20;
 static uint64_t now, finish_at, signal_at, timestamps[2 * RADV_PS5_MAX_IN_FLIGHT];
 static unsigned polls, releases, naps, first_nap;
+static unsigned sync_locks;
+static bool replace_after_unlock;
 static unsigned longest_nap;
 static uint64_t sleep_deadline;
 static uint32_t marker, finish_marker;
 static bool race, fail_wait;
 static struct radv_ps5_queue *radv_ps5_sync_queue(void) { return &q; }
 static struct radv_ps5_sync *radv_ps5_sync(struct radv_ps5_sync *sync) { return sync; }
-static void mtx_lock(int *lock) { assert(!*lock); *lock = 1; }
-static void mtx_unlock(int *lock) { assert(*lock); *lock = 0; }
+static void mtx_lock(int *lock)
+{
+    assert(!*lock);
+    *lock = 1;
+    if (lock == &q.sync_lock) ++sync_locks;
+}
+
+static void mtx_unlock(int *lock)
+{
+    assert(*lock);
+    *lock = 0;
+    if (lock == &q.sync_lock && replace_after_unlock) {
+        replace_after_unlock = false;
+        syncs[0].seq = 1;
+        syncs[1].seq = 2;
+    }
+}
 static uint64_t os_time_get_nano(void) { return now += 50000; }
 static void radv_ps5_sleep_us(unsigned us)
 {
@@ -346,8 +363,41 @@ static void test_poll_generation(void)
     assert(!q.trace[1].poll_thread && q.trace[1].poll_cpu == UINT64_MAX);
 }
 
+static void test_pending_snapshot(void)
+{
+    const uint64_t beyond_wrap = (UINT64_C(1) << 32) + 5;
+    uint64_t seq = 77;
+    reset(beyond_wrap - 2, beyond_wrap);
+    sync_locks = 0;
+    assert(radv_ps5_sync_wait_submitted(0, NULL, &seq) == VK_SUCCESS);
+    assert(!seq && !sync_locks);
+    syncs[1] = (struct radv_ps5_sync){true, beyond_wrap - 1};
+    replace_after_unlock = true;
+    assert(radv_ps5_sync_wait_submitted(2, waits, &seq) == VK_SUCCESS);
+    assert(seq == beyond_wrap && !replace_after_unlock && sync_locks == 1 && !polls);
+    assert(radv_ps5_sync_wait_submitted(2, waits, &seq) == VK_SUCCESS);
+    assert(seq == 2 && sync_locks == 2 && !polls);
+    assert(radv_ps5_sync_wait_submitted(2, waits, NULL) == VK_SUCCESS);
+    assert(sync_locks == 3 && !polls);
+
+    reset(10, 12);
+    signal_at = now + 2 * MS;
+    assert(radv_ps5_sync_wait_submitted(2, waits, &seq) == VK_SUCCESS);
+    assert(seq == 12 && !polls && !q.sync_lock);
+    reset(10, 12);
+    fail_wait = true;
+    assert(radv_ps5_sync_wait_submitted(2, waits, &seq) == VK_ERROR_UNKNOWN);
+    assert(!seq && !q.sync_lock);
+    fail_wait = false;
+    q.lost = true;
+    assert(radv_ps5_sync_wait_submitted(2, waits, &seq) == VK_ERROR_DEVICE_LOST);
+    assert(!seq && !q.sync_lock);
+    puts("Pending waits: single lock, payload replacement, wrap and host signal passed");
+}
+
 int main(void)
 {
+    test_pending_snapshot();
     test_poll_generation();
     test_ring_claims();
     test_feed_window();

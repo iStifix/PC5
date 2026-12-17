@@ -562,6 +562,7 @@ radv_cache_revision() {
                 c41b890c547b88394808298807b1472274904ba20b0278547aafdfe02e27cd60) ;; # 0068, primary recorder timing only
                 f724145b2195d559b845d29d2ce2053cac6d6ce99eb46598303be66a406b93a5) ;; # 0069, host command assembly only
                 63954ff350130f06c3eaed341cc3bdbd440fedb35a408a92fc16769e1fd14efe) ;; # 0070, direct host copy and recorder timing
+                34e8b941b7b628f961c81e473467c1373399230f878a86a041b7c3e27f565a57) ;; # 0071, host pending sync snapshot
                 *) continue ;;
             esac
         fi

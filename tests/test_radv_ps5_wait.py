@@ -32,6 +32,7 @@ def main():
         # Wait timing itself advances the fake clock, including on the lost-device fast path.
         "#undef PC5_TRACE",
         section(sync, "static VkResult\nradv_ps5_wait_lost(", "const struct vk_sync_type radv_ps5_sync_type"),
+        section(sync, "VkResult\nradv_ps5_sync_wait_submitted(", "void\nradv_ps5_sync_signal_seq("),
         "#define PC5_TRACE 1",
         "#define radv_ps5_finish_cuts(seq, start, end, previous) ((void)0)",
         section(cs, "struct ps5_gpu_span {", "static void\nradv_ps5_report_phases("),
