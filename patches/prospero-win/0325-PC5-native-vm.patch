@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 04:25:00 +0700
+Subject: [PATCH] Wine: process native host protection metadata by leaf
+
+Resolve each populated leaf once and clear or publish only its requested
+span. Validate uniform permissions in bounded unaligned words. Unknown
+or wrapped ranges must reach the platform protection call.
+
+diff --git a/wine/patches/1154-ntdll-ps5-native-vm.patch b/wine/patches/1154-ntdll-ps5-native-vm.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1154-ntdll-ps5-native-vm.patch
+@@ -0,0 +1,88 @@
++Subject: [PATCH] ntdll: process protection metadata in leaf-sized spans
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -156,28 +156,75 @@
++     return ptr + (host_page & (((size_t)1 << HOST_PROT_LEAF_SHIFT) - 1));
++ }
++ 
+++/* A leaf contains one contiguous byte for each physical host page.
+++ * Stop at its boundary before resolving another potentially absent leaf. */
+++static inline size_t host_prot_span( size_t first, size_t last )
+++{
+++    const size_t pages = (size_t)1 << HOST_PROT_LEAF_SHIFT;
+++    const size_t remaining = pages - (first & (pages - 1));
+++    return last - first < remaining ? last - first : remaining;
+++}
+++
++ static void host_prot_record( const void *addr, size_t len, unsigned char value )
++ {
++     const size_t size = host_prot_page_size();
++     size_t first = (size_t)addr / size, last = ((size_t)addr + len + size - 1) / size;
++ 
++-    for (; first < last; first++)
+++    while (first < last)
++     {
++         unsigned char *entry = host_prot_entry( first, value != 0 );
++-        if (entry) *entry = value;
+++        size_t count = host_prot_span( first, last );
+++
+++        if (entry)
+++        {
+++            if (count == 1) *entry = value;
+++            else if (count == 4)
+++            {
+++                uint32_t word = 0x01010101u * value;
+++                memcpy( entry, &word, sizeof(word) );
+++            }
+++            else memset( entry, value, count );
+++        }
+++        /* Preserve per-page retry on allocation failure. Clearing an
+++         * absent leaf never creates it and can skip its entire span. */
+++        else if (value) count = 1;
+++        first += count;
++     }
++ }
++ 
++ static BOOL host_prot_unchanged( const void *addr, size_t len, int prot )
++ {
++     const size_t size = host_prot_page_size();
+++    const unsigned char expected = prot | HOST_PROT_KNOWN;
++     size_t first = (size_t)addr / size, last = ((size_t)addr + len + size - 1) / size;
++ 
++-    if (!len) return FALSE;
++-    for (; first < last; first++)
++-    {
++-        unsigned char *entry = host_prot_entry( first, 0 );
++-        if (!entry || *entry != (unsigned char)(prot | HOST_PROT_KNOWN)) return FALSE;
+++    if (!len || last <= first) return FALSE;
+++    while (first < last)
+++    {
+++        const unsigned char *entry = host_prot_entry( first, 0 );
+++        size_t count = host_prot_span( first, last );
+++
+++        if (!entry || *entry != expected) return FALSE;
+++        first += count;
+++        if (count == 1) continue;
+++        if (count == 4)
+++        {
+++            uint32_t word;
+++            memcpy( &word, entry, sizeof(word) );
+++            if (word != 0x01010101u * expected) return FALSE;
+++            continue;
+++        }
+++        while (count >= sizeof(uint64_t))
+++        {
+++            uint64_t word;
+++
+++            memcpy( &word, entry, sizeof(word) );
+++            if (word != 0x0101010101010101ull * expected) return FALSE;
+++            entry += sizeof(word);
+++            count -= sizeof(word);
+++        }
+++        while (count--)
+++            if (*entry++ != expected) return FALSE;
++     }
++     return TRUE;
++ }
