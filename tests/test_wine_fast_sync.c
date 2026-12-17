@@ -111,10 +111,12 @@ static int munmap(void *block, size_t size);
 #define WaitAll 0
 static _Thread_local LONGLONG server_budget;
 static _Thread_local ULONGLONG fake_start, fake_elapsed;
+static _Thread_local unsigned budget_reads;
 static _Thread_local HANDLE publish_wait;
 static int publish_on_wait(pthread_cond_t *cond, pthread_mutex_t *lock, const struct timespec *until);
 static ULONGLONG monotonic_counter(void)
 {
+    ++budget_reads;
     return fake_start ? fake_start : (ULONGLONG)monotonic_ticks();
 }
 #define pthread_cond_timedwait publish_on_wait
@@ -604,6 +606,31 @@ static int publish_on_wait(pthread_cond_t *cond, pthread_mutex_t *lock, const st
     return 0;
 }
 
+static void test_ready_wait_clock(void)
+{
+    const LARGE_INTEGER relative = {-10000};
+    const LARGE_INTEGER poll = {0};
+    HANDLE h;
+    next_handle = 4;
+    assert(!NtCreateEvent(&h, ACCESS, NULL, SynchronizationEvent, TRUE));
+    budget_reads = 0;
+    assert(!NtWaitForSingleObject(h, FALSE, &relative));
+    assert(!budget_reads);
+    assert(NtWaitForSingleObject(h, FALSE, &poll) == STATUS_TIMEOUT);
+    assert(!budget_reads);
+    assert(NtWaitForSingleObject(h, FALSE, &relative) == STATUS_TIMEOUT);
+    assert(budget_reads == 1);
+    ps5_fast_sem_close(h);
+    assert(!NtCreateSemaphore(&h, ACCESS, NULL, 2, 2));
+    budget_reads = 0;
+    assert(!NtWaitForSingleObject(h, FALSE, &relative));
+    assert(!NtWaitForSingleObject(h, FALSE, &relative));
+    assert(!budget_reads);
+    assert(NtWaitForSingleObject(h, FALSE, &poll) == STATUS_TIMEOUT);
+    ps5_fast_sem_close(h);
+    puts("Ready event and semaphore waits skipped deadline reads");
+}
+
 static void test_handoff_budget(void)
 {
     static const struct { LONGLONG timeout; ULONGLONG elapsed; LONGLONG expected; } cases[] = {
@@ -771,6 +798,7 @@ int main(void)
     test_repeated_set(NotificationEvent);
     test_repeated_set(SynchronizationEvent);
     test_local_query();
+    test_ready_wait_clock();
     test_handoff_budget();
     test_local_sets();
     puts("Local event/semaphore queries, 64-object WaitAny/WaitAll and contended claims passed");

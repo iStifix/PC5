@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:47:00 +0700
+Subject: [PATCH] Wine: defer deadline conversion until a private wait must block
+
+diff --git a/wine/patches/1138-ntdll-ps5-ready-wait-clock.patch b/wine/patches/1138-ntdll-ps5-ready-wait-clock.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1138-ntdll-ps5-ready-wait-clock.patch
+@@ -0,0 +1,62 @@
++Subject: [PATCH] defer deadline conversion until a private wait must block
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -3122,15 +3122,22 @@
++         struct ps5_fast_sem *s;
++         struct timespec ts;
++         ULONGLONG generation, start = 0;
++-        BOOL parked = FALSE;
++-        const BOOL relative = timeout && timeout->QuadPart < 0;
++-        int tmode;
++-
++-        if (relative) start = monotonic_counter();
++-        tmode = ps5_fast_sem_to_timespec( timeout, &ts );
+++        BOOL parked = FALSE, lazy;
+++        const LARGE_INTEGER local = { .QuadPart = timeout ? timeout->QuadPart : TIMEOUT_INFINITE };
+++        const BOOL relative = local.QuadPart < 0;
+++        int tmode = 0;
+++
++         pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
++         s = ps5_fast_sem_slot( handle );
++-        pthread_mutex_lock( ps5_fast_sem_lock( s ) );
+++        lazy = relative && !pthread_mutex_trylock( ps5_fast_sem_lock( s ) );
+++        if (!lazy)
+++        {
+++            /* Account for time contending on the stripe before sleeping. */
+++            if (relative) start = monotonic_counter();
+++            tmode = ps5_fast_sem_to_timespec( &local, &ts );
+++            pthread_mutex_lock( ps5_fast_sem_lock( s ) );
+++        }
+++
++         generation = s->generation;
++         while (ps5_fast_sem_matches( s, handle ) && s->state == 1)
++         {
++@@ -3140,6 +3147,12 @@
++                 if (s->kind != 2) s->count--;
++                 pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++                 return STATUS_WAIT_0;
+++            }
+++            if (lazy)
+++            {
+++                start = monotonic_counter();
+++                tmode = ps5_fast_sem_to_timespec( &local, &ts );
+++                lazy = FALSE;
++             }
++             if (tmode < 0)
++             {
++@@ -3172,7 +3185,12 @@
++             }
++         }
++         pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++-        if (parked && relative) ps5_wait_remainder( &timeout, &rest, start );
+++        if (parked && relative)
+++        {
+++            rest = local;
+++            timeout = &rest;
+++            ps5_wait_remainder( &timeout, &rest, start );
+++        }
++     }
++ #endif
++ 
