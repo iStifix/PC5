@@ -498,6 +498,10 @@ def collect_paths(source, paths):
         if tag in PATH_TAGS:
             paths.append((clock, tag, fields))
         else:
+            # A single valid AGC snapshot identifies the dense Wine sampler
+            # even before a second snapshot makes a counter delta available.
+            if tag == b"radv/ps5: agc_sample" or (tag == b"startup" and "requested" in fields):
+                paths.append((clock, tag, fields))
             yield clock, number, tag, fields
 
 
@@ -576,7 +580,42 @@ def recorder_cpu_bounds(window, waits, cpu):
     return lower, upper
 
 
-def path_summary(records):
+def dense_signals(hits):
+    """Keep a single unambiguous return per alert signaled inside this prefix."""
+    returns = {}
+    for left, right, wait in hits:
+        if wait["kind"] != 2 or not 0 < wait["sender"] < 1 << 32 or wait["sender"] == wait["tid"]:
+            continue
+        signal = wait["signal"]
+        if not left <= signal * 1000 < right or wait["end"] * 1000 > right:
+            continue
+        key = wait["sender"], signal
+        duration = wait["end"] - signal
+        if returns.setdefault(key, duration) != duration:
+            returns[key] = None
+    return [duration for duration in returns.values() if duration is not None]
+
+
+def dense_wait_report(group, thread, size):
+    """0310 records starts at 80–100 ms. Reserve the first 5 ms for incoming waits."""
+    windows = [p for p in group if p.get("dense_returns") is not None]
+    if not windows:
+        return []
+    durations = sorted(us for p in windows for us in p["dense_returns"])
+    multiple = sum(len(p["dense_returns"]) >= 2 for p in windows)
+    lower = sum(p["recorder_cpu_min"] for p in windows)
+    upper = sum(p["recorder_cpu_max"] for p in windows)
+    prefix = sum(p["begin"] - p["observed"] for p in windows)
+    waited = sum(p["wait_ns"] for p in windows)
+    midpoint = median(durations) if durations else "n/a"
+    p95 = durations[(95 * len(durations) + 99) // 100 - 1] if durations else "n/a"
+    return [f"Dense waits [85,100) ms recorder={thread} size={size} windows={len(windows)} "
+            f"prefix_ns={prefix} wait_union_ns={waited} multi_signal_windows={multiple} "
+            f"cpu_min_ns={lower} cpu_max_ns={upper} signals={len(durations)} "
+            f"signal_to_return_median_us={midpoint} signal_to_return_p95_us={p95}"]
+
+
+def path_summary(records, dense=False):
     """Compare wall clocks in ns. A sampled wait can contain CPU work and another wait."""
     windows = {}
     waits = {}
@@ -635,6 +674,15 @@ def path_summary(records):
     for samples in by_thread.values():
         samples.sort(key=lambda row: row[0])
     result = []
+    # Reused pthread values with distinct Wine TIDs cannot identify a
+    # single lifetime in RADV. Keep them out of the dense aggregation.
+    ambiguous = set()
+    if dense:
+        for thread in waits.keys() | by_thread.keys():
+            tids = {w["tid"] for _, _, w in waits.get(thread, ())}
+            tids.update(w["tid"] for _, _, w in by_thread.get(thread, ()))
+            if len(tids) > 1 or any(tid >= 1 << 32 for tid in tids):
+                ambiguous.add(thread)
     for v in windows.values():
         if v is None:
             continue
@@ -665,7 +713,13 @@ def path_summary(records):
             if v["cpu1"] < (1 << 64) - 1 and 0 <= used <= elapsed:
                 tail_wall, tail_cpu = elapsed, used
         lower, upper = recorder_cpu_bounds(v, hits, cpu)
+        returns = None
+        phase = left % NS
+        if (dense and v["recorder"] not in ambiguous and 85_000_000 <= phase
+                and phase + right - left < 100_000_000):
+            returns = dense_signals(hits)
         result.append(dict(v, cpu=cpu, tail_wall=tail_wall, tail_cpu=tail_cpu,
+                           dense_returns=returns,
                            recorder_cpu_min=lower, recorder_cpu_max=upper,
                            pager_ns=pager_overlap(pages, hits), pager_kinds=[p["kind"] for _, _, p in pages],
                            wait_ns=interval_union((a, b) for a, b, _ in hits),
@@ -751,9 +805,25 @@ def recorder_report(records, threads):
 
 
 def path_report(records):
-    if not records:
+    # Start a new lifetime and version check on every logged game launch.
+    reports = []
+    session = []
+    for record in records:
+        if record[1] == b"startup":
+            reports.extend(session_path_report(session))
+            session = []
+        else:
+            session.append(record)
+    reports.extend(session_path_report(session))
+    return reports
+
+
+def session_path_report(records):
+    if not any(tag in PATH_TAGS for _, tag, _ in records):
         return []
-    paths, lost, rejected = path_summary(records)
+    dense = any(tag == b"radv/ps5: agc_sample" and all(0 <= fields.get(k, -1) < 1 << 64 for k in AGC_SAMPLE)
+                for _, tag, fields in records)
+    paths, lost, rejected = path_summary(records, dense)
     reports = []
     if any(tag != RECORDER_TAG for _, tag, _ in records):
         reports.append(f"Sampled paths {len(paths)} lost={lost} rejected={rejected}")
@@ -793,6 +863,8 @@ def path_report(records):
             durations = " ".join(f"pager_{key}_us={sum(p['pager_ns'][key] for p in group) // 1000}"
                                  for key in group[0]["pager_ns"])
             reports.append(f"recorder={thread} size={size} pager_samples={len(counts)} {kinds} {durations}")
+        if dense:
+            reports.extend(dense_wait_report(group, thread, size))
     reports.extend(recorder_report(records, threads))
     return reports
 

@@ -353,6 +353,43 @@ class PerfTests(unittest.TestCase):
         self.assertEqual(rows[2]["flip_lost"], "1")
         self.assertIn("Complete flip intervals  samples=21", run.stderr)
 
+    def test_dense_wait_chains_require_complete_window_and_matching_lifetime(self):
+        version = ("radv/ps5: agc_sample batches=1 parts=1 words=40 flush_ns=200 "
+                   "submit_ns=300 suspend_ns=100 invalid=0")
+
+        def path(seq, thread, left, right, size=0):
+            return (f"radv/ps5: cpu_path seq={seq} size={size} observed={left * 1000} begin={right * 1000} "
+                    f"ready={right * 1000} entry={right * 1000} observer={thread} recorder={thread} "
+                    f"finalizer=7 submitter=7 cpu0=100 cpu1=100100")
+
+        def wait(first, last, signal, kind=2, thread=4242001, tid=40):
+            return (f"PC5 Wine wait_path thread={thread} tid={tid} kind={kind} start={first} end={last} "
+                    f"signal={signal} sender=1234567")
+
+        a = path(1, 4242001, 10085000, 10090000)
+        b = wait(10084000, 10087000, 10086990)
+        lines = [a, a, b, b, wait(10086500, 10088500, 0, kind=3), wait(10087500, 10089500, 10089470),
+                 wait(10088100, 10088200, 10088210), wait(10088200, 10089900, 10088100),
+                 path(2, 4242001, 10084999, 10088000), path(3, 4242001, 10091000, 10100000),
+                 path(4, 4242001, 9085000, 10087000), path(5, 4242001, 10092000, 10093000, size=1),
+                 path(6, 77, 10094000, 10096000), wait(10094100, 10094400, 10094300, thread=77),
+                 wait(10094410, 10094700, 10094600, thread=77, tid=44),
+                 wait(10088000, 13000000, 10088100)]
+
+        def analyze(events):
+            self.log.write_text("".join(f"REC seq={i} t=11 WINESERVER {line}\n"
+                                        for i, line in enumerate(events)), encoding="ascii")
+            return self.run_cli(self.log).stdout
+
+        self.assertNotIn("Dense waits", analyze(lines))
+        report = analyze([version] + lines)
+        self.assertEqual(report.count("Dense waits"), 2)
+        self.assertIn("recorder=1 size=0 windows=1 prefix_ns=5000000 wait_union_ns=4900000 "
+                      "multi_signal_windows=1 cpu_min_ns=100000 cpu_max_ns=100000 signals=2 "
+                      "signal_to_return_median_us=20.0 signal_to_return_p95_us=30", report)
+        self.assertIn("recorder=1 size=1 windows=1 prefix_ns=1000000 wait_union_ns=0", report)
+        self.assertNotIn("1234567", report)
+
     def test_recorder_runtime_bounds_with_different_gpu_observer(self):
         from runpy import run_path
         summarize = run_path(str(TOOL))["path_summary"]
