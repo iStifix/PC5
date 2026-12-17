@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:38:00 +0700
+Subject: [PATCH] Wine: index process views and search ordered committed intervals
+
+Keep the load-order list for debug events and image enumeration. Index
+the same mappings under the existing server lock for address queries.
+Use a bounded linear tail for small sets of committed intervals.
+
+diff --git a/wine/patches/1148-server-ps5-mapping-lookup.patch b/wine/patches/1148-server-ps5-mapping-lookup.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1148-server-ps5-mapping-lookup.patch
+@@ -0,0 +1,244 @@
++Subject: [PATCH] server: index mapped views by address and narrow committed range searches
++
++diff --git a/server/process.h b/server/process.h
++--- a/server/process.h
+++++ b/server/process.h
++@@ -22,6 +22,7 @@
++ #define __WINE_SERVER_PROCESS_H
++ 
++ #include "object.h"
+++#include "wine/rbtree.h"
++ 
++ struct atom_table;
++ struct handle_table;
++@@ -90,10 +91,12 @@
++     struct list          rawinput_entry;  /* entry in the rawinput process list */
++     struct list          kernel_object;   /* list of kernel object pointers */
++     struct pe_image_info image_info;      /* main exe image info */
+++    struct rb_tree       view_tree;       /* non-overlapping views by base address */
++ };
++ 
++ /* process functions */
++ 
+++extern void init_mapped_views( struct process *process );
++ extern unsigned int alloc_ptid( void *ptr );
++ extern void free_ptid( unsigned int id );
++ extern void *get_ptid_entry( unsigned int id );
++diff --git a/server/process.c b/server/process.c
++--- a/server/process.c
+++++ b/server/process.c
++@@ -657,7 +657,7 @@
++     list_init( &process->locks );
++     list_init( &process->asyncs );
++     list_init( &process->classes );
++-    list_init( &process->views );
+++    init_mapped_views( process );
++ 
++     process->end_time = 0;
++ 
++diff --git a/server/mapping.c b/server/mapping.c
++--- a/server/mapping.c
+++++ b/server/mapping.c
++@@ -148,6 +148,7 @@
++ struct memory_view
++ {
++     struct list     entry;           /* entry in per-process view list */
+++    struct rb_entry address_entry;   /* entry in per-process address index */
++     struct fd      *fd;              /* fd for mapped file */
++     struct ranges  *committed;       /* list of committed ranges in this mapping */
++     struct shared_map *shared;       /* temp file for shared PE mapping */
++@@ -539,14 +540,46 @@
++ }
++ #endif
++ 
+++/* The list is in load order (main exe first). Index the same objects by
+++ * address under the server lock, without allocating a second set of nodes. */
+++static int compare_view_base( const void *key, const struct rb_entry *entry )
+++{
+++    const struct memory_view *view = RB_ENTRY_VALUE( entry, struct memory_view, address_entry );
+++    client_ptr_t base = *(const client_ptr_t *)key;
+++
+++    if (base < view->base) return -1;
+++    return base > view->base;
+++}
+++
+++void init_mapped_views( struct process *process )
+++{
+++    list_init( &process->views );
+++    rb_init( &process->view_tree, compare_view_base );
+++}
+++
+++/* All three map handlers validate nonempty, nonwrapping and disjoint views
+++ * before insertion. An inclusive last byte also handles a query at UINT64_MAX. */
+++static struct memory_view *find_view_intersection( struct process *process, client_ptr_t first, client_ptr_t last )
+++{
+++    struct rb_entry *entry = process->view_tree.root;
+++
+++    while (entry)
+++    {
+++        struct memory_view *view = RB_ENTRY_VALUE( entry, struct memory_view, address_entry );
+++
+++        if (last < view->base) entry = entry->left;
+++        else if (first >= view->base + view->size) entry = entry->right;
+++        else return view;
+++    }
+++    return NULL;
+++}
+++
++ /* find a memory view from its base address */
++ struct memory_view *find_mapped_view( struct process *process, client_ptr_t base )
++ {
++-    struct memory_view *view;
++-
++-    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
++-        if (view->base == base) return view;
++-
+++    struct memory_view *view = find_view_intersection( process, base, base );
+++
+++    if (view && view->base == base) return view;
++     set_error( STATUS_NOT_MAPPED_VIEW );
++     return NULL;
++ }
++@@ -554,11 +587,9 @@
++ /* find a memory view from any address inside it */
++ static struct memory_view *find_mapped_addr( struct process *process, client_ptr_t addr )
++ {
++-    struct memory_view *view;
++-
++-    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
++-        if (addr >= view->base && addr < view->base + view->size) return view;
++-
+++    struct memory_view *view = find_view_intersection( process, addr, addr );
+++
+++    if (view) return view;
++     set_error( STATUS_NOT_MAPPED_VIEW );
++     return NULL;
++ }
++@@ -566,20 +597,11 @@
++ /* check if an address range is valid for creating a view */
++ static int is_valid_view_addr( struct process *process, client_ptr_t addr, mem_size_t size )
++ {
++-    struct memory_view *view;
++-
++     if (!size) return 0;
++     if (addr & (process->page_size - 1)) return 0;
++     if (addr + size < addr) return 0;  /* overflow */
++ 
++-    /* check for overlapping view */
++-    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
++-    {
++-        if (view->base + view->size <= addr) continue;
++-        if (view->base >= addr + size) continue;
++-        return 0;
++-    }
++-    return 1;
+++    return !find_view_intersection( process, addr, addr + size - 1 );
++ }
++ 
++ /* get the main exe memory view */
++@@ -601,6 +623,7 @@
++ {
++     struct process *process = thread->process;
++     struct unicode_str name;
+++    int main_exe = 0;
++ 
++     if (view->flags & SEC_IMAGE)
++     {
++@@ -616,15 +639,16 @@
++             if (get_view_nt_name( view, &name ) && (process->image = memdup( name.str, name.len )))
++                 process->imagelen = name.len;
++             process->image_info = view->image;
++-            list_add_head( &process->views, &view->entry );
++-            return 1;
++-        }
++-    }
++-    list_add_tail( &process->views, &view->entry );
++-    return 0;
++-}
++-
++-static void free_memory_view( struct memory_view *view )
+++            main_exe = 1;
+++        }
+++    }
+++    rb_put( &process->view_tree, &view->base, &view->address_entry );
+++    if (main_exe) list_add_head( &process->views, &view->entry );
+++    else list_add_tail( &process->views, &view->entry );
+++    return main_exe;
+++}
+++
+++static void free_memory_view( struct process *process, struct memory_view *view )
++ {
++     if (view->fd) release_object( view->fd );
++     if (view->committed) release_object( view->committed );
++@@ -632,6 +656,7 @@
++ #ifdef __PROSPERO__
++     if (view->dmem) release_object( view->dmem );
++ #endif
+++    rb_remove( &process->view_tree, &view->address_entry );
++     list_remove( &view->entry );
++     free( view );
++ }
++@@ -642,7 +667,7 @@
++     struct list *ptr;
++ 
++     while ((ptr = list_head( &process->views )))
++-        free_memory_view( LIST_ENTRY( ptr, struct memory_view, entry ));
+++        free_memory_view( process, LIST_ENTRY( ptr, struct memory_view, entry ));
++ }
++ 
++ /* find the shared PE mapping for a given mapping */
++@@ -670,6 +695,25 @@
++     if (*file_size > *map_size) *file_size = *map_size;
++ }
++ 
+++/* Intervals are sorted and merged, so their ends increase strictly.
+++ * Narrow long lists to a small neighbourhood. Keep the original scan for
+++ * short lists. Insertion includes an adjacent interval. Lookup skips it. */
+++static unsigned int committed_search_start( const struct ranges *committed, file_pos_t min_end )
+++{
+++    unsigned int lo = 0, hi = committed->count;
+++
+++    if (hi <= 64) return 0;
+++    if (committed->ranges[0].end >= min_end) return 0;
+++    if (committed->ranges[hi - 1].end < min_end) return hi;
+++    while (hi - lo > 8)
+++    {
+++        unsigned int mid = lo + (hi - lo) / 2;
+++        if (committed->ranges[mid].end < min_end) lo = mid + 1;
+++        else hi = mid;
+++    }
+++    return lo;
+++}
+++
++ /* add a range to the committed list */
++ static void add_committed_range( struct memory_view *view, file_pos_t start, file_pos_t end )
++ {
++@@ -690,7 +734,8 @@
++     start += view->start;
++     end += view->start;
++ 
++-    for (i = 0, ranges = committed->ranges; i < committed->count; i++)
+++    ranges = committed->ranges;
+++    for (i = committed_search_start( committed, start ); i < committed->count; i++)
++     {
++         if (ranges[i].start > end) break;
++         if (ranges[i].end < start) continue;
++@@ -745,7 +790,8 @@
++         *size = view->size - start;
++         return 1;
++     }
++-    for (i = 0, ranges = committed->ranges; i < committed->count; i++)
+++    ranges = committed->ranges;
+++    for (i = committed_search_start( committed, view->start + start + 1 ); i < committed->count; i++)
++     {
++         if (ranges[i].start > view->start + start)
++         {
++@@ -2017,7 +2063,7 @@
++ 
++     if (!view) return;
++     generate_dll_event( current, DbgUnloadDllStateChange, view );
++-    free_memory_view( view );
+++    free_memory_view( current->process, view );
++ }
++ 
++ /* get information about a mapped image view */
