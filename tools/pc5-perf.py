@@ -782,12 +782,11 @@ def path_report(records):
                        f"return_cpu_us={tail_cpu // 1000} return_off_cpu_us={(tail_wall - tail_cpu) // 1000}")
         lower = sum(p["recorder_cpu_min"] for p in group)
         upper = sum(p["recorder_cpu_max"] for p in group)
-        duration = sum(p["begin"] - p["observed"] for p in group)
         constrained = sum(p["recorder_cpu_min"] > 0 or
                           p["recorder_cpu_max"] < p["begin"] - p["observed"] for p in group)
-        reports.append(f"Recorder runtime bounds  constrained={constrained}/{len(group)} "
+        reports.append(f"Recorder runtime bounds  recorder={thread} size={size} constrained={constrained}/{len(group)} "
                        f"recorder_cpu_min_ns={lower} recorder_cpu_max_ns={upper} "
-                       f"recorder_off_cpu_min_ns={duration - upper} unresolved_ns={upper - lower}")
+                       f"recorder_off_cpu_min_ns={total - upper} unresolved_ns={upper - lower}")
         if have_pager:
             counts = [kind for path in group for kind in path["pager_kinds"]]
             kinds = " ".join(f"pager_{label}={counts.count(k)}" for k, label in PAGER_KINDS.items())

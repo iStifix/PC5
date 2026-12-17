@@ -400,6 +400,8 @@ class PerfTests(unittest.TestCase):
         report = self.run_cli(self.log).stdout
         self.assertIn("Sampled paths 2 lost=2 rejected=1", report)
         self.assertIn("prefix_us=7000 cpu_samples=1 cpu_window_us=6000 cpu_us=1000", report)
+        self.assertIn("Recorder runtime bounds  recorder=1 size=0 constrained=1/2 ", report)
+        self.assertIn("recorder_off_cpu_min_ns=5000000 unresolved_ns=1000000", report)
         self.assertIn("sampled_wait_union_us=5000", report)
         self.assertIn("alert_us=3000 server_us=3000 signals=1", report)
         self.assertIn("return_samples=1 return_to_begin_us=1000 return_cpu_us=400 return_off_cpu_us=600", report)
