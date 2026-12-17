@@ -1,0 +1,251 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "request_ids.h"
+
+#define DECLSPEC_EXPORT
+#define __SERVER_MAX_DATA 5
+enum { APC_USER = 1, TERMINATED = 2 };
+typedef uint64_t client_ptr_t;
+typedef unsigned int data_size_t;
+union apc_call {
+    unsigned int type;
+    struct { unsigned int type, flags; uint64_t func, args[3]; } user;
+};
+union apc_result { uint64_t words[5]; };
+struct request_header { enum request req; data_size_t request_size, reply_size; };
+union generic_request {
+    struct request_header request_header;
+    struct { struct request_header header; unsigned int reserve_handle; } queue_apc_request;
+    struct { struct request_header header; unsigned int size; } select_request;
+    uint64_t pad[8];
+};
+union generic_reply {
+    struct { unsigned int error; data_size_t reply_size; } reply_header;
+    uint64_t pad[8];
+};
+struct __server_request_info {
+    union { union generic_request req; union generic_reply reply; } u;
+    unsigned int data_count;
+    void *reply_data;
+    struct { const void *ptr; data_size_t size; } data[__SERVER_MAX_DATA];
+};
+struct thread {
+    client_ptr_t teb;
+    unsigned state, reply_fd, req_toread, reply_towrite, error, exit_code, reply_size;
+    void *req_data, *reply_data;
+    union generic_request req;
+    enum request ps5_last_req;
+    uint64_t ps5_last_req_time;
+};
+static struct thread caller = {.teb = 22, .reply_fd = 1}, *current;
+static int inprocess_direct_ok = 1, debug_level, inprocess_server_mutex;
+static int locked, active, kill_mode, revoke, traces, reconciles, released;
+static uint64_t monotonic_time;
+static unsigned int payload_bytes;
+static const void *expected;
+static int borrow;
+static void (*req_handlers[REQ_unsupported])(const union generic_request *, union generic_reply *);
+
+static int pthread_mutex_trylock(int *mutex)
+{
+    (void)mutex;
+    assert(!locked);
+    locked = 1;
+    if (revoke) inprocess_direct_ok = 0;
+    return 0;
+}
+static void pthread_mutex_lock(int *mutex) { (void)mutex; abort(); }
+static void pthread_mutex_unlock(int *mutex) { (void)mutex; assert(locked && !active); locked = 0; }
+static void ps5_mutex_server_reconcile(void) { assert(locked); ++reconciles; }
+static struct thread *get_thread_from_id(unsigned int tid) { return tid == 11 ? &caller : NULL; }
+static void release_object(struct thread *thread) { assert(!thread->req_data || thread->req_toread); ++released; }
+static void set_current_time(void) { ++monotonic_time; }
+static void clear_error(void) { current->error = 0; }
+static void trace_request(void) { ++traces; }
+static void trace_reply(enum request req, union generic_reply *reply)
+{
+    assert(req == current->req.request_header.req && reply->reply_header.error == current->error);
+    ++traces;
+}
+static void ps5_mutex_server_begin(void) { assert(!active); active = 1; }
+static void ps5_mutex_server_end(void) { assert(!current && !caller.req_data); active = 0; }
+static void kill_thread(struct thread *thread, int violent)
+{
+    assert(thread == &caller && violent && thread->exit_code == 1);
+    current = NULL;
+}
+
+#include "request.inc"
+
+static void handler(const union generic_request *req, union generic_reply *reply)
+{
+    assert(locked && active && current == &caller);
+    assert(req == &caller.req && req->request_header.request_size == payload_bytes);
+    assert(caller.ps5_last_req == req->request_header.req);
+    assert(caller.ps5_last_req_time == monotonic_time);
+    if (payload_bytes) {
+        assert(!memcmp(caller.req_data, expected, payload_bytes));
+        assert((caller.req_data == expected) == borrow);
+    } else assert(!caller.req_data);
+    for (unsigned int i = 0; i < 8; ++i) assert(!reply->pad[i]);
+    reply->pad[3] = 99;
+    current->error = 42;
+    if (req->request_header.reply_size) {
+        current->reply_data = malloc(4);
+        assert(current->reply_data);
+        memcpy(current->reply_data, "abc", 4);
+        current->reply_size = 4;
+    }
+    if (kill_mode == 1) current = NULL;
+    else if (kill_mode == 2) current->reply_fd = 0;
+}
+
+static struct __server_request_info make_request(enum request req, const void *ptr, unsigned int size)
+{
+    struct __server_request_info info = {0};
+    info.u.req.request_header.req = req;
+    info.u.req.request_header.request_size = size;
+    info.data_count = size != 0;
+    info.data[0].size = size;
+    info.data[0].ptr = ptr;
+    expected = ptr;
+    payload_bytes = size;
+    borrow = 0;
+    return info;
+}
+
+static void run(struct __server_request_info *info, int rc)
+{
+    struct __server_request_info before = *info;
+    int result = pw_wineserver_call_direct(11, 22, info);
+    assert(result == rc && !locked && !active && !current && !caller.req_data);
+    if (rc == 1) assert(!memcmp(&before, info, sizeof(before)));
+    if (!rc) assert(info->u.reply.reply_header.error == 42 && info->u.reply.pad[3] == 99);
+}
+
+static volatile unsigned checksum;
+static void bench_handler(const union generic_request *req, union generic_reply *reply)
+{
+    reply->pad[3] = req->request_header.req;
+    if (current->req_data) reply->pad[3] += *(const unsigned char *)current->req_data;
+}
+
+static void benchmark(unsigned mode)
+{
+    union apc_result result = {{5}};
+    struct __server_request_info info = make_request(mode ? REQ_select : REQ_get_object_info,
+                                                      &result, mode ? sizeof(result) : 0);
+    if (mode == 2) {
+        info.data_count = 2;
+        info.data[0].size = 8;
+        info.data[1].ptr = result.words + 1;
+        info.data[1].size = sizeof(result) - 8;
+    }
+    union generic_request request = info.u.req;
+    req_handlers[request.request_header.req] = bench_handler;
+    const unsigned repeats = 6000000;
+    clock_t start = clock();
+    for (unsigned i = 0; i < repeats; ++i) {
+        info.u.req = request;
+        assert(!pw_wineserver_call_direct(11, 22, &info));
+        checksum += (unsigned)info.u.reply.pad[3];
+    }
+    printf("%.3f\n", (clock() - start) * 1e9 / CLOCKS_PER_SEC / repeats);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2) { benchmark((unsigned)atoi(argv[1])); return 0; }
+    for (unsigned i = 0; i < REQ_unsupported; ++i) req_handlers[i] = handler;
+    struct __server_request_info info = make_request(REQ_get_image_view_info, NULL, 0);
+    debug_level = 1;
+    run(&info, 0);
+    assert(traces == 2 && reconciles == 1 && released == 1);
+    debug_level = 0;
+    union apc_result result = {{17,18,19}};
+    info = make_request(REQ_select, &result, sizeof(result));
+#ifndef BASELINE
+    borrow = 1;
+#endif
+    char output[4] = {0};
+    info.u.req.request_header.reply_size = sizeof(output);
+    info.reply_data = output;
+    run(&info, 0);
+    assert(!memcmp(output, "abc", 4) && !caller.reply_data && result.words[0] == 17);
+
+    _Alignas(16) unsigned char data[4097] = {3, 4, 5};
+    info = make_request(REQ_create_file, data, 4096);
+    run(&info, 0);
+    info = make_request(REQ_create_event, data, 4096);
+    info.data_count = 2;
+    info.data[0].size = 13;
+    info.data[1].ptr = data + 13;
+    info.data[1].size = 4096 - 13;
+    run(&info, 0);
+    info = make_request(REQ_select, data + 1, sizeof(result));
+    run(&info, 0);
+    info = make_request(REQ_select, &result, sizeof(result));
+    info.u.req.select_request.size = 8;
+    run(&info, 0);
+
+    union apc_call apc = {.user = {APC_USER, 0, 77, {1, 2, 3}}};
+    info = make_request(REQ_queue_apc, &apc, sizeof(apc));
+    borrow = 1;
+    run(&info, 0);
+    info = make_request(REQ_queue_apc, &apc, sizeof(apc));
+    apc.user.flags = 1;
+    run(&info, 1);
+    apc.user.flags = 0;
+    info.u.req.queue_apc_request.reserve_handle = 1;
+    run(&info, 1);
+
+    info = make_request(REQ_unsupported, NULL, 0);
+    run(&info, 1);
+    info = make_request(REQ_create_file, data, 4097);
+    run(&info, 1);
+    info = make_request(REQ_select, &result, sizeof(result));
+    info.data[0].size--;
+    run(&info, 1);
+    info.data[0].size += 2;
+    run(&info, 1);
+    info.data_count = 0;
+    run(&info, 1);
+#ifndef BASELINE
+    info.data_count = __SERVER_MAX_DATA + 1;
+    run(&info, 1);
+    info = make_request(REQ_select, NULL, sizeof(result));
+    run(&info, 1);
+#endif
+    info = make_request(REQ_close_handle, NULL, 0);
+    assert(pw_wineserver_call_direct(22, 22, &info) == 1);
+    assert(pw_wineserver_call_direct(11, 23, &info) == 1);
+    caller.req_toread = 1;
+    run(&info, 1);
+    caller.req_toread = 0;
+    caller.reply_towrite = 1;
+    run(&info, 1);
+    caller.reply_towrite = 0;
+    caller.state = TERMINATED;
+    run(&info, 1);
+    caller.state = 0;
+    revoke = 1;
+    run(&info, 1);
+    revoke = 0;
+    run(&info, 1);
+    inprocess_direct_ok = 1;
+    kill_mode = 1;
+    run(&info, 2);
+    kill_mode = 2;
+    info = make_request(REQ_select, &result, sizeof(result));
+#ifndef BASELINE
+    borrow = 1;
+#endif
+    run(&info, 2);
+    puts("Wine direct requests: scalar, APC, payload lifetime, fallback, reply and death passed");
+    return 0;
+}
