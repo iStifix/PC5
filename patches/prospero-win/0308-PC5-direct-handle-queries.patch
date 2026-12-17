@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 02:04:00 +0700
+Subject: [PATCH] Wine: run scalar handle queries and flag updates on the calling thread
+
+diff --git a/wine/patches/1141-ntdll-ps5-direct-handle-queries.patch b/wine/patches/1141-ntdll-ps5-direct-handle-queries.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1141-ntdll-ps5-direct-handle-queries.patch
+@@ -0,0 +1,18 @@
++Subject: [PATCH] run scalar handle queries and flag updates on the calling thread
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -541,6 +541,12 @@
++     case REQ_create_semaphore:
++     case REQ_release_semaphore:
++     case REQ_query_semaphore:
+++    /* These requests use fixed-size scalar fields in the request and
+++     * reply. Resolve handles under the same server lock as close and dup,
+++     * without reading or writing any guest pointers on the server path. */
+++    case REQ_compare_objects:
+++    case REQ_get_object_info:
+++    case REQ_set_handle_info:
++     case REQ_close_handle:
++     case REQ_dup_handle:
++     case REQ_create_file:
