@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <assert.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -59,6 +60,7 @@ struct thread {
     client_ptr_t teb;
     unsigned state, reply_fd, req_toread, reply_towrite, error, exit_code, reply_size;
     void *req_data, *reply_data;
+    int request_fd;
     union generic_request req;
     enum request ps5_last_req;
     uint64_t ps5_last_req_time;
@@ -103,10 +105,123 @@ static void trace_reply(enum request req, union generic_reply *reply)
 }
 static void ps5_mutex_server_begin(void) { assert(!active); active = 1; }
 static void ps5_mutex_server_end(void) { assert(!current && !caller.req_data); active = 0; }
+static unsigned pipe_allocs, pipe_frees, pipe_deaths, pipe_calls;
+static unsigned char pipe_bytes[64];
+static size_t pipe_size, pipe_offset, pipe_ready;
+static int header_sent, close_input, die_in_handler;
+
+static void *allocate_input(size_t size)
+{
+    void *data = malloc(size);
+    assert(data);
+    ++pipe_allocs;
+    return data;
+}
+
+static void release_input(void *data)
+{
+    if (data) ++pipe_frees;
+    free(data);
+}
+
+#define free release_input
+#include "cleanup.inc"
+
 static void kill_thread(struct thread *thread, int violent)
 {
-    assert(thread == &caller && violent && thread->exit_code == 1);
+    if (violent) assert(thread == &caller && thread->exit_code == 1);
+    else ++pipe_deaths;
+    clear_request_data(thread);
     current = NULL;
+}
+
+static int input_read(int fd, void *dst, size_t bytes)
+{
+    assert(fd == 19);
+    if (!header_sent)
+    {
+        union generic_request header = {0};
+        header.request_header.req = REQ_create_file;
+        header.request_header.request_size = pipe_size;
+        assert(bytes == sizeof(header));
+        memcpy(dst, &header, bytes);
+        header_sent = 1;
+        return (int)bytes;
+    }
+    if (pipe_offset == pipe_ready)
+    {
+        if (close_input) return 0;
+        errno = EAGAIN;
+        return -1;
+    }
+    if (bytes > pipe_ready - pipe_offset) bytes = pipe_ready - pipe_offset;
+    memcpy(dst, pipe_bytes + pipe_offset, bytes);
+    pipe_offset += bytes;
+    return (int)bytes;
+}
+
+static void call_req_handler(struct thread *thread)
+{
+    const void *view = thread->req_data;
+    assert(!thread->req_toread);
+    assert(pipe_size ? view && !memcmp(view, pipe_bytes, pipe_size) : !view);
+    ++pipe_calls;
+    if (die_in_handler)
+    {
+        unsigned released_before = pipe_frees;
+        kill_thread(thread, 0);
+        assert(pipe_frees == released_before && !thread->req_data);
+        if (pipe_size) assert(!memcmp(view, pipe_bytes, pipe_size));
+    }
+}
+
+#define get_unix_fd(fd) (fd)
+#define fatal_protocol_error(...) abort()
+#define malloc allocate_input
+#define read input_read
+#include "reader.inc"
+#undef read
+#undef malloc
+#undef free
+#undef fatal_protocol_error
+#undef get_unix_fd
+
+static void test_pipe_lifetime(void)
+{
+    for (unsigned cut = 0; cut <= sizeof(pipe_bytes); ++cut)
+    {
+        for (unsigned mode = 0; mode < 3; ++mode)
+        {
+            struct thread reader = {.request_fd = 19};
+            unsigned calls_before = pipe_calls, deaths_before = pipe_deaths;
+            header_sent = close_input = 0;
+            pipe_offset = 0;
+            pipe_ready = cut;
+            pipe_size = sizeof(pipe_bytes);
+            die_in_handler = mode == 2;
+            for (unsigned i = 0; i < sizeof(pipe_bytes); ++i) pipe_bytes[i] = (unsigned char)(cut + i);
+            read_request(&reader);
+            if (cut < pipe_size)
+            {
+                assert(reader.req_toread == pipe_size - cut && reader.req_data);
+                assert(pipe_frees + 1 == pipe_allocs && pipe_calls == calls_before);
+                close_input = mode == 1;
+                if (!close_input) pipe_ready = pipe_size;
+                read_request(&reader);
+            }
+            assert(!reader.req_data && !reader.req_toread && pipe_allocs == pipe_frees);
+            assert(pipe_calls == calls_before + !(mode == 1 && cut < pipe_size));
+            assert(pipe_deaths == deaths_before + (mode == 2 || (mode == 1 && cut < pipe_size)));
+            clear_request_data(&reader);
+            assert(pipe_allocs == pipe_frees);
+        }
+    }
+    struct thread empty = {.request_fd = 19};
+    header_sent = close_input = die_in_handler = 0;
+    pipe_size = pipe_ready = pipe_offset = 0;
+    read_request(&empty);
+    assert(!empty.req_data && !empty.req_toread && pipe_allocs == 195 && pipe_frees == pipe_allocs);
+    puts("Pipe lifetime: 195 split reads, disconnects, handler exit, repeated cleanup and empty request passed");
 }
 
 static const union select_op *submitted_wait;
@@ -146,7 +261,7 @@ static void handler(const union generic_request *req, union generic_reply *reply
         memcpy(current->reply_data, "abc", 4);
         current->reply_size = 4;
     }
-    if (kill_mode == 1) current = NULL;
+    if (kill_mode == 1) kill_thread(current, 0);
     else if (kill_mode == 2) current->reply_fd = 0;
 }
 
@@ -397,8 +512,15 @@ int main(int argc, char **argv)
     revoke = 0;
     run(&info, 1);
     inprocess_direct_ok = 1;
+    test_pipe_lifetime();
     kill_mode = 1;
     run(&info, 2);
+    info = make_request(REQ_create_file, data, 4096);
+    run(&info, 2);
+    info = make_request(REQ_select, &result, sizeof(result));
+    borrow = 1;
+    run(&info, 2);
+    assert(result.words[0] == 17 && pipe_frees == pipe_allocs);
     kill_mode = 2;
     info = make_request(REQ_select, &result, sizeof(result));
 #ifndef BASELINE

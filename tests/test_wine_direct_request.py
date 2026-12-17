@@ -28,9 +28,21 @@ def build(source, folder, name, *, baseline=False):
     return binary
 
 
+def extract(source, signature):
+    start = source.index(signature)
+    return source[start:source.index("\n}", start) + 2]
+
+
 def main():
-    source = (Path(sys.argv[1]) / "server/request.c").read_text()
+    server = Path(sys.argv[1]) / "server"
+    source = (server / "request.c").read_text()
+    thread = (server / "thread.c").read_text()
+    cleanup = extract(thread, "static void clear_request_data(")
+    assert "clear_request_data( thread );" in extract(thread, "static void cleanup_thread( struct thread *thread )\n{")
+    read_request = extract(source, "void read_request( struct thread *thread )\n{")
     with tempfile.TemporaryDirectory(prefix="pc5-direct-") as tmp:
+        (Path(tmp) / "cleanup.inc").write_text(cleanup)
+        (Path(tmp) / "reader.inc").write_text(read_request)
         binary = build(source, Path(tmp), "test")
         subprocess.run([binary], check=True, timeout=10)
 
