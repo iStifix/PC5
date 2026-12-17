@@ -39,8 +39,18 @@ def main():
             before, after = after, before
         assert "entry->wait_sync" not in before and "entry->wait_sync" in after
         (work / "targets.inc").write_text(before.replace("object_sync_", "old_object_sync_") + after)
+        # Compile the same wait registration and completion functions as the
+        # candidate. The reference half still exercises the original callbacks.
+        candidate = ((src if reverse else server) / "thread.c").read_text()
+        parts = []
+        for signature in ("struct thread_wait\n{", "static unsigned int end_wait(",
+                          "static int wait_on(", "static int wait_on_handles("):
+            start = candidate.rindex(signature)
+            body = candidate[start:candidate.index("\n}", start) + 2]
+            parts.append(body + (";" if signature.startswith("struct ") else ""))
+        (work / "wait_queue.inc").write_text("\n\n".join(parts))
         binary = work / "targets"
-        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare",
                         *shlex.split(os.environ.get("CFLAGS", "-O2")), "-UNDEBUG", "-I", str(work),
                         str(here.with_suffix(".c")), "-o", binary], timeout=20, check=True)
         subprocess.run([binary], check=True, timeout=10)
