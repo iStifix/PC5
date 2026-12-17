@@ -1,0 +1,193 @@
+Subject: [PATCH] radv/ps5: sample host phases of complete AGC submissions
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_AGC_H
++#define RADV_PS5_AGC_H
++
++#include "radv_ps5_platform.h"
++#include <ps5platform/agc.h>
++#include <time.h>
++
++_Static_assert(sizeof(struct ps5_agc_submit_description) == 16, "AGC descriptor size");
++_Static_assert(offsetof(struct ps5_agc_submit_description, words) == 0, "AGC words pointer");
++_Static_assert(offsetof(struct ps5_agc_submit_description, word_count) == 8, "AGC word count");
++_Static_assert(offsetof(struct ps5_agc_submit_description, flag) == 12, "AGC flag");
++
++struct radv_ps5_agc_sample {
++   uint64_t flush_ns, submit_ns, suspend_ns;
++   bool invalid;
++};
++
++static inline uint64_t
++radv_ps5_agc_clock(void)
++{
++   struct timespec now;
++   if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
++      return 0;
++   return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
++}
++
++/* A constant NULL sample removes all clock reads on ordinary submissions. */
++static inline int
++radv_ps5_submit_dcb(uint32_t *words, uint32_t count, struct radv_ps5_agc_sample *sample)
++{
++   const uint64_t start = sample ? radv_ps5_agc_clock() : 0;
++   radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
++   struct ps5_agc_submit_description description = {
++      .words = words,
++      .word_count = count,
++   };
++   const uint64_t flushed = sample ? radv_ps5_agc_clock() : 0;
++   const int32_t result = sceAgcDriverSubmitDcb(&description);
++   if (result != 0)
++      return result;
++
++   /* Without the suspend point the console starts a submission up to a
++    * refresh late (PS5_Vulkan R68). */
++   const uint64_t submitted = sample ? radv_ps5_agc_clock() : 0;
++   const int32_t status = sceAgcSuspendPoint();
++   if (sample && !status) {
++      const uint64_t end = radv_ps5_agc_clock();
++      if (!start || flushed < start || submitted < flushed || end < submitted) {
++         sample->invalid = true;
++      } else {
++         sample->flush_ns += flushed - start;
++         sample->submit_ns += submitted - flushed;
++         sample->suspend_ns += end - submitted;
++      }
++   }
++   return status;
++}
++
++#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -21,7 +21,7 @@
+ #include "util/u_math.h"
+ 
+ #if defined(__PROSPERO__)
+-#include <ps5platform/agc.h>
++#include "radv_ps5_agc.h"
+ #include <ps5platform/kernel.h>
+ #endif
+ #include <sys/mman.h>
+@@ -806,17 +806,7 @@
+ {
+    (void)marker;
+    (void)marker_value;
+-   radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
+-   struct ps5_agc_submit_description description = {
+-      .words = words,
+-      .word_count = count,
+-   };
+-   int32_t result = sceAgcDriverSubmitDcb(&description);
+-   if (result != 0)
+-      return result;
+-   /* Without the suspend point the console starts a submission up to a
+-    * refresh late (PS5_Vulkan R68). */
+-   return sceAgcSuspendPoint();
++   return radv_ps5_submit_dcb(words, count, NULL);
+ }
+ 
+ int
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -797,9 +797,56 @@
+    }
+ }
+ 
++#ifdef __PROSPERO__
++#include "radv_ps5_agc.h"
++
++struct radv_ps5_agc_totals {
++   uint64_t batches, parts, words, flush_ns, submit_ns, suspend_ns, invalid;
++};
++
++static struct radv_ps5_agc_totals agc_totals;
++static unsigned agc_reporting;
++
++/* Copy one coherent snapshot. Neither the submitter nor the HUD waits. */
++static void
++radv_ps5_account_agc(const struct radv_ps5_agc_sample *sample, unsigned parts, uint32_t words)
++{
++   if (__atomic_exchange_n(&agc_reporting, 1, __ATOMIC_ACQUIRE))
++      return;
++   if (sample->invalid) {
++      agc_totals.invalid++;
++   } else {
++      agc_totals.batches++;
++      agc_totals.parts += parts;
++      agc_totals.words += words;
++      agc_totals.flush_ns += sample->flush_ns;
++      agc_totals.submit_ns += sample->submit_ns;
++      agc_totals.suspend_ns += sample->suspend_ns;
++   }
++   __atomic_store_n(&agc_reporting, 0, __ATOMIC_RELEASE);
++}
++
++static void
++radv_ps5_report_agc(void)
++{
++   if (__atomic_exchange_n(&agc_reporting, 1, __ATOMIC_ACQUIRE))
++      return;
++   const struct radv_ps5_agc_totals s = agc_totals;
++   __atomic_store_n(&agc_reporting, 0, __ATOMIC_RELEASE);
++   fprintf(stderr, "radv/ps5: agc_sample batches=%llu parts=%llu words=%llu flush_ns=%llu"
++           " submit_ns=%llu suspend_ns=%llu invalid=%llu\n",
++           (unsigned long long)s.batches, (unsigned long long)s.parts, (unsigned long long)s.words,
++           (unsigned long long)s.flush_ns, (unsigned long long)s.submit_ns,
++           (unsigned long long)s.suspend_ns, (unsigned long long)s.invalid);
++}
++#endif
++
+ static void
+ radv_ps5_report_phases(void)
+ {
++#ifdef __PROSPERO__
++   radv_ps5_report_agc();
++#endif
+    radv_ps5_report_spans();
+    radv_ps5_report_paths();
+    radv_ps5_report_compiles();
+@@ -1970,11 +2017,21 @@
+    int submitted = 0;
+    uint32_t start = 0;
+ #if PC5_TRACE
++#ifdef __PROSPERO__
++   /* Hash the queue sequence to avoid selecting a fixed position in the frame. */
++   const bool measure_agc = parts && ((uint32_t)seq * 2654435769u >> 27) == 0;
++   struct radv_ps5_agc_sample agc = {0};
++#endif
+    t[PS5_AGC] = os_time_get_nano();
+ #endif
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t end = i + 1 < parts ? starts[i] : count;
+-      submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
++#if PC5_TRACE && defined(__PROSPERO__)
++      if (measure_agc)
++         submitted = radv_ps5_submit_dcb(words + start, end - start, &agc);
++      else
++#endif
++         submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
+       start = end;
+    }
+    /* If any part failed, a later submission must never skip the missing
+@@ -1984,6 +2041,10 @@
+ #if PC5_TRACE
+    if (submitted == 0) {
+       t[PS5_PHASES] = os_time_get_nano();
++#ifdef __PROSPERO__
++      if (measure_agc)
++         radv_ps5_account_agc(&agc, parts, count);
++#endif
+       struct ps5_gpu_span *span = radv_ps5_gpu_span(count);
+       p_atomic_set(&span->barriers, p_atomic_read(&span->barriers) + barriers);
+       p_atomic_set(&span->submit_ns, p_atomic_read(&span->submit_ns) + (t[PS5_PHASES] - t[PS5_AGC]));

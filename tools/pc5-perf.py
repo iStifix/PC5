@@ -52,7 +52,7 @@ from statistics import median
 RECORD = re.compile(rb"REC\s+seq=(\d{1,20})\s+t=(\d{1,15})(?:\.(\d{1,9}))?\s+")
 MESSAGE = re.compile(rb"(?:[A-Z][A-Z0-9_]*\s+)?(pw_pc5_hud: (?:second|flips)|alive|memory|PC5 file cache|PC5 pager(?:_path(?:_lost)?|_locks)?|"
                      rb"PC5 Vulkan draw batch(?: enabled)?|PC5 Vulkan replay|PC5 Vulkan mix|PC5 Vulkan payload|PC5 Vulkan device|PC5 Wine waits|PC5 Wine wake_hist|"
-                     rb"PC5 Wine (?:wait_path|path_lost)|radv/ps5: (?:cpu_path|path_lost|recorder)|"
+                     rb"PC5 Wine (?:wait_path|path_lost)|radv/ps5: (?:cpu_path|path_lost|recorder|agc_sample)|"
                      rb"PC5 present|radv/ps5: (?:GPU (?:stall|lost)|stream|checkpoints|point|layout|interlock|shader cache|phases|"
                      rb"rt_recorded|latency|submit_cpu|handoff|shader_compile|copy_work|gpu_(?:span|feed|record|prefix)))(?:\s+|$)")
 FIELD = re.compile(rb"(?:^|\s)([a-z][a-z0-9_]{0,23})=(-?\d{1,20})(?=\s|$)")
@@ -132,6 +132,8 @@ COUNTER_GROUPS[b"PC5 Vulkan device"] = ("device", DRAW_DEVICE)
 COUNTER_GROUPS[b"PC5 Wine wake_hist"] = ("wake_hist", WAKE_BINS)
 COUNTER_GROUPS[b"radv/ps5: submit_cpu"] = ("submit_cpu", SUBMIT_CPU)
 COUNTER_GROUPS[b"radv/ps5: handoff"] = ("handoff", HANDOFF)
+AGC_SAMPLE = ("batches", "parts", "words", "flush_ns", "submit_ns", "suspend_ns", "invalid")
+COUNTER_GROUPS[b"radv/ps5: agc_sample"] = ("agc_sample", AGC_SAMPLE)
 PAGER_LOCKS = ("parallel", "joined", "locked", "stale", "wait_us", "relock_us")
 COMPILE = ("calls", "wall_us", "cpu_us", "invalid")
 COPY_WORK = ("offers", "words", "assisted", "shared_words", "wait_us", "delayed")
@@ -145,6 +147,7 @@ MIX_COLUMNS = tuple(f"mix_{key}_delta" for key in DRAW_MIX) + ("mix_interval_ms"
 PAYLOAD_COLUMNS = tuple(f"payload_{key}_delta" for key in DRAW_PAYLOAD) + ("payload_interval_ms",)
 DEVICE_COLUMNS = tuple(f"device_{key}_delta" for key in DRAW_DEVICE) + ("device_interval_ms",)
 HANDOFF_COLUMNS = tuple(f"handoff_{key}_delta" for key in HANDOFF) + ("handoff_interval_ms",)
+AGC_SAMPLE_COLUMNS = tuple(f"agc_sample_{key}_delta" for key in AGC_SAMPLE) + ("agc_sample_interval_ms",)
 SUBMIT_CPU_COLUMNS = tuple(f"submit_cpu_{key}_delta" for key in SUBMIT_CPU) + ("submit_cpu_interval_ms",)
 WAKE_COLUMNS = tuple(f"wake_hist_{key}_delta" for key in WAKE_BINS) + ("wake_hist_interval_ms",)
 WAIT_COLUMNS = tuple(f"{prefix}_{key}" for prefix in WAIT_TAGS.values()
@@ -1142,6 +1145,7 @@ def summarize_records(source, events=None, startup=None, flips=None):
         for k in ("cpu_interval_ms", "cache_interval_ms", "buffers_interval_ms", "cpu_ms_per_s",
                   "pager_interval_ms", "submit_interval_ms", "batch_interval_ms", "replay_interval_ms",
                   "wake_hist_interval_ms", "submit_cpu_interval_ms", "handoff_interval_ms",
+                  "agc_sample_interval_ms",
                   "mix_interval_ms", "payload_interval_ms", "device_interval_ms", "gpu_interval_ms"):
             if k in row:
                 row[k] = round(row[k], 3)
@@ -1252,6 +1256,15 @@ def report(rows, flips=None):
     if samples("device_interval_ms"):
         yield "Vulkan sampled device commands  " + "  ".join(
             f"{key}={total('device_' + key + '_delta')}" for key in DRAW_DEVICE)
+    if samples("agc_sample_interval_ms"):
+        # A batch contributes timing only when all its parts succeeded.
+        counts = {key: sum(samples(f"agc_sample_{key}_delta")) for key in AGC_SAMPLE}
+        coverage = sum(samples("agc_sample_interval_ms"))
+        yield (f"RADV AGC sampled complete batches  report_interval_ms={coverage:g}  "
+               + "  ".join(f"{key}={value}" for key, value in counts.items()))
+        if counts["batches"]:
+            yield "AGC sampled mean per complete batch  " + "  ".join(
+                f"{key}={counts[key] / counts['batches']:.3f}" for key in ("flush_ns", "submit_ns", "suspend_ns"))
     if samples("gpu_intervals"):
         yield (f"RADV GPU totals  intervals={total('gpu_intervals')}  "
                f"elapsed_ms={sum(samples('gpu_interval_ms')):g}")
@@ -1368,6 +1381,7 @@ def main(argv=None):
                     args.csv.open("x", encoding="utf-8", newline=""))
                 columns = (COLUMNS + CP_COLUMNS + MEMORY_COLUMNS + RT_COLUMNS + LATENCY_COLUMNS
                            + BATCH_COLUMNS + REPLAY_COLUMNS + WAIT_COLUMNS + WAKE_COLUMNS + SUBMIT_CPU_COLUMNS + HANDOFF_COLUMNS
+                           + AGC_SAMPLE_COLUMNS
                            + MIX_COLUMNS + PAYLOAD_COLUMNS + GPU_COLUMNS + FLIP_COLUMNS + RESOURCE_COLUMNS + DEVICE_COLUMNS)
                 writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\n")
                 writer.writeheader()

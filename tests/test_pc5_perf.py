@@ -599,6 +599,46 @@ class PerfTests(unittest.TestCase):
                 self.assertEqual(row["second"], "3")
                 self.assertEqual(row["gpu_span_retired_delta"], "6")
 
+    def test_agc_sample_complete_batches_and_reset(self):
+        def sample(seq, clock, batches, parts, words, flush, submit, suspend, invalid):
+            return (f"REC seq={seq} t={clock} WINESERVER radv/ps5: agc_sample batches={batches} "
+                    f"parts={parts} words={words} flush_ns={flush} submit_ns={submit} "
+                    f"suspend_ns={suspend} invalid={invalid}\n")
+
+        self.log.write_text(
+            sample(1, 1, 5, 9, 110, 100, 200, 50, 2)
+            + sample(2, 2, 7, 12, 410, 300, 800, 100, 3)
+            + sample(3, 2.5, 8, 15, 460, 400, 1100, 125, 3)
+            + sample(4, 3, 9, 16, 470, 500, 1300, 1, 4)  # Only suspend_ns reset.
+            + sample(5, 4, 9, 16, 470, 500, 1300, 1, 6), encoding="ascii")
+        run = self.run_cli(self.log, "--csv", "-")
+        active, invalid = csv.DictReader(io.StringIO(run.stdout))
+        self.assertEqual([active["second"], invalid["second"]], ["1", "3"])
+        for name, value in {"batches": 3, "parts": 6, "words": 350, "flush_ns": 300, "submit_ns": 900,
+                            "suspend_ns": 75, "invalid": 1}.items():
+            self.assertEqual(int(active[f"agc_sample_{name}_delta"]), value)
+        self.assertEqual(float(active["agc_sample_interval_ms"]), 1500)
+        self.assertEqual(float(invalid["agc_sample_interval_ms"]), 1000)
+        self.assertEqual(invalid["agc_sample_batches_delta"], "0")
+        self.assertEqual(invalid["agc_sample_invalid_delta"], "2")
+        self.assertIn("RADV AGC sampled complete batches  report_interval_ms=2500", run.stderr)
+        self.assertIn("suspend_ns=75  invalid=3", run.stderr)
+        self.assertIn("flush_ns=100.000  submit_ns=300.000  suspend_ns=25.000", run.stderr)
+
+    def test_agc_sample_invalid_only_and_legacy(self):
+        self.log.write_text(START + END, encoding="ascii")
+        legacy = self.run_cli(self.log, "--csv", "-")
+        self.assertNotIn("AGC sampled", legacy.stderr)
+        for row in csv.DictReader(io.StringIO(legacy.stdout)):
+            self.assertEqual(row["agc_sample_interval_ms"], "")
+            self.assertEqual(row["agc_sample_batches_delta"], "")
+        fields = "radv/ps5: agc_sample batches=0 parts=0 words=0 flush_ns=0 submit_ns=0 suspend_ns=0"
+        self.log.write_text(f"REC seq=1 t=1 {fields} invalid=2\n"
+                            f"REC seq=2 t=2 {fields} invalid=4\n", encoding="ascii")
+        run = self.run_cli(self.log, "--csv", "-")
+        self.assertIn("invalid=2", run.stderr)
+        self.assertNotIn("AGC sampled mean", run.stderr)
+
     def test_handoff_bounds_and_reset(self):
         def sample(clock, count, wall, low, high, unknown):
             return (f"REC seq={clock} t={clock} WINESERVER radv/ps5: handoff idle_count={count} "

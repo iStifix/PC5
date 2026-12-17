@@ -565,6 +565,7 @@ radv_cache_revision() {
                 34e8b941b7b628f961c81e473467c1373399230f878a86a041b7c3e27f565a57) ;; # 0071, host pending sync snapshot
                 c4637e26c9b2eb96d3b47dd5194a13273c1cbe23f1748c98f53c6da183ba0493) ;; # 0072, host completion polling
                 763bf632b1c47d096e5eccbe248b4f069c6abe1c66f64d6a96330778917cfbe2) ;; # 0073, VideoOut buffer selection
+                5137e682360c5900860f7a7b8b53a12491bbba699c10599e85f1510aed88cfa8) ;; # 0074, sampled AGC host timing
                 *) continue ;;
             esac
         fi
