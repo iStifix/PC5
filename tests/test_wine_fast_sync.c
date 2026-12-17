@@ -16,6 +16,7 @@ typedef int64_t LONGLONG;
 typedef uint64_t ULONGLONG;
 static _Thread_local struct thread_data { uint32_t tid; } test_thread = {4};
 static struct thread_data *get_thread_data(void) { return &test_thread; }
+#if PC5_TRACE
 static _Thread_local ULONGLONG trace_time;
 static ULONGLONG ps5_now_us(void)
 {
@@ -23,6 +24,7 @@ static ULONGLONG ps5_now_us(void)
     static ULONGLONG ticks;
     return __atomic_add_fetch(&ticks, 1, __ATOMIC_RELAXED);
 }
+#endif
 typedef uint32_t ULONG, DWORD, ACCESS_MASK, data_size_t;
 typedef int SEMAPHORE_INFORMATION_CLASS, EVENT_INFORMATION_CLASS;
 typedef struct { LONG CurrentCount, MaximumCount; } SEMAPHORE_BASIC_INFORMATION;
@@ -407,7 +409,10 @@ static void test_sleeping_senders(void)
     for (unsigned i = 0; i < 4; ++i)
         assert(!pthread_join(writers[i], NULL));
     assert(!pthread_join(waiter, NULL));
-    assert(signals == before + 1 && !target->p.signal_us);
+    assert(signals == before + 1);
+#if PC5_TRACE
+    assert(!target->p.signal_us);
+#endif
     /* Later senders may have installed one more pending alert. */
     NTSTATUS pending = NtWaitForAlertByThreadId(NULL, &poll);
     assert(pending == STATUS_ALERTED || pending == STATUS_TIMEOUT);
@@ -460,6 +465,7 @@ static void test_wait_registration(void)
     ps5_fast_sem_close(pair[0]);
 }
 
+#if PC5_TRACE
 static void test_dense_wait_slice(void)
 {
     struct ps5_wait_writer *writer = &ps5_wait_writers[1];
@@ -526,6 +532,7 @@ static void test_wait_samples(void)
         assert(ps5_paths[(ps5_path_read + i) % PS5_WAIT_PATHS].cpu0 == i);
     ps5_path_read = ps5_path_write;
 }
+#endif
 
 struct exchange_pair {
     unsigned int tid;
@@ -562,7 +569,10 @@ static void test_running_sender(void)
         assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_TIMEOUT);
     }
     assert(!pthread_join(worker, NULL));
-    assert(entry->p.alerted == PS5_CLEAR && !entry->p.signal_us);
+    assert(entry->p.alerted == PS5_CLEAR);
+#if PC5_TRACE
+    assert(!entry->p.signal_us);
+#endif
 }
 
 static void test_alerts(void)
@@ -593,14 +603,20 @@ static void test_alerts(void)
         }
         assert(!NtAlertThreadByThreadId(H(4)));
         assert(!pthread_join(thread, NULL));
-        assert(!target->p.alerted && !target->p.signal_us);
+        assert(!target->p.alerted);
+#if PC5_TRACE
+        assert(!target->p.signal_us);
+#endif
     }
-    assert(signals == 64 && ps5_wait_stats[PS5_WAKE][1].samples);
+    assert(signals == 64);
+#if PC5_TRACE
+    assert(ps5_wait_stats[PS5_WAKE][1].samples);
     unsigned long long total = 0;
     for (unsigned i = 0; i < 5; ++i) total += ps5_wait_stats[PS5_WAKE][1].bins[i];
     assert(total == ps5_wait_stats[PS5_WAKE][1].samples);
     assert(ps5_wait_stats[PS5_PRESIGNAL][1].calls == 1);
     assert(ps5_wait_stats[PS5_COALESCED][1].calls == 1);
+#endif
     test_alert_handoff();
     test_concurrent_alerts();
     test_sleeping_senders();
@@ -1003,20 +1019,24 @@ int main(int argc, char **argv)
     assert(NtWaitForMultipleObjects(2, pair, WaitAny, FALSE, &poll) == STATUS_TIMEOUT);
     ps5_fast_sem_close(pair[0]);
     ps5_fast_sem_close(pair[1]);
+#if PC5_TRACE
     assert(!ps5_wait_enabled);
     ps5_report_wait_stats();
     test_wait_samples();
     test_dense_wait_slice();
+#endif
     test_alert_blocks();
     test_alerts();
     test_live_waiters();
     test_wait_registration();
+#if PC5_TRACE
     assert(ps5_wait_stats[PS5_SINGLE][1].calls + ps5_wait_writers[1].calls[PS5_SINGLE]);
     assert(ps5_wait_stats[PS5_MULTI][1].calls + ps5_wait_writers[1].calls[PS5_MULTI]);
     for (unsigned i = 0; i < 256; ++i)
         PS5_TIME_WAIT(PS5_SERVER, (void)0);
     assert(ps5_wait_stats[PS5_SERVER][1].samples > 0);
     assert(ps5_wait_stats[PS5_SERVER][1].samples == ps5_wait_stats[PS5_SERVER][1].elapsed_us);
+#endif
     test_repeated_set(NotificationEvent);
     test_repeated_set(SynchronizationEvent);
     test_local_query();

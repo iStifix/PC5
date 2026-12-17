@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 04:25:00 +0700
+Subject: [PATCH] Wine: compile out optional wait and Vulkan probes in production
+
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -285,6 +285,17 @@
+ # build before either half can be emitted with a different dispatch table.
+ python3 "$root/tools/stage_vk_batch.py" --source "$prepared" --repo "$root" ||
+     fail "cannot stage Vulkan command-stream runtime"
++
++# Bake the choice into the two staged translation units. rsync -c also
++# invalidates their objects on trace-only rebuilds, including the PE side.
++PC5_TRACE_VALUE=${PC5_TRACE:-0}
++case "$PC5_TRACE_VALUE" in
++    0|1) ;;
++    *) fail "PC5_TRACE requires 0 or 1" ;;
++esac
++sed -i "1i#define PC5_TRACE $PC5_TRACE_VALUE" \
++    "$prepared/dlls/ntdll/unix/sync.c" "$prepared/dlls/winevulkan/pw_vk_batch_pe.c" ||
++    fail "cannot stage Wine profiling mode"
+ 
+ # Stage the pointer-free shared-clock ABI used by PE32 and the provider.
+ cp "$root/wine/ps5/time/pw_qpc_clock.h" "$prepared/dlls/ntdll/pw_qpc_clock.h" ||
+diff --git a/wine/ps5/vulkan/pw_vk_batch_pe.c b/wine/ps5/vulkan/pw_vk_batch_pe.c
+--- a/wine/ps5/vulkan/pw_vk_batch_pe.c
++++ b/wine/ps5/vulkan/pw_vk_batch_pe.c
+@@ -481,9 +481,11 @@
+  * between recording threads. No process-wide replay lock is needed. */
+ static INIT_ONCE draw_once = INIT_ONCE_STATIC_INIT;
+ static BOOL draw_enabled;
++#if PC5_TRACE
+ static DECLSPEC_ALIGN(8) LONG64 draw_batches, draw_records;
+ static DECLSPEC_ALIGN(8) LONG64 sample_ticks, sample_records, sample_tails, sample_calls;
+ static LARGE_INTEGER draw_frequency;
++#endif
+ 
+ static BOOL CALLBACK draw_init(INIT_ONCE *once_ptr, void *parameter, void **context)
+ {
+@@ -493,13 +495,16 @@
+     (void)context;
+     if (!WINE_UNIX_CALL(unix_pw_vk_batch, &probe) && probe.status == PW_VK_DRAW_LIST)
+     {
++#if PC5_TRACE
+         QueryPerformanceFrequency(&draw_frequency);
++#endif
+         draw_enabled = TRUE;
+         WINE_MESSAGE("PC5 Vulkan draw batch enabled capacity=%u\n", PW_VK_DRAW_MAX);
+     }
+     return TRUE;
+ }
+ 
++#if PC5_TRACE
+ /* Inspect only batches selected by the existing replay sampler, after
+  * timing the native call. No new per-command work in the hot encoder.
+  * These counters describe API records, not executed indirect draws. */
+@@ -636,6 +641,9 @@
+         report_draw_mix();
+     }
+ }
++#else
++#define publish_draw_records(list) ((void)0)
++#endif
+ 
+ void pw_vk_draw_free(struct pw_vk_draw_list *list)
+ {
+@@ -661,9 +669,11 @@
+             if (buffer->draws)
+             {
+                 buffer->draws->version = PW_VK_DRAW_LIST;
++#if PC5_TRACE
+                 buffer->draws->pending_records = 0;
+                 buffer->draws->pending_batches = 0;
+                 buffer->draws->sample_phase = (UINT32)((UINT64)buffer >> 4) * 2654435769u;
++#endif
+             }
+         }
+     }
+@@ -681,18 +691,23 @@
+     count = list->count;
+     if (count)
+     {
++#if PC5_TRACE
+         LARGE_INTEGER start = {0}, end = {0};
+         UINT32 phase = list->sample_phase + 2654435769u;
+         BOOL sampled = (phase >> 26) == 0 && draw_frequency.QuadPart && QueryPerformanceCounter(&start);
++#endif
+         list->tail_code = code;
+         list->tail_args = recorded ? NULL : params;
+         status = WINE_UNIX_CALL(unix_pw_vk_batch, list);
++#if PC5_TRACE
+         if (sampled) sampled = QueryPerformanceCounter(&end) && end.QuadPart >= start.QuadPart;
++#endif
+         list->tail_args = NULL;
+         list->count = 0;
+         list->used_words = 0;
+         if (!status)
+         {
++#if PC5_TRACE
+             list->sample_phase = phase;
+             list->pending_batches++;
+             list->pending_records += count;
+@@ -707,6 +722,7 @@
+             if (list->pending_batches >= 32 || list->pending_records >= PW_VK_DRAW_MAX * 16 ||
+                 code == unix_vkEndCommandBuffer)
+                 publish_draw_records(list);
++#endif
+             return recorded ? STATUS_SUCCESS : list->tail_status;
+         }
+         else
+diff --git a/wine/patches/1151-ntdll-ps5-release-waits.patch b/wine/patches/1151-ntdll-ps5-release-waits.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1151-ntdll-ps5-release-waits.patch
+@@ -0,0 +1,82 @@
++Subject: [PATCH] ntdll: compile out optional wait observations in production
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -966,6 +966,7 @@
++  * cache lines for writers, with no global counter on the wait path. */
++ enum ps5_wait_kind { PS5_SINGLE, PS5_MULTI, PS5_ALERT, PS5_SERVER, PS5_WAKE, PS5_PRESIGNAL, PS5_COALESCED, PS5_WAIT_KINDS };
++ enum ps5_alert_state { PS5_CLEAR, PS5_PENDING, PS5_SLEEPING };
+++#if PC5_TRACE
++ static struct __attribute__((aligned(64))) ps5_wait_bucket
++ {
++     unsigned long long calls, samples, elapsed_us, bins[5];
++@@ -1159,6 +1160,12 @@
++         ps5_save_path( kind, start_us, end_us, cpu, cpu_end, note ); \
++     } \
++ } while (0)
+++#else
+++void ps5_report_wait_stats(void)
+++{
+++}
+++#define PS5_TIME_WAIT_NOTE(kind, operation, signal_note) do { operation; } while (0)
+++#endif
++ #define PS5_TIME_WAIT(kind, operation) PS5_TIME_WAIT_NOTE( kind, operation, NULL )
++
++ #define PS5_FSEM_SLOTS 4096
++@@ -4431,9 +4438,11 @@
++         pthread_cond_t cond;
++         LONG alerted;
++         int spin; /* Budget/cooldown hint, accessed only by the waiting thread. */
+++#if PC5_TRACE
++         ULONGLONG signal_us;
++         struct ps5_wait_bucket *bucket;
++         struct ps5_wait_signal note;
+++#endif
++     } __attribute__((aligned(64))) p;
++ #elif defined(USE_FUTEX)
++     LONG futex;
++@@ -4605,12 +4614,14 @@
++                 /* Only lock holders can leave SLEEPING. Preserve the first
++                  * wake timestamp and signal before releasing the mutex. */
++                 __atomic_store_n( &entry->p.alerted, PS5_PENDING, __ATOMIC_RELEASE );
+++#if PC5_TRACE
++                 entry->p.signal_us = ps5_wait_start( PS5_WAKE, &entry->p.bucket );
++                 if (entry->p.note.stamp == 1)
++                 {
++                     entry->p.note.sender = get_thread_data()->tid;
++                     entry->p.note.stamp = entry->p.signal_us ? entry->p.signal_us : ps5_now_us();
++                 }
+++#endif
++                 pthread_cond_signal( &entry->p.cond );
++             }
++             else
++@@ -4621,12 +4632,14 @@
++             }
++             pthread_mutex_unlock( &entry->p.lock );
++         }
+++#if PC5_TRACE
++         if (previous != PS5_SLEEPING && __atomic_load_n( &ps5_wait_enabled, __ATOMIC_RELAXED ))
++         {
++             enum ps5_wait_kind kind = previous == PS5_PENDING ? PS5_COALESCED : PS5_PRESIGNAL;
++             unsigned int stripe = (wine_server_obj_handle(tid) >> 2) & 63;
++             __atomic_fetch_add( &ps5_wait_stats[kind][stripe].calls, 1, __ATOMIC_RELAXED );
++         }
+++#endif
++     }
++     return STATUS_SUCCESS;
++ #elif defined(USE_FUTEX)
++@@ -4779,11 +4792,13 @@
++             }
++             else PS5_TIME_WAIT_NOTE( PS5_ALERT, pthread_cond_wait( &entry->p.cond, &entry->p.lock ), &entry->p.note );
++         }
+++#if PC5_TRACE
++         if (entry->p.signal_us)
++         {
++             ps5_wait_end( entry->p.bucket, entry->p.signal_us, NULL );
++             entry->p.signal_us = 0;
++         }
+++#endif
++         __atomic_store_n( &entry->p.alerted, PS5_CLEAR, __ATOMIC_RELEASE );
++         pthread_mutex_unlock( &entry->p.lock );
++         return status;

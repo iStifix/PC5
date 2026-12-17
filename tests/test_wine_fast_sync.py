@@ -57,13 +57,14 @@ def main():
         out = Path(tmp)
         (out / "sync.inc").write_text("\n\n".join(code))
         flags = shlex.split(os.getenv("CFLAGS", "-O2"))
-        subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        *flags, "-UNDEBUG", "-pthread", "-I", tmp,
-                        Path(__file__).with_suffix(".c"), "-o", out / "test"], check=True)
-        if sys.argv[2:] == ["--bench-slots"]:
-            subprocess.run([out / "test", "--bench-slots"], check=True, timeout=15)
-            return
-        subprocess.run([out / "test"], check=True, timeout=15)
+        for trace in (0, 1):
+            subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            *flags, f"-DPC5_TRACE={trace}", "-UNDEBUG", "-pthread", "-I", tmp,
+                            Path(__file__).with_suffix(".c"), "-o", out / "test"], check=True)
+            if sys.argv[2:] == ["--bench-slots"]:
+                subprocess.run([out / "test", "--bench-slots"], check=True, timeout=15)
+                return
+            subprocess.run([out / "test"], check=True, timeout=15)
 
         # Exercise the PE queues with the same source and list helpers Wine uses.
         pe_sync = (root.parent / "sync.c").read_text()

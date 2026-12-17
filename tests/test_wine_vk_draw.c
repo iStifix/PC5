@@ -9,6 +9,7 @@
 
 typedef uint32_t UINT32, VkIndexType, VkShaderStageFlags, VkPipelineBindPoint;
 typedef int64_t LONG64;
+#if PC5_TRACE
 static LONG64 draw_batches, draw_records;
 static LONG64 sample_ticks, sample_records, sample_tails, sample_calls;
 typedef struct { LONG64 QuadPart; } LARGE_INTEGER;
@@ -19,6 +20,7 @@ static int QueryPerformanceCounter(LARGE_INTEGER *out)
     out->QuadPart = ++ticks;
     return 1;
 }
+#endif
 #define InterlockedExchangeAdd64(p, x) __atomic_fetch_add(p, x, __ATOMIC_RELAXED)
 #define InterlockedIncrement64(p) __atomic_add_fetch(p, 1, __ATOMIC_RELAXED)
 #define WINE_MESSAGE(fmt, first, second, ...) ((void)(second))
@@ -316,6 +318,7 @@ static void test_exact_payloads(void)
     }
 }
 
+#if PC5_TRACE
 static void test_draw_mix(void)
 {
     struct pw_vk_draw_list list = {0};
@@ -406,6 +409,7 @@ static void test_record_publication(void)
     assert(draw_records == original_records + expected + 1 && a.seen == expected + 2);
     calls = replays = direct = 0;
 }
+#endif
 
 static void test_direct_snapshots(void)
 {
@@ -477,19 +481,25 @@ static void test_scalar_records(void (*emit)(VkCommandBuffer))
 int main(void)
 {
     test_exact_payloads();
+#if PC5_TRACE
     test_draw_mix();
+#endif
     test_direct_snapshots();
     test_scalar_records(emit_scalar_records);
     test_scalar_records(emit_direct_records);
     test_bind_replay();
+#if PC5_TRACE
     test_record_publication();
     LONG64 before_records = draw_records;
     LONG64 before_batches = draw_batches;
+#endif
     pthread_t threads[6];
     for (unsigned i=0; i<6; ++i) assert(!pthread_create(threads+i,NULL,sequence,NULL));
     for (unsigned i=0; i<6; ++i) assert(!pthread_join(threads[i],NULL));
+#if PC5_TRACE
     assert(draw_records == before_records + 6 * 8193);
     assert(draw_batches == before_batches + 6 * 87);
+#endif
     struct buffer a = {0};
     VkCommandBuffer x = &a;
     uint8_t bytes[129] = {0};
@@ -551,10 +561,12 @@ int main(void)
     a.draws->count = PW_VK_DRAW_MAX + 1;
     assert(replay_draws(a.draws) == STATUS_INVALID_PARAMETER && !a.seen);
     pw_vk_draw_free(a.draws);
+#if PC5_TRACE
     assert(sample_calls && sample_ticks == sample_calls && sample_records);
     LONG64 sampled = 0;
     for (unsigned i = 0; i <= DRAW_SCISSOR; ++i) sampled += draw_totals[i];
     assert(sampled + draw_totals[DRAW_SCALAR] == sample_records);
     assert(draw_totals[DRAW_END] + draw_totals[DRAW_BARRIER] + draw_totals[DRAW_OTHER] == sample_tails);
+#endif
     puts("Wine Vulkan 64: 124 extra value commands via 2 packets, 8192 draws via 86 batches, 6 concurrent producers, reset, ordering and snapshots passed");
 }

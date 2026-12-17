@@ -110,8 +110,8 @@ def main():
         part(unix, "static NTSTATUS replay_draws(", "#endif"),
         "static NTSTATUS mock_unix(unsigned int, void *);",
         encoder,
-        part(pe, "enum draw_metric {", "NTSTATUS pw_vk_draw_boundary("),
-        part(pe, "NTSTATUS pw_vk_draw_boundary(", "#endif"),
+        part(pe, "#if PC5_TRACE\n/* Inspect only batches", "NTSTATUS pw_vk_draw_boundary("),
+        part(pe, "NTSTATUS pw_vk_draw_boundary(", "\n}\n#endif") + "\n}",
         "#define _WIN64 1",
         "#define WINAPI __attribute__((ms_abi, noinline))",
         "#define UNIX_CALL(name, params) pw_vk_draw_call(unix_ ## name, params)",
@@ -126,11 +126,12 @@ def main():
         defs, fixture = source.split('/* Generated command records */')
         (work / "draw_types.h").write_text(defs)
         (work / "test.c").write_text(fixture)
-        binary = work / "test"
-        subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        *shlex.split(os.getenv("CFLAGS", "-O2")), "-UNDEBUG", "-pthread",
-                        work / "test.c", "-o", binary], check=True)
-        subprocess.run([binary], check=True, timeout=10)
+        for trace in (0, 1):
+            binary = work / "test"
+            subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            *shlex.split(os.getenv("CFLAGS", "-O2")), "-UNDEBUG", "-pthread", f"-DPC5_TRACE={trace}",
+                            work / "test.c", "-o", binary], check=True)
+            subprocess.run([binary], check=True, timeout=10)
 
 
 if __name__ == "__main__":
