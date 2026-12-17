@@ -81,6 +81,8 @@ static unsigned longest_nap;
 static uint64_t sleep_deadline;
 static uint32_t marker, finish_marker;
 static bool race, fail_wait;
+static bool complete_during_sleep;
+static unsigned polls_at_completion;
 static struct radv_ps5_queue *radv_ps5_sync_queue(void) { return &q; }
 static struct radv_ps5_sync *radv_ps5_sync(struct radv_ps5_sync *sync) { return sync; }
 static void mtx_lock(int *lock)
@@ -108,6 +110,11 @@ static void radv_ps5_sleep_us(unsigned us)
     if (us > longest_nap) longest_nap = us;
     now += us * UINT64_C(1000);
     assert(now <= sleep_deadline);
+    if (complete_during_sleep) {
+        complete_during_sleep = false;
+        polls_at_completion = polls;
+        p_atomic_set(&q.completed_seq, q.submitted_seq);
+    }
 }
 static int u_cnd_monotonic_timedwait(int *cond, int *lock, const struct timespec *until)
 {
@@ -395,8 +402,29 @@ static void test_pending_snapshot(void)
     puts("Pending waits: single lock, payload replacement, wrap and host signal passed");
 }
 
+static void test_published_completion(void)
+{
+    reset(6, 7);
+    assert(!radv_ps5_queue_wait_seq(&q, 7, 0));
+    assert(polls == 1 && !naps && !q.lost);
+    marker = 7;
+    assert(radv_ps5_queue_wait_seq(&q, 7, 0));
+    assert(polls == 2 && q.completed_seq == 7);
+    q.lost = 1;
+    assert(!radv_ps5_queue_wait_seq(&q, 7, UINT64_MAX));
+    assert(polls == 2);
+
+    reset(6, 7);
+    complete_during_sleep = true;
+    assert(radv_ps5_queue_wait_seq(&q, 7, now + 10 * MS));
+    assert(!complete_during_sleep && naps == 1 && polls_at_completion > 0);
+    assert(polls == polls_at_completion && q.completed_seq == 7);
+    puts("One expired marker probe, deadline completion, lost priority and peer publication passed");
+}
+
 int main(void)
 {
+    test_published_completion();
     test_pending_snapshot();
     test_poll_generation();
     test_ring_claims();

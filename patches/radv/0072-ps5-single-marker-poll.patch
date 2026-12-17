@@ -1,0 +1,37 @@
+Subject: [PATCH] radv/ps5: consume published completions before flushing the marker
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -313,23 +313,19 @@
+ bool
+ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
+ {
+-   if (p_atomic_read(&queue->lost))
+-      return false;
+-   if (p_atomic_read(&queue->completed_seq) >= seq)
+-      return true;
+-   uint64_t completed = radv_ps5_queue_poll(queue);
+-   if (completed >= seq)
+-      return true;
+-   uint64_t now = os_time_get_nano();
+    unsigned delay_us = RADV_PS5_FIRST_SLEEP_US;
+-   struct radv_ps5_progress progress = {.completed = completed, .since = now};
++   struct radv_ps5_progress progress = {0};
+    for (;;) {
+       if (p_atomic_read(&queue->lost))
+          return false;
+-      completed = radv_ps5_queue_poll(queue);
++      /* A different observer may have published the target while we slept.
++       * Otherwise sample the GPU once before checking the deadline. */
++      if (p_atomic_read(&queue->completed_seq) >= seq)
++         return true;
++      const uint64_t completed = radv_ps5_queue_poll(queue);
+       if (completed >= seq)
+          return true;
+-      now = os_time_get_nano();
++      const uint64_t now = os_time_get_nano();
+       if (now >= abs_timeout_ns)
+          return false;
+       if (completed != progress.completed)
