@@ -1,0 +1,171 @@
+Subject: [PATCH] radv/ps5: recover fragmented tails and report device allocations safely
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -282,8 +282,11 @@
+    return available;
+ }
+ 
+-/* At most this many blocks behind one buffer. */
+-#define RADV_PS5_MAX_BLOCKS 32
++/* Keep the common prefix at 32 extents. In an emergency allow 192
++ * total, plus one flexible tail (3088 bytes of temporary descriptors).
++ * 15 large extents and 175 more of 768 KiB can recover another 131 MiB. */
++#define RADV_PS5_MAX_BLOCKS 192
++#define RADV_PS5_LARGE_BLOCKS 32
+ 
+ /* Under direct-memory pressure, an ordinary buffer can use GPU-visible
+  * anonymous pages for the remainder or the whole buffer. No copy.
+@@ -373,7 +376,7 @@
+       return false;
+    uint8_t *const base = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+ 
+-   while (size && done < bytes && count < RADV_PS5_MAX_BLOCKS) {
++   while (size && done < bytes && count < RADV_PS5_LARGE_BLOCKS) {
+       const uint64_t left = bytes - done;
+       int64_t start = -1, physical = -1;
+       size_t largest = 0;
+@@ -414,10 +417,44 @@
+       done += size;
+       size = bytes - done;
+    }
+-   /* A direct prefix is optional. Placement failures remain fatal.
+-    * The same accounting and rollback cover an all-flexible mapping. */
+-   const uint64_t tail = bytes - done;
+-   if (!map_failed && tail && radv_ps5_flex_tail(base + done, tail)) {
++   /* Keep the default layout whenever possible. If even the flexible
++    * reserve cannot cover the tail, reuse smaller direct extents. The
++    * leading VA and physical alignment stay unchanged. Every new range
++    * uses the same cache type, permissions and exact adjacent address.
++    * Only ordinary non-window buffers enter this function. */
++   const uint64_t prefix = done;
++   const uint64_t step = PS5_KERNEL_DIRECT_ALIGNMENT;
++   uint64_t tail = bytes - done;
++   bool flexible = !map_failed && tail && radv_ps5_flex_tail(base + done, tail);
++   if (!map_failed && !flexible && done && alignment == RADV_PS5_LARGE_BYTES) {
++      while (tail >= step && count < RADV_PS5_MAX_BLOCKS) {
++         int64_t start = -1, physical = -1;
++         size_t largest = 0;
++         last_rc = sceKernelAvailableDirectMemorySize(0, pool, step, &start, &largest);
++         if (last_rc || largest < step)
++            break;
++         size = (largest < tail ? largest : tail) / step * step;
++         last_rc = sceKernelAllocateDirectMemory(0, pool, size, step, RADV_PS5_DIRECT_TYPE, &physical);
++         if (last_rc)
++            break;
++         void *address = base + done;
++         last_rc = sceKernelMapDirectMemory(&address, size, RADV_PS5_PROTECTION, 0, physical, step);
++         if (last_rc || address != base + done) {
++            if (!last_rc && address)
++               sceKernelMunmap(address, size);
++            sceKernelReleaseDirectMemory(physical, size);
++            map_failed = true;
++            break;
++         }
++         blocks[count++] = (struct radv_ps5_block){.physical = physical, .bytes = size};
++         done += size;
++         tail -= size;
++      }
++      if (!map_failed && done > prefix && tail)
++         flexible = radv_ps5_flex_tail(base + done, tail);
++   }
++   const uint64_t small = done - prefix;
++   if (flexible) {
+       blocks[count++] = (struct radv_ps5_block){.physical = -1, .bytes = tail};
+       done += tail;
+    }
+@@ -425,8 +462,8 @@
+    if (!kept) {
+       if (bytes >= (UINT64_C(1) << 20))
+          fprintf(stderr, "radv/ps5: split refused bytes=%" PRIu64 " direct=%" PRIu64
+-                         " blocks=%u map_failed=%d align=%" PRIu64 " first=%zu rc=%#x metadata=%d\n",
+-                 bytes, bytes - tail, count, map_failed, alignment, first_extent, (unsigned)last_rc, done == bytes);
++                         " blocks=%u map_failed=%d align=%" PRIu64 " first=%zu rc=%#x metadata=%d small=%" PRIu64 "\n",
++                 bytes, bytes - tail, count, map_failed, alignment, first_extent, (unsigned)last_rc, done == bytes, small);
+       radv_ps5_blocks_give(base, blocks, count);
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       return false;
+@@ -441,8 +478,8 @@
+       .blocks = kept,
+       .block_count = count,
+    };
+-   fprintf(stderr, "radv/ps5: %" PRIu64 " bytes of device memory taken in %u blocks flex_bytes=%" PRIu64 "\n",
+-           bytes, (unsigned)count, tail);
++   fprintf(stderr, "radv/ps5: %" PRIu64 " bytes of device memory taken in %u blocks flex_bytes=%" PRIu64
++                   " small=%" PRIu64 "\n", bytes, (unsigned)count, tail, small);
+    return true;
+ }
+ 
+diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -18,6 +18,36 @@
+ 
+ #include "vk_debug_utils.h"
+ #include "vk_log.h"
++
++#ifdef RADV_PS5
++#include "winsys/ps5/radv_ps5_winsys_public.h"
++#include <inttypes.h>
++#include <stdio.h>
++
++/* Separate limits leave room for allocation failures after loading.
++ * Sample only rare large requests or errors, outside allocator locks. */
++static void
++radv_ps5_log_allocation(struct radv_device *device, const VkMemoryAllocateInfo *info, VkResult result,
++                        const VkMemoryDedicatedAllocateInfo *dedicated, uint32_t flags, bool internal)
++{
++   static unsigned reports[2];
++   const unsigned failed = result != VK_SUCCESS;
++   if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) >= 64 ||
++       __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) >= 64)
++      return;
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++   const uint32_t heap = info->memoryTypeIndex < pdev->memory_properties.memoryTypeCount ?
++                         pdev->memory_properties.memoryTypes[info->memoryTypeIndex].heapIndex : UINT32_MAX;
++   uint64_t pool, extent, driver;
++   radv_ps5_winsys_heap_usage(&pool, &extent, &driver);
++   fprintf(stderr, "radv/ps5: allocation bytes=%" PRIu64 " type=%u heap=%u flags=%#x kind=%s internal=%u"
++                   " driver=%" PRIu64 " extent=%" PRIu64 " result=%d\n",
++           (uint64_t)info->allocationSize, info->memoryTypeIndex,
++           heap, flags,
++           dedicated && dedicated->image ? "image" : dedicated && dedicated->buffer ? "buffer" : "memory",
++           (unsigned)internal, driver, extent, (int)result);
++}
++#endif
+ 
+ static void
+ radv_device_memory_emit_report(struct radv_device *device, struct radv_device_memory *mem, bool is_alloc,
+@@ -313,13 +343,29 @@
+    *pMem = radv_device_memory_to_handle(mem);
+    radv_rmv_log_heap_create(device, *pMem, is_internal, flags_info ? flags_info->flags : 0);
+ 
++#ifdef RADV_PS5
++   if (pAllocateInfo->allocationSize >= (UINT64_C(128) << 20))
++      radv_ps5_log_allocation(device, pAllocateInfo, result, dedicate_info, flags, is_internal);
++#endif
+    radv_device_memory_emit_report(device, mem, /* is_alloc */ true, result);
+ 
+    return VK_SUCCESS;
+ 
+ fail:
+    radv_free_memory(device, pAllocator, mem);
+-   radv_device_memory_emit_report(device, mem, /* is_alloc */ true, result);
++#ifdef RADV_PS5
++   radv_ps5_log_allocation(device, pAllocateInfo, result, dedicate_info, flags, is_internal);
++#endif
++   /* A failed allocation has no live object or BO. Describe the original
++    * request to the callback without consulting the released storage. */
++   if (device->vk.memory_reports) {
++      const struct radv_physical_device *pdev = radv_device_physical(device);
++      const uint32_t type = pAllocateInfo->memoryTypeIndex;
++      const uint32_t heap = type < pdev->memory_properties.memoryTypeCount ?
++                            pdev->memory_properties.memoryTypes[type].heapIndex : 0;
++      vk_emit_device_memory_report(&device->vk, VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATION_FAILED_EXT,
++                                   0, pAllocateInfo->allocationSize, VK_OBJECT_TYPE_DEVICE_MEMORY, 0, heap);
++   }
+ 
+    return result;
+ }

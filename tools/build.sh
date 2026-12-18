@@ -569,6 +569,7 @@ radv_cache_revision() {
                 f644aad9860decf5fc189d7ed39d4122be8c0695083da0ff1ed110f63dc85d26) ;; # 0075, allocation recovery
                 634d6afccb424e7b0ceeda64ff4b5c080fd358eb560197d4b80eb72f1fa16336) ;; # 0076, UMA budget and placement
                 113c2750a934974d69e6418478b77f70ea4f5e63c98cd058aecdd3558a6124ac) ;; # 0077, completed BO retirement
+                4918c7b4c8cb1c443281056b8acee40b0563f9c53cfd42f641b96e15c1c7183c) ;; # 0078, ordinary BO placement and allocation reports
                 *) continue ;;
             esac
         fi

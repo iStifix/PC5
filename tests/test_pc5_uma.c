@@ -43,6 +43,7 @@ static size_t extents[32], live, flex, mappings;
 static bool reserved;
 #define RADV_PS5_PROTECTION 0
 #define RADV_PS5_DIRECT_TYPE 0
+#define PS5_KERNEL_DIRECT_ALIGNMENT (64u << 10)
 #define RADV_PS5_REGION_BASE (1ull << 36)
 #define RADV_PS5_REGION_BYTES (1ull << 30)
 typedef bool simple_mtx_t;
