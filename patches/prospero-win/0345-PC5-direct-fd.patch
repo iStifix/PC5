@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:59:00 +0700
+Subject: [PATCH] Wine: duplicate same-process file descriptors directly on cache misses
+
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -489,6 +489,7 @@
+         pw_wine_set_remote_kill \
+         pw_wineserver_mutex_backend \
+         pw_wineserver_sync_backend \
++        pw_wineserver_get_handle_fd_v1 \
+         pw_cwd_share_changes \
+         pw_sud_alias_enable
+     python3 "$root/tools/gen_prx_descriptor.py" "$prx/obj/wowprospero_desc.c" __wine_unix_call_funcs
+diff --git a/wine/patches/1174-server-ps5-direct-fd.patch b/wine/patches/1174-server-ps5-direct-fd.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1174-server-ps5-direct-fd.patch
+@@ -0,0 +1,291 @@
++Subject: [PATCH] server: return a local descriptor on same-process cache misses
++
++diff --git a/server/fd.c b/server/fd.c
++--- a/server/fd.c
+++++ b/server/fd.c
++@@ -4026,38 +4026,77 @@
++ #endif
++ }
++
++-/* get a Unix fd to access a file */
+++/* One descriptor with its own lifetime, sharing the server's open file
+++ * description and position. Match wine_server_receive_fd's close-on-exec. */
+++static int duplicate_client_fd( int fd )
+++{
+++    int copy;
+++#ifdef F_DUPFD_CLOEXEC
+++    copy = fcntl( fd, F_DUPFD_CLOEXEC, 0 );
+++    if (copy != -1 || (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP)) return copy;
+++#endif
+++    copy = dup( fd );
+++    if (copy != -1 && fcntl( copy, F_SETFD, FD_CLOEXEC ) == -1)
+++    {
+++        close( copy );
+++        return -1;
+++    }
+++    return copy;
+++}
+++
+++/* The ordinary handler passes NULL and always uses SCM_RIGHTS. Only a
+++ * client with the same descriptor table supplies a local output slot. */
+++void get_client_handle_fd( obj_handle_t handle, struct get_handle_fd_reply *reply, int *local )
+++{
+++    struct fd *fd;
+++    int unix_fd, failed;
+++#ifdef PS5_PARK_FILES
+++    struct ps5_loan *loan = NULL;
+++#endif
+++
+++    if (!(fd = get_handle_fd_obj( current->process, handle, 0 ))) return;
+++    unix_fd = get_unix_fd( fd );
+++#ifdef PS5_PARK_FILES
+++    if (unix_fd != -1) ps5_set_file_cacheable( fd );
+++#endif
+++    reply->cacheable = fd->cacheable;
+++    if (unix_fd == -1) goto done;
+++    reply->type = fd->fd_ops->get_fd_type( fd );
+++    reply->options = fd->options;
+++    reply->access = get_handle_access( current->process, handle );
+++#ifdef PS5_PARK_FILES
+++    if (fd->ps5_file && !fd->cacheable && !(loan = ps5_lend_fd( fd )))
+++    {
+++        set_error( STATUS_NO_MEMORY );
+++        goto done;
+++    }
+++#endif
+++    if (local)
+++    {
+++        *local = duplicate_client_fd( unix_fd );
+++        failed = *local == -1;
+++        if (failed)
+++        {
+++            /* A transient descriptor limit must never poison the cache. */
+++            reply->cacheable = 0;
+++            set_error( STATUS_TOO_MANY_OPENED_FILES );
+++        }
+++    }
+++    else failed = send_client_fd( current->process, unix_fd, handle );
+++#ifdef PS5_PARK_FILES
+++    if (loan)
+++    {
+++        if (failed) ps5_return_loan( loan );
+++        else reply->loan = loan->id;
+++    }
+++#endif
+++done:
+++    release_object( fd );
+++}
+++
++ DECL_HANDLER(get_handle_fd)
++ {
++-    struct fd *fd;
++-
++-    if ((fd = get_handle_fd_obj( current->process, req->handle, 0 )))
++-    {
++-        int unix_fd = get_unix_fd( fd );
++-#ifdef PS5_PARK_FILES
++-        if (unix_fd != -1) ps5_set_file_cacheable( fd );
++-#endif
++-        reply->cacheable = fd->cacheable;
++-        if (unix_fd != -1)
++-        {
++-            reply->type = fd->fd_ops->get_fd_type( fd );
++-            reply->options = fd->options;
++-            reply->access = get_handle_access( current->process, req->handle );
++-#ifdef PS5_PARK_FILES
++-            if (fd->ps5_file && !fd->cacheable)
++-            {
++-                struct ps5_loan *loan = ps5_lend_fd( fd );
++-                if (!loan) set_error( STATUS_NO_MEMORY );
++-                else if (send_client_fd( current->process, unix_fd, req->handle )) ps5_return_loan( loan );
++-                else reply->loan = loan->id;
++-            }
++-            else send_client_fd( current->process, unix_fd, req->handle );
++-#else
++-            send_client_fd( current->process, unix_fd, req->handle );
++-#endif
++-        }
++-        release_object( fd );
++-    }
+++    get_client_handle_fd( req->handle, reply, NULL );
++ }
++
++ /* the client closed a descriptor it was lent */
++diff --git a/server/file.h b/server/file.h
++--- a/server/file.h
+++++ b/server/file.h
++@@ -98,6 +98,7 @@
++ extern unsigned int get_fd_comp_flags( struct fd *fd );
++ extern int is_fd_overlapped( struct fd *fd );
++ extern int get_unix_fd( struct fd *fd );
+++extern void get_client_handle_fd( obj_handle_t handle, struct get_handle_fd_reply *reply, int *local );
++ extern client_ptr_t get_fd_map_address( struct fd *fd );
++ extern void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t size );
++ extern int is_same_file_fd( struct fd *fd1, struct fd *fd2 );
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -859,6 +859,50 @@
++ }
++ #endif
++
+++#ifdef WINE_INPROCESS_SERVER
+++/* Synchronous, caller-owned outputs. A zero return leaves both untouched
+++ * and permits the existing server request plus descriptor socket. */
+++DECLSPEC_EXPORT int pw_wineserver_get_handle_fd_v1( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
+++                                                   struct get_handle_fd_reply *reply, int *local )
+++{
+++    struct thread *thread;
+++    unsigned int saved_error, saved_global_error;
+++    int handled = 0;
+++
+++    if (!teb || !__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE )) return 0;
+++    lock_server_for_client();
+++    saved_global_error = global_error;
+++    if (!__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ) || current || debug_level) goto unlock;
+++    if (!(thread = get_thread_from_id( tid ))) goto unlock;
+++    if (thread->teb == teb && thread->state != TERMINATED && thread->reply_fd &&
+++        !thread->req_toread && !thread->reply_towrite && !thread->req_data && !thread->reply_data &&
+++        thread->unix_pid == getpid())
+++    {
+++        set_current_time();
+++        thread->ps5_last_req = REQ_get_handle_fd;
+++        thread->ps5_last_req_time = monotonic_time;
+++        saved_error = thread->error;
+++        current = thread;
+++        clear_error();
+++        ps5_mutex_server_begin();
+++        memset( reply, 0, sizeof(*reply) );
+++        *local = -1;
+++        get_client_handle_fd( handle, reply, local );
+++        reply->__header.error = thread->error;
+++        thread->error = saved_error;
+++        current = NULL;
+++        ps5_mutex_server_end();
+++        handled = 1;
+++    }
+++    release_object( thread );
+++unlock:
+++    global_error = saved_global_error;
+++    ps5_mutex_server_reconcile();
+++    pthread_mutex_unlock( &inprocess_server_mutex );
+++    return handled;
+++}
+++#endif
+++
++ /* read a request from a thread */
++ void read_request( struct thread *thread )
++ {
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -322,6 +322,8 @@
++ /* the in-process server runs some requests on the calling thread */
++ static int (*call_server_direct)( unsigned int tid, client_ptr_t teb, struct __server_request_info *req );
++ static int (*try_empty_alert)( unsigned int tid, client_ptr_t teb );
+++static int (*get_local_fd)( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
+++                            struct get_handle_fd_reply *reply, int *fd );
++ static int (*try_server_mutex)( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
++                                 int release, unsigned int *status, unsigned int *prev_count );
++ /* Advisory only: a full handle observed to have another type skips the
++@@ -1767,6 +1769,41 @@
++ }
++
++
+++/* Called on a cache miss with fd_cache_mutex held and server signals
+++ * blocked. A missing export, incompatible peer or refused lookup uses
+++ * the complete original transaction, including receipt on fd_socket. */
+++static NTSTATUS request_handle_fd( HANDLE handle, struct get_handle_fd_reply *result, int *fd )
+++{
+++    obj_handle_t h = wine_server_obj_handle( handle );
+++    NTSTATUS status;
+++#ifdef WINE_INPROCESS_SERVER
+++    struct thread_data *data = get_thread_data();
+++    if (get_local_fd && data->tid && get_local_fd( data->tid, inprocess_teb(), h, result, fd ))
+++        return result->__header.error;
+++#endif
+++    SERVER_START_REQ( get_handle_fd )
+++    {
+++        req->handle = h;
+++        status = wine_server_call( req );
+++        *result = *reply;
+++        if (status) result->loan = 0;
+++        if (!status)
+++        {
+++            obj_handle_t received;
+++            *fd = wine_server_receive_fd( &received );
+++            if (*fd == -1)
+++            {
+++                result->cacheable = 0;
+++                status = STATUS_TOO_MANY_OPENED_FILES;
+++            }
+++            else assert( wine_server_ptr_handle(received) == handle );
+++        }
+++    }
+++    SERVER_END_REQ;
+++    return status;
+++}
+++
+++
++ /***********************************************************************
++  *           server_get_unix_fd
++  *
++@@ -1776,7 +1813,6 @@
++                         int *needs_close, enum server_fd_type *type, unsigned int *options )
++ {
++     sigset_t sigset;
++-    obj_handle_t fd_handle;
++     int ret, fd = -1;
++     unsigned int loan = 0;
++     unsigned int access = 0;
++@@ -1795,30 +1831,18 @@
++     ret = get_cached_fd( handle, &fd, type, &access, options );
++     if (ret == STATUS_INVALID_HANDLE)
++     {
++-        SERVER_START_REQ( get_handle_fd )
++-        {
++-            req->handle = wine_server_obj_handle( handle );
++-            if (!(ret = wine_server_call( req )))
++-            {
++-                if (type) *type = reply->type;
++-                if (options) *options = reply->options;
++-                access = reply->access;
++-                loan = reply->loan;
++-                if ((fd = wine_server_receive_fd( &fd_handle )) != -1)
++-                {
++-                    assert( wine_server_ptr_handle(fd_handle) == handle );
++-                    *needs_close = (!reply->cacheable ||
++-                                    !add_fd_to_cache( handle, fd, reply->type,
++-                                                      reply->access, reply->options ));
++-                }
++-                else ret = STATUS_TOO_MANY_OPENED_FILES;
++-            }
++-            else if (reply->cacheable)
++-            {
++-                add_fd_to_cache( handle, ret, FD_TYPE_INVALID, 0, 0 );
++-            }
++-        }
++-        SERVER_END_REQ;
+++        struct get_handle_fd_reply result;
+++        ret = request_handle_fd( handle, &result, &fd );
+++        loan = result.loan;
+++        if (!ret)
+++        {
+++            if (type) *type = result.type;
+++            if (options) *options = result.options;
+++            access = result.access;
+++            *needs_close = (!result.cacheable ||
+++                            !add_fd_to_cache( handle, fd, result.type, access, result.options ));
+++        }
+++        else if (result.cacheable) add_fd_to_cache( handle, ret, FD_TYPE_INVALID, 0, 0 );
++ #if defined(__PROSPERO__) || defined(PS5_PARK_FILES)
++         /* a descriptor that didn't arrive is given back at once */
++         if (loan && fd != -1) ps5_take_loan( fd, loan );
++@@ -2139,6 +2163,7 @@
++     p = getenv( "WINE_PS5_SERVER_DIRECT" );
++     if (!p || strcmp( p, "0" )) call_server_direct = dlsym( module, "pw_wineserver_call_direct" );
++     if (call_server_direct) try_empty_alert = dlsym( module, "pw_wineserver_try_empty_alert" );
+++    if (call_server_direct) get_local_fd = dlsym( module, "pw_wineserver_get_handle_fd_v1" );
++     if (call_server_direct && server_mutex_switch_enabled( "WINE_PS5_MUTEX_FAST", "pw_mutex_fast", 0 ))
++         try_server_mutex = dlsym( module, "pw_wineserver_try_fast_mutex" );
++     if (call_server_direct && server_mutex_switch_enabled( "WINE_PS5_MUTEX_SHARED", "pw_mutex_shared", 1 ))

@@ -1,0 +1,243 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define WINE_INPROCESS_SERVER
+#define PS5_PARK_FILES
+#define DECLSPEC_EXPORT
+#define DECL_HANDLER(name) static void do_##name(const struct name##_request *req, struct name##_reply *reply)
+typedef unsigned int obj_handle_t, HANDLE;
+typedef int NTSTATUS, LONG;
+typedef uint64_t client_ptr_t;
+enum { STATUS_INVALID_HANDLE = 1, STATUS_ACCESS_DENIED, STATUS_TOO_MANY_OPENED_FILES, STATUS_NO_MEMORY };
+enum { FILE_READ_DATA = 1, FILE_WRITE_DATA = 2, FILE_APPEND_DATA = 4 };
+enum { TERMINATED = 2, REQ_get_handle_fd = 7, PS5_LENT_FDS = 16384 };
+enum server_fd_type { FD_TYPE_INVALID, FD_TYPE_FILE };
+struct get_handle_fd_request { obj_handle_t handle; };
+struct get_handle_fd_reply {
+    struct { unsigned int error, reply_size; } __header;
+    int type, cacheable;
+    unsigned int access, options, loan;
+};
+struct thread {
+    unsigned int error, ps5_last_req, ps5_last_req_time;
+    int state, reply_fd, req_toread, reply_towrite, unix_pid;
+    client_ptr_t teb;
+    void *process, *req_data, *reply_data;
+};
+static struct thread thread = {.teb = 19, .reply_fd = 1, .error = 99}, *current;
+static unsigned int global_error = 55, monotonic_time;
+static int inprocess_direct_ok = 1, debug_level, inprocess_server_mutex, fd_cache_mutex;
+static unsigned int sends, receives, returned, cached_errors;
+static int queued = -1, cache = -1, active, refuse_loan, lose_message, refuse_cloexec;
+static LONG ps5_lent_fds[PS5_LENT_FDS];
+static void lock_server_for_client(void) { assert(!inprocess_server_mutex++); }
+static void pthread_mutex_unlock(int *lock) { assert((*lock)-- == 1 && !active); }
+static void ps5_mutex_server_reconcile(void) { assert(inprocess_server_mutex); }
+static void ps5_mutex_server_begin(void) { assert(current && !active++); }
+static void ps5_mutex_server_end(void) { assert(!current && active-- == 1); }
+static struct thread *get_thread_from_id(unsigned tid) { return tid == 10 ? &thread : NULL; }
+static void set_current_time(void) { ++monotonic_time; }
+static void set_error(unsigned error) { current->error = error; }
+static void clear_error(void) { set_error(0); }
+static void release_object(void *obj) { assert(obj); }
+
+struct fd {
+    int unix_fd, cacheable, ps5_file;
+    unsigned int options;
+    struct fd_ops { enum server_fd_type (*get_fd_type)(struct fd *); } *fd_ops;
+};
+static enum server_fd_type get_type(struct fd *fd) { assert(fd); return FD_TYPE_FILE; }
+static struct fd_ops ops = {get_type};
+static struct fd file = {.ps5_file = 1, .options = 17, .fd_ops = &ops};
+static struct fd *get_handle_fd_obj(void *process, HANDLE h, unsigned int access)
+{
+    assert(process == thread.process && !access);
+    if (h == 4) return &file;
+    set_error(STATUS_INVALID_HANDLE);
+    return NULL;
+}
+static int get_unix_fd(struct fd *fd) { return fd->unix_fd; }
+static void ps5_set_file_cacheable(struct fd *fd) { assert(fd == &file); }
+static unsigned get_handle_access(void *process, HANDLE h)
+{
+    assert(process == thread.process && h == 4);
+    return FILE_READ_DATA;
+}
+static struct ps5_loan { unsigned int id; } loan;
+static struct ps5_loan *ps5_lend_fd(struct fd *fd)
+{
+    assert(!loan.id && fd == &file);
+    if (refuse_loan) return NULL;
+    loan.id = returned + 1;
+    return &loan;
+}
+static void ps5_return_loan(struct ps5_loan *p)
+{
+    assert(p == &loan && p->id);
+    p->id = 0;
+    returned++;
+}
+static int send_client_fd(void *process, int fd, HANDLE handle)
+{
+    assert(process == thread.process && handle == 4 && queued == -1);
+    queued = dup(fd);
+    assert(queued >= 0);
+    sends++;
+    return 0;
+}
+
+/* Exercise both platform duplication paths and transient failures. */
+static int client_fcntl(int fd, int operation, int arg)
+{
+    if (operation == F_DUPFD_CLOEXEC && refuse_cloexec) {
+        errno = EINVAL;
+        return -1;
+    }
+    return fcntl(fd, operation, arg);
+}
+#define fcntl client_fcntl
+#include "server.inc"
+#undef fcntl
+
+static int (*get_local_fd)(unsigned, client_ptr_t, obj_handle_t, struct get_handle_fd_reply *, int *);
+static struct thread_data { unsigned tid; } data = {10};
+static struct thread_data *get_thread_data(void) { return &data; }
+static client_ptr_t inprocess_teb(void) { return 19; }
+static unsigned wine_server_obj_handle(HANDLE h) { return h; }
+static HANDLE wine_server_ptr_handle(unsigned h) { return h; }
+#define SERVER_START_REQ(name) do { struct name##_request request, *req = &request; \
+    struct name##_reply response = {0}, *reply = &response;
+#define SERVER_END_REQ } while(0)
+static NTSTATUS pipe_request(struct get_handle_fd_request *req, struct get_handle_fd_reply *reply)
+{
+    current = &thread;
+    unsigned saved = thread.error;
+    clear_error();
+    do_get_handle_fd(req, reply);
+    reply->__header.error = thread.error;
+    thread.error = saved;
+    current = NULL;
+    return reply->__header.error;
+}
+#define wine_server_call(req) pipe_request(req, reply)
+static int wine_server_receive_fd(obj_handle_t *handle)
+{
+    int fd = queued;
+    assert(fd >= 0);
+    queued = -1;
+    *handle = 4;
+    receives++;
+    if (lose_message) { close(fd); return -1; }
+    return fd;
+}
+#define InterlockedExchange(p,v) __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST)
+static void ps5_give_back(unsigned id) { assert(id == loan.id); ps5_return_loan(&loan); }
+static void server_enter_uninterrupted_section(int *mutex, sigset_t *s) { (void)s; assert(!(*mutex)++); }
+static void server_leave_uninterrupted_section(int *mutex, sigset_t *s) { (void)s; assert((*mutex)-- == 1); }
+static int get_cached_fd(HANDLE h, int *fd, enum server_fd_type *type, unsigned *access, unsigned *options)
+{
+    if (h != 4 || cache == -1) return STATUS_INVALID_HANDLE;
+    *fd = cache;
+    *access = FILE_READ_DATA;
+    if (type) *type = FD_TYPE_FILE;
+    if (options) *options = file.options;
+    return 0;
+}
+static int add_fd_to_cache(HANDLE h, int fd, int type, unsigned access, unsigned options)
+{
+    assert(h == 4 && fd_cache_mutex && cache == -1);
+    if (type == FD_TYPE_INVALID) { cached_errors++; return 1; }
+    assert(access == FILE_READ_DATA && options == file.options);
+    cache = fd;
+    return 1;
+}
+#include "client.inc"
+
+static int lookup(HANDLE h, unsigned access, int expected)
+{
+    int fd, needs_close;
+    unsigned options;
+    enum server_fd_type type;
+    int result = server_get_unix_fd(h, access, &fd, &needs_close, &type, &options);
+    assert(result == expected && !current && !fd_cache_mutex && !inprocess_server_mutex);
+    assert(global_error == 55 && thread.error == 99 && sends == receives && queued == -1);
+    if (!expected) {
+        assert(type == FD_TYPE_FILE && options == file.options && fd >= 0 && fd != file.unix_fd);
+        assert(needs_close == !file.cacheable);
+    } else assert(fd == -1 && !loan.id);
+    return fd;
+}
+
+/* The harness limits its own descriptor table to 64 entries. */
+static void test_fd_pressure(void)
+{
+    int held[64], count = 0;
+    while (count < 64) {
+        int fd = dup(file.unix_fd);
+        if (fd == -1) break;
+        held[count++] = fd;
+    }
+    assert(count > 0 && count < 64 && errno == EMFILE);
+    lookup(4, FILE_READ_DATA, STATUS_TOO_MANY_OPENED_FILES);
+    assert(!cached_errors && cache == -1 && sends == 4);
+    while (count) assert(!close(held[--count]));
+}
+
+int main(void)
+{
+    char path[] = "/tmp/pc5-direct-fd-XXXXXX", byte;
+    thread.unix_pid = getpid();
+    file.unix_fd = mkstemp(path);
+    assert(file.unix_fd >= 0 && !unlink(path));
+    assert(write(file.unix_fd, "abc", 3) == 3 && !lseek(file.unix_fd, 0, SEEK_SET));
+    /* Missing export and local refusal both use the ordinary server handler. */
+    server_put_unix_fd(lookup(4, FILE_READ_DATA, 0));
+    assert(sends == 1 && returned == 1);
+    get_local_fd = pw_wineserver_get_handle_fd_v1;
+    thread.unix_pid++;
+    server_put_unix_fd(lookup(4, FILE_READ_DATA, 0));
+    thread.unix_pid--;
+    inprocess_direct_ok = 0;
+    server_put_unix_fd(lookup(4, FILE_READ_DATA, 0));
+    inprocess_direct_ok = 1;
+    thread.teb++;
+    lose_message = 1;
+    lookup(4, FILE_READ_DATA, STATUS_TOO_MANY_OPENED_FILES);
+    lose_message = 0;
+    thread.teb--;
+    assert(sends == 4 && returned == 4);
+    lookup(8, FILE_READ_DATA, STATUS_INVALID_HANDLE);
+    refuse_loan = 1;
+    lookup(4, FILE_READ_DATA, STATUS_NO_MEMORY);
+    refuse_loan = 0;
+    test_fd_pressure();
+    lookup(4, FILE_APPEND_DATA, STATUS_ACCESS_DENIED);
+    assert(returned == 6);
+    for (unsigned i = 0; i < 4096; ++i) {
+        refuse_cloexec = i & 1;
+        int fd = lookup(4, FILE_READ_DATA, 0);
+        assert(loan.id && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        if (!i) assert(read(fd, &byte, 1) == 1 && byte == 'a');
+        server_put_unix_fd(fd);
+        assert(!loan.id && fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    }
+    assert(returned == 4102 && read(file.unix_fd, &byte, 1) == 1 && byte == 'b');
+    file.cacheable = 1;
+    test_fd_pressure();
+    int fd = lookup(4, FILE_READ_DATA, 0);
+    assert(cache == fd && !loan.id && sends == 4);
+    lookup(4, FILE_WRITE_DATA, STATUS_ACCESS_DENIED);
+    assert(fd == lookup(4, FILE_READ_DATA, 0));
+    assert(!close(file.unix_fd) && read(fd, &byte, 1) == 1 && byte == 'c');
+    assert(!close(fd));
+    puts("Wine direct FD: 4096 loans, shared offset, independent close, cache, access, EMFILE and peer fallback passed");
+}
