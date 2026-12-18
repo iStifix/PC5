@@ -14,8 +14,8 @@ def main():
     sync = (root / "sync.c").read_text()
     server = (root / "server.c").read_text()
     start = sync.index("enum ps5_wait_kind {")
-    end = sync.index("\n#endif", sync.index("NTSTATUS ps5_fast_sem_demote(", start))
-    code = [sync[start:end]]
+    end = sync.index("\n}", sync.index("NTSTATUS ps5_fast_sem_demote(", start)) + 2
+    code = [sync[start:end] + "\n"]
     alert = sync.index("union tid_alert_entry\n{")
     lookup = sync.index("static union tid_alert_entry *get_tid_alert_entry(", alert)
     code.append(sync[alert:sync.index("\n}", lookup) + 2])

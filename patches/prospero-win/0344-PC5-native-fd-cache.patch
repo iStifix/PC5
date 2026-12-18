@@ -7,12 +7,31 @@ diff --git a/wine/patches/1173-ntdll-ps5-native-fd-cache.patch b/wine/patches/11
 new file mode 100644
 --- /dev/null
 +++ b/wine/patches/1173-ntdll-ps5-native-fd-cache.patch
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,113 @@
 +Subject: [PATCH] Publish descriptor blocks once and read cached handles without locked RMW
 +
 +diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
 +--- a/dlls/ntdll/unix/server.c
 ++++ b/dlls/ntdll/unix/server.c
++@@ -113,18 +113,6 @@
++ static int initial_cwd = -1;
++ static pid_t server_pid;
++ pthread_mutex_t fd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
++-
++-/* atomically exchange a 64-bit value */
++-static inline LONG64 interlocked_xchg64( LONG64 *dest, LONG64 val )
++-{
++-#ifdef _WIN64
++-    return (LONG64)InterlockedExchangePointer( (void **)dest, (void *)val );
++-#else
++-    LONG64 tmp = *dest;
++-    while (InterlockedCompareExchange64( dest, val, tmp ) != tmp) tmp = *dest;
++-    return tmp;
++-#endif
++-}
++ 
++ #ifdef __GNUC__
++ static void fatal_error( const char *err, ... ) __attribute__((noreturn, format(printf,1,2)));
 +@@ -1615,6 +1615,10 @@
 + #define FD_CACHE_BLOCK_SIZE  (65536 / sizeof(union fd_cache_entry))
 + #define FD_CACHE_ENTRIES     128
