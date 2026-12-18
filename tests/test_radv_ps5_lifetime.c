@@ -67,15 +67,35 @@ struct radv_ps5_bo {
 static struct radv_ps5_queue q = {.reclaim_lock = PTHREAD_MUTEX_INITIALIZER};
 static struct radv_ps5_queue *radv_ps5_queue_peek(void) { return &q; }
 static struct radv_ps5_winsys ws = {.queue = &q};
-static _Thread_local unsigned locked;
+static _Thread_local unsigned locked, acquisitions;
+static _Thread_local bool submit_at_lock;
 static unsigned fail, attempts, released, sparse, waits, unmaps;
-static void simple_mtx_lock(pthread_mutex_t *m) { assert(!locked && !pthread_mutex_lock(m)); locked++; }
+static uint64_t budget, marker_limit = UINT64_MAX, waited_for;
+extern uint64_t radv_ps5_allocated_bytes;
+static void simple_mtx_lock(pthread_mutex_t *m)
+{
+    assert(!locked && !pthread_mutex_lock(m));
+    if (submit_at_lock) {
+        p_atomic_inc(&q.submitted_seq);
+        submit_at_lock = false;
+    }
+    locked++;
+    acquisitions++;
+}
 static void simple_mtx_unlock(pthread_mutex_t *m) { assert(locked && !pthread_mutex_unlock(m)); locked--; }
 static bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t timeout)
 {
-    assert(!locked && timeout == UINT64_MAX && seq <= queue->submitted_seq);
+    assert(!locked && seq <= queue->submitted_seq);
+    assert(timeout > now && timeout - now <= UINT64_C(50000000));
+    waited_for = seq;
     waits++;
     if (queue->lost) return false;
+    if (seq > marker_limit) {
+        assert(marker_limit >= queue->completed_seq);
+        queue->completed_seq = marker_limit;
+        now = timeout;
+        return false;
+    }
     queue->completed_seq = seq;
     return true;
 }
@@ -86,6 +106,8 @@ static bool radv_ps5_memory_alloc(uint64_t size, unsigned align, bool window, st
     p_atomic_add(&attempts, 1);
     if (fail) { fail--; return false; }
     mem->bytes = (size + RADV_PS5_PAGE_BYTES - 1) & ~(RADV_PS5_PAGE_BYTES - 1);
+    if (budget && mem->bytes + p_atomic_read(&radv_ps5_allocated_bytes) > budget)
+        return false;
     mem->cpu = aligned_alloc(window ? RADV_PS5_PAGE_BYTES : 64, mem->bytes);
     mem->physical = window ? 65536 : 0;
     return !!mem->cpu;
@@ -170,15 +192,22 @@ static void lifetime(void)
     radv_ps5_collect_buffers(&q);
     assert(released == 1 && !sparse && !radv_ps5_allocated_bytes && q.reclaim_first == q.submitted_seq);
     fail = 1;
-    struct radeon_winsys_bo *b = create(RADEON_FLAG_REPLAYABLE);
-    assert(attempts == 4 && waits == 1 && sparse == 1 && !q.reclaim_head && !q.reclaim_tail);
+    struct radeon_winsys_bo *b;
+    /* A sparse reservation cannot supply physical storage. */
+    assert(radv_ps5_buffer_create(&ws.base, 64, 64, RADEON_DOMAIN_GTT, RADEON_FLAG_REPLAYABLE, 0, 0, &b) ==
+           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!b && attempts == 3 && !waits && !sparse && q.reclaim_head);
+    fail = 1;
+    radv_ps5_buffer_destroy(&ws.base, create(RADEON_FLAG_VIRTUAL));
+    assert(attempts == 5 && waits == 1 && sparse == 2 && !q.reclaim_head && !q.reclaim_tail);
+    b = create(RADEON_FLAG_REPLAYABLE);
     ++q.submitted_seq;
     radv_ps5_buffer_destroy(&ws.base, b);
     q.lost = true;
     fail = 1;
     assert(radv_ps5_buffer_create(&ws.base, 64, 64, RADEON_DOMAIN_GTT, 0, 0, 0, &b) ==
            VK_ERROR_OUT_OF_DEVICE_MEMORY);
-    assert(!b && waits == 2 && released == 1 && q.reclaim_head && radv_ps5_allocated_bytes == RADV_PS5_PAGE_BYTES);
+    assert(!b && waits == 1 && released == 1 && q.reclaim_head && radv_ps5_allocated_bytes == RADV_PS5_PAGE_BYTES);
     /* A lost queue is not evidence of completion. Advance the simulated marker separately. */
     q.completed_seq = q.submitted_seq;
     radv_ps5_collect_buffers(&q);
@@ -405,6 +434,117 @@ static void window_working_set(void)
     assert(!radv_ps5_allocated_bytes && !ws.allocated_gtt && !q.reclaim_first);
 }
 
+static void completed_retirement(void)
+{
+    assert(!q.reclaim_first && q.completed_seq == q.submitted_seq);
+    struct radeon_winsys_bo *obj = create(RADEON_FLAG_REPLAYABLE);
+    unsigned n = acquisitions;
+    radv_ps5_buffer_destroy(&ws.base, obj);
+    assert(acquisitions == n && !radv_ps5_allocated_bytes);
+    available = UINT64_C(1800) << 20;
+    now += RADV_PS5_READY_CHECK_NS;
+    obj = upload();
+    assert(radv_ps5_bo(obj)->slab);
+    n = acquisitions;
+    radv_ps5_buffer_destroy(&ws.base, obj);
+    assert(acquisitions == n + 1 && q.window_idle);
+    radv_ps5_trim_buffers(&q);
+    obj = create(RADEON_FLAG_REPLAYABLE);
+    ++q.submitted_seq;
+    /* A producer publishes later work after the optimistic loads but
+     * before FIFO insertion. The locked snapshot must include it. */
+    submit_at_lock = true;
+    radv_ps5_buffer_destroy(&ws.base, obj);
+    assert(!submit_at_lock && q.reclaim_first == q.submitted_seq);
+    ++q.completed_seq;
+    radv_ps5_collect_buffers(&q);
+    assert(q.reclaim_head == radv_ps5_bo(obj) && radv_ps5_allocated_bytes == RADV_PS5_PAGE_BYTES);
+    ++q.completed_seq;
+    radv_ps5_collect_buffers(&q);
+    assert(!q.reclaim_head && !radv_ps5_allocated_bytes);
+    puts("RADV retirement: 0 FIFO locks when idle, 1 slab lock, concurrent submit rechecked");
+}
+
+static void pressure(void)
+{
+    const unsigned flags = RADEON_FLAG_REPLAYABLE;
+    struct radeon_winsys_bo *obj;
+    assert(!q.reclaim_head && !radv_ps5_allocated_bytes);
+    available = UINT64_C(1800) << 20;
+    now += RADV_PS5_READY_CHECK_NS;
+    budget = 2 * RADV_PS5_PAGE_BYTES;
+    radv_ps5_buffer_destroy(&ws.base, create(0));
+    assert(q.ready_bytes == RADV_PS5_PAGE_BYTES);
+    marker_limit = q.completed_seq;
+    ++q.submitted_seq;
+    radv_ps5_buffer_destroy(&ws.base, create(flags));
+
+    /* Full pool. A cached page is sufficient even if the GPU stops. */
+    unsigned n = waits, a = attempts;
+    obj = create(flags);
+    assert(waits == n && attempts == a + 2 && !q.ready_bytes && q.reclaim_head);
+    assert(radv_ps5_allocated_bytes == budget);
+    ++q.submitted_seq;
+    radv_ps5_buffer_destroy(&ws.base, obj);
+    /* No marker progress. Never retry or release in-flight pages. */
+    a = attempts;
+    const uint64_t start = now;
+    assert(radv_ps5_buffer_create(&ws.base, 64, 64, RADEON_DOMAIN_GTT, flags, 0, 0, &obj) ==
+           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!obj && !q.lost && now - start == UINT64_C(50000000));
+    assert(waits == ++n && waited_for == marker_limit + 1 && attempts == a + 1);
+    assert(radv_ps5_allocated_bytes == budget && q.reclaim_head != q.reclaim_tail);
+
+    /* The first useful marker suffices. The newer resource stays live. */
+    ++marker_limit;
+    obj = create(flags);
+    assert(waits == ++n && waited_for == marker_limit && q.reclaim_first == q.submitted_seq);
+    assert(radv_ps5_allocated_bytes == budget);
+    ++q.submitted_seq;
+    radv_ps5_buffer_destroy(&ws.base, obj);
+    /* Partial progress by the deadline justifies one retry. */
+    ++marker_limit;
+    a = attempts;
+    assert(radv_ps5_buffer_create(&ws.base, budget, 64, RADEON_DOMAIN_GTT, flags, 0, 0, &obj) ==
+           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!obj && waits == ++n && waited_for == q.submitted_seq && attempts == a + 2);
+    assert(radv_ps5_allocated_bytes == RADV_PS5_PAGE_BYTES && q.reclaim_head == q.reclaim_tail);
+    marker_limit = UINT64_MAX;
+    q.completed_seq = q.submitted_seq;
+    radv_ps5_collect_buffers(&q);
+    assert(!radv_ps5_allocated_bytes);
+
+    /* A cache retry alone may be insufficient. Allow one additional
+     * attempt after the pending page is actually released. */
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_buffer_destroy(&ws.base, create(0));
+    ++q.submitted_seq;
+    radv_ps5_buffer_destroy(&ws.base, create(flags));
+    a = attempts;
+    assert(radv_ps5_buffer_create(&ws.base, budget, 64, RADEON_DOMAIN_GTT, flags, 0, 0, &obj) == VK_SUCCESS);
+    assert(waits == ++n && attempts == a + 3 && !q.reclaim_head && !q.ready_bytes);
+    radv_ps5_buffer_destroy(&ws.base, obj);
+
+    /* No physical slab can be returned until its last live page retires. */
+    budget = RADV_PS5_SLAB_BYTES;
+    now += RADV_PS5_READY_CHECK_NS;
+    struct radeon_winsys_bo *one = upload(), *two = upload();
+    assert(radv_ps5_bo(one)->slab && radv_ps5_bo(one)->slab == radv_ps5_bo(two)->slab);
+    ++q.submitted_seq;
+    radv_ps5_buffer_destroy(&ws.base, one);
+    assert(radv_ps5_buffer_create(&ws.base, 64, 64, RADEON_DOMAIN_GTT, flags, 0, 0, &obj) ==
+           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!obj && waits == n && !radv_ps5_bo(two)->slab->scan_pages);
+    ++q.submitted_seq;
+    radv_ps5_buffer_destroy(&ws.base, two);
+    obj = create(flags);
+    assert(waits == ++n && waited_for == q.submitted_seq && !q.window_partial && !q.reclaim_head);
+    radv_ps5_buffer_destroy(&ws.base, obj);
+    assert(!radv_ps5_allocated_bytes && !ws.allocated_gtt && !q.ready_bytes);
+    budget = 0;
+    puts("RADV pressure: cache first, bounded prefix, partial timeout, slab and retry limits passed");
+}
+
 enum { GFX9, GFX10, GFX10_3, GFX11, GFX12, MAX_DRAW_BUFFERS = 8 };
 struct program { int gfx_level; struct { bool gfx101_hazards; unsigned max_nsa_vgprs; } dev; };
 static bool select_mode(int level, int hazard, unsigned loop_num_cl, struct program *program)
@@ -434,6 +574,8 @@ int main(void)
     reuse();
     window_pages();
     window_working_set();
+    completed_retirement();
+    pressure();
     colors();
     struct program p = {0};
     assert(!select_mode(GFX10_3, GFX10, 2, &p) && p.gfx_level == GFX10_3 && p.dev.max_nsa_vgprs == 5);

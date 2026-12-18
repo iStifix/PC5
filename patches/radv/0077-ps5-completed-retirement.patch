@@ -1,0 +1,24 @@
+Subject: [PATCH] radv/ps5: skip FIFO locking when completion covers all submissions
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -405,6 +405,17 @@
+ radv_ps5_retire_buffer(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo)
+ {
+    bo->ws = NULL;
++   /* Completion is monotonic. Read it first, then the latest publication:
++    * a new submit between these loads can only send us to the locked path.
++    * The submitter never holds reclaim_lock. Once the last owner retires
++    * a BO, future submissions cannot reference it. */
++   const uint64_t complete = p_atomic_read(&queue->completed_seq);
++   if (p_atomic_read(&queue->submitted_seq) <= complete) {
++      radv_ps5_release_buffer(queue, bo);
++      radv_ps5_collect_buffers(queue);
++      return;
++   }
++
+    simple_mtx_lock(&queue->reclaim_lock);
+    /* Sampling inside the lock makes concurrent enqueues monotonic. */
+    bo->reclaim_seq = p_atomic_read(&queue->submitted_seq);

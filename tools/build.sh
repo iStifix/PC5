@@ -566,6 +566,9 @@ radv_cache_revision() {
                 c4637e26c9b2eb96d3b47dd5194a13273c1cbe23f1748c98f53c6da183ba0493) ;; # 0072, host completion polling
                 763bf632b1c47d096e5eccbe248b4f069c6abe1c66f64d6a96330778917cfbe2) ;; # 0073, VideoOut buffer selection
                 5137e682360c5900860f7a7b8b53a12491bbba699c10599e85f1510aed88cfa8) ;; # 0074, sampled AGC host timing
+                f644aad9860decf5fc189d7ed39d4122be8c0695083da0ff1ed110f63dc85d26) ;; # 0075, allocation recovery
+                634d6afccb424e7b0ceeda64ff4b5c080fd358eb560197d4b80eb72f1fa16336) ;; # 0076, UMA budget and placement
+                113c2750a934974d69e6418478b77f70ea4f5e63c98cd058aecdd3558a6124ac) ;; # 0077, completed BO retirement
                 *) continue ;;
             esac
         fi

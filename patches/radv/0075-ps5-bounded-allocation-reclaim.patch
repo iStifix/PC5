@@ -1,0 +1,170 @@
+Subject: [PATCH] radv/ps5: release idle backing before bounded allocation waits
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -121,6 +121,7 @@
+ struct radv_ps5_slab {
+    struct radv_ps5_memory backing;
+    uint64_t available;
++   uint64_t scan_pages; /* scratch under reclaim_lock, only on allocation failure */
+    struct radv_ps5_slab *next, **prev;
+    struct radv_ps5_bo pages[64];
+ };
+@@ -188,11 +189,12 @@
+    return (unsigned)((size - 1) / RADV_PS5_PAGE_BYTES);
+ }
+ 
+-void
+-radv_ps5_trim_buffers(struct radv_ps5_queue *queue)
++static uint64_t
++radv_ps5_trim_ready(struct radv_ps5_queue *queue)
+ {
+    struct radv_ps5_bo *lists[ARRAY_SIZE(queue->ready)];
+    simple_mtx_lock(&queue->reclaim_lock);
++   const uint64_t bytes = queue->ready_bytes;
+    struct radv_ps5_slab *idle = queue->window_idle;
+    queue->window_idle = NULL;
+    queue->window_idle_bytes = 0;
+@@ -213,6 +215,13 @@
+          radv_ps5_free_backing(bo);
+       }
+    }
++   return bytes;
++}
++
++void
++radv_ps5_trim_buffers(struct radv_ps5_queue *queue)
++{
++   radv_ps5_trim_ready(queue);
+ }
+ 
+ /* Probe the largest free extent at most once per interval. It is a
+@@ -416,23 +425,75 @@
+    radv_ps5_collect_buffers(queue);
+ }
+ 
+-/* Bound the retry to a snapshot. New producers cannot extend the wait.
+- * A failed wait never authorizes releasing an outstanding allocation. */
+-static bool
+-radv_ps5_reclaim_for_allocation(struct radv_ps5_queue *queue)
+-{
+-   simple_mtx_lock(&queue->reclaim_lock);
+-   const uint64_t target = queue->reclaim_tail ? queue->reclaim_tail->reclaim_seq : 0;
+-   const bool ready = queue->ready_bytes != 0;
+-   simple_mtx_unlock(&queue->reclaim_lock);
+-   if (!target && !ready)
+-      return false;
+-   if (target && !radv_ps5_queue_wait_seq(queue, target, OS_TIMEOUT_INFINITE))
+-      return false;
+-   radv_ps5_collect_buffers(queue);
+-   radv_ps5_trim_buffers(queue);
+-   return true;
+-}
++/* One cache retry, then at most one short GPU wait for the prefix that
++ * could supply this request. A caller may own resources needed by future
++ * submits. Never wait for the tail or turn pressure into a device stall. */
++#define RADV_PS5_RECLAIM_NS UINT64_C(50000000)
++#define RADV_PS5_RECLAIM_SCAN 4096
++
++static bool
++radv_ps5_reclaim_for_allocation(struct radv_ps5_queue *queue, uint64_t size, enum radeon_bo_flag flags,
++                                 uint64_t replay_address, unsigned *stage)
++{
++   if (*stage >= 2 || p_atomic_read(&queue->lost))
++      return false;
++   if (!*stage) {
++      *stage = 1;
++      if (radv_ps5_trim_ready(queue))
++         return true;
++   }
++   *stage = 2;
++   const uint64_t deadline = os_time_get_nano() + RADV_PS5_RECLAIM_NS;
++   uint64_t first = 0, target = 0, left = size;
++   unsigned scanned = 0;
++   simple_mtx_lock(&queue->reclaim_lock);
++   struct radv_ps5_bo *bo = queue->reclaim_head;
++   for (; bo && scanned < RADV_PS5_RECLAIM_SCAN; bo = bo->reclaim_next, ++scanned) {
++      /* Virtual reservations need the right address space. Sparse BOs
++       * release only VA and cannot replenish the physical pool. */
++      const bool same_space = !((flags ^ bo->flags) & RADEON_FLAG_32BIT);
++      const bool overlap = replay_address && same_space &&
++                           (bo->base.va <= replay_address ? replay_address - bo->base.va < bo->memory.bytes
++                                                          : bo->base.va - replay_address < size);
++      if (flags & RADEON_FLAG_VIRTUAL) {
++         if (!same_space || (replay_address && !overlap))
++            continue;
++      } else if (bo->sparse && !overlap)
++         continue;
++
++      uint64_t bytes = bo->memory.bytes;
++      if (bo->slab) {
++         struct radv_ps5_slab *slab = bo->slab;
++         slab->scan_pages |= UINT64_C(1) << (bo - slab->pages);
++         if ((slab->available | slab->scan_pages) != UINT64_MAX)
++            continue;
++         bytes = RADV_PS5_SLAB_BYTES;
++      }
++      target = bo->reclaim_seq;
++      if (!first)
++         first = target;
++      if (bytes >= left) {
++         bo = bo->reclaim_next;
++         break;
++      }
++      left -= bytes;
++   }
++   for (struct radv_ps5_bo *p = queue->reclaim_head; p != bo; p = p->reclaim_next) {
++      if (p->slab)
++         p->slab->scan_pages = 0;
++   }
++   simple_mtx_unlock(&queue->reclaim_lock);
++   if (!target)
++      return false;
++
++   /* Another collector may win the race. Partial progress at the deadline
++    * is useful too. Only the published hardware marker retires memory. */
++   const bool progress = radv_ps5_queue_wait_seq(queue, target, deadline) ||
++                         p_atomic_read(&queue->completed_seq) >= first;
++   radv_ps5_collect_buffers(queue);
++   const uint64_t ready = radv_ps5_trim_ready(queue);
++   return (progress || ready) && !p_atomic_read(&queue->lost);
++}
+ 
+ static VkResult
+ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
+@@ -440,6 +501,7 @@
+                        struct radeon_winsys_bo **out_bo)
+ {
+    struct radv_ps5_winsys *const ws = radv_ps5_winsys(rws);
++   unsigned reclaim_stage = 0;
+    *out_bo = NULL;
+    radv_ps5_collect_buffers(ws->queue);
+ 
+@@ -451,9 +513,9 @@
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+       const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
+       const bool window32 = flags & RADEON_FLAG_32BIT;
+-      if (!radv_ps5_vrange_reserve(size, window32, replayable, replay_address, &bo->memory) &&
+-          (!radv_ps5_reclaim_for_allocation(ws->queue) ||
+-           !radv_ps5_vrange_reserve(size, window32, replayable, replay_address, &bo->memory))) {
++      while (!radv_ps5_vrange_reserve(size, window32, replayable, replay_address, &bo->memory)) {
++         if (radv_ps5_reclaim_for_allocation(ws->queue, size, flags, replay_address, &reclaim_stage))
++            continue;
+          free(bo);
+          return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       }
+@@ -496,10 +558,10 @@
+    if (!bo)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    bool allocated = reused;
+-   for (unsigned attempt = 0; !allocated; attempt++) {
++   while (!allocated) {
+       allocated = replayable ? radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
+                              : radv_ps5_memory_alloc(size, alignment, window32, &bo->memory);
+-      if (allocated || attempt || !radv_ps5_reclaim_for_allocation(ws->queue))
++      if (allocated || !radv_ps5_reclaim_for_allocation(ws->queue, size, flags, replay_address, &reclaim_stage))
+          break;
+    }
+    if (!allocated) {

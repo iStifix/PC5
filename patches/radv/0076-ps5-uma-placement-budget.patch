@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] radv: size each extent independently and reserve UMA headroom
+
+PC5-Cache-Compatible: yes
+
+Keep the existing total physical charge, including pending buffers. Avoid
+promising concurrent consumers every byte of remaining direct memory.
+Report failed split placement separately from metadata exhaustion.
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -357,9 +357,12 @@
+    struct radv_ps5_block blocks[RADV_PS5_MAX_BLOCKS + 1];
+    bool map_failed = false;
+    uint32_t count = 0;
+-   /* The contiguous attempt already failed. Try a whole aligned prefix
+-    * even for e.g. 2.5 MiB, where rounding half down would give zero. */
+-   uint64_t done = 0, size = (bytes > unit && bytes < 2 * unit) ? unit : bytes / 2 / unit * unit;
++   /* Do not cap every block at half the request. That can waste the
++    * last slot when a single large extent and 31 small ones fit exactly.
++    * A refusal halves this attempt only. A new extent can be larger. */
++   uint64_t done = 0, size = bytes;
++   int32_t last_rc = 0;
++   size_t first_extent = 0;
+ 
+    if (pool <= 0 || !bytes || bytes > RADV_PS5_REGION_BYTES)
+       return false;
+@@ -377,21 +380,30 @@
+ 
+       if (size > left)
+          size = left;
+-      if (sceKernelAvailableDirectMemorySize(0, pool, alignment, &start, &largest) == 0 && largest < size)
+-         size = largest;
++      if (sceKernelAvailableDirectMemorySize(0, pool, alignment, &start, &largest) == 0) {
++         if (!done && size == bytes)
++            first_extent = largest;
++         if (largest < size)
++            size = largest;
++      }
++      /* Avoid retrying an unchanged contiguous request. */
++      if (!done && size == bytes)
++         size = (bytes > unit && bytes < 2 * unit) ? unit : bytes / 2;
+       /* Whole units, so the next block's address keeps the alignment; only
+        * the last may be less. */
+       if (size < left)
+          size = size / unit * unit;
+       if (!size)
+          break;
+-      if (sceKernelAllocateDirectMemory(0, pool, size, alignment, RADV_PS5_DIRECT_TYPE, &physical) != 0) {
+-         size = size / 2 / unit * unit;
++      last_rc = sceKernelAllocateDirectMemory(0, pool, size, alignment, RADV_PS5_DIRECT_TYPE, &physical);
++      if (last_rc != 0) {
++         size = (size > unit && size < 2 * unit) ? unit : size / 2 / unit * unit;
+          continue;
+       }
+       void *address = base + done;
+       int32_t rc = sceKernelMapDirectMemory(&address, size, RADV_PS5_PROTECTION, 0, physical, alignment);
+       if (rc || address != base + done) {
++         last_rc = rc;
+          map_failed = true;
+          if (!rc && address != NULL)
+             sceKernelMunmap(address, size);
+@@ -400,6 +412,7 @@
+       }
+       blocks[count++] = (struct radv_ps5_block){.physical = physical, .bytes = size};
+       done += size;
++      size = bytes - done;
+    }
+    /* A direct prefix is optional. Placement failures remain fatal.
+     * The same accounting and rollback cover an all-flexible mapping. */
+@@ -412,7 +425,8 @@
+    if (!kept) {
+       if (bytes >= (UINT64_C(1) << 20))
+          fprintf(stderr, "radv/ps5: split refused bytes=%" PRIu64 " direct=%" PRIu64
+-                         " blocks=%u map_failed=%d\n", bytes, bytes - tail, count, map_failed);
++                         " blocks=%u map_failed=%d align=%" PRIu64 " first=%zu rc=%#x metadata=%d\n",
++                 bytes, bytes - tail, count, map_failed, alignment, first_extent, (unsigned)last_rc, done == bytes);
+       radv_ps5_blocks_give(base, blocks, count);
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       return false;
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3260,6 +3260,20 @@
+    uint64_t gtt_usage;
+ };
+ 
++#ifdef RADV_PS5
++/* Both heaps draw from this pool. Keep room for concurrent CPU commits,
++ * uploads and temporary render targets. This is an advisory budget only.
++ * The kernel returns one extent, a conservative lower bound under
++ * fragmentation. Never add driver bytes to free physical memory here. */
++static uint64_t
++radv_ps5_budget_usage(uint64_t heap_bytes, uint64_t pool, uint64_t available)
++{
++   uint64_t free_bytes = MIN2(available, MIN2(pool, heap_bytes));
++   uint64_t headroom = MIN2(free_bytes / 2, UINT64_C(1) << 30);
++   return heap_bytes - (free_bytes - headroom);
++}
++#endif
++
+ static void
+ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_heap_info *heap_info)
+ {
+@@ -3275,7 +3289,10 @@
+    radv_ps5_winsys_heap_usage(&pool, &available, &driver);
+    heap_info->allocated_vram = 0;
+    heap_info->allocated_vram_vis = driver;
+-   heap_info->vram_usage = pool - MIN2(available, pool);
++   uint64_t heap_bytes = 0;
++   for (unsigned i = 0; i < pdev->memory_properties.memoryHeapCount; ++i)
++      heap_bytes += pdev->memory_properties.memoryHeaps[i].size;
++   heap_info->vram_usage = radv_ps5_budget_usage(heap_bytes, pool, available);
+    heap_info->vram_vis_usage = heap_info->vram_usage;
+ #endif
+ }
+@@ -3504,6 +3521,11 @@
+ 
+    /* The heapBudget value must be less than or equal to VkMemoryHeap::size for each heap. */
+    for (uint32_t i = 0; i < memory_properties->memoryHeapCount; i++) {
++#ifdef RADV_PS5
++      /* VK_EXT_memory_budget requires a nonzero value for each real heap. */
++      if (!memoryBudget->heapBudget[i])
++         memoryBudget->heapBudget[i] = 1;
++#endif
+       memoryBudget->heapBudget[i] = MIN2(memory_properties->memoryHeaps[i].size, memoryBudget->heapBudget[i]);
+    }
+ 
