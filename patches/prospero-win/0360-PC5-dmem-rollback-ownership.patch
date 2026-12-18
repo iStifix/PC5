@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Retain ownership when aborting a DMEM mapping fails
+
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -143,22 +143,36 @@
+ /* At most this many blocks back one range. */
+ enum { MAX_BLOCKS = 32 };
+
+-/* Mapped blocks given back: their pages reserved again, their direct memory
+- * released. */
+-static void drop_blocks(PwWineDmem *d, const PwWineDmemRun *blocks, unsigned count)
+-{
+-    const PwWineDmemOps *ops = &d->ops;
+-
+-    while (count--) {
+-        (void)ops->unmap(ops->context, blocks[count].address, blocks[count].bytes);
+-        (void)ops->reserve(ops->context, blocks[count].address, blocks[count].bytes);
+-        if (blocks[count].offset != PW_WINE_DMEM_CALLER) {
+-            if (ops->release(ops->context, blocks[count].offset, blocks[count].bytes))
+-                d->stats.failures++;
+-            else
+-                d->stats.releases++;
+-        }
+-    }
++/* Pop the lowest staged slot first. If unmap fails, add_run may
++ * consume this slot but cannot overwrite a pending neighbour. Split
++ * blocks on the stack also have one free slot reserved per mapping.
++ * A retained mapping precludes a MAP_FIXED fallback over this gap. */
++static int drop_blocks(PwWineDmem *d, const PwWineDmemRun *blocks, unsigned count, int uninitialized)
++{
++    const PwWineDmemOps *ops = &d->ops;
++    int retained = 0;
++
++    for (unsigned i = 0; i < count; ++i) {
++        PwWineDmemRun run = blocks[i];
++        if (ops->unmap(ops->context, run.address, run.bytes)) {
++            d->stats.failures++;
++            /* A split can fail before the new writable pages were zeroed.
++             * A later commit reuses retained bytes without another fill. */
++            if (uninitialized && d->zero_fill) memset((void *)run.address, 0, run.bytes);
++            if (ops->protect(ops->context, run.address, run.bytes, 0)) d->stats.failures++;
++            else d->stats.protects++;
++            if (run.offset != PW_WINE_DMEM_CALLER) note_backed(d, run.address, run.bytes, 1);
++            add_run(d, run);
++            retained = 1;
++            continue;
++        }
++        if (ops->reserve(ops->context, run.address, run.bytes)) d->stats.failures++;
++        if (run.offset != PW_WINE_DMEM_CALLER) {
++            if (ops->release(ops->context, run.offset, run.bytes)) d->stats.failures++;
++            else d->stats.releases++;
++        }
++    }
++    return retained;
+ }
+
+ /* A reserved range one block of direct memory refused to back, backed with
+@@ -166,9 +180,9 @@
+  * block in one piece, and a pool split into pieces can hold the whole range
+  * in no one block. The largest free block, when ops tell it, sizes each; a
+  * block refused anyway is halved, down to a page. blocks gets them, mapped:
+- * their count, or 0 with nothing kept. */
+-static unsigned back_blocks(PwWineDmem *d, uintptr_t address, size_t bytes, PwWineDmemRun *blocks,
+-                            PwWineDmemMap map)
++ * their count, 0 on a clean failure, -1 when unmap failed. */
++static int back_blocks(PwWineDmem *d, uintptr_t address, size_t bytes, PwWineDmemRun *blocks,
++                       PwWineDmemMap map, uint32_t slots)
+ {
+     const PwWineDmemOps *ops = &d->ops;
+     const size_t page = ops->page;
+@@ -175,7 +189,7 @@
+     size_t done = 0, limit = bytes, size;
+     unsigned count = 0;
+
+-    while (done < bytes && count < MAX_BLOCKS) {
++    while (done < bytes && count < MAX_BLOCKS && count < slots) {
+         size_t largest = 0;
+         int64_t offset;
+
+@@ -200,9 +214,9 @@
+         blocks[count++] = (PwWineDmemRun){ address + done, size, offset };
+         done += size;
+     }
+-    if (done == bytes) return count;
+-    drop_blocks(d, blocks, count);
+-    return 0;
++    if (done == bytes) return (int)count;
++    if (count == slots) d->stats.table_full++;
++    return drop_blocks(d, blocks, count, 1) ? -1 : 0;
+ }
+
+ /* Back a reserved range that no run touches, with one table entry free. */
+@@ -229,15 +243,10 @@
+         d->stats.maps++;
+         blocks[count++] = (PwWineDmemRun){ address, bytes, offset };
+     } else {
+-        count = back_blocks(d, address, bytes, blocks, map);
+-        /* Each block is a run of its own: past the one free entry, the
+-         * table must hold the others. */
+-        if (count > end - d->run_count) {
+-            d->stats.table_full++;
+-            drop_blocks(d, blocks, count);
+-            count = 0;
+-        }
+-        if (!count) goto failed;
++        int split = back_blocks(d, address, bytes, blocks, map, end - d->run_count);
++        if (split < 0) return -1;
++        if (!split) goto failed;
++        count = (unsigned)split;
+         if (ops->split) ops->split(ops->context, bytes, count);
+     }
+     if (d->zero_fill) memset((void *)address, 0, bytes);
+@@ -244,7 +253,7 @@
+     if (protection != READ_WRITE) {
+         for (unsigned i = 0; i < count; i++)
+             if (ops->protect(ops->context, blocks[i].address, blocks[i].bytes, protection)) {
+-                drop_blocks(d, blocks, count);
++                if (drop_blocks(d, blocks, count, 0)) return -1;
+                 goto failed;
+             }
+         d->stats.protects++;
+@@ -471,7 +480,7 @@
+     }
+     return 0;
+ abort_gaps:
+-    drop_blocks(d, d->runs + pending, d->run_capacity - pending);
++    (void)drop_blocks(d, d->runs + pending, d->run_capacity - pending, 0);
+     return -1;
+ }
+

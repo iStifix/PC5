@@ -21,6 +21,9 @@ def main():
         for name in ("pw_wine_dmem.c", "pw_wine_dmem_ps5.c"):
             (folder / name).write_bytes((src / name).read_bytes())
         # Isolate the historical 0318 comparison in this temporary tree.
+        if "static int drop_blocks(" in (folder / "pw_wine_dmem.c").read_text():
+            subprocess.run(["git", "apply", "--reverse", "--whitespace=nowarn",
+                            patch.with_name("0360-PC5-dmem-rollback-ownership.patch")], cwd=root, check=True)
         # 0357 intentionally stages gaps before changing live protections.
         if "back_gap(" in (folder / "pw_wine_dmem.c").read_text():
             subprocess.run(["git", "apply", "--reverse", "--whitespace=nowarn",

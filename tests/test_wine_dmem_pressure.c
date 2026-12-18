@@ -66,6 +66,59 @@ static void mixed(void)
     assert(!allocated_pages() && !dmem.run_count);
 }
 
+static int reject_unmap(void *ctx, uintptr_t address, size_t bytes)
+{
+    (void)ctx;
+    (void)address;
+    (void)bytes;
+    return -1;
+}
+
+static int checked_release(void *ctx, int64_t offset, size_t bytes)
+{
+    for (size_t i = 0; i < bytes; i += PAGE) assert(!mapped_anywhere(offset + (int64_t)i));
+    return model_release(ctx, offset, bytes);
+}
+
+static void failed_rollback(void)
+{
+    dmem.ops.release = checked_release;
+    dmem.ops.unmap = reject_unmap;
+    dmem.run_capacity = 4;
+    /* Two live pages, two staged gaps and no slot for a third gap.
+     * Recover both staged records even when the table fills exactly. */
+    assert(!pw_wine_dmem_protect(&dmem, at(11), PAGE, 3));
+    assert(!pw_wine_dmem_protect(&dmem, at(13), PAGE, 3));
+    assert(pw_wine_dmem_protect(&dmem, at(10), 5 * PAGE, 3) == -1);
+    assert(prot_of[10] == 0 && prot_of[12] == 0 && state[14] == RESERVED);
+    assert(prot_of[11] == 3 && prot_of[13] == 3 && allocated_pages() == 4);
+    check_consistent();
+    dmem.ops.unmap = model_unmap;
+    assert(!pw_wine_dmem_replace(&dmem, at(10), 5 * PAGE, 0));
+    assert(!allocated_pages() && !dmem.run_count);
+
+    /* Split stopped by a full table before normal zero-fill. A failed
+     * rollback forbids the MAP_FIXED spill and keeps every mapped byte. */
+    largest_block = 1;
+    dmem.run_capacity = 2;
+    dmem.ops.unmap = reject_unmap;
+    dmem.map_gap = spill_once;
+    spills = 0;
+    assert(pw_wine_dmem_protect(&dmem, at(10), 3 * PAGE, 3) == -1);
+    assert(!spills && allocated_pages() == 2 && state[12] == RESERVED);
+    assert(prot_of[10] == 0 && prot_of[11] == 0);
+    check_consistent();
+    dmem.ops.unmap = model_unmap;
+    dmem.map_gap = NULL;
+    largest_block = 0;
+    assert(!pw_wine_dmem_protect(&dmem, at(10), 2 * PAGE, 1));
+    for (size_t i = 0; i < 2 * PAGE; ++i) assert(!*(unsigned char *)(at(10) + i));
+    assert(!pw_wine_dmem_replace(&dmem, at(10), 3 * PAGE, 0));
+    assert(!allocated_pages() && !dmem.run_count);
+    dmem.run_capacity = RUNS;
+    dmem.ops.release = model_release;
+}
+
 static void fragmented(void)
 {
     /* 64 pages free in exactly 32 extents, the largest has 33 pages. */
@@ -95,6 +148,7 @@ int main(int argc, char **argv)
     dmem.ops.largest = largest_extent;
     if (argc == 1 || !strcmp(argv[1], "mixed")) mixed();
     if (argc == 1 || !strcmp(argv[1], "fragmented")) fragmented();
+    if (argc == 1 || !strcmp(argv[1], "rollback")) failed_rollback();
     assert(!close(phys_fd) && !munmap(raw, bytes));
     puts("Wine DMEM pressure passed");
     return 0;
