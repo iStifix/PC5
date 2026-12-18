@@ -69,6 +69,16 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections -
     -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
     tests/test_wine_dmem_views.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_dmem_views"
 "$out/test_wine_dmem_views"
+cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$PW/tests" tests/test_wine_dmem_pressure.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_dmem_pressure"
+"$out/test_wine_dmem_pressure"
+if [[ -f $B/dxvk-source/src/dxvk/dxvk_memory.cpp ]]; then
+    python3 tests/test_dxvk_pressure.py "$B/dxvk-source"
+fi
+if [[ -f $B/PS5_Vulkan/.deps/work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c &&
+      -f $B/vkd3d-proton-source/libs/vkd3d/memory.c && -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/system.c ]]; then
+    CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all" python3 tests/test_pc5_uma.py "$B"
+fi
 for case_name in test_pw_wine_dmem test_pw_wine_dmem_ps5; do
     adapter=()
     if [[ $case_name == test_pw_wine_dmem_ps5 ]]; then
