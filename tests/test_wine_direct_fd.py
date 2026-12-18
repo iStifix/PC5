@@ -22,6 +22,13 @@ def main():
     file = (src / "server/file.c").read_text()
     client = (src / "dlls/ntdll/unix/server.c").read_text()
     signal = (src / "dlls/ntdll/unix/signal_x86_64.c").read_text()
+    # The initial CONTEXT and the later continuation carry the same RIP.
+    # Exercise the actual call in init_syscall_frame before NtContinue.
+    init = function(signal, "void init_syscall_frame(")
+    prepare, redirect = init.split("frame->rip = (ULONG64)pLdrInitializeThunk;", 1)
+    assert "server_finish_bootstrap(" not in init and "set_full_context(" not in redirect
+    startup_call, = [line for line in prepare.splitlines() if "set_full_context( ctx" in line]
+    helper = "static inline NTSTATUS set_full_context("
     symbol = "pw_wineserver_get_handle_fd_v1"
     assert f'get_local_fd = dlsym( module, "{symbol}" )' in client
     with tempfile.TemporaryDirectory(prefix="pc5-direct-fd-") as tmp:
@@ -42,7 +49,9 @@ def main():
             function(client, "static inline int local_io_enabled("),
             function(client, "void server_finish_bootstrap("),
             function(client, "unsigned int server_call_view("),
+            function(signal, helper) if helper in signal else "",
             function(signal, "NTSTATUS signal_set_full_context("),
+            "static void prepare_initial_frame(CONTEXT *ctx) { " + startup_call + " }",
             function(client, "static void ps5_take_loan("),
             function(client, "void server_put_unix_fd("),
             function(client, "static NTSTATUS request_handle_fd("),

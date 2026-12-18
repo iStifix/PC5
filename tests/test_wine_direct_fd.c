@@ -233,6 +233,7 @@ static int add_fd_to_cache(HANDLE h, int fd, int type, unsigned access, unsigned
     return 1;
 }
 typedef int BOOL;
+enum { FALSE = 0, TRUE = 1 };
 typedef uintptr_t ULONG_PTR;
 typedef struct { unsigned ContextFlags; ULONG_PTR Rip; } CONTEXT;
 enum { CONTEXT_CONTROL = 0x100001, CONTEXT_INTEGER = 0x100002 };
@@ -328,6 +329,11 @@ int main(void)
     assert(sends == 1 && returned == 1);
     assert(!server_call_view(&file, 0) && !server_call_view(&file, 1));
     CONTEXT context = {CONTEXT_CONTROL | CONTEXT_INTEGER, 0x1200};
+    prepare_initial_frame(&context);
+    assert(frame.rip == context.Rip && (frame.restore_flags & 3) == 3);
+    assert(!local_io_enabled() && "initial frame precedes LdrInitializeThunk");
+    check_import(file.unix_fd, 0, 1);
+    assert(!server_call_view(&file, 0));
     data.tid++;
     assert(!signal_set_full_context(&context) && !local_io_enabled());
     data.tid--;
