@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:55:00 +0700
+Subject: [PATCH] Wine: route regular reserved and callback-data APCs directly
+
+diff --git a/wine/patches/1172-server-ps5-direct-reserved-apc.patch b/wine/patches/1172-server-ps5-direct-reserved-apc.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1172-server-ps5-direct-reserved-apc.patch
+@@ -0,0 +1,32 @@
++Subject: [PATCH] server: borrow regular user APCs with reserve handles or callback data
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -515,20 +515,21 @@
++     return version == PW_SYNC_BACKEND_VERSION ? &api : NULL;
++ }
++ 
++-/* Only NtQueueApcThreadEx2 with an ordinary, stack-owned user call can
++- * borrow its payload for the synchronous handler. create_apc takes its own
++- * copy before publication. Special APC delivery uses the request channel. */
+++/* create_apc copies this stack payload before associating a reserve or
+++ * queuing the callback. Its context is built later by the receiving thread.
+++ * Special APCs and unknown delivery modes keep the request channel. */
++ static const union apc_call *direct_user_apc( const struct __server_request_info *info )
++ {
++     const union apc_call *call;
++ 
++     if (info->data_count != 1 || info->u.req.request_header.request_size != sizeof(*call) ||
++-        info->data[0].size != sizeof(*call) || info->u.req.queue_apc_request.reserve_handle)
+++        info->u.req.request_header.reply_size || info->data[0].size != sizeof(*call))
++         return NULL;
++     call = (const union apc_call *)info->data[0].ptr;
++     if (!call || (uintptr_t)call % __alignof__(*call) ||
++-        call->type != APC_USER || call->user.flags || !call->user.func) return NULL;
+++        call->type != APC_USER || !call->user.func ||
+++        (call->user.flags & ~SERVER_USER_APC_CALLBACK_DATA_CONTEXT)) return NULL;
++     return call;
++ }
++ 
++ /* The client already invokes system APCs locally on a self reply. Use the

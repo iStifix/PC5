@@ -12,6 +12,7 @@
 
 #define DECLSPEC_EXPORT
 #define __SERVER_MAX_DATA 5
+#define SERVER_USER_APC_CALLBACK_DATA_CONTEXT 0x02
 enum { APC_NONE, APC_USER, APC_ASYNC_IO, APC_VIRTUAL_ALLOC, APC_VIRTUAL_ALLOC_EX,
        APC_VIRTUAL_FREE, APC_VIRTUAL_QUERY, APC_VIRTUAL_PROTECT, APC_VIRTUAL_FLUSH,
        APC_VIRTUAL_LOCK, APC_VIRTUAL_UNLOCK, APC_MAP_VIEW, APC_MAP_VIEW_EX, APC_UNMAP_VIEW,
@@ -842,7 +843,17 @@ int main(int argc, char **argv)
     apc.user.flags = 1;
     run(&info, 1);
     apc.user.flags = 0;
-    info.u.req.queue_apc_request.reserve_handle = 1;
+    info.u.req.queue_apc_request.reserve_handle = 4;
+    borrow = 1;
+    run(&info, 0);
+    info = make_request(REQ_queue_apc, &apc, sizeof(apc));
+    apc.user.flags = SERVER_USER_APC_CALLBACK_DATA_CONTEXT;
+    info.u.req.queue_apc_request.reserve_handle = 4;
+    borrow = 1;
+    run(&info, 0);
+    info = make_request(REQ_queue_apc, &apc, sizeof(apc));
+    apc.user.flags |= 1;
+    info.u.req.queue_apc_request.reserve_handle = 4;
     run(&info, 1);
 
     info = make_request(REQ_unsupported, NULL, 0);
