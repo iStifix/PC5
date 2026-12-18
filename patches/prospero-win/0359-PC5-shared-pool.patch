@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: match physical page reporting to usable direct memory
+
+Avoid advertising the system reservation to applications. Both basic
+information and performance information use the same capacity. Keep VA
+reservation, page protection and the minimum pagefile unchanged.
+---
+diff --git a/wine/patches/1187-ntdll-ps5-shared-pool.patch b/wine/patches/1187-ntdll-ps5-shared-pool.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1187-ntdll-ps5-shared-pool.patch
+@@ -0,0 +1,51 @@
++Subject: [PATCH] ntdll: derive physical capacity and availability from the same pool
++
++diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
++--- a/dlls/ntdll/unix/system.c
+++++ b/dlls/ntdll/unix/system.c
++@@ -2639,13 +2639,13 @@
++ extern int sceKernelAvailableDirectMemorySize( long long start, long long end, size_t alignment,
++                                                long long *start_out, size_t *size_out );
++ 
++-/* The memory a program is told the machine has: the console's 16 GB, as a PC
++- * with that much memory reports it. The FreeBSD figures are refused (the
++- * sysctls) or are a small pool of the process (sysconf): Windows told games
++- * the console had 546 MB with none of it free. */
+++/* Report the physical pool shared by the process and GPU. Flexible
+++ * memory also backs runtime services and is not general-purpose commit
+++ * capacity. Keep the old compatibility fallback for a failed query. */
++ ULONGLONG ps5_total_memory(void)
++ {
++-    return (ULONGLONG)16 << 30;
+++    const size_t pool = sceKernelGetDirectMemorySize();
+++    return pool && pool <= ((ULONGLONG)16 << 30) ? pool : (ULONGLONG)16 << 30;
++ }
++ 
++ /* The free part of the console's direct memory, which every allocation of
++@@ -2677,7 +2677,7 @@
++         return free_bytes;
++     }
++     now.low = 0;
++-    now.high = (long long)sceKernelGetDirectMemorySize();
+++    now.high = (long long)ps5_total_memory();
++     for (;;)
++     {
++         long long start = 0;
++@@ -2685,7 +2685,7 @@
++ 
++         if (now.high - now.low >= (long long)alignment && questions++ < 512 &&
++             !sceKernelAvailableDirectMemorySize( now.low, now.high, alignment, &start, &size ) &&
++-            size && start >= now.low && size <= (unsigned long long)(now.high - start))
+++            size && start >= now.low && start < now.high && size <= (unsigned long long)(now.high - start))
++         {
++             struct range after = { start + (long long)size, now.high };
++ 
++@@ -2857,7 +2857,7 @@
++         /* the console refuses both sysctls: a free figure of 0 makes a program
++          * think the machine is out of memory */
++         totalram = ps5_total_memory();
++-        if (!freeram) freeram = ps5_free_direct_memory();
+++        freeram = ps5_free_direct_memory();
++         if (freeram > totalram) freeram = totalram;
++ #endif
++ #ifdef VM_SWAPUSAGE

@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * cc -O2 -Wall -Wextra -Werror -I"$PW/tests" tests/test_wine_dmem_pressure.c \
+ *    "$PW/wine/ps5/pw_wine_dmem.c" -o /tmp/pc5-dmem-pressure
+ * Reuse the kernel model from the pinned prospero-win source tree. */
+#define main model_main
+#include "test_pw_wine_dmem.c"
+#undef main
+
+static int largest_extent(void *context, size_t *bytes)
+{
+    unsigned best = 0, n = 0;
+    (void)context;
+    for (unsigned p = 0; p < PHYS_PAGES; p++) {
+        n = allocated[p] ? 0 : n + 1;
+        if (n > best) best = n;
+    }
+    *bytes = best * PAGE;
+    return 0;
+}
+
+static unsigned spills;
+static int spill_once(uintptr_t address, size_t bytes, unsigned protection)
+{
+    if (spills++) return -1;
+    assert(bytes == PAGE && state[page_of(address)] == RESERVED);
+    assert(mmap((void *)address, bytes, host_prot(protection),
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == (void *)address);
+    state[page_of(address)] = FOREIGN;
+    return 0;
+}
+
+static void mixed(void)
+{
+    const uintptr_t start = at(10);
+    const size_t span = 3 * PAGE;
+    assert(!pw_wine_dmem_protect(&dmem, at(11), PAGE, 3));
+    *(unsigned char *)at(11) = 0x5a;
+    /* One live page between two holes. Only enough DMEM for the first. */
+    for (unsigned p = 2; p < PHYS_PAGES; p++) allocated[p] = 1;
+    for (unsigned trial = 0; trial < 100; trial++) {
+        assert(pw_wine_dmem_protect(&dmem, start, span, 1) == -1);
+        assert(state[10] == RESERVED && state[12] == RESERVED && !allocated[1]);
+        assert(dmem.run_count == 1 && dmem.stats.backed_bytes == PAGE);
+        assert(prot_of[11] == 3 && *(unsigned char *)at(11) == 0x5a);
+    }
+    allocated[1] = 1;
+    dmem.map_gap = spill_once;
+    assert(pw_wine_dmem_protect(&dmem, start, span, 3) == -1);
+    assert(spills == 2 && state[10] == RESERVED && state[12] == RESERVED);
+    dmem.map_gap = NULL;
+    for (unsigned p = 1; p < PHYS_PAGES; p++) allocated[p] = 0;
+    dmem.run_capacity = 2;
+    assert(pw_wine_dmem_protect(&dmem, start, span, 3) == -1);
+    assert(dmem.stats.table_full && allocated_pages() == 1 && state[10] == RESERVED);
+    dmem.run_capacity = 3;
+    fail_map = 2;
+    assert(pw_wine_dmem_protect(&dmem, start, span, 3) == -1);
+    assert(allocated_pages() == 1 && state[10] == RESERVED && state[12] == RESERVED);
+    fail_protect = 3;
+    assert(pw_wine_dmem_protect(&dmem, start, span, 1) == -1);
+    assert(allocated_pages() == 1 && state[10] == RESERVED && state[12] == RESERVED);
+    assert(!pw_wine_dmem_protect(&dmem, start, span, 1));
+    assert(allocated_pages() == 3 && dmem.run_count == 3 && dmem.stats.backed_bytes == span);
+    assert(!*(unsigned char *)at(10) && *(unsigned char *)at(11) == 0x5a && !*(unsigned char *)at(12));
+    assert(!pw_wine_dmem_replace(&dmem, start, span, 0));
+    assert(!allocated_pages() && !dmem.run_count);
+}
+
+static void fragmented(void)
+{
+    /* 64 pages free in exactly 32 extents, the largest has 33 pages. */
+    for (unsigned p = 33; p < PHYS_PAGES; p++) allocated[p] = p % 2 || p > 94;
+    assert(PHYS_PAGES - allocated_pages() == 64);
+    dmem.run_capacity = 32;
+    dmem.ops.split = model_split;
+    assert(!pw_wine_dmem_protect(&dmem, at(20), 64 * PAGE, 3));
+    assert(split_blocks == 32 && dmem.run_count == 32 && runs[0].bytes == 33 * PAGE);
+    assert(allocated_pages() == PHYS_PAGES && dmem.stats.backed_bytes == 64 * PAGE);
+    assert(!pw_wine_dmem_replace(&dmem, at(20), 64 * PAGE, 0));
+    assert(PHYS_PAGES - allocated_pages() == 64 && !dmem.run_count);
+    memset(allocated, 0, sizeof(allocated));
+    dmem.run_capacity = RUNS;
+}
+
+int main(int argc, char **argv)
+{
+    const size_t bytes = (PAGES + 1) * PAGE;
+    void *raw = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(raw != MAP_FAILED);
+    space = (uint8_t *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
+    phys_fd = memfd_create("pc5-pressure", 0);
+    assert(phys_fd >= 0 && !ftruncate(phys_fd, PHYS_PAGES * PAGE));
+    assert(!pw_wine_dmem_init(&dmem, &ops, runs, RUNS, 1));
+    assert(!pw_wine_dmem_add_region(&dmem, at(0), PAGES * PAGE, 0));
+    dmem.ops.largest = largest_extent;
+    if (argc == 1 || !strcmp(argv[1], "mixed")) mixed();
+    if (argc == 1 || !strcmp(argv[1], "fragmented")) fragmented();
+    assert(!close(phys_fd) && !munmap(raw, bytes));
+    puts("Wine DMEM pressure passed");
+    return 0;
+}

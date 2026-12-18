@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:00:00 +0700
+Subject: [PATCH] Wine: Return idle clean pager storage as anonymous commits consume UMA
+
+diff --git a/wine/patches/1185-ntdll-ps5-file-commit-pressure.patch b/wine/patches/1185-ntdll-ps5-file-commit-pressure.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1185-ntdll-ps5-file-commit-pressure.patch
+@@ -0,0 +1,23 @@
++Subject: [PATCH] ntdll: Sample UMA pressure on private commits under the VM lock
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -291,6 +291,7 @@
++ extern void __wine_ps5_dmem_region( void *base, size_t size );
++ extern size_t __wine_ps5_resident_bytes(void);
+++extern void __wine_ps5_file_commit_pressure( size_t bytes );
++ extern void *__wine_ps5_file_begin( void *base, size_t size, off_t offset, int fd, const char *path );
++ extern int __wine_ps5_file_fault( void *view, const void *address );
++ extern uint64_t __wine_ps5_fault_clock(void);
++ extern int __wine_ps5_file_fault_timed( void *view, const void *addr, pthread_mutex_t *vm,
++@@ -7181,5 +7182,9 @@
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++#ifdef __PROSPERO__
+++    if ((type & MEM_COMMIT) && !(type & MEM_RESET) && !(protect & PAGE_NOACCESS))
+++        __wine_ps5_file_commit_pressure( size );
+++#endif
++
++     if ((type & MEM_RESERVE) || !base)
++     {
++         if (!(status = get_vprot_flags( protect, &vprot, FALSE )))
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -146,3 +146,11 @@
++static int file_same_stat(const struct stat *st, const struct file_cache_view *v, int check_change)
++{
++    return S_ISREG(st->st_mode) && st->st_dev == v->device && st->st_ino == v->inode &&
++           st->st_size == v->length && st->st_mtim.tv_sec == v->modified.tv_sec &&
++           st->st_mtim.tv_nsec == v->modified.tv_nsec && (!check_change ||
++           (st->st_ctim.tv_sec == v->changed.tv_sec && st->st_ctim.tv_nsec == v->changed.tv_nsec));
++}
++
+ static int file_check(int fd, const struct file_cache_view *v, int check_change)
+ {
+     struct stat st;
+@@ -158,7 +166,4 @@
+ #endif
+     } while (ret && errno == EINTR);
+-    return !ret && S_ISREG(st.st_mode) && st.st_dev == v->device &&
+-           st.st_ino == v->inode && st.st_size == v->length &&
+-           st.st_mtim.tv_sec == v->modified.tv_sec && st.st_mtim.tv_nsec == v->modified.tv_nsec &&
+-           (!check_change || (st.st_ctim.tv_sec == v->changed.tv_sec && st.st_ctim.tv_nsec == v->changed.tv_nsec));
++    return !ret && file_same_stat(&st, v, check_change);
+ }
+@@ -344,5 +349,5 @@
+ static void file_park(const struct file_cache_view *v, off_t position, int64_t phys)
+ {
+-    if (parked_count == file_park_limit) file_release_parked();
++    if (parked_count && parked_count >= file_park_limit) file_release_parked();
+     uint16_t id = parked_free;
+     if (id) parked_free = parked[id - 1].next;
+@@ -517,6 +522,82 @@
+     }
+ }
+
++/* Called by NtAllocateVirtualMemory[Ex] under virtual_mutex. Request
++ * length only paces the sample. Recommits can cover resident pages,
++ * so the decision uses free physical bytes from the kernel. A quiet
++ * file stream can otherwise keep its entire budget through an OOM. */
++void __wine_ps5_file_commit_pressure(size_t bytes)
++{
++    enum { WINDOW_BYTES = FILE_WINDOW * FILE_BLOCK };
++    static size_t until_sample = WINDOW_BYTES;
++    if (!parked_head && file_used <= FILE_MIN_SLOTS) return;
++    if (bytes < until_sample) {
++        until_sample -= bytes;
++        return;
++    }
++    until_sample = WINDOW_BYTES;
++    int saved = errno;
++    size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), 768u << 20);
++    if (avail < (768u << 20)) {
++        unsigned budget = FILE_WINDOW;
++        file_park_limit = 0;
++        /* Parked blocks have no users or VA. Retain ownership if the
++         * kernel rejects a release and stop this pass immediately. */
++        while (parked_head && budget) {
++            if (sceKernelReleaseDirectMemory(parked[parked_head - 1].physical, FILE_BLOCK)) {
++                CACHE_ADD(cache_errors, 1);
++                goto done;
++            }
++            file_take_parked(parked_head);
++            --budget;
++        }
++
++        /* Preserve the ordinary working-set floor and the CLOCK hand.
++         * Reclaim only clean data with a verified open source. Skip
++         * readers and recent refaults. Bound the walk even if the
++         * entire cache is busy, with at most four descriptor checks. */
++        if (avail < (512u << 20) && budget) {
++            struct file_cache_view *checked = NULL;
++            unsigned checks = 4;
++            int valid = 0;
++            unsigned scan = file_used < 2 * FILE_WINDOW ? file_used : 2 * FILE_WINDOW;
++            while (scan-- && budget && file_used > FILE_MIN_SLOTS) {
++                struct file_cache_slot *s = &file_slots[file_hand - 1];
++                struct file_cache_view *v = s->view;
++                file_hand = s->next;
++                size_t pos = (size_t)s->index * FILE_BLOCK;
++                if (v->pins || v->fd < 0 || pos + FILE_BLOCK > v->payload) continue;
++                if (s->credit) { --s->credit; continue; }
++                if (v != checked) {
++                    if (!checks) break;
++                    --checks;
++                    checked = v;
++                    struct stat st;
++                    valid = !fstat(v->fd, &st) && file_same_stat(&st, v, 1);
++                }
++                if (!valid) continue;
++                int64_t phys = -1;
++                if (file_drop(s, 1, FILE_BLOCK, &phys) || phys < 0) break;
++                if (sceKernelReleaseDirectMemory(phys, FILE_BLOCK)) {
++                    /* The old VA was revoked. Retain the allocation for
++                     * the next attempt even while parking is disabled. */
++                    file_park(v, v->offset + (off_t)pos, phys);
++                    CACHE_ADD(cache_errors, 1);
++                    break;
++                }
++                --budget;
++            }
++        }
++        /* Leave room for outstanding fills. Restore the budget through
++         * the ordinary high-watermark policy, only on renewed demand. */
++        unsigned occupied = file_used + file_inflight + parked_count;
++        if (avail < (512u << 20) && occupied < file_limit && file_limit > FILE_MIN_SLOTS)
++            file_limit = occupied < FILE_MIN_SLOTS ? FILE_MIN_SLOTS : occupied;
++    }
++done:
++    errno = saved;
++}
++
+ static void file_install(struct file_cache_view *v, unsigned index, size_t bytes, int64_t phys, int recent)
+ {
+     int refault = v->slots[index] != 0;

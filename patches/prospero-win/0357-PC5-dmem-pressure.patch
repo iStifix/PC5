@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: release partial commitments and consume full DMEM extents
+
+When protection spans live mappings and several holes, stage the new
+runs in the unused tail of the existing table until all allocations
+succeed. Return only those holes on failure, including anonymous spill.
+Keep the single-gap path free of staging. Size split allocations from
+the largest available extent before applying geometric backoff.
+
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -152,7 +152,12 @@
+     while (count--) {
+         (void)ops->unmap(ops->context, blocks[count].address, blocks[count].bytes);
+         (void)ops->reserve(ops->context, blocks[count].address, blocks[count].bytes);
+-        (void)ops->release(ops->context, blocks[count].offset, blocks[count].bytes);
++        if (blocks[count].offset != PW_WINE_DMEM_CALLER) {
++            if (ops->release(ops->context, blocks[count].offset, blocks[count].bytes))
++                d->stats.failures++;
++            else
++                d->stats.releases++;
++        }
+     }
+ }
+ 
+@@ -167,21 +172,25 @@
+ {
+     const PwWineDmemOps *ops = &d->ops;
+     const size_t page = ops->page;
+-    size_t done = 0, size = (bytes / 2) & ~(page - 1);
++    size_t done = 0, limit = bytes, size;
+     unsigned count = 0;
+ 
+-    while (done < bytes) {
++    while (done < bytes && count < MAX_BLOCKS) {
+         size_t largest = 0;
+         int64_t offset;
+ 
+-        if (size > bytes - done) size = bytes - done;
+-        if (ops->largest && !ops->largest(ops->context, &largest) && (largest & ~(page - 1)) < size)
++        /* Preserve a large first extent. Halving it unconditionally can
++         * exhaust MAX_BLOCKS even when the free extents fit exactly. */
++        size = bytes - done < limit ? bytes - done : limit;
++        if (ops->largest && !ops->largest(ops->context, &largest) && largest < size)
+             size = largest & ~(page - 1);
+-        if (size < page || count == MAX_BLOCKS) break;
++        if (size == bytes) size = (bytes / 2) & ~(page - 1);
++        if (size < page) break;
+         if (ops->allocate(ops->context, size, &offset)) {
+-            size = (size / 2) & ~(page - 1);
++            limit = (size / 2) & ~(page - 1);
+             continue;
+         }
++        limit = size;
+         d->stats.allocations++;
+         if (map(ops->context, address + done, size, offset)) {
+             (void)ops->release(ops->context, offset, size);
+@@ -197,13 +206,20 @@
+ }
+ 
+ /* Back a reserved range that no run touches, with one table entry free. */
+-static int back(PwWineDmem *d, uintptr_t address, size_t bytes, unsigned protection, PwWineDmemMap map)
++static int back_gap(PwWineDmem *d, uintptr_t address, size_t bytes, unsigned protection,
++                    PwWineDmemMap map, uint32_t *pending)
+ {
+     const PwWineDmemOps *ops = &d->ops;
+     PwWineDmemRun blocks[MAX_BLOCKS];
+     unsigned count = 0;
+     int64_t offset;
+ 
++    const uint32_t end = pending ? *pending : d->run_capacity;
++    if (d->run_count == end) {
++        d->stats.table_full++;
++        d->stats.failures++;
++        return -1;
++    }
+     if (!ops->allocate(ops->context, bytes, &offset)) {
+         d->stats.allocations++;
+         if (map(ops->context, address, bytes, offset)) {
+@@ -216,7 +232,7 @@
+         count = back_blocks(d, address, bytes, blocks, map);
+         /* Each block is a run of its own: past the one free entry, the
+          * table must hold the others. */
+-        if (count && d->run_count + count > d->run_capacity) {
++        if (count > end - d->run_count) {
+             d->stats.table_full++;
+             drop_blocks(d, blocks, count);
+             count = 0;
+@@ -233,6 +249,10 @@
+             }
+         d->stats.protects++;
+     }
++    if (pending) {
++        for (unsigned i = 0; i < count; i++) d->runs[--*pending] = blocks[i];
++        return 0;
++    }
+     note_backed(d, address, bytes, 1);
+     /* Direct memory handed out in order often continues the run before. */
+     for (unsigned i = 0; i < count; i++) add_run(d, blocks[i]);
+@@ -242,7 +262,9 @@
+      * well as this hole. A fixed anonymous map of the whole caller range
+      * would silently erase them. Publish only the newly mapped gap. */
+     if (d->map_gap && !d->map_gap(address, bytes, protection)) {
+-        add_run(d, (PwWineDmemRun){ address, bytes, PW_WINE_DMEM_CALLER });
++        PwWineDmemRun gap = { address, bytes, PW_WINE_DMEM_CALLER };
++        if (pending) d->runs[--*pending] = gap;
++        else add_run(d, gap);
+         d->stats.maps++;
+         return 0;
+     }
+@@ -383,7 +405,7 @@
+     /* If the reservation is refused the range is merely free, and a fixed
+      * map still takes it. */
+     if (d->ops.reserve(d->ops.context, address, bytes)) d->stats.failures++;
+-    status = protection ? back(d, address, bytes, protection, d->ops.map) : 0;
++    status = protection ? back_gap(d, address, bytes, protection, d->ops.map, NULL) : 0;
+     unlock(d);
+     return status;
+ }
+@@ -412,34 +434,44 @@
+ static int protect_locked(PwWineDmem *d, uintptr_t address, size_t bytes, unsigned protection, PwWineDmemMap map)
+ {
+     const uintptr_t high = address + bytes;
+-    uintptr_t at = address;
+-    uint32_t i = first_after(d, address);
++    const uint32_t first = first_after(d, address);
++    uint32_t pending = d->run_capacity;
+ 
+     protection &= 7;
+-    while (at < high) {
+-        if (i < d->run_count && d->runs[i].address <= at) {
+-            uintptr_t to = end_of(&d->runs[i]) < high ? end_of(&d->runs[i]) : high;
+-            if (d->ops.protect(d->ops.context, at, to - at, protection)) goto failed;
+-            d->stats.protects++;
+-            at = to;
+-            i++;
+-        } else {
++    if (first == d->run_count || d->runs[first].address >= high)
++        return protection ? back_gap(d, address, bytes, protection, map, NULL) : 0;
++
++    /* Reserve the unused tail of the caller's own run table for new gaps.
++     * Do not coalesce with live runs or touch their protections until all
++     * allocations succeed. No heap allocation under the VM/run locks. */
++    if (protection && (d->runs[first].address > address || end_of(&d->runs[first]) < high)) {
++        uintptr_t at = address;
++        for (uint32_t i = first; at < high; i++) {
+             uintptr_t to = i < d->run_count && d->runs[i].address < high ? d->runs[i].address : high;
+-            if (protection) {
+-                if (d->run_count + 1 > d->run_capacity) {
+-                    d->stats.table_full++;
+-                    goto failed;
+-                }
+-                if (back(d, at, to - at, protection, map)) return -1;
+-                /* Only a following run needs a fresh index after merging. */
+-                if (to < high) i = first_after(d, to);
+-            }
+-            at = to;
++            if (to > at && back_gap(d, at, to - at, protection, map, &pending)) goto abort_gaps;
++            if (to == high) break;
++            at = end_of(&d->runs[i]);
++        }
++    }
++    for (uint32_t i = first; i < d->run_count && d->runs[i].address < high; i++) {
++        const PwWineDmemRun *run = &d->runs[i];
++        uintptr_t from = run->address > address ? run->address : address;
++        uintptr_t to = end_of(run) < high ? end_of(run) : high;
++        if (d->ops.protect(d->ops.context, from, to - from, protection)) {
++            d->stats.failures++;
++            goto abort_gaps;
+         }
++        d->stats.protects++;
++    }
++    /* Each popped record leaves one slot for add_run, even at capacity. */
++    while (pending < d->run_capacity) {
++        PwWineDmemRun run = d->runs[pending++];
++        if (run.offset != PW_WINE_DMEM_CALLER) note_backed(d, run.address, run.bytes, 1);
++        add_run(d, run);
+     }
+     return 0;
+-failed:
+-    d->stats.failures++;
++abort_gaps:
++    drop_blocks(d, d->runs + pending, d->run_capacity - pending);
+     return -1;
+ }
+ 

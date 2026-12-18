@@ -20,6 +20,11 @@ def main():
         folder.mkdir(parents=True)
         for name in ("pw_wine_dmem.c", "pw_wine_dmem_ps5.c"):
             (folder / name).write_bytes((src / name).read_bytes())
+        # Isolate the historical 0318 comparison in this temporary tree.
+        # 0357 intentionally stages gaps before changing live protections.
+        if "back_gap(" in (folder / "pw_wine_dmem.c").read_text():
+            subprocess.run(["git", "apply", "--reverse", "--whitespace=nowarn",
+                            patch.with_name("0357-PC5-dmem-pressure.patch")], cwd=root, check=True)
         patched = "pw_wine_dmem_protect_piece(" in (folder / "pw_wine_dmem.c").read_text()
         flags = shlex.split(os.environ.get("CFLAGS", "-O2"))
         for which in (int(patched), int(not patched)):

@@ -14,10 +14,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { PAGE = 16384, KERNEL_FIXED = 16, KERNEL_NO_OVERWRITE = 128, MEMORY_TYPE = 12, POOL = 1024 };
+enum { PAGE = 16384, KERNEL_FIXED = 16, KERNEL_NO_OVERWRITE = 128, MEMORY_TYPE = 12, POOL = 2560 };
 static int phys, dmem, state = 1, map_protection = PROT_READ | PROT_WRITE;
 static int occupied[POOL], count, fail_publication, refuse_reservation;
-static int fail_maps, fail_fixed;
+static int fail_maps, fail_fixed, fail_release;
 static unsigned map_attempts;
 static unsigned allocation_calls, released;
 static size_t available;
@@ -36,7 +36,7 @@ static size_t free_bytes_until(size_t pool, size_t threshold)
     assert(pool >= available);
     assert(threshold == (1024u << 20) || threshold == (1024u << 20) + 1u ||
            threshold == (1536u << 20) || threshold == (2056u << 20) ||
-           threshold == (1608u << 20));
+           threshold == (1608u << 20) || threshold == (768u << 20));
     return available > threshold ? threshold : available;
 }
 static int sceKernelAllocateMainDirectMemory(size_t bytes, size_t align, int type, int64_t *offset)
@@ -54,6 +54,7 @@ static int sceKernelAllocateMainDirectMemory(size_t bytes, size_t align, int typ
 }
 static int sceKernelReleaseDirectMemory(int64_t phys_offset, size_t bytes)
 {
+    if (fail_release) return -1;
     released++;
     for (size_t i = 0; i < bytes; i += PAGE) {
         unsigned j = (unsigned)((phys_offset + (int64_t)i) / PAGE);
@@ -111,7 +112,7 @@ static ssize_t pager_pread(int fd, void *dst, size_t size, off_t offset)
     if (mode == BLOCK && offset < io.limit) {
         io.fd = fd;
         assert(!pthread_cond_broadcast(&changed));
-        while (io.mode == BLOCK) assert(!pthread_cond_wait(&changed, &gate));
+        while (io.mode == BLOCK && offset < io.limit) assert(!pthread_cond_wait(&changed, &gate));
     }
     assert(!pthread_mutex_unlock(&gate));
     if (mode == FAIL || (mode == SHORT && call == 1)) {
@@ -460,10 +461,128 @@ static void test_parallel_faults(unsigned char *base, int fd, const char *file)
     puts("parallel faults: independent reads, shared fill, revocation, remap, I/O retry and teardown passed");
 }
 
+static void test_reader_saturation(unsigned char *base, int fd, const char *file)
+{
+    enum { DISTINCT = FILE_READERS + 1, JOIN = FILE_READERS, EXTRA, TOTAL };
+    pthread_t workers[TOTAL];
+    struct fault_request r[TOTAL];
+    alarm(15);
+    assert(!pthread_mutex_init(&vm, NULL));
+    available = 2u << 30;
+    file_limit = FILE_NORMAL_SLOTS;
+    readable = 1;
+    current = __wine_ps5_file_begin(base, (DISTINCT + 1) * FILE_BLOCK, 0, fd, file);
+    assert(current && file_gates == FILE_READERS);
+    block_reads();
+    io.limit = (DISTINCT + 1) * FILE_BLOCK;
+    for (unsigned i = 0; i < TOTAL; ++i) {
+        unsigned block = i == JOIN ? 1 : i == EXTRA ? DISTINCT : i + 1;
+        r[i] = (struct fault_request){base + block * FILE_BLOCK, -1};
+        assert(!pthread_create(&workers[i], NULL, fault_worker, &r[i]));
+        await_reads(i + 1, i == JOIN ? FILE_READERS : block);
+    }
+
+    /* The extra distinct read uses the synchronous fallback. Let it
+     * finish first while the original pool and a joiner are blocked. */
+    assert(pthread_mutex_trylock(&vm) == EBUSY);
+    assert(!pthread_mutex_lock(&gate));
+    io.limit = DISTINCT * FILE_BLOCK;
+    assert(!pthread_cond_broadcast(&changed));
+    assert(!pthread_mutex_unlock(&gate));
+    assert(!pthread_join(workers[EXTRA], NULL) && !r[EXTRA].result);
+    assert(!pthread_mutex_lock(&vm));
+    assert(file_inflight == FILE_READERS && current->pins == FILE_READERS);
+    assert(io.calls == DISTINCT && base[DISTINCT * FILE_BLOCK] == DISTINCT + 1);
+    __wine_ps5_file_end(current);
+    assert(fcntl(io.fd, F_GETFD) >= 0);
+    current = __wine_ps5_file_begin(base, (DISTINCT + 1) * FILE_BLOCK, 32 * FILE_BLOCK, fd, file);
+    assert(current && !__wine_ps5_file_fault(current, base + FILE_BLOCK));
+    assert(base[FILE_BLOCK] == 34);
+    assert(!pthread_mutex_unlock(&vm));
+    resume_reads();
+    for (unsigned i = 0; i <= JOIN; ++i) {
+        assert(!pthread_join(workers[i], NULL) && r[i].result == -EAGAIN);
+    }
+    assert(fcntl(io.fd, F_GETFD) == -1 && errno == EBADF);
+    assert(!file_inflight && !current->pins && file_used == 2 && base[FILE_BLOCK] == 34);
+    for (unsigned i = 0; i < FILE_READERS; ++i)
+        assert(!file_requests[i].refs && !file_requests[i].view);
+    __wine_ps5_file_end(current);
+    current = NULL;
+    assert(!pthread_mutex_destroy(&vm));
+    assert(!count && !file_used && !cache_bytes);
+    check_clock();
+    alarm(0);
+    puts("pager saturation: 16 pending reads and one join survived remap after synchronous overflow");
+}
+
+static void test_commit_pressure(unsigned char *base, int fd, const char *file)
+{
+    enum { SLOTS = POOL * PAGE / FILE_BLOCK, WINDOW = FILE_WINDOW * FILE_BLOCK };
+    _Static_assert(SLOTS == FILE_MIN_SLOTS + FILE_WINDOW, "one reclaim window");
+    int64_t next;
+    available = 2u << 30;
+    file_limit = FILE_NORMAL_SLOTS;
+    file_park_limit = FILE_PARKED;
+    struct file_cache_view *v = __wine_ps5_file_begin(base, SLOTS * FILE_BLOCK, 0, fd, file);
+    assert(v);
+    for (unsigned i = 1; i < SLOTS; ++i)
+        assert(!__wine_ps5_file_fault(v, base + i * FILE_BLOCK));
+    assert(count == POOL && file_used == SLOTS && v->fd >= 0);
+    assert(sceKernelAllocateMainDirectMemory(PAGE, PAGE, MEMORY_TYPE, &next));
+    uint64_t misses = cache_misses, errors = cache_errors;
+    __wine_ps5_file_commit_pressure(WINDOW);
+    assert(count == POOL && file_limit == FILE_NORMAL_SLOTS);
+
+    available = 0;
+    __wine_ps5_file_commit_pressure(WINDOW - PAGE);
+    assert(count == POOL && file_limit == FILE_NORMAL_SLOTS);
+    ++v->pins;
+    __wine_ps5_file_commit_pressure(PAGE);
+    assert(count == POOL && file_limit == SLOTS && !file_park_limit);
+    --v->pins;
+    ++v->changed.tv_sec;
+    __wine_ps5_file_commit_pressure(WINDOW);
+    assert(count == POOL);
+    --v->changed.tv_sec;
+    refuse_reservation = 1;
+    __wine_ps5_file_commit_pressure(WINDOW);
+    assert(count == POOL);
+    refuse_reservation = 0;
+
+    /* The first live block gets a second chance. The second's old VA
+     * must stay revoked even if its physical release fails twice. */
+    struct file_cache_slot *warm = &file_slots[file_hand - 1];
+    warm->credit = FILE_WARM;
+    unsigned warm_index = warm->index, cold = file_slots[warm->next - 1].index;
+    fail_release = 1;
+    __wine_ps5_file_commit_pressure(WINDOW);
+    assert(file_slot_id(v, warm_index) && !file_slot_id(v, cold));
+    assert(parked_count == 1 && count == POOL && cache_bytes == POOL * PAGE);
+    __wine_ps5_file_commit_pressure(WINDOW);
+    assert(parked_count == 1 && count == POOL && cache_errors == errors + 2);
+    fail_release = 0;
+    errno = EDOM;
+    __wine_ps5_file_commit_pressure(WINDOW);
+    assert(errno == EDOM && cache_misses == misses && !parked_count);
+    assert(file_used == FILE_MIN_SLOTS && file_limit == FILE_MIN_SLOTS);
+    assert(file_slot_id(v, warm_index) && base[warm_index * FILE_BLOCK] == warm_index + 1);
+    assert(cache_bytes == POOL * PAGE - WINDOW && (size_t)count * PAGE == cache_bytes);
+    check_clock();
+    assert(!sceKernelAllocateMainDirectMemory(PAGE, PAGE, MEMORY_TYPE, &next));
+    assert(!sceKernelReleaseDirectMemory(next, PAGE));
+    assert(!__wine_ps5_file_fault(v, base + cold * FILE_BLOCK));
+    assert(base[cold * FILE_BLOCK] == cold + 1 && base[(cold + 1) * FILE_BLOCK - 1] == cold + 1);
+    __wine_ps5_file_end(v);
+    assert(!count && !file_used && !cache_bytes);
+    check_clock();
+    puts("commit pressure: reclaimed 8 MiB without a miss, preserved warm blocks and recovered after release failure");
+}
+
 int main(void)
 {
     test_budget();
-    enum { BLOCKS = 96, LENGTH = BLOCKS * FILE_BLOCK + 173 };
+    enum { BLOCKS = 192, LENGTH = BLOCKS * FILE_BLOCK + 173 };
     char tmp[] = "/tmp/pc5-pager-XXXXXX", folder[256], file[512];
     assert(mkdtemp(tmp));
     snprintf(folder, sizeof(folder), "%s/Game Data", tmp);
@@ -596,6 +715,8 @@ int main(void)
     /* A same-size rewrite in the same second invalidates a parked fd. */
     test_parked(base, fd, file);
     test_parallel_faults(base, fd, file);
+    test_reader_saturation(base, fd, file);
+    test_commit_pressure(base, fd, file);
     struct timespec when[2] = {{.tv_sec = 100}, {.tv_sec = 100, .tv_nsec = 1}};
     assert(!futimens(fd, when));
     view = __wine_ps5_file_begin(base, LENGTH, 0, fd, file);
