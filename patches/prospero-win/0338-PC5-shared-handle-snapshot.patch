@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:30:00 +0700
+Subject: [PATCH] Wine: prepare shared sync cells from one locked handle snapshot
+
+Borrow only inside the synchronous server section. Each prepared cell
+keeps its own lifetime references. Publish permissions only after success.
+
+diff --git a/wine/patches/1167-server-ps5-shared-handle-snapshot.patch b/wine/patches/1167-server-ps5-shared-handle-snapshot.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1167-server-ps5-shared-handle-snapshot.patch
+@@ -0,0 +1,168 @@
++Subject: [PATCH] server: resolve shared sync objects and access in one lookup
++
++diff --git a/server/handle.h b/server/handle.h
++--- a/server/handle.h
+++++ b/server/handle.h
++@@ -60,4 +60,9 @@
++ 
++ extern int ps5_is_self_process_handle( obj_handle_t handle, unsigned int access );
++ 
+++#ifdef WINE_INPROCESS_SERVER
+++/* Caller holds the server lock throughout lookup and cell preparation. */
+++extern struct object *ps5_borrow_sync_handle( obj_handle_t handle, unsigned int *access );
+++#endif
+++
++ #endif  /* __WINE_SERVER_HANDLE_H */
++diff --git a/server/handle.c b/server/handle.c
++--- a/server/handle.c
+++++ b/server/handle.c
++@@ -732,6 +732,14 @@
++     if (access) *access = entry->access & ~RESERVED_ALL;
++     return entry->ptr;
++ }
+++
+++/* The active thread owns its pseudo handles, and the locked table owns
+++ * ordinary entries. Cell constructors retain the sync objects they need
+++ * before the caller drops the server lock. No object pointer is cached. */
+++struct object *ps5_borrow_sync_handle( obj_handle_t handle, unsigned int *access )
+++{
+++    return borrow_handle_object( handle, access );
+++}
++ #endif
++ 
++ DECL_HANDLER(get_object_info)
++diff --git a/server/request.h b/server/request.h
++--- a/server/request.h
+++++ b/server/request.h
++@@ -75,8 +75,6 @@
++ extern void ps5_mutex_retire_object( struct object *obj );
++ extern int ps5_describe_mutex_word( struct thread *thread, obj_handle_t handle, struct pw_mutex_word **word,
++                                    unsigned int *token, unsigned int *access );
++-extern int ps5_get_mutex_word( struct thread *thread, obj_handle_t handle, struct pw_mutex_word **word,
++-                              unsigned int *token, unsigned int *access );
++ extern int inprocess_wake_fd;
++ extern int thread_can_fast_mutex( struct thread *thread );
++ extern int thread_try_empty_alert(void);
++diff --git a/server/mutex.c b/server/mutex.c
++--- a/server/mutex.c
+++++ b/server/mutex.c
++@@ -439,27 +439,33 @@
++     return 1;
++ }
++ 
++-/* Server-lock-held cold preparation, native local outputs only. The caller
++- * must validate the thread/TEB, ABI, module readiness and opt-in policy.
++- * No current runtime caller exists, so no cell is activated by this patch.
++- * Narrow policy is experimental until the owner's census proves coverage. */
++-int ps5_get_mutex_word( struct thread *thread, obj_handle_t handle, struct pw_mutex_word **word,
++-                        unsigned int *token, unsigned int *access )
++-{
+++/* Cold lookup under the server lock. Only a permanently ineligible object
+++ * can produce a negative cache entry. The slot is still retryable after
+++ * failed allocation, token acquisition or a server state transition. */
+++int ps5_describe_mutex_word( struct thread *thread, obj_handle_t handle, struct pw_mutex_word **word,
+++                            unsigned int *token, unsigned int *access )
+++{
+++    struct object *obj;
++     struct mutex *mutex;
++     struct mutex_sync *sync;
++     struct ps5_mutex_cell *cell;
+++    unsigned int granted;
++     void *storage;
++-    int ret = 0;
++-    if (!__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ) || thread->state == TERMINATED) return 0;
++-    if (!(mutex = (struct mutex *)get_handle_obj( thread->process, handle, 0, &mutex_ops ))) return 0;
++-    if (!mutex->fast_eligible || mutex->obj.name || mutex->obj.handle_count != 1 ||
++-        mutex->sync->ops != &mutex_sync_ops || !ps5_mutex_thread_token( thread )) goto done;
+++
+++    if (current != thread || !__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ) ||
+++        thread->state == TERMINATED) return PW_MUTEX_LOOKUP_RETRY;
+++    if (!(obj = ps5_borrow_sync_handle( handle, &granted ))) return PW_MUTEX_LOOKUP_RETRY;
+++    if (obj->ops != &mutex_ops) return PW_MUTEX_LOOKUP_NEGATIVE;
+++    mutex = (struct mutex *)obj;
+++    if (!mutex->fast_eligible || obj->name || obj->handle_count != 1 ||
+++        mutex->sync->ops != &mutex_sync_ops) return PW_MUTEX_LOOKUP_NEGATIVE;
++     sync = (struct mutex_sync *)mutex->sync;
++-    if (sync->fast_disabled || (sync->owner && sync->owner->process != thread->process)) goto done;
+++    if (sync->fast_disabled) return PW_MUTEX_LOOKUP_NEGATIVE;
+++    if (!ps5_mutex_thread_token( thread ) || (sync->owner && sync->owner->process != thread->process))
+++        return PW_MUTEX_LOOKUP_RETRY;
++     if (!(cell = sync->fast))
++     {
++-        if (posix_memalign( &storage, 64, sizeof(*cell) )) goto done;
+++        if (posix_memalign( &storage, 64, sizeof(*cell) )) return PW_MUTEX_LOOKUP_RETRY;
++         cell = storage;
++         memset( cell, 0, sizeof(*cell) );
++         cell->word.word = PW_MUTEX_WORD_SLOW;
++@@ -471,35 +477,8 @@
++     }
++     *word = &cell->word;
++     *token = thread->ps5_mutex_token;
++-    *access = get_handle_access( thread->process, handle );
++-    ret = 1;
++-done:
++-    release_object( mutex );
++-    return ret;
++-}
++-
++-/* Negative entries describe a valid, permanently ineligible handle only.
++- * Invalid handles and allocation/readiness/token failures must be retried;
++- * they cannot poison a handle value created later without a preceding close. */
++-int ps5_describe_mutex_word( struct thread *thread, obj_handle_t handle, struct pw_mutex_word **word,
++-                            unsigned int *token, unsigned int *access )
++-{
++-    struct object *obj;
++-    struct mutex *mutex;
++-    int ret = PW_MUTEX_LOOKUP_RETRY;
++-    if (!(obj = get_handle_obj( thread->process, handle, 0, NULL ))) return ret;
++-    if (obj->ops != &mutex_ops) ret = PW_MUTEX_LOOKUP_NEGATIVE;
++-    else
++-    {
++-        mutex = (struct mutex *)obj;
++-        if (!mutex->fast_eligible || obj->name || obj->handle_count != 1 ||
++-            mutex->sync->ops != &mutex_sync_ops || ((struct mutex_sync *)mutex->sync)->fast_disabled)
++-            ret = PW_MUTEX_LOOKUP_NEGATIVE;
++-        else if (ps5_get_mutex_word( thread, handle, word, token, access ))
++-            ret = PW_MUTEX_LOOKUP_READY;
++-    }
++-    release_object( obj );
++-    return ret;
+++    *access = granted;
+++    return PW_MUTEX_LOOKUP_READY;
++ }
++ #endif
++ 
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -464,7 +464,7 @@
++     struct thread *thread;
++     struct object *obj;
++     struct pw_sync_word *cell = NULL;
++-    unsigned int saved_error, saved_global_error;
+++    unsigned int saved_error, saved_global_error, granted;
++     int found, ret = PW_SYNC_LOOKUP_RETRY;
++     if (version != PW_SYNC_BACKEND_VERSION ||
++         !__atomic_load_n(&inprocess_direct_ok, __ATOMIC_ACQUIRE)) return ret;
++@@ -480,19 +480,18 @@
++         current = thread;
++         clear_error();
++         ps5_mutex_server_begin();
++-        if ((obj = get_handle_obj(thread->process, handle, 0, NULL)))
+++        if ((obj = ps5_borrow_sync_handle(handle, &granted)))
++         {
++             found = ps5_get_event_word(thread, obj, &cell);
++             if (!found) found = ps5_get_semaphore_word(thread, obj, &cell);
++             if (found > 0)
++             {
++                 *word = cell;
++-                *access = get_handle_access(thread->process, handle);
+++                *access = granted;
++                 ret = PW_SYNC_LOOKUP_READY;
++             }
++             else if (!found && __atomic_load_n(&inprocess_direct_ok, __ATOMIC_ACQUIRE))
++                 ret = PW_SYNC_LOOKUP_NEGATIVE;
++-            release_object(obj);
++         }
++         current = NULL;
++         ps5_mutex_server_end();
