@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Commit large heap arenas in native pages
+
+diff --git a/wine/patches/1191-ntdll-ps5-large-heap.patch b/wine/patches/1191-ntdll-ps5-large-heap.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1191-ntdll-ps5-large-heap.patch
+@@ -0,0 +1,110 @@
++Subject: [PATCH] ntdll: Return unused whole pages in large heap reservations
++
++diff --git a/dlls/ntdll/heap.c b/dlls/ntdll/heap.c
++--- a/dlls/ntdll/heap.c
+++++ b/dlls/ntdll/heap.c
++@@ -122,7 +122,10 @@
++
++ typedef struct
++ {
++-    SIZE_T __pad[sizeof(SIZE_T) / sizeof(DWORD)];
+++    SIZE_T                committed;  /* bytes backed from the arena base */
+++#ifdef _WIN64
+++    SIZE_T                __pad;
+++#endif
++     struct list           entry;      /* entry in heap large blocks list */
++     SIZE_T                data_size;  /* size of user data */
++     SIZE_T                block_size; /* total size of virtual memory block */
++@@ -993,7 +996,9 @@
++     if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, commit_size, MEM_COMMIT,
++                                            get_protection_type( flags ) )))
++     {
++-        WARN( "Could not commit %#Ix bytes, status %#lx\n", *commit_size, status );
+++        SIZE_T release = 0;
+++        NtFreeVirtualMemory( NtCurrentProcess(), &addr, &release, MEM_RELEASE );
+++        WARN( "Could not commit %#Ix bytes, status %#lx\n", *commit_size, status );
++         return NULL;
++     }
++
++@@ -1001,7 +1006,20 @@
++ }
++
++
++-#define LARGE_BLOCK_SLACK 4096
+++#define LARGE_BLOCK_SLACK 4096
+++#define LARGE_COMMIT_ALIGN 0x4000  /* one PS5 host page */
+++
+++/* Keep the same 64 KiB reservation and the original user slack.
+++ * The block extent includes any extra tail checking or user metadata. */
+++static SIZE_T large_commit_size( SIZE_T size, SIZE_T block_size )
+++{
+++    SIZE_T header = offsetof( ARENA_LARGE, block );
+++    SIZE_T mask = LARGE_COMMIT_ALIGN - 1;
+++
+++    if (size > ~(SIZE_T)0 - sizeof(ARENA_LARGE) - LARGE_BLOCK_SLACK - mask ||
+++        block_size > ~(SIZE_T)0 - header - mask) return 0;
+++    return ROUND_SIZE( max( header + block_size, sizeof(ARENA_LARGE) + size + LARGE_BLOCK_SLACK ), mask );
+++}
++
++ static NTSTATUS heap_allocate_large( struct heap *heap, ULONG flags, SIZE_T block_size,
++                                      SIZE_T size, void **ret )
++@@ -1011,11 +1029,13 @@
++      * a large block (one element more than it allocated) faults when the block ends exactly at
++      * the end of its memory, as a block of a multiple of 64 KiB less the arena's header does;
++      * the same game runs on Windows. */
++-    SIZE_T total_size = ROUND_SIZE( sizeof(*arena) + size + LARGE_BLOCK_SLACK, REGION_ALIGN - 1 );
++-    struct block *block;
++-
++-    if (total_size < size) return STATUS_NO_MEMORY;  /* overflow */
++-    if (!(arena = allocate_region( heap, flags, &total_size, &total_size ))) return STATUS_NO_MEMORY;
+++    SIZE_T committed = large_commit_size( size, block_size );
+++    SIZE_T total_size = ROUND_SIZE( committed, REGION_ALIGN - 1 );
+++    struct block *block;
+++
+++    if (!committed || !total_size) return STATUS_NO_MEMORY;
+++    if (!(arena = allocate_region( heap, flags, &total_size, &committed ))) return STATUS_NO_MEMORY;
+++    arena->committed = committed;
++
++     block = &arena->block;
++     arena->data_size = size;
++@@ -2122,12 +2142,34 @@
++                                    SIZE_T size, SIZE_T *old_size, void **ret )
++ {
++     ARENA_LARGE *large = CONTAINING_RECORD( block, ARENA_LARGE, block );
++-    SIZE_T old_block_size = large->block_size;
++-    *old_size = large->data_size;
++-
++-    if (old_block_size < block_size) return STATUS_NO_MEMORY;
++-
++-    /* FIXME: we could remap zero-pages instead */
+++    SIZE_T old_block_size = large->block_size;
+++    SIZE_T reserved = old_block_size + offsetof( ARENA_LARGE, block );
+++    SIZE_T committed = large_commit_size( size, block_size );
+++    SIZE_T bytes;
+++    void *address;
+++
+++    *old_size = large->data_size;
+++    if (old_block_size < block_size || !committed) return STATUS_NO_MEMORY;
+++    /* An in-place grow may consume slack at the very end of the
+++     * original reservation. Never extend the mapping over a neighbour. */
+++    committed = min( committed, reserved );
+++    if (committed > large->committed)
+++    {
+++        address = (char *)large + large->committed;
+++        bytes = committed - large->committed;
+++        if (NtAllocateVirtualMemory( NtCurrentProcess(), &address, 0, &bytes, MEM_COMMIT,
+++                                     get_protection_type( heap->flags ) ))
+++            return STATUS_NO_MEMORY;
+++        large->committed = committed;
+++    }
+++    else if (committed < large->committed)
+++    {
+++        address = (char *)large + committed;
+++        bytes = large->committed - committed;
+++        if (!NtFreeVirtualMemory( NtCurrentProcess(), &address, &bytes, MEM_DECOMMIT ))
+++            large->committed = committed;
+++    }
+++
++     valgrind_notify_resize( block + 1, *old_size, size );
++     initialize_block( block, *old_size, size, flags );
++
