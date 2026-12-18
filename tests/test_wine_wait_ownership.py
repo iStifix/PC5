@@ -47,6 +47,15 @@ def main():
         for name in ("thread.c", "thread.h"):
             (work / "server" / name).write_bytes((src / "server" / name).read_bytes())
         before = (work / rel).read_text()
+        # Isolate the 0331 comparison from the later queue-free poll in
+        # wait_on_handles. The live poll is covered by test_wine_zero_poll.
+        if "poll_sync_objects(" in before:
+            poll = patch.with_name("0348-PC5-native-zero-poll.patch")
+            diff = poll.read_text().split("@@ -0,0 +1,", 1)[1].splitlines(keepends=True)[1:]
+            subprocess.run(["git", "apply", "--reverse", "--include=server/thread.c", "-"],
+                           cwd=work, input="".join(line[1:] for line in diff),
+                           text=True, check=True, timeout=10)
+            before = (work / rel).read_text()
         reverse = "thread->idle_wait" in before
         args = ["git", "apply", "--whitespace=nowarn"]
         if reverse:

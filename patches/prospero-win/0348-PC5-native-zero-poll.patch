@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:33:00 +0700
+Subject: [PATCH] Wine: Complete eligible zero-time event and semaphore polls without wait registration
+
+diff --git a/wine/patches/1177-server-ps5-native-zero-poll.patch b/wine/patches/1177-server-ps5-native-zero-poll.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1177-server-ps5-native-zero-poll.patch
+@@ -0,0 +1,113 @@
++Subject: [PATCH] Complete eligible zero-time event and semaphore polls without wait registration
++
++diff --git a/server/ps5_sync.h b/server/ps5_sync.h
++--- a/server/ps5_sync.h
+++++ b/server/ps5_sync.h
++@@ -18,6 +18,9 @@
++     struct list pending_entry;
++     int pending;
++ };
+++/* Borrowed until the caller releases the handle's object reference. */
+++extern struct object *ps5_poll_event_sync( struct object *obj );
+++extern struct object *ps5_poll_semaphore_sync( struct object *obj );
++ extern void ps5_sync_enter_slow(struct ps5_sync_cell *cell);
++ extern struct ps5_sync_cell *ps5_sync_prepare(struct object *sync, struct ps5_sync_cell **binding, int *disabled,
++     unsigned int kind, unsigned int maximum, unsigned int (*read_value)(struct object *),
++diff --git a/server/event.c b/server/event.c
++--- a/server/event.c
+++++ b/server/event.c
++@@ -462,6 +462,13 @@
++ }
++ 
++ #ifdef WINE_INPROCESS_SERVER
+++struct object *ps5_poll_event_sync( struct object *obj )
+++{
+++    struct event *owner = (struct event *)obj;
+++    if (obj->ops != &event_ops || owner->sync->ops != &event_sync_ops) return NULL;
+++    return owner->sync;
+++}
+++
++ static unsigned int ps5_event_read_value(struct object *obj)
++ {
++     return ((struct event_sync *)obj)->signaled;
++diff --git a/server/semaphore.c b/server/semaphore.c
++--- a/server/semaphore.c
+++++ b/server/semaphore.c
++@@ -254,6 +254,13 @@
++ }
++ 
++ #ifdef WINE_INPROCESS_SERVER
+++struct object *ps5_poll_semaphore_sync( struct object *obj )
+++{
+++    struct semaphore *owner = (struct semaphore *)obj;
+++    if (obj->ops != &semaphore_ops || owner->sync->ops != &semaphore_sync_ops) return NULL;
+++    return owner->sync;
+++}
+++
++ static unsigned int ps5_semaphore_read_value(struct object *obj)
++ {
++     return ((struct semaphore_sync *)obj)->count;
++diff --git a/server/thread.c b/server/thread.c
++--- a/server/thread.c
+++++ b/server/thread.c
++@@ -1315,6 +1315,40 @@
++     return current->wait ? 1 : 0;
++ }
++ 
+++#ifdef WINE_INPROCESS_SERVER
+++/* No target here may inspect a queue entry, run callbacks or replace its
+++ * sync while the outer request holds the server lock. Only the two exact
+++ * server implementations satisfy that contract. Check every type before
+++ * touching state, so an unsupported tail can take the normal path. */
+++static __attribute__((noinline)) int poll_sync_objects( struct object **objects, unsigned int count )
+++{
+++    struct object *targets[MAXIMUM_WAIT_OBJECTS];
+++    unsigned int i, status = STATUS_TIMEOUT;
+++
+++    for (i = 0; i < count; ++i)
+++    {
+++        targets[i] = ps5_poll_event_sync( objects[i] );
+++        if (!targets[i]) targets[i] = ps5_poll_semaphore_sync( objects[i] );
+++        if (!targets[i]) return 0;
+++    }
+++    start_wait_watchdog();
+++    for (i = 0; i < count; ++i)
+++    {
+++        struct object *sync = targets[i];
+++
+++        /* signaled freezes each observed word through the end of this
+++         * request. No lower index can become ready before consumption. */
+++        if (!sync->ops->signaled( sync, NULL )) continue;
+++        sync->ops->satisfied( sync, NULL );
+++        status = STATUS_WAIT_0 + i;
+++        break;
+++    }
+++    while (count) release_object( objects[--count] );
+++    set_error( status );
+++    return 1;
+++}
+++#endif
+++
++ static int wait_on_handles( const union select_op *select_op, unsigned int count, const obj_handle_t *handles,
++                             int flags, abstime_t when )
++ {
++@@ -1327,7 +1361,18 @@
++         if (!(objects[i] = get_handle_obj( current->process, handles[i], SYNCHRONIZE, NULL )))
++             break;
++ 
++-    if (i == count) return wait_on( select_op, count, objects, flags, when );
+++    if (i == count)
+++    {
+++#ifdef WINE_INPROCESS_SERVER
+++        /* Never take this branch for signal-and-wait, nested or suspended
+++         * callers, pending APCs, or a multi-object WaitAll. */
+++        if (!when && count && flags == SELECT_INTERRUPTIBLE &&
+++            (select_op->op == SELECT_WAIT || (select_op->op == SELECT_WAIT_ALL && count == 1)) &&
+++            thread_can_fast_mutex( current ) && poll_sync_objects( objects, count ))
+++            return 0;
+++#endif
+++        return wait_on( select_op, count, objects, flags, when );
+++    }
++ 
++     while (i > 0) release_object( objects[--i] );
++     return 0;
