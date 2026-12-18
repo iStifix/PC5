@@ -556,6 +556,10 @@ int main(void)
     a.draws->records[1].args.indexed.commandBuffer = &other;
     assert(replay_draws(a.draws) == STATUS_INVALID_PARAMETER && !a.seen && !other.seen);
     a.draws->records[1].args.indexed.commandBuffer = x;
+    a.draws->records[1].code = unix_vkCmdPipelineBarrier;
+    assert(replay_draws(a.draws) == STATUS_INVALID_PARAMETER && !a.seen);
+    a.draws->records[1].code = UINT32_MAX;
+    assert(replay_draws(a.draws) == STATUS_INVALID_PARAMETER && !a.seen);
     a.draws->records[1].code = unix_vkDestroyDevice;
     assert(replay_draws(a.draws) == STATUS_INVALID_PARAMETER && !a.seen);
     a.draws->count = PW_VK_DRAW_MAX + 1;

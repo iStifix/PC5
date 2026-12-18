@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 19:15:00 +0700
+Subject: [PATCH] Vulkan: validate draw batches without a second indirect branch
+
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -188,7 +188,8 @@
+         'VkSampleCountFlagBits', 'VkShaderInstrumentationARM', 'VkStencilFaceFlags',
+         'VkStencilOp', 'VkSubpassContents', 'VkTessellationDomainOrigin',
+     }
+-    members, encoders, checks, handlers, replay = [], [], [], {}, []
++    members, encoders, handlers, replay = [], [], {}, []
++    checked = set(handwritten)
+     for name in recording:
+         if name not in void_names or name not in bodies:
+             continue
+@@ -210,7 +211,7 @@
+         ):
+             members.append(f'        struct {name}_params {name};')
+             encoders.append(f'    case unix_{name}: r->args.{name} = *(const struct {name}_params *)params; break;')
+-            checks.append(f'        case unix_{name}:')
++            checked.add(name)
+             # The value record already has the exact native argument types.
+             # Reuse the checked command buffer and the verified thunk signature.
+             replay.append(f'        case unix_{name}:')
+@@ -219,7 +220,7 @@
+                 replay.append(f'            const struct {name}_params *params = &record->args.{name};')
+             replay.extend([
+                 '            last_index = NULL;',
+-                f'            cb->device->p_{name}(cb->host.command_buffer{suffix});',
++                f'            device->p_{name}(host{suffix});',
+                 '            break;',
+                 '        }',
+             ])
+@@ -233,7 +234,10 @@
+     assert len(handlers) == 302, len(handlers)
+     edit('pw_vk_batch.h', lambda s: once(s, '        /* Generated scalar members */', '\n'.join(members)))
+     edit('pw_vk_draw_pe.h', lambda s: once(s, '    /* Generated scalar encoders */', '\n'.join(encoders)))
+-    edit('pw_vk_batch_unix.c', lambda s: once(s, '        /* Generated scalar preflight */', '\n'.join(checks)))
++    # Generate a byte membership test for the complete batch preflight.
++    assert len(checked) == 136
++    checks = [f'        [unix_{name}] = 1,' for name in sorted(checked)]
++    edit('pw_vk_batch_unix.c', lambda s: once(s, '        /* Generated preflight */', '\n'.join(checks)))
+     edit('pw_vk_batch_unix.c', lambda s: once(s, '        /* Generated scalar replay */', '\n'.join(replay)))
+     print(f'PC5 Vulkan x64: {len(handlers)} direct device calls, {len(members)} additional value records')
+ 
+diff --git a/wine/ps5/vulkan/pw_vk_batch_unix.c b/wine/ps5/vulkan/pw_vk_batch_unix.c
+--- a/wine/ps5/vulkan/pw_vk_batch_unix.c
++++ b/wine/ps5/vulkan/pw_vk_batch_unix.c
+@@ -79,9 +79,15 @@
+ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+ {
+     struct vulkan_command_buffer *cb;
+-    VkCommandBuffer handle;
++    static const unsigned char supported[unix_vkCmdWriteTimestamp2KHR + 1] =
++    {
++        /* Generated preflight */
++    };
++    const struct pw_vk_draw_record *record, *end;
++    const struct vulkan_device *device;
++    VkCommandBuffer handle, host;
+     const struct vkCmdBindIndexBuffer_params *last_index = NULL;
+-    unsigned int i, count = list->count;
++    unsigned int count = list->count;
+     if (!count || count > PW_VK_DRAW_MAX) return STATUS_INVALID_PARAMETER;
+     if (list->tail_args && list->tail_code != unix_vkEndCommandBuffer &&
+         (list->tail_code < unix_vkCmdBeginConditionalRendering2EXT ||
+@@ -94,44 +100,28 @@
+         memcpy(&tail, list->tail_args, sizeof(tail));
+         if (tail != handle) return STATUS_INVALID_PARAMETER;
+     }
+-    for (i = 0; i < count; ++i)
+-    {
+-        const struct pw_vk_draw_record *record = &list->records[i];
++    end = list->records + count;
++    for (record = list->records; record != end; ++record)
++    {
+         VkCommandBuffer current;
+         memcpy(&current, &record->args, sizeof(current));
+-        if (current != handle) return STATUS_INVALID_PARAMETER;
+-        switch (record->code)
+-        {
+-        case unix_vkCmdBindPipeline:
+-        case unix_vkCmdBindIndexBuffer:
+-        case unix_vkCmdDraw:
+-        case unix_vkCmdDrawIndexed:
+-        case unix_vkCmdDrawIndirect:
+-        case unix_vkCmdDrawIndexedIndirect:
+-        case unix_vkCmdDispatch:
+-        case unix_vkCmdPushConstants:
+-        case unix_vkCmdBindDescriptorSets:
+-        case unix_vkCmdBindVertexBuffers:
+-        case unix_vkCmdSetViewport:
+-        case unix_vkCmdSetScissor:
+-        /* Generated scalar preflight */
+-            break;
+-        default:
++        if (current != handle || record->code > unix_vkCmdWriteTimestamp2KHR ||
++            !supported[record->code])
+             return STATUS_INVALID_PARAMETER;
+-        }
+     }
+     /* Each record has the same command buffer. Resolve it once and use
+      * the device dispatch table for the plain, conversion-free calls. */
+     cb = vulkan_command_buffer_from_handle(handle);
+-    for (i = 0; i < count; ++i)
+-    {
+-        const struct pw_vk_draw_record *record = &list->records[i];
++    device = cb->device;
++    host = cb->host.command_buffer;
++    for (record = list->records; record != end; ++record)
++    {
+         switch (record->code)
+         {
+         case unix_vkCmdBindPipeline:
+         {
+             const struct vkCmdBindPipeline_params *params = &record->args.pipeline;
+-            cb->device->p_vkCmdBindPipeline(cb->host.command_buffer, params->pipelineBindPoint,
++            device->p_vkCmdBindPipeline(host, params->pipelineBindPoint,
+                     params->pipeline);
+             break;
+         }
+@@ -143,14 +133,14 @@
+                 last_index->indexType == params->indexType)
+                 break;
+             last_index = params;
+-            cb->device->p_vkCmdBindIndexBuffer(cb->host.command_buffer, params->buffer, params->offset,
++            device->p_vkCmdBindIndexBuffer(host, params->buffer, params->offset,
+                     params->indexType);
+             break;
+         }
+         case unix_vkCmdBindDescriptorSets:
+         {
+             const struct vkCmdBindDescriptorSets_params *params = &record->args.sets;
+-            cb->device->p_vkCmdBindDescriptorSets(cb->host.command_buffer, params->pipelineBindPoint,
++            device->p_vkCmdBindDescriptorSets(host, params->pipelineBindPoint,
+                     params->layout, params->firstSet, params->descriptorSetCount, params->pDescriptorSets,
+                     params->dynamicOffsetCount, params->pDynamicOffsets);
+             break;
+@@ -158,28 +148,28 @@
+         case unix_vkCmdBindVertexBuffers:
+         {
+             const struct vkCmdBindVertexBuffers_params *params = &record->args.vertex;
+-            cb->device->p_vkCmdBindVertexBuffers(cb->host.command_buffer, params->firstBinding,
++            device->p_vkCmdBindVertexBuffers(host, params->firstBinding,
+                     params->bindingCount, params->pBuffers, params->pOffsets);
+             break;
+         }
+         case unix_vkCmdPushConstants:
+         {
+             const struct vkCmdPushConstants_params *params = &record->args.push;
+-            cb->device->p_vkCmdPushConstants(cb->host.command_buffer, params->layout, params->stageFlags,
++            device->p_vkCmdPushConstants(host, params->layout, params->stageFlags,
+                     params->offset, params->size, params->pValues);
+             break;
+         }
+         case unix_vkCmdDraw:
+         {
+             const struct vkCmdDraw_params *params = &record->args.draw;
+-            cb->device->p_vkCmdDraw(cb->host.command_buffer, params->vertexCount, params->instanceCount,
++            device->p_vkCmdDraw(host, params->vertexCount, params->instanceCount,
+                     params->firstVertex, params->firstInstance);
+             break;
+         }
+         case unix_vkCmdDrawIndexed:
+         {
+             const struct vkCmdDrawIndexed_params *params = &record->args.indexed;
+-            cb->device->p_vkCmdDrawIndexed(cb->host.command_buffer, params->indexCount,
++            device->p_vkCmdDrawIndexed(host, params->indexCount,
+                     params->instanceCount, params->firstIndex, params->vertexOffset,
+                     params->firstInstance);
+             break;
+@@ -187,35 +177,35 @@
+         case unix_vkCmdDrawIndirect:
+         {
+             const struct vkCmdDrawIndirect_params *params = &record->args.indirect;
+-            cb->device->p_vkCmdDrawIndirect(cb->host.command_buffer, params->buffer, params->offset,
++            device->p_vkCmdDrawIndirect(host, params->buffer, params->offset,
+                     params->drawCount, params->stride);
+             break;
+         }
+         case unix_vkCmdDrawIndexedIndirect:
+         {
+             const struct vkCmdDrawIndexedIndirect_params *params = &record->args.indirect_indexed;
+-            cb->device->p_vkCmdDrawIndexedIndirect(cb->host.command_buffer, params->buffer,
++            device->p_vkCmdDrawIndexedIndirect(host, params->buffer,
+                     params->offset, params->drawCount, params->stride);
+             break;
+         }
+         case unix_vkCmdDispatch:
+         {
+             const struct vkCmdDispatch_params *params = &record->args.dispatch;
+-            cb->device->p_vkCmdDispatch(cb->host.command_buffer, params->groupCountX, params->groupCountY,
++            device->p_vkCmdDispatch(host, params->groupCountX, params->groupCountY,
+                     params->groupCountZ);
+             break;
+         }
+         case unix_vkCmdSetViewport:
+         {
+             const struct vkCmdSetViewport_params *params = &record->args.viewport;
+-            cb->device->p_vkCmdSetViewport(cb->host.command_buffer, params->firstViewport,
++            device->p_vkCmdSetViewport(host, params->firstViewport,
+                     params->viewportCount, params->pViewports);
+             break;
+         }
+         case unix_vkCmdSetScissor:
+         {
+             const struct vkCmdSetScissor_params *params = &record->args.scissor;
+-            cb->device->p_vkCmdSetScissor(cb->host.command_buffer, params->firstScissor,
++            device->p_vkCmdSetScissor(host, params->firstScissor,
+                     params->scissorCount, params->pScissors);
+             break;
+         }

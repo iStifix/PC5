@@ -36,7 +36,7 @@ def benchmark_code(entries, replay):
     first = replay.rindex("        case unix_vkCmdSetScissor:")
     start = replay.index("\n        }", first) + len("\n        }")
     end = replay.index("\n        }\n    }\n    /* A tail error", start)
-    assert replay[start:end].count("cb->device->p_") == 124
+    assert replay[start:end].count("device->p_") == 124
     previous = replay[:start] + """
         default:
             last_index = NULL;
@@ -122,7 +122,8 @@ def main():
             ", params->" + field for field in values[1:]) + ");"
         branch = part(native, "case unix_" + name + ":", "#else").split("#ifdef _WIN64")[1]
         assert expected in " ".join(branch.split()), name
-        assert expected in " ".join(unix.split()), name
+        direct_call = expected.replace("cb->device->", "device->").replace("cb->host.command_buffer", "host")
+        assert direct_call in " ".join(unix.split()), name
         if index >= 12:
             assert all("*" not in field for field in fields), name
             types.update(field.split()[0] for field in fields[1:] if field.startswith("Vk"))
@@ -151,15 +152,16 @@ def main():
             "VkQueryPool", "VkShaderInstrumentationARM"}
     aliases = [f"typedef {'uint64_t' if t in wide else 'uint32_t'} {t};" for t in sorted(types - known)]
     replay = part(unix, "static NTSTATUS replay_draws(", "#endif")
+    assert sorted(re.findall(r"\[unix_(vkCmd\w+)\] = 1,", replay)) == sorted(names)
     code = "\n".join([
         '#include "draw_types.h"', *aliases,
         part(thunks, "enum unix_call", "};") + "};",
         *(part(thunks, "struct " + name + "_params\n", "};") + "};" for name in names),
         body,
         "static NTSTATUS mock_device(unsigned int, void *);",
-        "struct device {", *members, "};", *stubs,
-        "static struct device driver = {", *functions, "};",
-        "struct vulkan_command_buffer { struct device *device; struct { VkCommandBuffer command_buffer; } host; };",
+        "struct vulkan_device {", *members, "};", *stubs,
+        "static struct vulkan_device driver = {", *functions, "};",
+        "struct vulkan_command_buffer { struct vulkan_device *device; struct { VkCommandBuffer command_buffer; } host; };",
         "static _Thread_local struct vulkan_command_buffer resolved;",
         "static struct vulkan_command_buffer *vulkan_command_buffer_from_handle(VkCommandBuffer handle) {",
         "    resolved.device = &driver; resolved.host.command_buffer = handle; return &resolved; }",
