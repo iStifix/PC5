@@ -10,22 +10,9 @@ diff --git a/wine/patches/1167-server-ps5-shared-handle-snapshot.patch b/wine/pa
 new file mode 100644
 --- /dev/null
 +++ b/wine/patches/1167-server-ps5-shared-handle-snapshot.patch
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,157 @@
 +Subject: [PATCH] server: resolve shared sync objects and access in one lookup
 +
-+diff --git a/server/handle.h b/server/handle.h
-+--- a/server/handle.h
-++++ b/server/handle.h
-+@@ -60,4 +60,9 @@
-+ 
-+ extern int ps5_is_self_process_handle( obj_handle_t handle, unsigned int access );
-+ 
-++#ifdef WINE_INPROCESS_SERVER
-++/* Caller holds the server lock throughout lookup and cell preparation. */
-++extern struct object *ps5_borrow_sync_handle( obj_handle_t handle, unsigned int *access );
-++#endif
-++
-+ #endif  /* __WINE_SERVER_HANDLE_H */
 +diff --git a/server/handle.c b/server/handle.c
 +--- a/server/handle.c
 ++++ b/server/handle.c
@@ -47,12 +34,14 @@ new file mode 100644
 +diff --git a/server/request.h b/server/request.h
 +--- a/server/request.h
 ++++ b/server/request.h
-+@@ -75,8 +75,6 @@
++@@ -75,8 +75,8 @@
 + extern void ps5_mutex_retire_object( struct object *obj );
 + extern int ps5_describe_mutex_word( struct thread *thread, obj_handle_t handle, struct pw_mutex_word **word,
 +                                    unsigned int *token, unsigned int *access );
 +-extern int ps5_get_mutex_word( struct thread *thread, obj_handle_t handle, struct pw_mutex_word **word,
 +-                              unsigned int *token, unsigned int *access );
+++/* Caller holds the server lock throughout lookup and cell preparation. */
+++extern struct object *ps5_borrow_sync_handle( obj_handle_t handle, unsigned int *access );
 + extern int inprocess_wake_fd;
 + extern int thread_can_fast_mutex( struct thread *thread );
 + extern int thread_try_empty_alert(void);
