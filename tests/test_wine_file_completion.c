@@ -15,8 +15,14 @@ enum { FILE_SYNCHRONOUS_IO_ALERT = 16, FILE_SYNCHRONOUS_IO_NONALERT = 32,
 enum { STATUS_INVALID_PARAMETER = 1, BAD_HANDLE, DENIED, NO_MEMORY };
 struct request_header { unsigned req, request_size, reply_size; };
 struct reply_header { unsigned error, reply_size; };
+enum { SECTION_QUERY = 1 };
 struct __server_request_info {
-    struct { struct { struct request_header request_header; } req; } u;
+    struct {
+        union {
+            struct request_header request_header;
+            struct { struct request_header header; unsigned handle, access; } get_mapping_info_request;
+        } req;
+    } u;
     unsigned data_count;
 };
 struct process { unsigned id; };

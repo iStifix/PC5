@@ -13,6 +13,7 @@
 #define DECLSPEC_EXPORT
 #define __SERVER_MAX_DATA 5
 #define SERVER_USER_APC_CALLBACK_DATA_CONTEXT 0x02
+enum { SECTION_QUERY = 1 };
 enum { APC_NONE, APC_USER, APC_ASYNC_IO, APC_VIRTUAL_ALLOC, APC_VIRTUAL_ALLOC_EX,
        APC_VIRTUAL_FREE, APC_VIRTUAL_QUERY, APC_VIRTUAL_PROTECT, APC_VIRTUAL_FLUSH,
        APC_VIRTUAL_LOCK, APC_VIRTUAL_UNLOCK, APC_MAP_VIEW, APC_MAP_VIEW_EX, APC_UNMAP_VIEW,
@@ -55,6 +56,7 @@ union generic_request {
     struct port_request port;
     struct request_header request_header;
     struct { struct request_header header; unsigned int handle, reserve_handle; } queue_apc_request;
+    struct { struct request_header header; unsigned int handle, access; } get_mapping_info_request;
     struct select_request select_request;
     uint64_t pad[8];
 };

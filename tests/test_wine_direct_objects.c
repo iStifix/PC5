@@ -13,8 +13,14 @@ typedef uint32_t obj_handle_t;
 typedef int64_t timeout_t, abstime_t;
 struct request_header { unsigned int req, request_size, reply_size; };
 struct reply_header { unsigned int error, reply_size; };
+enum { SECTION_QUERY = 1 };
 struct __server_request_info {
-    struct { struct { struct request_header request_header; } req; } u;
+    struct {
+        union {
+            struct request_header request_header;
+            struct { struct request_header header; unsigned handle, access; } get_mapping_info_request;
+        } req;
+    } u;
     unsigned int data_count;
 };
 

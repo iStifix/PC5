@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:56:00 +0700
+Subject: [PATCH] Wine: keep basic section queries scalar on the local server
+
+diff --git a/wine/patches/1181-ntdll-ps5-scalar-mapping-info.patch b/wine/patches/1181-ntdll-ps5-scalar-mapping-info.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1181-ntdll-ps5-scalar-mapping-info.patch
+@@ -0,0 +1,100 @@
++Subject: [PATCH] ntdll: query basic section size and flags without requesting PE data
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -636,6 +636,12 @@
++     case REQ_get_image_view_info:
++     case REQ_get_mapping_committed_range:
++     case REQ_is_same_mapping:
+++        return 1;
+++    case REQ_get_mapping_info:
+++        /* Only NtQuerySection's local basic query omits a variable reply. */
+++        return !info->data_count && !info->u.req.request_header.request_size &&
+++               !info->u.req.request_header.reply_size &&
+++               info->u.req.get_mapping_info_request.access == SECTION_QUERY;
++     case REQ_close_handle:
++     case REQ_dup_handle:
++     case REQ_create_file:
++diff --git a/server/mapping.c b/server/mapping.c
++--- a/server/mapping.c
+++++ b/server/mapping.c
++@@ -1843,6 +1843,13 @@
++ 
++     reply->size    = mapping->size;
++     reply->flags   = mapping->flags;
+++    /* Basic information is complete. A query neither consumes a shared
+++     * file handle nor needs version, name or image data. */
+++    if (req->access == SECTION_QUERY && !get_reply_max_size())
+++    {
+++        release_object( mapping );
+++        return;
+++    }
++ #ifdef __PROSPERO__
++     /* Describe a reservable file to the mapping client. Ordinary query
++      * results must retain the Windows SEC_FILE attribute. */
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -261,6 +261,9 @@
++                                                unsigned int *previous );
++ extern unsigned int server_wait_shared_object( HANDLE handle, const LARGE_INTEGER **timeout, LARGE_INTEGER *rest );
++ extern BOOL server_query_shared_sync( HANDLE handle, BOOL semaphore, void *info );
+++#ifdef __PROSPERO__
+++extern BOOL server_try_query_section_basic( struct get_mapping_info_request *req );
+++#endif
++ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
++ extern int ps5_slow_log(void);
++ extern ULONGLONG ps5_now_us(void);
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -745,6 +745,26 @@
++         __atomic_store_n( &nonmutex_hints[i], 0, __ATOMIC_RELAXED );
++ #endif
++ }
+++
+++#ifdef __PROSPERO__
+++/* Never send the scalar form over the pipe. An older local server declines
+++ * the opcode and the caller restores the normal PE reply buffer. */
+++BOOL server_try_query_section_basic( struct get_mapping_info_request *req )
+++{
+++    struct __server_request_info *info = (struct __server_request_info *)req;
+++    struct thread_data *data = get_thread_data();
+++    sigset_t old_set;
+++    int result;
+++
+++    if (!call_server_direct || !data->tid) return FALSE;
+++    if (pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set )) return FALSE;
+++    info->reply_data = NULL;
+++    result = call_server_direct( data->tid, inprocess_teb(), info );
+++    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+++    if (result == 2) abort_thread( 0 );
+++    return result == 0;
+++}
+++#endif
++ 
++ /* Return STATUS_NOT_IMPLEMENTED without changing the mutex when disabled,
++  * unavailable or ineligible. All pointers passed across modules refer to
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -8706,8 +8706,16 @@
++     {
++         req->handle = wine_server_obj_handle( handle );
++         req->access = SECTION_QUERY;
++-        wine_server_set_reply( req, &image_info, sizeof(image_info) );
++-        if (!(status = wine_server_call( req )))
+++#ifdef __PROSPERO__
+++        if (class == SectionBasicInformation && server_try_query_section_basic( req ))
+++            status = reply->__header.error;
+++        else
+++#endif
+++        {
+++            wine_server_set_reply( req, &image_info, sizeof(image_info) );
+++            status = wine_server_call( req );
+++        }
+++        if (!status)
++         {
++             if (class == SectionBasicInformation)
++             {
