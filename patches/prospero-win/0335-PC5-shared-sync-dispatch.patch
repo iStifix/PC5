@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:33:00 +0700
+Subject: [PATCH] Wine: Resolve a shared wait once and query native event and semaphore cells
+
+diff --git a/wine/patches/1164-ntdll-ps5-shared-sync-dispatch.patch b/wine/patches/1164-ntdll-ps5-shared-sync-dispatch.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1164-ntdll-ps5-shared-sync-dispatch.patch
+@@ -0,0 +1,345 @@
++Subject: [PATCH] Resolve a shared wait once and query native event and semaphore cells
++
++diff --git a/include/wine/ps5_sync_backend.h b/include/wine/ps5_sync_backend.h
++--- a/include/wine/ps5_sync_backend.h
+++++ b/include/wine/ps5_sync_backend.h
++@@ -12,7 +12,8 @@
++ #define PW_SYNC_SLOT_NEGATIVE ((uintptr_t)1)
++ #define PW_SYNC_SLOT_SYNCHRONIZE ((uintptr_t)2)
++ #define PW_SYNC_SLOT_MODIFY ((uintptr_t)4)
++-#define PW_SYNC_SLOT_FLAGS ((uintptr_t)7)
+++#define PW_SYNC_SLOT_QUERY ((uintptr_t)8)
+++#define PW_SYNC_SLOT_FLAGS ((uintptr_t)15)
++ enum pw_sync_operation { PW_SYNC_WAIT, PW_SYNC_SET, PW_SYNC_RESET, PW_SYNC_RELEASE };
++ struct pw_sync_backend
++ {
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -257,9 +257,10 @@
++                                            LONG *prev_count );
++ extern void server_clear_fast_mutex_hint( HANDLE handle );
++ extern void server_clear_shared_mutex_slot( HANDLE handle );
++-extern unsigned int server_try_shared_sync(HANDLE handle, unsigned int operation, unsigned int count,
++-                                            const LARGE_INTEGER *timeout, unsigned int *previous);
++-extern unsigned int server_spin_shared_sync(HANDLE handle, const LARGE_INTEGER **timeout, LARGE_INTEGER *rest);
+++extern unsigned int server_modify_shared_sync( HANDLE handle, unsigned int operation, unsigned int count,
+++                                               unsigned int *previous );
+++extern unsigned int server_wait_shared_object( HANDLE handle, const LARGE_INTEGER **timeout, LARGE_INTEGER *rest );
+++extern BOOL server_query_shared_sync( HANDLE handle, BOOL semaphore, void *info );
++ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
++ extern int ps5_slow_log(void);
++ extern ULONGLONG ps5_now_us(void);
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -541,53 +541,36 @@
++              pw_sync_word_value_valid(word, 0))
++         value = (uintptr_t)word | ((access & SYNCHRONIZE) ? PW_SYNC_SLOT_SYNCHRONIZE : 0) |
++                 ((access & (word->kind == PW_SYNC_SEMAPHORE ? SEMAPHORE_MODIFY_STATE :
++-                                                               EVENT_MODIFY_STATE)) ? PW_SYNC_SLOT_MODIFY : 0);
+++                                                               EVENT_MODIFY_STATE)) ? PW_SYNC_SLOT_MODIFY : 0) |
+++                ((access & (word->kind == PW_SYNC_SEMAPHORE ? SEMAPHORE_QUERY_STATE :
+++                                                               EVENT_QUERY_STATE)) ? PW_SYNC_SLOT_QUERY : 0);
++     else return 0;
++     __atomic_store_n(slot, value, __ATOMIC_RELEASE);
++     return value;
++ }
++ 
++-static unsigned int server_try_shared_sync_inprocess(HANDLE handle, unsigned int operation, unsigned int count,
++-                                    const LARGE_INTEGER *timeout, unsigned int *previous)
+++/* Exact slots contain a retained, non-reusable cell plus the permissions
+++ * granted for this particular handle. Only misses need signal masking. */
+++static inline uintptr_t shared_sync_lookup( HANDLE handle, BOOL fill )
++ {
++     struct thread_data *data = get_thread_data();
++-    obj_handle_t h = wine_server_obj_handle(handle);
+++    obj_handle_t h = wine_server_obj_handle( handle );
++     uintptr_t *slot, value;
++-    struct pw_sync_word *word;
++-    uint32_t old;
++     sigset_t sigset;
++-    if (!data->tid || operation > PW_SYNC_RELEASE ||
++-        !pw_sync_backend_ready(shared_sync_backend)) return STATUS_NOT_IMPLEMENTED;
++-    slot = shared_sync_slot(h, 0);
++-    value = slot ? __atomic_load_n(slot, __ATOMIC_ACQUIRE) : 0;
++-    if (value == PW_SYNC_SLOT_NEGATIVE) return STATUS_NOT_IMPLEMENTED;
+++
+++    if (!data->tid || !pw_sync_backend_ready( shared_sync_backend )) return 0;
+++    slot = shared_sync_slot( h, 0 );
+++    value = slot ? __atomic_load_n( slot, __ATOMIC_ACQUIRE ) : 0;
+++    if (value == PW_SYNC_SLOT_NEGATIVE) return 0;
++     if (!value)
++     {
++-        server_enter_uninterrupted_section(&fd_cache_mutex, &sigset);
++-        value = shared_sync_fill(data, h);
++-        server_leave_uninterrupted_section(&fd_cache_mutex, &sigset);
++-    }
++-    if (!value || value == PW_SYNC_SLOT_NEGATIVE ||
++-        !pw_sync_backend_ready(shared_sync_backend)) return STATUS_NOT_IMPLEMENTED;
++-    word = pw_sync_slot_word(value);
++-    if (operation == PW_SYNC_WAIT)
++-    {
++-        if (!(value & PW_SYNC_SLOT_SYNCHRONIZE)) return STATUS_NOT_IMPLEMENTED;
++-        if (timeout) { volatile timeout_t when = timeout->QuadPart; (void)when; }
++-        if (!pw_sync_word_try_wait(word)) return STATUS_NOT_IMPLEMENTED;
++-    }
++-    else
++-    {
++-        if (!(value & PW_SYNC_SLOT_MODIFY)) return STATUS_NOT_IMPLEMENTED;
++-        if (operation == PW_SYNC_RELEASE)
++-        {
++-            if (!pw_sync_word_try_release(word, count, &old)) return STATUS_NOT_IMPLEMENTED;
++-        }
++-        else if (!pw_sync_word_try_event(word, operation == PW_SYNC_SET, &old))
++-            return STATUS_NOT_IMPLEMENTED;
++-        if (previous) *previous = old;
++-    }
++-    return STATUS_SUCCESS;
+++        if (!fill) return 0;
+++        server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+++        value = shared_sync_fill( data, h );
+++        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+++        if (!value || value == PW_SYNC_SLOT_NEGATIVE) return 0;
+++    }
+++    return pw_sync_backend_ready( shared_sync_backend ) ? value : 0;
++ }
++ 
++ /* Called under fd_cache_mutex through all existing mutex cache invalidations. */
++@@ -611,6 +594,7 @@
++     return value;
++ }
++ 
+++#if PC5_TRACE
++ /* One atomic add a spin: the low half counts spins, the high half those that
++  * took the object. On a cache line of its own, as worker threads all add. */
++ static struct { unsigned long long count; char pad[56]; } shared_sync_spins __attribute__((aligned(64)));
++@@ -625,66 +609,112 @@
++                 spins, took_it, spins - took_it);
++ }
++ 
+++#endif
+++
++ static uint64_t shared_sync_now_us(void)
++ {
++     return ps5_now_us();
++ }
++ 
++-/* After the one-shot try failed: spin on the cached word of a handle that
++- * already has one (no fill, no lock, no signal mask), only while the word is
++- * the client's and unsignaled. A relative timeout is shortened by the spin. */
++-static unsigned int server_spin_shared_sync_inprocess(HANDLE handle, const LARGE_INTEGER **timeout,
++-                                                      LARGE_INTEGER *rest)
++-{
++-    struct thread_data *data = get_thread_data();
++-    uintptr_t *slot, value;
+++/* A resolved event or semaphore can never require a mutex lookup. Use
+++ * the same cell and timeout snapshot for acquisition and bounded retries.
+++ * Failed polls go through select for kernel APC and suspend handling. */
+++static unsigned int wait_shared_sync( struct pw_sync_word *cell, const LARGE_INTEGER **timeout,
+++                                      LARGE_INTEGER *rest )
+++{
+++    const LARGE_INTEGER *limit = *timeout;
+++    timeout_t when = limit ? ((const volatile LARGE_INTEGER *)limit)->QuadPart : INT64_MAX;
++     uint64_t spent, word;
++     unsigned int budget;
++     int took;
++-    if (!data->tid || !pw_sync_backend_ready(shared_sync_backend)) return STATUS_NOT_IMPLEMENTED;
++-    slot = shared_sync_slot(wine_server_obj_handle(handle), 0);
++-    value = slot ? __atomic_load_n(slot, __ATOMIC_ACQUIRE) : 0;
++-    if (!value || value == PW_SYNC_SLOT_NEGATIVE || !(value & PW_SYNC_SLOT_SYNCHRONIZE))
+++
+++    if (pw_sync_word_try_wait( cell )) return STATUS_SUCCESS;
+++    if (when >= 0 && when != INT64_MAX) return STATUS_NOT_IMPLEMENTED;
+++    word = pw_sync_word_load( cell );
+++    if ((word & PW_SYNC_WORD_SLOW) || !pw_sync_word_value_valid( cell, (uint32_t)word ))
++         return STATUS_NOT_IMPLEMENTED;
++-    if (!(budget = shared_sync_spin_us())) return STATUS_NOT_IMPLEMENTED;
++-    if (!(budget = pw_sync_spin_budget(budget, *timeout != NULL, *timeout ? (*timeout)->QuadPart : 0)))
+++    budget = pw_sync_spin_budget( shared_sync_spin_us(), limit != NULL, when );
+++    if (!budget || !pw_sync_backend_ready( shared_sync_backend )) return STATUS_NOT_IMPLEMENTED;
+++    took = pw_sync_word_spin_wait( cell, budget, shared_sync_now_us, &spent );
+++#if PC5_TRACE
+++    shared_sync_spin_count( took );
+++#endif
+++    if (took) return STATUS_SUCCESS;
+++    if (when < 0)
+++    {
+++        rest->QuadPart = pw_sync_spin_rest( when, spent );
+++        *timeout = rest;
+++    }
+++    return STATUS_NOT_IMPLEMENTED;
+++}
+++#endif
+++
+++unsigned int server_wait_shared_object( HANDLE handle, const LARGE_INTEGER **timeout, LARGE_INTEGER *rest )
+++{
+++#ifdef WINE_INPROCESS_SERVER
+++    uintptr_t value = shared_sync_lookup( handle, TRUE );
+++    if (!value) return server_try_fast_mutex( handle, 0, *timeout, NULL );
+++    if (value & PW_SYNC_SLOT_SYNCHRONIZE)
+++        return wait_shared_sync( pw_sync_slot_word( value ), timeout, rest );
+++#endif
+++    return STATUS_NOT_IMPLEMENTED;
+++}
+++
+++unsigned int server_modify_shared_sync( HANDLE handle, unsigned int operation, unsigned int count,
+++                                        unsigned int *previous )
+++{
+++#ifdef WINE_INPROCESS_SERVER
+++    uintptr_t value = shared_sync_lookup( handle, TRUE );
+++    struct pw_sync_word *cell;
+++    uint32_t old;
+++
+++    if (!(value & PW_SYNC_SLOT_MODIFY)) return STATUS_NOT_IMPLEMENTED;
+++    cell = pw_sync_slot_word( value );
+++    if (operation == PW_SYNC_RELEASE)
+++    {
+++        if (!pw_sync_word_try_release( cell, count, &old )) return STATUS_NOT_IMPLEMENTED;
+++    }
+++    else if ((operation != PW_SYNC_SET && operation != PW_SYNC_RESET) ||
+++             !pw_sync_word_try_event( cell, operation == PW_SYNC_SET, &old ))
++         return STATUS_NOT_IMPLEMENTED;
++-    word = pw_sync_word_load(pw_sync_slot_word(value));
++-    /* the server's (a thread already blocks on it): no spin, the ordinary wait */
++-    if ((word & PW_SYNC_WORD_SLOW) || !pw_sync_word_value_valid(pw_sync_slot_word(value), (uint32_t)word))
++-        return STATUS_NOT_IMPLEMENTED;
++-    took = pw_sync_word_spin_wait(pw_sync_slot_word(value), budget, shared_sync_now_us, &spent);
++-    shared_sync_spin_count(took);
++-    if (took) return STATUS_SUCCESS;
++-    if (*timeout && (*timeout)->QuadPart < 0)
++-    {
++-        rest->QuadPart = pw_sync_spin_rest((*timeout)->QuadPart, spent);
++-        *timeout = rest;
++-    }
++-    return STATUS_NOT_IMPLEMENTED;
++-}
++-#endif
++-
++-/* PS5: a non-alertable wait whose one-shot try on a shared event/semaphore
++- * failed spins briefly on it (WINE_PS5_SYNC_SPIN_US) before it blocks.
++- * STATUS_SUCCESS when the spin took the object; otherwise *timeout may now
++- * point to rest, the relative timeout left. */
++-unsigned int server_spin_shared_sync(HANDLE handle, const LARGE_INTEGER **timeout, LARGE_INTEGER *rest)
++-{
++-#ifdef WINE_INPROCESS_SERVER
++-    return server_spin_shared_sync_inprocess(handle, timeout, rest);
+++    if (previous) *previous = old;
+++    return STATUS_SUCCESS;
++ #else
++     return STATUS_NOT_IMPLEMENTED;
++ #endif
++ }
++ 
++-unsigned int server_try_shared_sync(HANDLE handle, unsigned int operation, unsigned int count,
++-                                    const LARGE_INTEGER *timeout, unsigned int *previous)
+++/* An acquire load observes one complete state. Kind and maximum are fixed
+++ * before publication. A frozen or retired cell belongs to the server.
+++ * Publish to guest memory only after lookup has released fd_cache_mutex. */
+++BOOL server_query_shared_sync( HANDLE handle, BOOL semaphore, void *info )
++ {
++ #ifdef WINE_INPROCESS_SERVER
++-    return server_try_shared_sync_inprocess(handle, operation, count, timeout, previous);
+++    /* Read-only queries must not consume cells from the bounded pool. */
+++    uintptr_t value = shared_sync_lookup( handle, FALSE );
+++    const struct pw_sync_word *cell;
+++    uint64_t state;
+++
+++    if (!(value & PW_SYNC_SLOT_QUERY)) return FALSE;
+++    cell = pw_sync_slot_word( value );
+++    if ((cell->kind == PW_SYNC_SEMAPHORE) != semaphore) return FALSE;
+++    state = pw_sync_word_load( cell );
+++    if (state > PW_SYNC_WORD_MAX_COUNT || !pw_sync_word_value_valid( cell, (uint32_t)state )) return FALSE;
+++    if (semaphore)
+++    {
+++        SEMAPHORE_BASIC_INFORMATION *out = info;
+++        out->CurrentCount = state;
+++        out->MaximumCount = cell->maximum;
+++    }
+++    else
+++    {
+++        EVENT_BASIC_INFORMATION *out = info;
+++        out->EventType = cell->kind == PW_SYNC_MANUAL_EVENT ? NotificationEvent : SynchronizationEvent;
+++        out->EventState = state;
+++    }
+++    return TRUE;
++ #else
++-    return STATUS_NOT_IMPLEMENTED;
+++    return FALSE;
++ #endif
++ }
++ 
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1736,6 +1736,12 @@
++         return ret;
++     }
++ 
+++    if (server_query_shared_sync( handle, TRUE, out ))
+++    {
+++        if (ret_len) *ret_len = sizeof(*out);
+++        return STATUS_SUCCESS;
+++    }
+++
++     SERVER_START_REQ( query_semaphore )
++     {
++         req->handle = wine_server_obj_handle( handle );
++@@ -1793,7 +1799,7 @@
++     if ((ret = inproc_release_semaphore( handle, count, previous )) != STATUS_NOT_IMPLEMENTED)
++         return ret;
++ 
++-    if ((ret = server_try_shared_sync(handle, PW_SYNC_RELEASE, count, NULL, &old)) != STATUS_NOT_IMPLEMENTED)
+++    if ((ret = server_modify_shared_sync( handle, PW_SYNC_RELEASE, count, &old )) != STATUS_NOT_IMPLEMENTED)
++     {
++         if (!ret && previous) *previous = (ULONG)old;
++         return ret;
++@@ -1963,7 +1969,7 @@
++     if ((ret = inproc_set_event( handle, prev_state )) != STATUS_NOT_IMPLEMENTED)
++         return ret;
++ 
++-    if ((ret = server_try_shared_sync(handle, PW_SYNC_SET, 0, NULL, &old)) != STATUS_NOT_IMPLEMENTED)
+++    if ((ret = server_modify_shared_sync( handle, PW_SYNC_SET, 0, &old )) != STATUS_NOT_IMPLEMENTED)
++     {
++         if (!ret && prev_state) *prev_state = (LONG)old;
++         return ret;
++@@ -2020,7 +2026,7 @@
++     if ((ret = inproc_reset_event( handle, prev_state )) != STATUS_NOT_IMPLEMENTED)
++         return ret;
++ 
++-    if ((ret = server_try_shared_sync(handle, PW_SYNC_RESET, 0, NULL, &old)) != STATUS_NOT_IMPLEMENTED)
+++    if ((ret = server_modify_shared_sync( handle, PW_SYNC_RESET, 0, &old )) != STATUS_NOT_IMPLEMENTED)
++     {
++         if (!ret && prev_state) *prev_state = (LONG)old;
++         return ret;
++@@ -2124,6 +2130,12 @@
++     {
++         if (!ret && ret_len) *ret_len = sizeof(EVENT_BASIC_INFORMATION);
++         return ret;
+++    }
+++
+++    if (server_query_shared_sync( handle, FALSE, out ))
+++    {
+++        if (ret_len) *ret_len = sizeof(*out);
+++        return STATUS_SUCCESS;
++     }
++ 
++     SERVER_START_REQ( query_event )
++@@ -3327,16 +3339,8 @@
++         return ret;
++     }
++ 
++-    if (!alertable && (ret = server_try_shared_sync(handle, PW_SYNC_WAIT, 0, timeout, NULL)) != STATUS_NOT_IMPLEMENTED)
+++    if (!alertable && (ret = server_wait_shared_object( handle, &timeout, &rest )) != STATUS_NOT_IMPLEMENTED)
++         return ret;
++-
++-    if (!alertable && (ret = server_try_fast_mutex( handle, 0, timeout, NULL )) != STATUS_NOT_IMPLEMENTED)
++-        return ret;
++-
++-    /* PS5: on a shared event/semaphore, spin briefly before blocking; a relative
++-     * timeout is then what is left of it */
++-    if (!alertable && server_spin_shared_sync( handle, &timeout, &rest ) == STATUS_SUCCESS)
++-        return STATUS_SUCCESS;
++ 
++     if (alertable) flags |= SELECT_ALERTABLE;
++     select_op.wait.op = SELECT_WAIT;
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -286,7 +286,7 @@
+ python3 "$root/tools/stage_vk_batch.py" --source "$prepared" --repo "$root" ||
+     fail "cannot stage Vulkan command-stream runtime"
+ 
+-# Bake the choice into the two staged translation units. rsync -c also
++# Bake the choice into the staged translation units. rsync -c also
+ # invalidates their objects on trace-only rebuilds, including the PE side.
+ PC5_TRACE_VALUE=${PC5_TRACE:-0}
+ case "$PC5_TRACE_VALUE" in
+@@ -294,7 +294,8 @@
+     *) fail "PC5_TRACE requires 0 or 1" ;;
+ esac
+ sed -i "1i#define PC5_TRACE $PC5_TRACE_VALUE" \
+-    "$prepared/dlls/ntdll/unix/sync.c" "$prepared/dlls/winevulkan/pw_vk_batch_pe.c" ||
++    "$prepared/dlls/ntdll/unix/sync.c" "$prepared/dlls/ntdll/unix/server.c" \
++    "$prepared/dlls/winevulkan/pw_vk_batch_pe.c" ||
+     fail "cannot stage Wine profiling mode"
+ 
+ # Stage the pointer-free shared-clock ABI used by PE32 and the provider.
