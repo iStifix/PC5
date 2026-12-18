@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:33:00 +0700
+Subject: [PATCH] Wine: Preserve an earlier deadline across an interrupted server wakeup
+
+diff --git a/wine/patches/1179-server-ps5-deadline-wakeup.patch b/wine/patches/1179-server-ps5-deadline-wakeup.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1179-server-ps5-deadline-wakeup.patch
+@@ -0,0 +1,30 @@
++Subject: [PATCH] Preserve an earlier deadline across an interrupted server wakeup
++
++diff --git a/server/fd.c b/server/fd.c
++--- a/server/fd.c
+++++ b/server/fd.c
++@@ -357,10 +357,20 @@
++ {
++     timeout_t deadline = when > 0 ? monotonic_time + (when - current_time) : -when;
++     char byte = 0;
++-
++-    if (deadline >= inprocess_sleep_until) return;
++-    inprocess_sleep_until = 0;  /* one wake is enough */
++-    if (inprocess_wake_fd != -1) write( inprocess_wake_fd, &byte, 1 );
+++    int saved_errno;
+++    ssize_t written;
+++
+++    if (deadline >= inprocess_sleep_until || inprocess_wake_fd == -1) return;
+++    /* Hold the server lock until the nonblocking pipe is readable. A full
+++     * pipe already has a pending wake. An interrupted write delivered none,
+++     * so retry it before suppressing later, earlier-deadline notifications. */
+++    saved_errno = errno;
+++    do
+++        written = write( inprocess_wake_fd, &byte, 1 );
+++    while (written == -1 && errno == EINTR);
+++    if (written == 1 || (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)))
+++        inprocess_sleep_until = 0;
+++    errno = saved_errno;
++ }
++ 
++ /* the main loop goes to sleep: let client threads in */

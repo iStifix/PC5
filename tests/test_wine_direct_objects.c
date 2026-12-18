@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -186,7 +187,19 @@ static void thread_cancel_apc(struct thread *t, void *obj, int kind)
     ++cancelled;
 }
 
-#define write(fd, data, size) assert(write(fd, data, size) == (ssize_t)(size))
+static unsigned wake_attempts;
+static int next_error;
+static ssize_t wake_write(int fd, const void *data, size_t size)
+{
+    ++wake_attempts;
+    if (next_error) {
+        errno = next_error;
+        next_error = 0;
+        return -1;
+    }
+    return write(fd, data, size);
+}
+#define write wake_write
 #include "queries.inc"
 #undef write
 
@@ -206,7 +219,10 @@ static void test_timer_delivery(void)
     req_set_timer(&set, &armed);
     assert(!timer.timeout && !timer_refs && !references);
     allowed = TIMER_MODIFY_STATE;
+    next_error = EINTR;
+    errno = EBUSY;
     req_set_timer(&set, &armed);
+    assert(wake_attempts == 2 && errno == EBUSY);
     assert(armed.signaled && timer.when == -5100 && timer.period == 16);
     assert(timer.callback == set.callback && timer.arg == set.arg && timer_refs == 1);
     assert(!inprocess_sleep_until && read(pipefd[0], &byte, 1) == 1 && !byte);
@@ -220,6 +236,18 @@ static void test_timer_delivery(void)
     assert(!stopped.signaled && !timer.timeout && !timer.thread && !timer_refs && cancelled == 2);
     req_cancel_timer(&cancel, &stopped);
     assert(!references && cancelled == 2);
+    next_error = EIO;
+    inprocess_timeout_added(-5020);
+    assert(wake_attempts == 3 && inprocess_sleep_until == 6000);
+    next_error = EAGAIN;
+    inprocess_timeout_added(-5021);
+    assert(wake_attempts == 4 && !inprocess_sleep_until);
+    inprocess_timeout_added(-5001);
+    assert(wake_attempts == 4);
+    inprocess_sleep_until = 6000;
+    inprocess_wake_fd = -1;
+    inprocess_timeout_added(-5001);
+    assert(wake_attempts == 4 && inprocess_sleep_until == 6000);
     close(pipefd[1]);
     assert(read(pipefd[0], &byte, 1) == 0);
     close(pipefd[0]);
