@@ -61,7 +61,8 @@ int main(void)
     const enum request queries[] = {
         REQ_get_timer_info, REQ_query_completion, REQ_get_thread_times,
         REQ_get_thread_info, REQ_get_process_info, REQ_get_image_map_address,
-        REQ_add_mapping_committed_range
+        REQ_add_mapping_committed_range, REQ_add_completion, REQ_remove_completion,
+        REQ_get_thread_completion, REQ_get_apc_result
     };
     struct __server_request_info info = {0};
     for (unsigned i = 0; i < sizeof(queries) / sizeof(queries[0]); ++i) {
@@ -78,7 +79,6 @@ int main(void)
     }
     assert(is_direct_request(REQ_get_object_info, &info));
     assert(!is_direct_request(REQ_get_file_info, &info));
-    assert(!is_direct_request(REQ_get_thread_completion, &info));
     assert(!is_direct_request(REQ_get_thread_context, &info));
 
     struct get_timer_info_request timer_req = {.handle = 4};
