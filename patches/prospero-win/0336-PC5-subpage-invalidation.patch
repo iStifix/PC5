@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 07:38:00 +0700
+Subject: [PATCH] Wine: index split-page invalidations by host address
+
+Use the same host page index for lookup, training and short invalidations.
+Retain page tags and heat counters across protection changes.
+
+diff --git a/wine/patches/1165-ntdll-ps5-subpage-invalidation.patch b/wine/patches/1165-ntdll-ps5-subpage-invalidation.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1165-ntdll-ps5-subpage-invalidation.patch
+@@ -0,0 +1,60 @@
++Subject: [PATCH] ntdll: invalidate only relevant split-page slots on short updates
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -1733,6 +1733,11 @@
++  * protections until one of them changes. */
++ static struct { const char *page; unsigned int steps; BOOL whole; } subpage_heat[64];
++ 
+++static inline unsigned int subpage_slot( const char *page )
+++{
+++    return ((UINT_PTR)page >> __builtin_ctzl( host_page_size )) % ARRAY_SIZE(subpage_heat);
+++}
+++
++ /***********************************************************************
++  *           subpage_forget
++  *
++@@ -1743,6 +1748,24 @@
++     unsigned int i;
++ 
++     if (host_page_size == page_size) return;
+++    /* Short updates touch very few slots. Check the tag on each one:
+++     * a page a table rotation away may still own this slot. Keep the
+++     * original bounded scan for large updates and degenerate ranges. */
+++    if (size && size <= 16 * host_page_size && (UINT_PTR)addr + size > (UINT_PTR)addr)
+++    {
+++        UINT_PTR page = (UINT_PTR)addr & ~host_page_mask;
+++        UINT_PTR last = ((UINT_PTR)addr + size - 1) & ~host_page_mask;
+++
+++        i = subpage_slot( (const char *)page );
+++        for (;;)
+++        {
+++            if (subpage_heat[i].page == (const char *)page && subpage_heat[i].whole)
+++                subpage_heat[i].whole = FALSE;
+++            if (page == last) return;
+++            page += host_page_size;
+++            i = (i + 1) % ARRAY_SIZE(subpage_heat);
+++        }
+++    }
++     for (i = 0; i < ARRAY_SIZE(subpage_heat); i++)
++         if (subpage_heat[i].whole && subpage_heat[i].page + host_page_size > (const char *)addr &&
++             subpage_heat[i].page < (const char *)addr + size)
++@@ -1757,7 +1780,7 @@
++  */
++ static BOOL subpage_whole( const char *page )
++ {
++-    unsigned int slot = ((UINT_PTR)page / host_page_size) % ARRAY_SIZE(subpage_heat);
+++    unsigned int slot = subpage_slot( page );
++ 
++     return subpage_heat[slot].page == page && subpage_heat[slot].whole;
++ }
++@@ -6031,7 +6054,7 @@
++ 
++ static BOOL subpage_hot( char *page, BOOL write, char **report )
++ {
++-    unsigned int slot = ((UINT_PTR)page / host_page_size) % ARRAY_SIZE(subpage_heat);
+++    unsigned int slot = subpage_slot( page );
++     size_t i;
++     BYTE vprot;
++ 
