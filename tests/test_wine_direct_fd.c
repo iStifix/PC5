@@ -13,6 +13,7 @@
 #define WINE_INPROCESS_SERVER
 #define PS5_PARK_FILES
 #define DECLSPEC_EXPORT
+#define CDECL
 #define DECL_HANDLER(name) static void do_##name(const struct name##_request *req, struct name##_reply *reply)
 typedef unsigned int obj_handle_t, HANDLE;
 typedef int NTSTATUS, LONG;
@@ -20,6 +21,9 @@ typedef uint64_t client_ptr_t;
 enum { STATUS_INVALID_HANDLE = 1, STATUS_ACCESS_DENIED, STATUS_TOO_MANY_OPENED_FILES, STATUS_NO_MEMORY };
 enum { FILE_READ_DATA = 1, FILE_WRITE_DATA = 2, FILE_APPEND_DATA = 4 };
 enum { TERMINATED = 2, REQ_get_handle_fd = 7, PS5_LENT_FDS = 16384 };
+enum { REQ_alloc_file_handle = 8, FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2 };
+struct alloc_file_handle_request { unsigned access, attributes; int fd; };
+struct alloc_file_handle_reply { struct { unsigned int error; } __header; obj_handle_t handle; };
 enum server_fd_type { FD_TYPE_INVALID, FD_TYPE_FILE };
 struct get_handle_fd_request { obj_handle_t handle; };
 struct get_handle_fd_reply {
@@ -48,7 +52,38 @@ static struct thread *get_thread_from_id(unsigned tid) { return tid == 10 ? &thr
 static void set_current_time(void) { ++monotonic_time; }
 static void set_error(unsigned error) { current->error = error; }
 static void clear_error(void) { set_error(0); }
-static void release_object(void *obj) { assert(obj); }
+static struct file { int fd; } imported = {-1};
+static int sent_fd = -1, fail_create, fail_handle;
+static unsigned sends_to_server;
+static struct file *create_file_for_fd(int fd, unsigned access, unsigned sharing)
+{
+    assert(fd >= 0 && imported.fd == -1 && access == FILE_READ_DATA);
+    assert(sharing == (FILE_SHARE_READ | FILE_SHARE_WRITE));
+    if (fail_create) { close(fd); set_error(STATUS_NO_MEMORY); return NULL; }
+    imported.fd = fd;
+    return &imported;
+}
+static unsigned alloc_handle(void *process, struct file *obj, unsigned access, unsigned attrs)
+{
+    assert(process == thread.process && obj == &imported && access == FILE_READ_DATA && attrs == 2);
+    if (fail_handle) { set_error(STATUS_ACCESS_DENIED); return 0; }
+    return 20;
+}
+static void release_object(void *obj)
+{
+    assert(obj);
+    if (obj == &imported && fail_handle) {
+        assert(!close(imported.fd));
+        imported.fd = -1;
+    }
+}
+static int thread_get_inflight_fd(struct thread *t, int fd)
+{
+    assert(t == &thread && sent_fd >= 0 && fd != sent_fd);
+    int copy = sent_fd;
+    sent_fd = -1;
+    return copy;
+}
 
 struct fd {
     int unix_fd, cacheable, ps5_file;
@@ -109,6 +144,16 @@ static int client_fcntl(int fd, int operation, int arg)
 #undef fcntl
 
 static int (*get_local_fd)(unsigned, client_ptr_t, obj_handle_t, struct get_handle_fd_reply *, int *);
+static int (*alloc_local_handle)(unsigned, client_ptr_t, const struct alloc_file_handle_request *,
+                                struct alloc_file_handle_reply *);
+static sigset_t server_block_set;
+static void wine_server_send_fd(int fd)
+{
+    assert(sent_fd == -1 && fd >= 0 && !inprocess_server_mutex);
+    sent_fd = dup(fd);
+    assert(sent_fd >= 0);
+    sends_to_server++;
+}
 static struct thread_data { unsigned tid; } data = {10};
 static struct thread_data *get_thread_data(void) { return &data; }
 static client_ptr_t inprocess_teb(void) { return 19; }
@@ -128,7 +173,19 @@ static NTSTATUS pipe_request(struct get_handle_fd_request *req, struct get_handl
     current = NULL;
     return reply->__header.error;
 }
-#define wine_server_call(req) pipe_request(req, reply)
+static NTSTATUS pipe_import(struct alloc_file_handle_request *req, struct alloc_file_handle_reply *reply)
+{
+    current = &thread;
+    unsigned saved = thread.error;
+    clear_error();
+    do_alloc_file_handle(req, reply);
+    reply->__header.error = thread.error;
+    thread.error = saved;
+    current = NULL;
+    return reply->__header.error;
+}
+#define wine_server_call(req) _Generic((req), struct alloc_file_handle_request *: pipe_import, \
+                                        default: pipe_request)(req, reply)
 static int wine_server_receive_fd(obj_handle_t *handle)
 {
     int fd = queued;
@@ -177,6 +234,26 @@ static int lookup(HANDLE h, unsigned access, int expected)
     return fd;
 }
 
+static void check_import(int fd, NTSTATUS status, int expected_sends)
+{
+    HANDLE handle = 77;
+    unsigned before = sends_to_server;
+    assert(wine_server_fd_to_handle(fd, FILE_READ_DATA, 2, &handle) == status);
+    assert(sends_to_server == before + expected_sends && sent_fd == -1);
+    assert(!inprocess_server_mutex && !current && thread.error == 99 && global_error == 55);
+    if (status) {
+        assert(!handle && imported.fd == -1);
+        return;
+    }
+    assert(handle == 20 && imported.fd >= 0 && imported.fd != fd);
+    if (!expected_sends) assert(fcntl(imported.fd, F_GETFD) == FD_CLOEXEC);
+    assert(lseek(imported.fd, 1, SEEK_SET) == 1 && lseek(fd, 0, SEEK_CUR) == 1);
+    assert(!lseek(fd, 0, SEEK_SET));
+    assert(!close(imported.fd));
+    imported.fd = -1;
+    assert(fcntl(fd, F_GETFD) >= 0);
+}
+
 /* The harness limits its own descriptor table to 64 entries. */
 static void test_fd_pressure(void)
 {
@@ -187,6 +264,7 @@ static void test_fd_pressure(void)
         held[count++] = fd;
     }
     assert(count > 0 && count < 64 && errno == EMFILE);
+    check_import(file.unix_fd, STATUS_TOO_MANY_OPENED_FILES, 0);
     lookup(4, FILE_READ_DATA, STATUS_TOO_MANY_OPENED_FILES);
     assert(!cached_errors && cache == -1 && sends == 4);
     while (count) assert(!close(held[--count]));
@@ -199,6 +277,21 @@ int main(void)
     file.unix_fd = mkstemp(path);
     assert(file.unix_fd >= 0 && !unlink(path));
     assert(write(file.unix_fd, "abc", 3) == 3 && !lseek(file.unix_fd, 0, SEEK_SET));
+    sigemptyset(&server_block_set);
+    sigaddset(&server_block_set, SIGUSR1);
+    check_import(file.unix_fd, 0, 1);
+    alloc_local_handle = pw_wineserver_alloc_file_handle_v1;
+    check_import(file.unix_fd, 0, 0);
+    check_import(-1, STATUS_INVALID_HANDLE, 0);
+    thread.unix_pid++;
+    check_import(file.unix_fd, 0, 1);
+    thread.unix_pid--;
+    fail_create = 1;
+    check_import(file.unix_fd, STATUS_NO_MEMORY, 0);
+    fail_create = 0;
+    fail_handle = 1;
+    check_import(file.unix_fd, STATUS_ACCESS_DENIED, 0);
+    fail_handle = 0;
     /* Missing export and local refusal both use the ordinary server handler. */
     server_put_unix_fd(lookup(4, FILE_READ_DATA, 0));
     assert(sends == 1 && returned == 1);

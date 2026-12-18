@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:33:00 +0700
+Subject: [PATCH] Wine: Import native file descriptors into the local handle table without a socket
+
+diff --git a/wine/patches/1176-ntdll-ps5-direct-file-import.patch b/wine/patches/1176-ntdll-ps5-direct-file-import.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1176-ntdll-ps5-direct-file-import.patch
+@@ -0,0 +1,222 @@
++Subject: [PATCH] Import native file descriptors into the local handle table without a socket
++
++diff --git a/server/file.c b/server/file.c
++--- a/server/file.c
+++++ b/server/file.c
++@@ -675,9 +675,20 @@
++ }
++ 
++ /* allocate a file handle for a Unix fd */
+++/* Takes ownership of fd even on failure. Both transports pass a copy. */
+++void alloc_client_file_handle( const struct alloc_file_handle_request *req,
+++                               struct alloc_file_handle_reply *reply, int fd )
+++{
+++    struct file *file;
+++    if ((file = create_file_for_fd( fd, req->access, FILE_SHARE_READ | FILE_SHARE_WRITE )))
+++    {
+++        reply->handle = alloc_handle( current->process, file, req->access, req->attributes );
+++        release_object( file );
+++    }
+++}
+++
++ DECL_HANDLER(alloc_file_handle)
++ {
++-    struct file *file;
++     int fd;
++ 
++     reply->handle = 0;
++@@ -686,11 +697,7 @@
++         set_error( STATUS_INVALID_HANDLE );
++         return;
++     }
++-    if ((file = create_file_for_fd( fd, req->access, FILE_SHARE_READ | FILE_SHARE_WRITE )))
++-    {
++-        reply->handle = alloc_handle( current->process, file, req->access, req->attributes );
++-        release_object( file );
++-    }
+++    alloc_client_file_handle( req, reply, fd );
++ }
++ 
++ /* lock a region of a file */
++diff --git a/server/fd.c b/server/fd.c
++--- a/server/fd.c
+++++ b/server/fd.c
++@@ -4028,7 +4028,7 @@
++ 
++ /* One descriptor with its own lifetime, sharing the server's open file
++  * description and position. Match wine_server_receive_fd's close-on-exec. */
++-static int duplicate_client_fd( int fd )
+++int duplicate_client_fd( int fd )
++ {
++     int copy;
++ #ifdef F_DUPFD_CLOEXEC
++diff --git a/server/file.h b/server/file.h
++--- a/server/file.h
+++++ b/server/file.h
++@@ -98,6 +98,9 @@
++ extern unsigned int get_fd_comp_flags( struct fd *fd );
++ extern int is_fd_overlapped( struct fd *fd );
++ extern int get_unix_fd( struct fd *fd );
+++extern int duplicate_client_fd( int fd );
+++extern void alloc_client_file_handle( const struct alloc_file_handle_request *req,
+++                                      struct alloc_file_handle_reply *reply, int fd );
++ extern void get_client_handle_fd( obj_handle_t handle, struct get_handle_fd_reply *reply, int *local );
++ extern client_ptr_t get_fd_map_address( struct fd *fd );
++ extern void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t size );
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -865,18 +865,22 @@
++ #endif
++ 
++ #ifdef WINE_INPROCESS_SERVER
++-/* Synchronous, caller-owned outputs. A zero return leaves both untouched
++- * and permits the existing server request plus descriptor socket. */
++-DECLSPEC_EXPORT int pw_wineserver_get_handle_fd_v1( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
++-                                                   struct get_handle_fd_reply *reply, int *local )
+++/* Both descriptor directions share the same process table. Refusal must
+++ * happen before duplication so the caller can use the socket exactly once. */
+++struct local_fd_call
++ {
++     struct thread *thread;
++-    unsigned int saved_error, saved_global_error;
++-    int handled = 0;
+++    unsigned int error, saved_global;
+++};
+++
+++static int begin_local_fd_call( struct local_fd_call *call, unsigned int tid, client_ptr_t teb,
+++                                unsigned int req )
+++{
+++    struct thread *thread;
++ 
++     if (!teb || !__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE )) return 0;
++     lock_server_for_client();
++-    saved_global_error = global_error;
+++    call->saved_global = global_error;
++     if (!__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ) || current || debug_level) goto unlock;
++     if (!(thread = get_thread_from_id( tid ))) goto unlock;
++     if (thread->teb == teb && thread->state != TERMINATED && thread->reply_fd &&
++@@ -884,27 +888,62 @@
++         thread->unix_pid == getpid())
++     {
++         set_current_time();
++-        thread->ps5_last_req = REQ_get_handle_fd;
+++        thread->ps5_last_req = req;
++         thread->ps5_last_req_time = monotonic_time;
++-        saved_error = thread->error;
++-        current = thread;
+++        call->error = thread->error;
+++        call->thread = current = thread;
++         clear_error();
++         ps5_mutex_server_begin();
++-        memset( reply, 0, sizeof(*reply) );
++-        *local = -1;
++-        get_client_handle_fd( handle, reply, local );
++-        reply->__header.error = thread->error;
++-        thread->error = saved_error;
++-        current = NULL;
++-        ps5_mutex_server_end();
++-        handled = 1;
+++        return 1;
++     }
++     release_object( thread );
++ unlock:
++-    global_error = saved_global_error;
+++    global_error = call->saved_global;
++     ps5_mutex_server_reconcile();
++     pthread_mutex_unlock( &inprocess_server_mutex );
++-    return handled;
+++    return 0;
+++}
+++
+++static unsigned int end_local_fd_call( const struct local_fd_call *call )
+++{
+++    unsigned int status = call->thread->error;
+++    call->thread->error = call->error;
+++    current = NULL;
+++    ps5_mutex_server_end();
+++    release_object( call->thread );
+++    global_error = call->saved_global;
+++    ps5_mutex_server_reconcile();
+++    pthread_mutex_unlock( &inprocess_server_mutex );
+++    return status;
+++}
+++
+++DECLSPEC_EXPORT int pw_wineserver_get_handle_fd_v1( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
+++                                                   struct get_handle_fd_reply *reply, int *local )
+++{
+++    struct local_fd_call call;
+++    if (!begin_local_fd_call( &call, tid, teb, REQ_get_handle_fd )) return 0;
+++    memset( reply, 0, sizeof(*reply) );
+++    *local = -1;
+++    get_client_handle_fd( handle, reply, local );
+++    reply->__header.error = end_local_fd_call( &call );
+++    return 1;
+++}
+++
+++DECLSPEC_EXPORT int pw_wineserver_alloc_file_handle_v1( unsigned int tid, client_ptr_t teb,
+++                                                       const struct alloc_file_handle_request *req,
+++                                                       struct alloc_file_handle_reply *reply )
+++{
+++    struct local_fd_call call;
+++    int copy;
+++
+++    if (!begin_local_fd_call( &call, tid, teb, REQ_alloc_file_handle )) return 0;
+++    memset( reply, 0, sizeof(*reply) );
+++    if ((copy = duplicate_client_fd( req->fd )) == -1)
+++        set_error( errno == EBADF ? STATUS_INVALID_HANDLE : STATUS_TOO_MANY_OPENED_FILES );
+++    else
+++        alloc_client_file_handle( req, reply, copy );
+++    reply->__header.error = end_local_fd_call( &call );
+++    return 1;
++ }
++ #endif
++ 
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -310,6 +310,8 @@
++ /* the in-process server runs some requests on the calling thread */
++ static int (*call_server_direct)( unsigned int tid, client_ptr_t teb, struct __server_request_info *req );
++ static int (*try_empty_alert)( unsigned int tid, client_ptr_t teb );
+++static int (*alloc_local_handle)( unsigned int tid, client_ptr_t teb,
+++                                  const struct alloc_file_handle_request *, struct alloc_file_handle_reply * );
++ static int (*get_local_fd)( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
++                             struct get_handle_fd_reply *reply, int *fd );
++ static int (*try_server_mutex)( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
++@@ -1858,6 +1860,27 @@
++     unsigned int ret;
++ 
++     *handle = 0;
+++#ifdef WINE_INPROCESS_SERVER
+++    if (alloc_local_handle)
+++    {
+++        const unsigned int tid = get_thread_data()->tid;
+++        const struct alloc_file_handle_request request = { .fd = fd, .access = access, .attributes = attributes };
+++        struct alloc_file_handle_reply response;
+++        sigset_t old_set;
+++        int handled;
+++
+++        if (tid && !pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set ))
+++        {
+++            handled = alloc_local_handle( tid, inprocess_teb(), &request, &response );
+++            pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+++            if (handled)
+++            {
+++                if (!response.__header.error) *handle = wine_server_ptr_handle( response.handle );
+++                return response.__header.error;
+++            }
+++        }
+++    }
+++#endif
++     wine_server_send_fd( fd );
++ 
++     SERVER_START_REQ( alloc_file_handle )
++@@ -2151,6 +2174,7 @@
++     p = getenv( "WINE_PS5_SERVER_DIRECT" );
++     if (!p || strcmp( p, "0" )) call_server_direct = dlsym( module, "pw_wineserver_call_direct" );
++     if (call_server_direct) try_empty_alert = dlsym( module, "pw_wineserver_try_empty_alert" );
+++    if (call_server_direct) alloc_local_handle = dlsym( module, "pw_wineserver_alloc_file_handle_v1" );
++     if (call_server_direct) get_local_fd = dlsym( module, "pw_wineserver_get_handle_fd_v1" );
++     if (call_server_direct && server_mutex_switch_enabled( "WINE_PS5_MUTEX_FAST", "pw_mutex_fast", 0 ))
++         try_server_mutex = dlsym( module, "pw_wineserver_try_fast_mutex" );
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -489,6 +489,7 @@
+         pw_wine_set_remote_kill \
+         pw_wineserver_mutex_backend \
+         pw_wineserver_sync_backend \
++        pw_wineserver_alloc_file_handle_v1 \
+         pw_wineserver_get_handle_fd_v1 \
+         pw_cwd_share_changes \
+         pw_sud_alias_enable
