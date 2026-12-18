@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:33:00 +0700
+Subject: [PATCH] Wine: Publish descriptor blocks once and read cached handles without locked RMW
+
+diff --git a/wine/patches/1173-ntdll-ps5-native-fd-cache.patch b/wine/patches/1173-ntdll-ps5-native-fd-cache.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1173-ntdll-ps5-native-fd-cache.patch
+@@ -0,0 +1,94 @@
++Subject: [PATCH] Publish descriptor blocks once and read cached handles without locked RMW
++
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -1615,6 +1615,10 @@
++ #define FD_CACHE_BLOCK_SIZE  (65536 / sizeof(union fd_cache_entry))
++ #define FD_CACHE_ENTRIES     128
++ 
+++/* fd_cache_mutex serializes allocation, publication and close. Once
+++ * published, a block is never freed. Readers only need the immutable
+++ * pointer and one aligned snapshot of the complete descriptor tuple. */
+++C_ASSERT( __alignof__(union fd_cache_entry) >= sizeof(LONG64) );
++ static union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
++ static union fd_cache_entry fd_cache_initial_block[FD_CACHE_BLOCK_SIZE];
++ 
++@@ -1635,7 +1639,7 @@
++                             unsigned int access, unsigned int options )
++ {
++     unsigned int entry, idx = handle_to_index( handle, &entry );
++-    union fd_cache_entry cache;
+++    union fd_cache_entry *block, cache;
++ 
++     if (entry >= FD_CACHE_ENTRIES)
++     {
++@@ -1643,16 +1647,13 @@
++         return FALSE;
++     }
++ 
++-    if (!fd_cache[entry])  /* do we need to allocate a new block of entries? */
++-    {
++-        if (!entry) fd_cache[0] = fd_cache_initial_block;
++-        else
++-        {
++-            void *ptr = anon_mmap_alloc( FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry),
++-                                         PROT_READ | PROT_WRITE );
++-            if (ptr == MAP_FAILED) return FALSE;
++-            fd_cache[entry] = ptr;
++-        }
+++    block = __atomic_load_n( &fd_cache[entry], __ATOMIC_RELAXED );
+++    if (!block)
+++    {
+++        block = entry ? anon_mmap_alloc( FD_CACHE_BLOCK_SIZE * sizeof(*block), PROT_READ | PROT_WRITE )
+++                      : fd_cache_initial_block;
+++        if (block == MAP_FAILED) return FALSE;
+++        __atomic_store_n( &fd_cache[entry], block, __ATOMIC_RELEASE );
++     }
++ 
++     /* store fd+1 so that 0 can be used as the unset value */
++@@ -1660,8 +1661,8 @@
++     cache.s.type = type;
++     cache.s.access = access;
++     cache.s.options = options;
++-    cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, cache.data );
++-    assert( !cache.s.fd );
+++    assert( !__atomic_load_n( &block[idx].data, __ATOMIC_RELAXED ) );
+++    __atomic_store_n( &block[idx].data, cache.data, __ATOMIC_RELEASE );
++     return TRUE;
++ }
++ 
++@@ -1673,11 +1674,12 @@
++                                       unsigned int *access, unsigned int *options )
++ {
++     unsigned int entry, idx = handle_to_index( handle, &entry );
++-    union fd_cache_entry cache;
++-
++-    if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return STATUS_INVALID_HANDLE;
++-
++-    cache.data = InterlockedCompareExchange64( &fd_cache[entry][idx].data, 0, 0 );
+++    union fd_cache_entry *block, cache;
+++
+++    if (entry >= FD_CACHE_ENTRIES) return STATUS_INVALID_HANDLE;
+++    block = __atomic_load_n( &fd_cache[entry], __ATOMIC_ACQUIRE );
+++    if (!block) return STATUS_INVALID_HANDLE;
+++    cache.data = __atomic_load_n( &block[idx].data, __ATOMIC_ACQUIRE );
++     if (!cache.data) return STATUS_INVALID_HANDLE;
++ 
++     /* if fd type is invalid, fd stores an error value */
++@@ -1697,12 +1699,13 @@
++ static int remove_fd_from_cache( HANDLE handle )
++ {
++     unsigned int entry, idx = handle_to_index( handle, &entry );
+++    union fd_cache_entry *block;
++     int fd = -1;
++ 
++-    if (entry < FD_CACHE_ENTRIES && fd_cache[entry])
+++    if (entry < FD_CACHE_ENTRIES && (block = __atomic_load_n( &fd_cache[entry], __ATOMIC_RELAXED )))
++     {
++         union fd_cache_entry cache;
++-        cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
+++        cache.data = __atomic_exchange_n( &block[idx].data, 0, __ATOMIC_ACQ_REL );
++         if (cache.s.type != FD_TYPE_INVALID) fd = cache.s.fd - 1;
++     }
++ 
