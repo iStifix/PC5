@@ -72,6 +72,29 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections -
 cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I"$PW/tests" tests/test_wine_dmem_pressure.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_dmem_pressure"
 "$out/test_wine_dmem_pressure"
+# Exercise failures during first touch with real host mappings.
+cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
+    tests/test_wine_zero_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_zero_commit"
+"$out/test_wine_zero_commit"
+cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -I"$PW/wine/ps5" tests/test_wine_heap_classes.c -o "$out/test_wine_heap_classes"
+"$out/test_wine_heap_classes"
+if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
+    for check in direct_fd fd_cache demand_zero vulkan_import; do
+        python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
+    done
+    bash tests/test_wine_dialog_view.sh "$PW/.deps/wine-ps5/source"
+    bash tests/test_wine_large_heap.sh "$PW/.deps/wine-ps5/source"
+fi
+if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
+    for check in chunk lifetime scratch; do
+        python3 "tests/test_vkd3d_$check.py" "$B/vkd3d-proton-source"
+    done
+fi
+if [[ -f $B/PS5_Vulkan/.deps/work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c ]]; then
+    python3 tests/test_radv_ps5_tail.py "$B/PS5_Vulkan/.deps/work/radv-src"
+fi
 if [[ -f $B/dxvk-source/src/dxvk/dxvk_memory.cpp ]]; then
     python3 tests/test_dxvk_pressure.py "$B/dxvk-source"
 fi
