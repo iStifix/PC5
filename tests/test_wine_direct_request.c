@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 #include "request_ids.h"
+#include "list.inc"
 
 #define DECLSPEC_EXPORT
 #define __SERVER_MAX_DATA 5
@@ -39,13 +40,25 @@ struct select_request {
     client_ptr_t cookie;
 };
 struct select_reply { unsigned int error, size, signaled, apc_handle; };
+struct port_request {
+    struct request_header header;
+    unsigned int handle, reserve_handle, alertable, status;
+    uint64_t ckey, cvalue, information;
+};
+struct port_reply {
+    unsigned int error, size, wait_handle, status;
+    uint64_t ckey, cvalue, information;
+    union apc_result result;
+};
 union generic_request {
+    struct port_request port;
     struct request_header request_header;
     struct { struct request_header header; unsigned int handle, reserve_handle; } queue_apc_request;
     struct select_request select_request;
     uint64_t pad[8];
 };
 union generic_reply {
+    struct port_reply port;
     struct select_reply select_reply;
     struct { uint32_t error, size, handle; int self; } queue_apc_reply;
     struct { unsigned int error; data_size_t reply_size; } reply_header;
@@ -62,6 +75,8 @@ struct thread {
     unsigned state, reply_fd, req_toread, reply_towrite, error, exit_code, reply_size;
     void *req_data, *reply_data;
     struct context *context;
+    struct list user_apc;
+    struct completion_wait *completion_wait;
     client_ptr_t suspend_cookie;
     unsigned int process;
     int request_fd;
@@ -234,7 +249,7 @@ enum { STATUS_USER_APC = 0xc0, STATUS_KERNEL_APC = 0x100, SYNCHRONIZE = 1,
        CTX_NATIVE = 0, CTX_WOW = 1 };
 struct context_data { unsigned flags; unsigned regs[7]; };
 struct context { struct context_data regs[2]; };
-struct thread_apc { union apc_call call; unsigned executed, sync; };
+struct thread_apc { union apc_call call; unsigned executed, sync; union apc_result result; };
 static struct thread_apc queued;
 static unsigned outcome, dequeues, signaled, released_apcs, reply_allocs, fail_handle;
 static const unsigned system_flags = 1;
@@ -344,6 +359,211 @@ static void run(struct __server_request_info *info, int rc)
     assert(result == rc && !locked && !active && !current && !caller.req_data);
     if (rc == 1) assert(!memcmp(&before, info, sizeof(before)));
     if (!rc) assert(info->u.reply.reply_header.error == 42 && info->u.reply.pad[3] == 99);
+}
+
+/* Compile the real IOCP handlers. The harness owns two handles and
+ * simulates the point at which a waiting thread receives its packet. */
+typedef uint64_t apc_param_t;
+struct object { int id; };
+struct reserve { int id; };
+enum { IO_COMPLETION_MODIFY_STATE = 2, STATUS_PENDING = 0x103, STATUS_INVALID_HANDLE = 6 };
+static struct completion *get_completion_obj(unsigned, unsigned, unsigned);
+static struct completion_wait *create_completion_wait(struct thread *);
+static struct reserve *get_completion_reserve_obj(unsigned, unsigned, unsigned);
+static void cleanup_thread_completion(struct thread *);
+static void wake_up(struct object *, int);
+static void release_port_reference(void *);
+static unsigned port_signals, port_resets, port_wakes, port_calls, result_closes;
+static int result_valid;
+static unsigned thread_apc_ops;
+static void set_error(unsigned status) { current->error = status; }
+static struct thread_apc *get_handle_obj(unsigned process, unsigned handle, unsigned access, unsigned *ops)
+{
+    assert(current == &caller && process == caller.process && !access && ops == &thread_apc_ops);
+    if (handle == 44 && result_valid) return &queued;
+    set_error(STATUS_INVALID_HANDLE);
+    return NULL;
+}
+static void close_handle(unsigned process, unsigned handle)
+{
+    assert(process == caller.process && handle == 44 && result_valid);
+    result_valid = 0;
+    ++result_closes;
+}
+
+#define DECL_HANDLER(name) static void port_##name( \
+    const struct port_request *req __attribute__((unused)), \
+    struct port_reply *reply __attribute__((unused)))
+#define mem_alloc malloc
+#define release_object release_port_reference
+#define signal_sync(sync) (++port_signals)
+#define reset_sync(sync) (++port_resets)
+#include "port.inc"
+#undef reset_sync
+#undef signal_sync
+#undef release_object
+#undef mem_alloc
+#undef DECL_HANDLER
+
+static struct completion port;
+static struct completion_wait waiter;
+static struct reserve reserve;
+static int port_refs, reserve_refs;
+static int waiting;
+
+static struct completion *get_completion_obj(unsigned process, unsigned handle, unsigned rights)
+{
+    assert(process == caller.process && rights == IO_COMPLETION_MODIFY_STATE);
+    if (handle != 4) {
+        set_error(STATUS_INVALID_HANDLE);
+        return NULL;
+    }
+    ++port_refs;
+    return &port;
+}
+static struct reserve *get_completion_reserve_obj(unsigned process, unsigned handle, unsigned rights)
+{
+    assert(process == caller.process && !rights);
+    if (handle != 8) {
+        set_error(STATUS_INVALID_HANDLE);
+        return NULL;
+    }
+    ++reserve_refs;
+    return &reserve;
+}
+static void release_port_reference(void *obj)
+{
+    if (obj == &port) assert(--port_refs >= 0);
+    else if (obj == &reserve) assert(--reserve_refs >= 0);
+    else assert(obj == &queued && !result_valid);
+}
+static struct completion_wait *create_completion_wait(struct thread *thread)
+{
+    assert(thread == current && !thread->completion_wait);
+    waiter.handle = 12;
+    waiter.thread = thread;
+    return &waiter;
+}
+static void cleanup_thread_completion(struct thread *thread)
+{
+    assert(!waiter.msg && !waiter.completion && thread->completion_wait == &waiter);
+    thread->completion_wait = NULL;
+}
+static void wake_up(struct object *obj, int max)
+{
+    assert(locked && active && obj == &waiter.obj && max == 1);
+    ++port_wakes;
+    if (!waiting) return;
+    struct list *head = list_head(&port.queue);
+    assert(head && !waiter.msg && port.depth);
+    list_remove(head);
+    waiter.msg = LIST_ENTRY(head, struct comp_msg, queue_entry);
+    --port.depth;
+    waiting = 0;
+}
+static void dispatch_port(const union generic_request *req, union generic_reply *reply)
+{
+    assert(locked && active && current == &caller && !current->req_data);
+    ++port_calls;
+    switch (req->request_header.req) {
+    case REQ_add_completion: port_add_completion(&req->port, &reply->port); break;
+    case REQ_remove_completion: port_remove_completion(&req->port, &reply->port); break;
+    case REQ_get_thread_completion: port_get_thread_completion(&req->port, &reply->port); break;
+    case REQ_get_apc_result: port_get_apc_result(&req->port, &reply->port); break;
+    default: abort();
+    }
+}
+
+static struct port_reply call_port(enum request code, unsigned handle, unsigned reserve_handle,
+                                   unsigned alertable, uint64_t key, unsigned status)
+{
+    struct __server_request_info info = make_request(code, NULL, 0);
+    info.u.req.port.handle = handle;
+    info.u.req.port.reserve_handle = reserve_handle;
+    info.u.req.port.alertable = alertable;
+    info.u.req.port.ckey = key;
+    info.u.req.port.cvalue = key + 1;
+    info.u.req.port.information = key + 2;
+    info.u.req.port.status = 0x1234;
+    unsigned before = port_calls;
+    assert(!pw_wineserver_call_direct(11, 22, &info));
+    assert(!current && !locked && !active && !caller.req_data && !caller.reply_data);
+    assert(!port_refs && !reserve_refs && port_calls == before + 1);
+    assert(info.u.reply.reply_header.error == status && !info.u.reply.reply_header.reply_size);
+    return info.u.reply.port;
+}
+
+static void test_fixed_completions(void)
+{
+    static const enum request types[] = {REQ_add_completion, REQ_remove_completion,
+                                         REQ_get_thread_completion, REQ_get_apc_result};
+    const uint64_t key = 0x100000123ull;
+    struct list apc;
+    struct port_reply result;
+    list_init(&caller.user_apc);
+    list_init(&port.queue);
+    list_init(&port.wait_queue);
+    for (unsigned int i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        enum request type = types[i];
+        req_handlers[type] = dispatch_port;
+        struct __server_request_info bad = make_request(type, &key, sizeof(key));
+        run(&bad, 1);
+        bad.data_count = 0;
+        run(&bad, 1);
+        bad = make_request(type, NULL, 0);
+        bad.u.req.request_header.reply_size = 1;
+        run(&bad, 1);
+        bad.u.req.request_header.reply_size = 0;
+        bad.data_count = 1;
+        run(&bad, 1);
+        bad.data_count = 0;
+        caller.reply_towrite = 1;
+        run(&bad, 1);
+        caller.reply_towrite = 0;
+        revoke = 1;
+        run(&bad, 1);
+        revoke = 0;
+        inprocess_direct_ok = 1;
+    }
+    assert(!port_calls);
+    call_port(REQ_remove_completion, 99, 0, 0, 0, STATUS_INVALID_HANDLE);
+    call_port(REQ_add_completion, 4, 99, 0, key, STATUS_INVALID_HANDLE);
+    assert(!port.depth);
+    call_port(REQ_add_completion, 4, 8, 0, key, 0);
+    call_port(REQ_add_completion, 4, 0, 0, key + 8, 0);
+    assert(port.depth == 2 && port_signals == 2);
+    list_add_tail(&caller.user_apc, &apc);
+    call_port(REQ_remove_completion, 4, 0, 1, 0, STATUS_USER_APC);
+    assert(port.depth == 2 && !caller.completion_wait);
+    result = call_port(REQ_remove_completion, 4, 0, 0, 0, 0);
+    assert(result.ckey == key && result.cvalue == key + 1 && result.information == key + 2);
+    assert(result.status == 0x1234 && port.depth == 1 && !port_resets);
+    result = call_port(REQ_remove_completion, 4, 0, 1, 0, 0);
+    assert(result.ckey == key + 8 && port_resets == 1 && !port.depth);
+    call_port(REQ_remove_completion, 4, 0, 1, 0, STATUS_USER_APC);
+    list_remove(&apc);
+    result = call_port(REQ_remove_completion, 4, 0, 0, 0, STATUS_PENDING);
+    assert(result.wait_handle == 12);
+    waiting = 1;
+    call_port(REQ_add_completion, 4, 0, 0, key, 0);
+    assert(!waiting && waiter.msg && port_wakes == 1 && !port.depth && port_signals == 2);
+    /* The last close detaches the port but leaves this claimed message. */
+    list_remove(&waiter.wait_queue_entry);
+    waiter.completion = NULL;
+    result = call_port(REQ_get_thread_completion, 0, 0, 0, 0, 0);
+    assert(result.ckey == key && !waiter.msg && !caller.completion_wait);
+    call_port(REQ_get_thread_completion, 0, 0, 0, 0, STATUS_INVALID_HANDLE);
+
+    result_valid = queued.executed = 1;
+    queued.result.words[4] = key;
+    result = call_port(REQ_get_apc_result, 44, 0, 0, 0, 0);
+    assert(result.result.words[4] == key && result_closes == 1);
+    call_port(REQ_get_apc_result, 44, 0, 0, 0, STATUS_INVALID_HANDLE);
+    result_valid = 1;
+    queued.executed = 0;
+    call_port(REQ_get_apc_result, 44, 0, 0, 0, STATUS_PENDING);
+    assert(result_closes == 2 && !result_valid);
+    puts("Direct IOCP and APC results: FIFO, APC priority, pending wake, close and fallback passed");
 }
 
 static volatile unsigned checksum;
@@ -559,6 +779,7 @@ int main(int argc, char **argv)
     test_process_apcs();
     test_wait_lists();
     test_apc_replies();
+    test_fixed_completions();
     assert(global_error == 73);
     union apc_result result = {{17,18,19}};
     info = make_request(REQ_select, &result, sizeof(result));

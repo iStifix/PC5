@@ -46,6 +46,17 @@ def main():
         apc = extract(thread, "static void reply_select_apc(")
         select = extract(thread, "void thread_select_op(")
         (Path(tmp) / "completion.inc").write_text(apc + "\n" + select)
+        port = (server / "completion.c").read_text()
+        handlers = [
+            port[port.index("struct comp_msg\n{"):port.index("static void completion_wait_dump(")],
+            extract(port, "void add_completion("),
+            extract(port, "DECL_HANDLER(add_completion)"),
+            extract(port, "DECL_HANDLER(remove_completion)"),
+            extract(port, "DECL_HANDLER(get_thread_completion)"),
+            extract(thread, "DECL_HANDLER(get_apc_result)"),
+        ]
+        (Path(tmp) / "port.inc").write_text("\n".join(handlers))
+        (Path(tmp) / "list.inc").write_text((server.parent / "include/wine/list.h").read_text())
         binary = build(source, Path(tmp), "test")
         subprocess.run([binary], check=True, timeout=10)
 

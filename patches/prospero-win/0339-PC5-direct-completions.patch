@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:45:00 +0700
+Subject: [PATCH] Wine: dispatch fixed completion and APC result requests locally
+
+Reuse the locked server handlers for scalar completion messages and APC
+result consumption. A blocking wait continues to use the normal wake pipe.
+
+diff --git a/wine/patches/1168-server-ps5-direct-completions.patch b/wine/patches/1168-server-ps5-direct-completions.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1168-server-ps5-direct-completions.patch
+@@ -0,0 +1,19 @@
++Subject: [PATCH] server: run fixed IOCP and APC result requests under the client lock
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -591,6 +591,13 @@
++     case REQ_get_image_map_address:
++     case REQ_add_mapping_committed_range:
++     case REQ_get_timer_info:
+++    /* Only inline fields cross the lock. Keep the normal handlers for
+++     * queue ownership, APC priority and wakeups. A pending removal still
+++     * waits on the server's completion object after dispatch returns. */
+++    case REQ_add_completion:
+++    case REQ_remove_completion:
+++    case REQ_get_thread_completion:
+++    case REQ_get_apc_result:
++     case REQ_query_completion:
++     case REQ_get_thread_times:
++         return !info->data_count && !info->u.req.request_header.request_size &&
