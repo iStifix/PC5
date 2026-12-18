@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:50:00 +0700
+Subject: [PATCH] Wine: hand off private event and semaphore state for self duplication
+
+diff --git a/wine/patches/1169-ntdll-ps5-self-duplicate.patch b/wine/patches/1169-ntdll-ps5-self-duplicate.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1169-ntdll-ps5-self-duplicate.patch
+@@ -0,0 +1,152 @@
++Subject: [PATCH] ntdll: publish private sync state when duplicating via a real self handle
++
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -2637,85 +2637,135 @@
++ }
++ 
+++#ifdef __PROSPERO__
+++/* fd_cache_mutex serializes this lookup and the following dup_handle with
+++ * close and same-number access rewrites. Remote handles can have exactly
+++ * the same value as an unrelated private event or semaphore here. */
+++static NTSTATUS ps5_prepare_duplicate_source( HANDLE process, HANDLE source )
+++{
+++    NTSTATUS status;
++ 
+++    if (!source) return STATUS_SUCCESS;
+++    if (process != NtCurrentProcess())
+++    {
+++        status = NtCompareObjects( process, NtCurrentProcess() );
+++        if (status == STATUS_NOT_SAME_OBJECT) return STATUS_SUCCESS;
+++        if (status) return status;
+++
+++        /* Object identity alone grants no rights. Check the actual process
+++         * handle before transferring the private count to the server. */
+++        SERVER_START_REQ( get_object_info )
+++        {
+++            req->handle = wine_server_obj_handle( process );
+++            status = server_call_unlocked( req );
+++            if (!status && !(reply->access & PROCESS_DUP_HANDLE)) status = STATUS_ACCESS_DENIED;
+++        }
+++        SERVER_END_REQ;
+++        if (status) return status;
+++    }
+++    return ps5_fast_sem_demote( source );
+++}
+++#endif
+++
++ /******************************************************************************
++  *           NtDuplicateObject
++  */
++ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE dest_process, HANDLE *dest,
++                                    ACCESS_MASK access, ULONG attributes, ULONG options )
++ {
++     sigset_t sigset;
++     unsigned int ret;
++     int fd = -1;
+++    HANDLE result_handle = 0;
++ 
++ #ifdef __PROSPERO__
++     write_gather_flush();
++-    if (source_process == NtCurrentProcess() && source && (ret = ps5_fast_sem_demote( source )))
++-    {
++-        if (dest) *dest = 0;
++-        if (options & DUPLICATE_CLOSE_SOURCE) NtClose( source );
++-        return ret;
++-    }
++ #endif
++     /* Duplication can close a source, reuse a number or rewrite access. */
++     server_clear_fast_mutex_hints();
++     if (dest) *dest = 0;
++ 
++     if ((options & DUPLICATE_CLOSE_SOURCE) && source_process != NtCurrentProcess())
++     {
++         union apc_call call;
++         union apc_result result;
++ 
++         memset( &call, 0, sizeof(call) );
++ 
++         call.dup_handle.type        = APC_DUP_HANDLE;
++         call.dup_handle.src_handle  = wine_server_obj_handle( source );
++         call.dup_handle.dst_process = wine_server_obj_handle( dest_process );
++         call.dup_handle.access      = access;
++         call.dup_handle.attributes  = attributes;
++         call.dup_handle.options     = options;
++         ret = server_queue_process_apc( source_process, &call, &result );
++         if (ret != STATUS_SUCCESS) return ret;
++ 
++-        if (!result.dup_handle.status)
+++        if (!result.dup_handle.status && dest)
++             *dest = wine_server_ptr_handle( result.dup_handle.handle );
++         return result.dup_handle.status;
++     }
++ 
++     /* hold fd_cache_mutex to prevent the fd from being added again between the
++      * call to remove_fd_from_cache and close_handle */
++     server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++ 
+++#ifdef __PROSPERO__
+++    /* A non-pseudo CLOSE_SOURCE went through the APC above. Its owner
+++     * reaches this point with NtCurrentProcess() and already checked rights. */
+++    ret = ps5_prepare_duplicate_source( source_process, source );
+++#endif
+++
++     /* always remove the cached fd; if the server request fails we'll just
++      * retrieve it again */
++     if (options & DUPLICATE_CLOSE_SOURCE)
++     {
++         fd = remove_fd_from_cache( source );
++         server_clear_shared_mutex_slot( source );
++         close_inproc_sync( source );
++     }
++ 
+++#ifdef __PROSPERO__
+++    if (ret)
+++    {
+++        /* Honor CLOSE_SOURCE even on a failed transfer. NtClose would
+++         * reacquire fd_cache_mutex and dropping it would allow reuse. */
+++        if (options & DUPLICATE_CLOSE_SOURCE)
+++        {
+++            SERVER_START_REQ( close_handle )
+++            {
+++                req->handle = wine_server_obj_handle( source );
+++                server_call_unlocked( req );
+++            }
+++            SERVER_END_REQ;
+++        }
+++        goto done;
+++    }
+++#endif
+++
++     SERVER_START_REQ( dup_handle )
++     {
++         req->src_process = wine_server_obj_handle( source_process );
++         req->src_handle  = wine_server_obj_handle( source );
++         req->dst_process = wine_server_obj_handle( dest_process );
++         req->access      = access;
++         req->attributes  = attributes;
++         req->options     = options;
++-        if (!(ret = wine_server_call( req )))
++-        {
++-            if (dest) *dest = wine_server_ptr_handle( reply->handle );
++-        }
+++        if (!(ret = server_call_unlocked( req )))
+++            result_handle = wine_server_ptr_handle( reply->handle );
++     }
++     SERVER_END_REQ;
++ 
+++#ifdef __PROSPERO__
+++done:
+++#endif
++     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++ 
++     if (fd != -1) close( fd );
+++    if (!ret && dest) *dest = result_handle;
++     return ret;
++ }
++ 
++ 
++ /**************************************************************************
++  *           NtCompareObjects   (NTDLL.@)
++  */
