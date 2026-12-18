@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Limit magnification of standalone system dialogs
+
+diff --git a/wine/patches/1189-win32u-ps5-dialog-view.patch b/wine/patches/1189-win32u-ps5-dialog-view.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1189-win32u-ps5-dialog-view.patch
+@@ -0,0 +1,62 @@
++Subject: [PATCH] win32u: Keep context around a lone standard dialog on PS5
++
++diff --git a/dlls/win32u/ps5drv.c b/dlls/win32u/ps5drv.c
++--- a/dlls/win32u/ps5drv.c
+++++ b/dlls/win32u/ps5drv.c
++@@ -83,5 +83,6 @@
++ {
++     HWND hwnd;
++     RECT visible;           /* screen coordinates */
++     BOOL shown;
+++    BOOL dialog;
++ };
++@@ -239,13 +240,31 @@
++ static RECT view_rect(void)
++ {
++     RECT box = {0, 0, 0, 0};
++     const RECT *window;
++-    UINT i;
+++    UINT i, shown = 0;
+++    BOOL dialog = FALSE;
++
++     if ((window = mode_window())) return *window;
++     if (!view_windows) return content;
++     for (i = 0; i < window_count; i++)
++-        if (windows[i].shown) union_rect( &box, &box, &windows[i].visible );
+++    {
+++        if (!windows[i].shown) continue;
+++        union_rect( &box, &box, &windows[i].visible );
+++        dialog = windows[i].dialog;
+++        shown++;
+++    }
++     if (!intersect_rect( &box, &box, &content )) return content;
+++    /* The presenter scales the whole crop. Leave room around a lone
+++     * dialog without changing the window or the cursor coordinate space. */
+++    if (shown == 1 && dialog)
+++    {
+++        INT width = min( content.right - content.left, max( 960, box.right - box.left ) );
+++        INT height = min( content.bottom - content.top, max( 540, box.bottom - box.top ) );
+++        INT x = (box.left + box.right - width) / 2, y = (box.top + box.bottom - height) / 2;
+++
+++        x = max( content.left, min( x, content.right - width ) );
+++        y = max( content.top, min( y, content.bottom - height ) );
+++        SetRect( &box, x, y, x + width, y + height );
+++    }
++     return box;
++ }
++@@ -546,6 +565,7 @@
++     struct ps5_window *window;
++     BOOL shown = (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_VISIBLE) &&
++                  NtUserGetAncestor( hwnd, GA_PARENT ) == get_desktop_window();
+++    BOOL dialog = view_windows && shown && get_class_long( hwnd, GCW_ATOM, FALSE ) == WC_DIALOG;
++     BOOL repaint = FALSE, just_shown = FALSE;
++     HWND uncovered[PS5_MAX_WINDOWS];
++     UINT uncovered_count = 0, i;
++@@ -590,6 +610,7 @@
++         just_shown = shown && !window->shown;
++         repaint = just_shown || (shown && (moved || uncovered_count));
++         window->visible = *visible;
++         window->shown = shown;
+++        window->dialog = dialog;
++     }
++     pthread_mutex_unlock( &screen_lock );

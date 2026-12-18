@@ -88,7 +88,7 @@ static int take(size_t n, int64_t *p)
 int main(void)
 {
     pool = 12288 * MiB;
-    assert(ps5_total_memory() == pool);
+    assert(ps5_total_memory() == 16384 * MiB && ps5_direct_capacity() == pool);
     assert(radv_ps5_budget_usage(pool, pool, 0) == pool);
     assert(radv_ps5_budget_usage(pool, pool, UINT64_MAX) == 1024 * MiB);
     for (size_t i = 1, prev = pool; i <= pool / MiB; i++) {
@@ -97,7 +97,9 @@ int main(void)
         prev = charged;
     }
     pool = 0;
-    assert(ps5_total_memory() == 16384 * MiB);
+    assert(ps5_total_memory() == 16384 * MiB && !ps5_direct_capacity());
+    pool = SIZE_MAX;
+    assert(!ps5_direct_capacity());
     pool = 12288 * MiB;
     capacity = 2 * MiB;
     error = E_OUTOFMEMORY;

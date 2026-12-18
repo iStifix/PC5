@@ -31,8 +31,10 @@ def main(cache):
 
     with tempfile.TemporaryDirectory(prefix="pc5-uma-") as tmp:
         folder = Path(tmp)
+        assert "now.high = (long long)ps5_direct_capacity();" in system
         (folder / "budget.inc").write_text(
             function(system, "ULONGLONG ps5_total_memory(void)") +
+            function(system, "static size_t ps5_direct_capacity(void)") +
             function(physical, "static uint64_t\nradv_ps5_budget_usage("))
         (folder / "chunk.inc").write_text(
             section(memory, "    hr = vkd3d_memory_chunk_create(device, allocator, &alloc_info, &object);",

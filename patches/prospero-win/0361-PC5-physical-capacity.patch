@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: separate machine requirements from direct pool headroom
+
+Use the installed memory for hardware checks and only direct extents
+for available pages. Exclude the inaccessible part from free commit.
+---
+diff --git a/wine/patches/1188-ntdll-ps5-shared-pool.patch b/wine/patches/1188-ntdll-ps5-shared-pool.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1188-ntdll-ps5-shared-pool.patch
+@@ -0,0 +1,64 @@
++Subject: [PATCH] ntdll: separate installed RAM from the direct allocator
++
++diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
++--- a/dlls/ntdll/unix/system.c
+++++ b/dlls/ntdll/unix/system.c
++@@ -2639,13 +2639,18 @@
++ extern int sceKernelAvailableDirectMemorySize( long long start, long long end, size_t alignment,
++                                                long long *start_out, size_t *size_out );
++ 
++-/* Report the physical pool shared by the process and GPU. Flexible
++- * memory also backs runtime services and is not general-purpose commit
++- * capacity. Keep the old compatibility fallback for a failed query. */
+++/* Installed memory is used by applications to check machine
+++ * requirements before startup. The inaccessible system reservation
+++ * counts as occupied. Never probe or lend it to the application. */
++ ULONGLONG ps5_total_memory(void)
++ {
++-    const size_t pool = sceKernelGetDirectMemorySize();
++-    return pool && pool <= ((ULONGLONG)16 << 30) ? pool : (ULONGLONG)16 << 30;
+++    return (ULONGLONG)16 << 30;
+++}
+++
+++static size_t ps5_direct_capacity(void)
+++{
+++    size_t pool = sceKernelGetDirectMemorySize();
+++    return pool <= ps5_total_memory() ? pool : 0;
++ }
++ 
++ /* The free part of the console's direct memory, which every allocation of
++@@ -2677,7 +2682,7 @@
++         return free_bytes;
++     }
++     now.low = 0;
++-    now.high = (long long)ps5_total_memory();
+++    now.high = (long long)ps5_direct_capacity();
++     for (;;)
++     {
++         long long start = 0;
++@@ -2791,6 +2796,11 @@
++             if (mem_available) freeram = mem_available;
++         }
++     }
+++#elif defined(__PROSPERO__)
+++    /* Bypass the generic host RAM and swap queries. Unavailable pages
+++     * are charged once by totalram - freeram below. */
+++    totalram = ps5_total_memory();
+++    freeram = ps5_free_direct_memory();
++ #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__NetBSD__) || \
++     defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
++     {
++@@ -2853,13 +2863,6 @@
++             size_sys = sizeof(val);
++             if (!sysctl(mib, 2, &val, &size_sys, NULL, 0) && size_sys == sizeof(val)) freeram = val;
++         }
++-#ifdef __PROSPERO__
++-        /* the console refuses both sysctls: a free figure of 0 makes a program
++-         * think the machine is out of memory */
++-        totalram = ps5_total_memory();
++-        freeram = ps5_free_direct_memory();
++-        if (freeram > totalram) freeram = totalram;
++-#endif
++ #ifdef VM_SWAPUSAGE
++         {
++             struct xsw_usage swap;
