@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: handle simultaneous first touch and protect pending ranges
+
+Observe a peer publication under virtual_mutex and bound retries.
+Resolve pending pages before changing the Windows protection bytes.
+---
+diff --git a/wine/patches/1194-ntdll-private-retry.patch b/wine/patches/1194-ntdll-private-retry.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1194-ntdll-private-retry.patch
+@@ -0,0 +1,118 @@
++Subject: [PATCH] ntdll: back large private RW commits on first touch
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -2726,8 +2726,22 @@
++  *
++  * Change the protection of a range of pages.
++  */
+++#ifdef __PROSPERO__
+++static BOOL ps5_zero_prepare( const void *base, SIZE_T len );
+++#endif
++ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
++ {
+++#ifdef __PROSPERO__
+++    /* Resolve outstanding anonymous pages under their original permissions
+++     * before replacing protection metadata. Do not issue syscalls on an
+++     * ordinary no-op recommit or materialize unrelated neighbour pages. */
+++    if (size && (UINT_PTR)base >= 0x100000000ULL && is_view_valloc( view ) &&
+++        (UINT_PTR)base < (UINT_PTR)user_space_limit && !ps5_zero_prepare( base, size ))
+++    {
+++        errno = ENOMEM;
+++        return FALSE;
+++    }
+++#endif
++     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
++     {
++         /* each page may need different protections depending on write watch flag */
++@@ -3584,6 +3598,7 @@
++  * an untouched PROT_NONE reservation. Every real map/unmap/protect already
++  * replaces the cache byte. No second VA index or allocation on a fault. */
++ #define PS5_ZERO_PENDING 0x40
+++#define PS5_ZERO_READY 0x43
++ #define PS5_ZERO_RW (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE)
++ extern int __wine_ps5_zero_commit( void *addr, size_t bytes );
++ static ULONG64 zero_deferred, zero_filled;
++@@ -3635,9 +3650,21 @@
++         if (bytes == host_page_size || __wine_ps5_zero_commit( page, host_page_size )) return -1;
++         bytes = host_page_size;
++     }
++-    host_prot_record( page, bytes, HOST_PROT_KNOWN | PROT_READ | PROT_WRITE );
+++    host_prot_record( page, bytes, PS5_ZERO_READY );
++     zero_filled += bytes;
++     return 0;
+++}
+++
+++/* A peer can publish before this fault obtains virtual_mutex. Retry
+++ * once per thread, page and instruction. Real protection changes clear
+++ * the READY byte, and persistent faults still reach normal dispatch. */
+++static BOOL ps5_zero_peer( const void *page, const void *pc, const void **last_page, const void **last_pc )
+++{
+++    const unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
+++    if (!entry || *entry != PS5_ZERO_READY || (*last_page == page && *last_pc == pc)) return FALSE;
+++    *last_page = page;
+++    *last_pc = pc;
+++    return TRUE;
++ }
++ 
++ static BOOL ps5_zero_prepare( const void *base, SIZE_T len )
++@@ -3648,8 +3675,17 @@
++     if (end <= (UINT_PTR)base || end > (UINT_PTR)user_space_limit) return FALSE;
++     while ((UINT_PTR)page < end)
++     {
++-        if (ps5_zero_fill( page, end - (UINT_PTR)page )) return FALSE;
++-        page += host_page_size;
+++        SIZE_T first = (UINT_PTR)page / host_page_size;
+++        SIZE_T count = host_prot_span( first, (end - 1) / host_page_size + 1 );
+++        unsigned char *entry = host_prot_entry( first, 0 );
+++        unsigned char *pending = entry ? memchr( entry, PS5_ZERO_PENDING, count ) : NULL;
+++        if (!pending) page += count * host_page_size;
+++        else
+++        {
+++            page += (pending - entry) * host_page_size;
+++            if (ps5_zero_fill( page, end - (UINT_PTR)page )) return FALSE;
+++            page += host_page_size;
+++        }
++     }
++     return TRUE;
++ }
++@@ -6440,9 +6476,17 @@
++         (err == EXCEPTION_WRITE_FAULT && (vprot & VPROT_WRITE)))
++     {
++         struct file_view *view = find_view( addr, 1 );
+++        if (view && vprot == PS5_ZERO_RW && is_view_valloc( view ) &&
+++            ps5_zero_peer( page, rec->ExceptionAddress, &data->zero_retry_page, &data->zero_retry_pc ))
+++        {
+++            mutex_unlock( &virtual_mutex );
+++            rec->ExceptionCode = STATUS_SUCCESS;
+++            return STATUS_SUCCESS;
+++        }
++         if (view && vprot == PS5_ZERO_RW && is_view_valloc( view ) && ps5_zero_pending( page ))
++         {
++             int saved_errno = errno;
+++            data->zero_retry_page = NULL;
++             ret = ps5_zero_fill( page, min( (SIZE_T)0x40000, (SIZE_T)((char *)view->base + view->size - page) ) )
++                   ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
++             errno = saved_errno;
++@@ -7330,6 +7374,7 @@
++             {
++                 status = map_view( &view, base, size, type, vprot & ~VPROT_COMMITTED, limit_low, limit_high,
++                                    align ? align - 1 : granularity_mask );
+++                if (!status) view->protect = vprot;
++                 if (!status && !ps5_zero_mark( view, view->base, size ) &&
++                     (status = set_protection( view, view->base, size, protect )))
++                 {
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -125,6 +125,9 @@
++     void        *subpage_step[4];   /* host pages to close again after a single step (virtual_handle_fault) */
++     unsigned int subpage_step_count;
++     char         debug_info[0x800]; /* debug_info structure */
+++#ifdef __PROSPERO__
+++    const void  *zero_retry_page, *zero_retry_pc;
+++#endif
++     char         signal_stack[];    /* signal stack */
++     /* char kernel_stack[] */
++ };

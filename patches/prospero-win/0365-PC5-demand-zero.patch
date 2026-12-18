@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: fault in untouched private pages and prepare GPU imports
+
+Keep new plain private commitments separate from the resident set.
+Use the host protection cache to recognize untouched pages and the
+existing DMEM run owner to publish initialized backing on demand.
+---
+diff --git a/wine/patches/1192-ntdll-private-pages.patch b/wine/patches/1192-ntdll-private-pages.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1192-ntdll-private-pages.patch
+@@ -0,0 +1,254 @@
++Subject: [PATCH] ntdll: back large private RW commits on first touch
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3579,6 +3579,94 @@
++ }
++ 
++ 
+++#ifdef __PROSPERO__
+++/* A page is deferred only if the existing host protection cache confirms
+++ * an untouched PROT_NONE reservation. Every real map/unmap/protect already
+++ * replaces the cache byte. No second VA index or allocation on a fault. */
+++#define PS5_ZERO_PENDING 0x40
+++#define PS5_ZERO_RW (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE)
+++extern int __wine_ps5_zero_commit( void *addr, size_t bytes );
+++static ULONG64 zero_deferred, zero_filled;
+++
+++static BOOL ps5_zero_mark( struct file_view *view, void *base, SIZE_T size )
+++{
+++    struct host_prot_range pages;
+++    static unsigned int reports;
+++    if (size < 1024 * 1024 || (((UINT_PTR)base | size) & host_page_mask) ||
+++        !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
+++        (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)) ||
+++        (UINT_PTR)base < 0x100000000ULL || mmap_is_in_reserved_area( base, size ) != 1)
+++        return FALSE;
+++
+++    pages = host_prot_pages( base, size );
+++    if (!host_prot_matches( pages, PROT_NONE )) return FALSE;
+++    host_prot_store( pages, PS5_ZERO_PENDING );
+++    set_page_vprot( base, size, PS5_ZERO_RW );
+++    zero_deferred += size;
+++    if (reports < 32 && size >= 16 * 1024 * 1024)
+++    {
+++        ++reports;
+++        fprintf( stderr, "wine-ps5: private demand-zero bytes=%zu issued_mib=%llu filled_mib=%llu\n",
+++                 (size_t)size, (unsigned long long)(zero_deferred >> 20), (unsigned long long)(zero_filled >> 20) );
+++    }
+++    return TRUE;
+++}
+++
+++static inline BOOL ps5_zero_pending( const void *page )
+++{
+++    unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
+++    return entry && *entry == PS5_ZERO_PENDING;
+++}
+++
+++/* virtual_mutex serializes the fault against close, protection changes,
+++ * decommit and competing readers. Commit a short sequential run, falling
+++ * back to a single page if the pool is fragmented. Only the demanded
+++ * page is mandatory. A previously published page is never re-zeroed. */
+++static int ps5_zero_fill( char *page, SIZE_T limit )
+++{
+++    SIZE_T bytes = host_page_size;
+++    if (!ps5_zero_pending( page )) return 0;
+++    if (get_host_page_vprot( page ) != PS5_ZERO_RW) return -1;
+++    while (bytes < limit && bytes < 256 * 1024 && ps5_zero_pending( page + bytes ) &&
+++           get_host_page_vprot( page + bytes ) == PS5_ZERO_RW)
+++        bytes += host_page_size;
+++    if (__wine_ps5_zero_commit( page, bytes ))
+++    {
+++        if (bytes == host_page_size || __wine_ps5_zero_commit( page, host_page_size )) return -1;
+++        bytes = host_page_size;
+++    }
+++    host_prot_record( page, bytes, HOST_PROT_KNOWN | PROT_READ | PROT_WRITE );
+++    zero_filled += bytes;
+++    return 0;
+++}
+++
+++static BOOL ps5_zero_prepare( const void *base, SIZE_T len )
+++{
+++    char *page = ROUND_ADDR( base, host_page_mask );
+++    UINT_PTR end = (UINT_PTR)base + len;
+++    if (!len) return TRUE;
+++    if (end <= (UINT_PTR)base || end > (UINT_PTR)user_space_limit) return FALSE;
+++    while ((UINT_PTR)page < end)
+++    {
+++        if (ps5_zero_fill( page, end - (UINT_PTR)page )) return FALSE;
+++        page += host_page_size;
+++    }
+++    return TRUE;
+++}
+++
+++DECLSPEC_EXPORT int __wine_ps5_prepare_host_access( const void *base, SIZE_T len )
+++{
+++    sigset_t sigset;
+++    BOOL ok;
+++    if ((UINT_PTR)base + len < (UINT_PTR)base) return 0;
+++    if ((UINT_PTR)base >= (UINT_PTR)user_space_limit) return 1;
+++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++    ok = ps5_zero_prepare( base, len );
+++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++    return ok;
+++}
+++#endif
+++
++ /***********************************************************************
++  *           commit_pages
++  *
++@@ -3612,6 +3700,10 @@
++         runs[count].size = get_vprot_range_size( runs[count].base, size - done, ~0, &runs[count].vprot );
++     }
++ 
+++#ifdef __PROSPERO__
+++    if (count == 1 && !(runs[0].vprot & VPROT_COMMITTED) && protect == PAGE_READWRITE &&
+++        ps5_zero_mark( view, base, size )) return STATUS_SUCCESS;
+++#endif
++     errno = 0;
++     status = set_protection( view, base, size, protect );
++     if (status == STATUS_ACCESS_DENIED && errno == ENOMEM)
++@@ -6348,6 +6440,21 @@
++         (err == EXCEPTION_WRITE_FAULT && (vprot & VPROT_WRITE)))
++     {
++         struct file_view *view = find_view( addr, 1 );
+++        if (view && vprot == PS5_ZERO_RW && is_view_valloc( view ) && ps5_zero_pending( page ))
+++        {
+++            int saved_errno = errno;
+++            ret = ps5_zero_fill( page, min( (SIZE_T)0x40000, (SIZE_T)((char *)view->base + view->size - page) ) )
+++                  ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
+++            errno = saved_errno;
+++            mutex_unlock( &virtual_mutex );
+++            rec->ExceptionCode = ret;
+++            if (ret)
+++            {
+++                rec->NumberParameters = 3;
+++                rec->ExceptionInformation[2] = STATUS_NO_MEMORY;
+++            }
+++            return ret;
+++        }
++         if (view && (view->file_cache || view->growing_file))
++         {
++             NTSTATUS cause = STATUS_IO_DEVICE_ERROR;
++@@ -6598,6 +6705,9 @@
++     for (i = 0; i < size; i += host_page_size)
++     {
++         BYTE vprot = get_host_page_vprot( addr + i );
+++#ifdef __PROSPERO__
+++        if (ps5_zero_fill( addr + i, size - i )) return STATUS_NO_MEMORY;
+++#endif
++         if (vprot & VPROT_WRITEWATCH) *has_write_watch = TRUE;
++         if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
++             return STATUS_INVALID_USER_BUFFER;
++@@ -6823,6 +6933,7 @@
++             {
++                 SIZE_T block_size = min( size - bytes_read, page_size - ((UINT_PTR)addr & page_mask) );
++ #ifdef __PROSPERO__
+++                if (ps5_zero_fill( ROUND_ADDR( addr, host_page_mask ), host_page_size )) break;
++                 if (view->file_cache && __wine_ps5_file_fault( view->file_cache, addr )) break;
++                 if (view->growing_file && __wine_ps5_growing_fault( view->growing_file, addr )) break;
++ #endif
++@@ -7213,6 +7324,20 @@
++ 
++             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
++             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
+++#ifdef __PROSPERO__
+++            else if ((type & ~(MEM_TOP_DOWN | MEM_RESERVE)) == MEM_COMMIT && protect == PAGE_READWRITE &&
+++                     !attributes && !force_exec_prot && size >= 1024 * 1024 && !(size & host_page_mask))
+++            {
+++                status = map_view( &view, base, size, type, vprot & ~VPROT_COMMITTED, limit_low, limit_high,
+++                                   align ? align - 1 : granularity_mask );
+++                if (!status && !ps5_zero_mark( view, view->base, size ) &&
+++                    (status = set_protection( view, view->base, size, protect )))
+++                {
+++                    delete_view( view );
+++                    status = STATUS_NO_MEMORY;
+++                }
+++            }
+++#endif
++             else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
++                                     align ? align - 1 : granularity_mask );
++ 
++@@ -8372,6 +8497,9 @@
++     *size = ROUND_SIZE( *addr, *size, page_mask );
++     *addr = ROUND_ADDR( *addr, page_mask );
++ 
+++#ifdef __PROSPERO__
+++    if (!__wine_ps5_prepare_host_access( *addr, *size )) return STATUS_NO_MEMORY;
+++#endif
++     if (mlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
++         status = STATUS_ACCESS_DENIED;
++     return status;
++diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
++--- a/dlls/ntdll/unix/file.c
+++++ b/dlls/ntdll/unix/file.c
++@@ -7438,6 +7438,13 @@
++ 
++     while (length)
++     {
+++#ifdef __PROSPERO__
+++        if (!pos && !virtual_check_buffer_for_write( (void *)segments->Buffer, min( length, page_size ) ))
+++        {
+++            status = STATUS_INVALID_USER_BUFFER;
+++            break;
+++        }
+++#endif
++         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
++             result = pread( unix_handle, (char *)segments->Buffer + pos,
++                             min( length - pos, page_size - pos ), offset->QuadPart + total );
++@@ -7778,6 +7785,13 @@
++ 
++     while (length)
++     {
+++#ifdef __PROSPERO__
+++        if (!pos && !virtual_check_buffer_for_read( (void *)segments->Buffer, min( length, page_size ) ))
+++        {
+++            status = STATUS_INVALID_USER_BUFFER;
+++            break;
+++        }
+++#endif
++         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
++             result = pwrite( unix_handle, (char *)segments->Buffer + pos,
++                              page_size - pos, offset->QuadPart + total );
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -194,6 +194,10 @@
++     return CONTAINING_RECORD( obj, struct fence, obj );
++ }
++ 
+++#ifdef __PROSPERO__
+++extern int __wine_ps5_prepare_host_access( const void *, SIZE_T );
+++#endif
+++
++ static VkResult allocate_external_host_memory( struct vulkan_device *device, VkMemoryAllocateInfo *alloc_info, uint32_t mem_flags,
++                                                VkImportMemoryHostPointerInfoEXT *import_info )
++ {
++@@ -216,6 +220,14 @@
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++     }
++ 
+++#ifdef __PROSPERO__
+++    if (!__wine_ps5_prepare_host_access( mapping, alloc_size ))
+++    {
+++        alloc_size = 0;
+++        NtFreeVirtualMemory( GetCurrentProcess(), &mapping, &alloc_size, MEM_RELEASE );
+++        return VK_ERROR_OUT_OF_HOST_MEMORY;
+++    }
+++#endif
++     if ((res = device->p_vkGetMemoryHostPointerPropertiesEXT( device->host.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++                                                               mapping, &props )))
++     {
++@@ -934,6 +946,11 @@
++         }
++     }
++ 
+++#ifdef __PROSPERO__
+++    if (pointer_info && pointer_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT &&
+++        !__wine_ps5_prepare_host_access( pointer_info->pHostPointer, alloc_info->allocationSize ))
+++        return VK_ERROR_OUT_OF_HOST_MEMORY;
+++#endif
++     /* For host visible memory, we try to use VK_EXT_external_memory_host on wow64 to ensure that mapped pointer is 32-bit. */
++     mem_flags = physical_device->memory_properties.memoryTypes[alloc_info->memoryTypeIndex].propertyFlags;
++     if (physical_device->external_memory_align && (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !pointer_info &&
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -477,7 +477,7 @@
+         pw_wine_set_pad_at pw_wine_rumble_at pw_wine_pad_at pw_wine_set_rumble_at \
+         pw_wine_set_dualsense pw_wine_dualsense_output pw_wine_dualsense pw_wine_dualsense_report pw_wine_pad_changes \
+         pw_wine_set_audio_sink pw_wine_audio_available pw_wine_audio_output \
+-        __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
++        __wine_ps5_prepare_host_access __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
+         __wine_ps5_set_segv_hook __wine_ps5_set_segv_unresolved_hook pw_wine_set_display_release pw_wine_release_display \
+         __wine_ps5_set_spawn __wine_ps5_set_remote_kill __wine_ps5_set_thread_registry \
+         --optional-from "$build/dlls/ntdll/ntdll.so" --nm "$sdk/bin/prospero-nm" \

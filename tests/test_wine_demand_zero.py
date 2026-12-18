@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Compile the actual Wine protection cache and demand-zero helpers on Linux."""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    src = Path(sys.argv[1]) / "dlls"
+    virtual = (src / "ntdll/unix/virtual.c").read_text()
+    vulkan = (src / "win32u/vulkan.c").read_text()
+    assert "__wine_ps5_prepare_host_access( mapping, alloc_size )" in vulkan
+    assert "__wine_ps5_prepare_host_access( pointer_info->pHostPointer" in vulkan
+    start = virtual.index("enum { HOST_PROT_LEAF_SHIFT")
+    end = virtual.index("\n}", virtual.index("BOOL host_prot_matches(", start)) + 2
+    cache = virtual[start:end].replace("sysconf( _SC_PAGESIZE )", "host_page_size")
+    start = virtual.index("#define PS5_ZERO_PENDING")
+    end = virtual.index("\n}", virtual.index("int __wine_ps5_prepare_host_access(", start)) + 2
+    helpers = virtual[start:end]
+    with tempfile.TemporaryDirectory(prefix="pc5-zero-") as tmp:
+        work = Path(tmp)
+        (work / "zero.inc").write_text(cache + "\n" + helpers + "\n")
+        flags = shlex.split(os.environ.get("CFLAGS", "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"))
+        subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-pthread", "-Wall", "-Wextra", "-Werror",
+                        *flags, "-UNDEBUG", "-I", tmp, str(Path(__file__).with_suffix(".c")),
+                        "-o", str(work / "test")], check=True, timeout=20)
+        subprocess.run([work / "test"], check=True, timeout=15)
+
+
+if __name__ == "__main__":
+    main()

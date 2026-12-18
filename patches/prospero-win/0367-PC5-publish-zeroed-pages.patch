@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Clear private DMEM through a temporary alias before publication
+
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -538,4 +538,32 @@
+     *stats = d->stats;
+     stats->runs = d->run_count;
+     unlock(d);
+ }
++
++/* The caller holds virtual_mutex and has selected a reserved private RW
++ * range. Check for direct AND caller-backed runs before any fixed map.
++ * Reserve a table slot even if the new run could coalesce. */
++int pw_wine_dmem_zero_gap(PwWineDmem *d, uintptr_t address, size_t bytes,
++                          int (*publish)(uintptr_t, size_t, int64_t *, PwWineDmemStats *));
++int pw_wine_dmem_zero_gap(PwWineDmem *d, uintptr_t address, size_t bytes,
++                          int (*publish)(uintptr_t, size_t, int64_t *, PwWineDmemStats *))
++{
++    int status = -1;
++    int64_t offset;
++    lock(d);
++    if (!valid(d, address, bytes)) goto done;
++    uint32_t i = first_after(d, address);
++    if (i < d->run_count && d->runs[i].address < address + bytes) goto done;
++    if (d->run_count >= d->run_capacity) {
++        d->stats.table_full++;
++        goto done;
++    }
++    if (publish(address, bytes, &offset, &d->stats)) goto done;
++    add_run(d, (PwWineDmemRun){address, bytes, offset});
++    note_backed(d, address, bytes, 1);
++    status = 0;
++done:
++    if (status) d->stats.failures++;
++    unlock(d);
++    return status;
++}
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -771,4 +771,69 @@
+     unsigned int total = sizeof(values) / sizeof(values[0]);
+     for (unsigned int i = 0; i < count && i < total; i++) out[i] = values[i];
+     return total;
+ }
++
++extern int pw_wine_dmem_zero_gap(PwWineDmem *, uintptr_t, size_t,
++                                 int (*)(uintptr_t, size_t, int64_t *, PwWineDmemStats *));
++
++/* Under the DMEM lock. Keep at most one unpublished block if a kernel
++ * cleanup operation fails. Never release pages with a live alias or
++ * allocate another block until cleanup has succeeded. */
++static struct {
++    void *alias;
++    int64_t offset;
++    size_t bytes;
++} zero_pending;
++
++static int zero_cleanup(PwWineDmemStats *stats)
++{
++    if (zero_pending.alias) {
++        if (sceKernelMunmap(zero_pending.alias, zero_pending.bytes)) return -1;
++        zero_pending.alias = NULL;
++    }
++    if (sceKernelReleaseDirectMemory(zero_pending.offset, zero_pending.bytes)) return -1;
++    zero_pending.bytes = 0;
++    stats->releases++;
++    return 0;
++}
++
++/* These calls can run inside a fault. Use the established protection
++ * without watchdogs, log formatting, heap calls or a fixed-map retry. */
++static int zero_publish(uintptr_t address, size_t bytes, int64_t *offset, PwWineDmemStats *stats)
++{
++    void *alias = NULL, *dst = (void *)address;
++    if (zero_pending.bytes && zero_cleanup(stats)) return -1;
++    if (sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset)) return -1;
++    stats->allocations++;
++    zero_pending.offset = *offset;
++    zero_pending.bytes = bytes;
++    if (sceKernelMapDirectMemory(&alias, bytes, map_protection, 0, *offset, PAGE) ||
++        !alias || alias == MAP_FAILED) goto failed;
++    zero_pending.alias = alias;
++    if ((uintptr_t)alias < address + bytes && (uintptr_t)alias + bytes > address) goto failed;
++    memset(alias, 0, bytes);
++    if (sceKernelMunmap(alias, bytes)) goto failed;
++    zero_pending.alias = NULL;
++    if (sceKernelMapDirectMemory(&dst, bytes, map_protection, KERNEL_FIXED, *offset, PAGE)) goto failed;
++    if ((uintptr_t)dst != address) {
++        zero_pending.alias = dst;
++        goto failed;
++    }
++    zero_pending.bytes = 0;
++    stats->maps++;
++    return 0;
++
++failed:
++    (void)zero_cleanup(stats);
++    return -1;
++}
++
++int __wine_ps5_zero_commit(void *addr, size_t bytes)
++{
++    if (state <= 0 || !addr || bytes < PAGE || bytes > 16 * PAGE ||
++        (((uintptr_t)addr | bytes) & (PAGE - 1)) || (uintptr_t)addr > UINTPTR_MAX - bytes) return -1;
++    int saved = errno;
++    int result = pw_wine_dmem_zero_gap(&dmem, (uintptr_t)addr, bytes, zero_publish);
++    errno = saved;
++    return result;
++}

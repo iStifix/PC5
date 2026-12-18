@@ -30,6 +30,11 @@ struct reserved_area { void *base; size_t size; };
 struct file_view { void *base; size_t size; unsigned protect; };
 static const size_t granularity_mask = 65535;
 static void *host_addr_space_limit = VA(1024);
+/* This fixture models fully resident views. test_wine_demand_zero.py
+ * exercises the backing state machine with the real protection cache. */
+#define user_space_limit host_addr_space_limit
+#define is_view_valloc(v) 1
+#define ps5_zero_prepare(base,size) 1
 static struct reserved_area ranges[16];
 static unsigned used, fixed_queries, upper_queries;
 static int refuse_upper, refuse_probe;
