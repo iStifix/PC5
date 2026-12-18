@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:59:00 +0700
+Subject: [PATCH] Wine: direct map, guarded unmap and descriptor loan return
+
+Use the same server handlers under the in-process lock. A debugger can
+suspend the calling process on DLL unload, so route that case through
+the server thread before dispatch.
+
+diff --git a/wine/patches/1171-server-ps5-direct-map-loan.patch b/wine/patches/1171-server-ps5-direct-map-loan.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1171-server-ps5-direct-map-loan.patch
+@@ -0,0 +1,28 @@
++Subject: [PATCH] server: dispatch map, ordinary unmap and fd loan returns locally
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -590,6 +590,9 @@
++     case REQ_get_process_info:
++     case REQ_get_image_map_address:
++     case REQ_add_mapping_committed_range:
+++    case REQ_map_view:
+++    case REQ_unmap_view:
+++    case REQ_release_fd_loan:
++     case REQ_get_timer_info:
++     /* Only inline fields cross the lock. Keep the normal handlers for
++      * queue ownership, APC priority and wakeups. A pending removal still
++@@ -732,8 +735,11 @@
++     }
++     /* a thread the server has not initialised, or has already killed, uses
++      * the pipe, which reports its death exactly as before */
+++    /* Unloading an image under a debugger can suspend the whole process.
+++     * Decide under the server lock, before modifying the request or view. */
++     if (thread->teb == teb && teb && thread->state != TERMINATED && thread->reply_fd &&
++-        !thread->req_toread && !thread->reply_towrite && !thread->req_data)
+++        !thread->req_toread && !thread->reply_towrite && !thread->req_data &&
+++        (req != REQ_unmap_view || !thread->process->debug_obj))
++     {
++         set_current_time();
++         thread->req = info->u.req;

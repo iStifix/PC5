@@ -78,13 +78,14 @@ struct thread {
     struct list user_apc;
     struct completion_wait *completion_wait;
     client_ptr_t suspend_cookie;
-    unsigned int process;
+    struct process *process;
     int request_fd;
     union generic_request req;
     enum request ps5_last_req;
     uint64_t ps5_last_req_time;
 };
-static struct thread caller = {.teb = 22, .reply_fd = 1}, *current;
+static struct process { int debug_obj; } process;
+static struct thread caller = {.teb = 22, .reply_fd = 1, .process = &process}, *current;
 static int inprocess_direct_ok = 1, debug_level, inprocess_server_mutex;
 static int locked, active, kill_mode, revoke, traces, reconciles, released;
 static uint64_t monotonic_time;
@@ -289,7 +290,7 @@ static struct thread_apc *thread_dequeue_apc(struct thread *thread, int system)
     ++dequeues;
     return &queued;
 }
-static unsigned alloc_handle(unsigned process, struct thread_apc *apc, unsigned rights, unsigned attr)
+static unsigned alloc_handle(struct process *process, struct thread_apc *apc, unsigned rights, unsigned attr)
 {
     assert(process == current->process && apc == &queued && rights == SYNCHRONIZE && !attr);
     if (!fail_handle) return 77;
@@ -367,9 +368,9 @@ typedef uint64_t apc_param_t;
 struct object { int id; };
 struct reserve { int id; };
 enum { IO_COMPLETION_MODIFY_STATE = 2, STATUS_PENDING = 0x103, STATUS_INVALID_HANDLE = 6 };
-static struct completion *get_completion_obj(unsigned, unsigned, unsigned);
+static struct completion *get_completion_obj(struct process *, unsigned, unsigned);
 static struct completion_wait *create_completion_wait(struct thread *);
-static struct reserve *get_completion_reserve_obj(unsigned, unsigned, unsigned);
+static struct reserve *get_completion_reserve_obj(struct process *, unsigned, unsigned);
 static void cleanup_thread_completion(struct thread *);
 static void wake_up(struct object *, int);
 static void release_port_reference(void *);
@@ -377,14 +378,14 @@ static unsigned port_signals, port_resets, port_wakes, port_calls, result_closes
 static int result_valid;
 static unsigned thread_apc_ops;
 static void set_error(unsigned status) { current->error = status; }
-static struct thread_apc *get_handle_obj(unsigned process, unsigned handle, unsigned access, unsigned *ops)
+static struct thread_apc *get_handle_obj(struct process *process, unsigned handle, unsigned access, unsigned *ops)
 {
     assert(current == &caller && process == caller.process && !access && ops == &thread_apc_ops);
     if (handle == 44 && result_valid) return &queued;
     set_error(STATUS_INVALID_HANDLE);
     return NULL;
 }
-static void close_handle(unsigned process, unsigned handle)
+static void close_handle(struct process *process, unsigned handle)
 {
     assert(process == caller.process && handle == 44 && result_valid);
     result_valid = 0;
@@ -411,7 +412,7 @@ static struct reserve reserve;
 static int port_refs, reserve_refs;
 static int waiting;
 
-static struct completion *get_completion_obj(unsigned process, unsigned handle, unsigned rights)
+static struct completion *get_completion_obj(struct process *process, unsigned handle, unsigned rights)
 {
     assert(process == caller.process && rights == IO_COMPLETION_MODIFY_STATE);
     if (handle != 4) {
@@ -421,7 +422,7 @@ static struct completion *get_completion_obj(unsigned process, unsigned handle, 
     ++port_refs;
     return &port;
 }
-static struct reserve *get_completion_reserve_obj(unsigned process, unsigned handle, unsigned rights)
+static struct reserve *get_completion_reserve_obj(struct process *process, unsigned handle, unsigned rights)
 {
     assert(process == caller.process && !rights);
     if (handle != 8) {
@@ -564,6 +565,31 @@ static void test_fixed_completions(void)
     call_port(REQ_get_apc_result, 44, 0, 0, 0, STATUS_PENDING);
     assert(result_closes == 2 && !result_valid);
     puts("Direct IOCP and APC results: FIFO, APC priority, pending wake, close and fallback passed");
+}
+
+static void test_map_and_loan_gate(void)
+{
+    const enum request ids[] = {REQ_map_view, REQ_unmap_view, REQ_release_fd_loan};
+
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        struct __server_request_info info = make_request(ids[i], NULL, 0);
+        inprocess_direct_ok = 0;
+        run(&info, 1);
+        inprocess_direct_ok = 1;
+        revoke = 1;
+        run(&info, 1);
+        revoke = 0;
+        inprocess_direct_ok = 1;
+        caller.req_toread = 1;
+        run(&info, 1);
+        caller.req_toread = 0;
+        if (ids[i] == REQ_unmap_view) {
+            process.debug_obj = 1;
+            run(&info, 1);
+            process.debug_obj = 0;
+        }
+        run(&info, 0);
+    }
 }
 
 static volatile unsigned checksum;
@@ -780,6 +806,7 @@ int main(int argc, char **argv)
     test_wait_lists();
     test_apc_replies();
     test_fixed_completions();
+    test_map_and_loan_gate();
     assert(global_error == 73);
     union apc_result result = {{17,18,19}};
     info = make_request(REQ_select, &result, sizeof(result));
