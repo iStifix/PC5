@@ -127,9 +127,11 @@ static ULONGLONG monotonic_counter(void)
 }
 #define pthread_cond_timedwait publish_on_wait
 static _Thread_local pthread_mutex_t *pause_before_lock;
+static _Thread_local unsigned stripe_locks;
 static unsigned lock_phase;
 static int observe_slot_lock(pthread_mutex_t *lock)
 {
+    ++stripe_locks;
     if (pause_before_lock == lock) {
         pause_before_lock = NULL;
         __atomic_store_n(&lock_phase, 1, __ATOMIC_RELEASE);
@@ -736,6 +738,34 @@ static void test_handoff_budget(void)
     puts("Relative handoff budgets, exact deadline, INT64_MIN and absolute deadlines passed");
 }
 
+static void test_wait_set_owners(void)
+{
+    HANDLE set[MAXIMUM_WAIT_OBJECTS];
+    const LARGE_INTEGER brief = {-40000};
+    for (unsigned i = 0; i < ARRAY_SIZE(set); ++i) set[i] = H(4 * (i + 1));
+    /* Server-only sets need neither local initialization nor any locks.
+     * The client must still pass the original budget to the server. */
+    stripe_locks = budget_reads = 0;
+    assert(NtWaitForMultipleObjects(64, set, WaitAll, FALSE, &brief) == SERVER_PATH);
+    assert(server_budget == brief.QuadPart);
+    printf("Server-only set, stripe locks=%u, budget reads=%u\n", stripe_locks, budget_reads);
+    assert(!stripe_locks && !budget_reads);
+
+    /* A mixed set still has to export the private count exactly once. */
+    next_handle = 4;
+    assert(!NtCreateSemaphore(set, ACCESS, NULL, 1, 2));
+    set[0] = H(5);
+    unsigned before = transfers;
+    stripe_locks = budget_reads = 0;
+    assert(NtWaitForMultipleObjects(2, set, WaitAny, FALSE, &brief) == SERVER_PATH);
+    assert(stripe_locks == 1 && !budget_reads && server_budget == brief.QuadPart);
+    assert(transfers == before + 1 && server_count == 1);
+    stripe_locks = 0;
+    assert(NtWaitForMultipleObjects(2, set, WaitAny, FALSE, &brief) == SERVER_PATH);
+    assert(!stripe_locks && !budget_reads && transfers == before + 1);
+    ps5_fast_sem_close(set[0]);
+}
+
 static void test_local_sets(void)
 {
     HANDLE h[MAXIMUM_WAIT_OBJECTS];
@@ -1205,6 +1235,7 @@ int main(int argc, char **argv)
     test_local_handoff();
     test_handoff_fallback();
     test_local_sets();
+    test_wait_set_owners();
     puts("Local event/semaphore queries, 64-object WaitAny/WaitAll and contended claims passed");
     puts("PS5 alert publication, TID bounds, thread alerts, event transfer, repeated sets, tagged reuse, access and semaphore bounds passed");
     return 0;

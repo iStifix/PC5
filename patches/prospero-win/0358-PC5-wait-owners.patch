@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:30:00 +0700
+Subject: [PATCH] Wine: Skip speculative stripe locks for mixed wait sets
+
+diff --git a/wine/patches/1186-ntdll-ps5-wait-owners.patch b/wine/patches/1186-ntdll-ps5-wait-owners.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1186-ntdll-ps5-wait-owners.patch
+@@ -0,0 +1,21 @@
++Subject: [PATCH] ntdll: Reject nonlocal wait sets before taking any stripes
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1357,10 +1357,13 @@
++     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_NOT_IMPLEMENTED;
++-    pthread_once( &ps5_fast_sem_once, ps5_fast_sem_init_all );
+++    /* Publication of each private owner follows initialization of all
+++     * stripes. Reject a mixed set before taking locks or reading clocks.
+++     * Keep identity, generation and count checks under the ordered locks. */
++     for (i = 0; i < count; ++i)
++     {
++         unsigned int j, stripe;
++         ULONGLONG bit;
++-        if (!(handles[i] = input[i])) return STATUS_NOT_IMPLEMENTED;
+++        handles[i] = input[i];
+++        if (!ps5_slot_matches( handles[i], FALSE )) return STATUS_NOT_IMPLEMENTED;
++         slots[i] = ps5_fast_sem_slot( handles[i] );
++         stripe = ps5_fast_sem_stripe( slots[i] );
++         bit = (ULONGLONG)1 << stripe;
