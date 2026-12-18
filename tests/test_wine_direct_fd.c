@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #define WINE_INPROCESS_SERVER
+#define __PROSPERO__ 1
+#define write_gather_flush() ((void)0)
 #define PS5_PARK_FILES
 #define DECLSPEC_EXPORT
 #define CDECL
@@ -230,6 +232,32 @@ static int add_fd_to_cache(HANDLE h, int fd, int type, unsigned access, unsigned
     cache = fd;
     return 1;
 }
+typedef int BOOL;
+typedef uintptr_t ULONG_PTR;
+typedef struct { unsigned ContextFlags; ULONG_PTR Rip; } CONTEXT;
+enum { CONTEXT_CONTROL = 0x100001, CONTEXT_INTEGER = 0x100002 };
+static unsigned bootstrap_tid = 10;
+static int local_io_ready, context_error;
+static struct syscall_frame { unsigned restore_flags; ULONG_PTR rip; } frame;
+static void *pRtlUserThreadStart = (void *)0x1200;
+#define GetCurrentThread() 0
+static struct syscall_frame *get_syscall_frame(struct thread_data *t)
+{
+    assert(t == &data);
+    return &frame;
+}
+static NTSTATUS NtSetContextThread(int self, CONTEXT *context)
+{
+    assert(!self);
+    frame.restore_flags = context->ContextFlags & 1;
+    frame.rip = context->Rip;
+    return context_error;
+}
+static unsigned int server_call_transport(void *req, BOOL direct)
+{
+    assert(req);
+    return direct;
+}
 #include "client.inc"
 
 static int lookup(HANDLE h, unsigned access, int expected)
@@ -294,6 +322,28 @@ int main(void)
     sigaddset(&server_block_set, SIGUSR1);
     check_import(file.unix_fd, 0, 1);
     alloc_local_handle = pw_wineserver_alloc_file_handle_v1;
+    get_local_fd = pw_wineserver_get_handle_fd_v1;
+    check_import(file.unix_fd, 0, 1);
+    server_put_unix_fd(lookup(4, FILE_READ_DATA, 0));
+    assert(sends == 1 && returned == 1);
+    assert(!server_call_view(&file, 0) && !server_call_view(&file, 1));
+    CONTEXT context = {CONTEXT_CONTROL | CONTEXT_INTEGER, 0x1200};
+    data.tid++;
+    assert(!signal_set_full_context(&context) && !local_io_enabled());
+    data.tid--;
+    context.Rip++;
+    assert(!signal_set_full_context(&context) && !local_io_enabled());
+    context.Rip--;
+    context.ContextFlags = CONTEXT_INTEGER;
+    assert(!signal_set_full_context(&context) && !local_io_enabled());
+    context.ContextFlags |= CONTEXT_CONTROL;
+    context_error = 1;
+    assert(signal_set_full_context(&context) && !local_io_enabled());
+    context_error = 0;
+    assert(!signal_set_full_context(&context) && local_io_enabled());
+    assert(server_call_view(&file, 0) && !server_call_view(&file, 1));
+    sends = receives = returned = 0;
+    get_local_fd = NULL;
     check_import(file.unix_fd, 0, 0);
     check_import(-1, STATUS_INVALID_HANDLE, 0);
     refuse_cloexec = 2;

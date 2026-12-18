@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:33:00 +0700
+Subject: [PATCH] Wine: Keep file transport on the startup path through PE process attach
+
+diff --git a/wine/patches/1183-ntdll-ps5-loader-io-handoff.patch b/wine/patches/1183-ntdll-ps5-loader-io-handoff.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1183-ntdll-ps5-loader-io-handoff.patch
+@@ -0,0 +1,167 @@
++Subject: [PATCH] Keep file transport on the startup path through PE process attach
++
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -310,6 +310,23 @@
++ /* the in-process server runs some requests on the calling thread */
++ static int (*call_server_direct)( unsigned int tid, client_ptr_t teb, struct __server_request_info *req );
++ static int (*try_empty_alert)( unsigned int tid, client_ptr_t teb );
+++/* server_init_process_done precedes PE process_attach. Keep the original
+++ * file transport until the initial thread returns from LdrInitializeThunk.
+++ * Worker thread starts and unrelated exception continuations cannot arm it. */
+++static unsigned int bootstrap_tid;
+++static int local_io_ready;
+++
+++static inline int local_io_enabled(void)
+++{
+++    return __atomic_load_n( &local_io_ready, __ATOMIC_ACQUIRE );
+++}
+++
+++void server_finish_bootstrap( unsigned int tid )
+++{
+++    if (tid && tid == bootstrap_tid && !local_io_enabled())
+++        __atomic_store_n( &local_io_ready, 1, __ATOMIC_RELEASE );
+++}
+++
++ static int (*alloc_local_handle)( unsigned int tid, client_ptr_t teb,
++                                   const struct alloc_file_handle_request *, struct alloc_file_handle_reply * );
++ static int (*get_local_fd)( unsigned int tid, client_ptr_t teb, obj_handle_t handle,
++@@ -785,7 +802,7 @@
++     return STATUS_NOT_IMPLEMENTED;
++ }
++ 
++-unsigned int server_call_unlocked( void *req_ptr )
+++static unsigned int server_call_transport( void *req_ptr, BOOL direct )
++ {
++     struct thread_data *data = get_thread_data();
++     struct __server_request_info * const req = req_ptr;
++@@ -793,7 +810,7 @@
++     ULONGLONG start = ps5_slow_log() ? ps5_now_us() : 0;
++ 
++ #ifdef WINE_INPROCESS_SERVER
++-    if (call_server_direct && data->tid)
+++    if (direct && call_server_direct && data->tid)
++     {
++         switch (call_server_direct( data->tid, inprocess_teb(), req ))
++         {
++@@ -816,6 +833,22 @@
++     return ret;
++ }
++ 
+++
+++unsigned int server_call_unlocked( void *req_ptr )
+++{
+++    return server_call_transport( req_ptr, TRUE );
+++}
+++
+++/* The mapping caller has blocked server signals before locking virtual_mutex.
+++ * Keep image teardown on the same thread that registered map_image_view. */
+++unsigned int server_call_view( void *req_ptr, BOOL image )
+++{
+++#ifdef WINE_INPROCESS_SERVER
+++    return server_call_transport( req_ptr, !image && local_io_enabled() );
+++#else
+++    return server_call_unlocked( req_ptr );
+++#endif
+++}
++ 
++ /***********************************************************************
++  *           wine_server_call
++@@ -1718,8 +1751,11 @@
++ {
++     SERVER_START_REQ( release_fd_loan )
++     {
+++        sigset_t old_set;
++         req->loan = loan;
++-        wine_server_call( req );
+++        pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+++        server_call_view( req, FALSE );
+++        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++     }
++     SERVER_END_REQ;
++ }
++@@ -1768,7 +1804,7 @@
++     NTSTATUS status;
++ #ifdef WINE_INPROCESS_SERVER
++     struct thread_data *data = get_thread_data();
++-    if (get_local_fd && data->tid && get_local_fd( data->tid, inprocess_teb(), h, result, fd ))
+++    if (get_local_fd && data->tid && local_io_enabled() && get_local_fd( data->tid, inprocess_teb(), h, result, fd ))
++         return result->__header.error;
++ #endif
++     SERVER_START_REQ( get_handle_fd )
++@@ -1861,7 +1897,7 @@
++ 
++     *handle = 0;
++ #ifdef WINE_INPROCESS_SERVER
++-    if (alloc_local_handle)
+++    if (alloc_local_handle && local_io_enabled())
++     {
++         const unsigned int tid = get_thread_data()->tid;
++         const struct alloc_file_handle_request request = { .fd = fd, .access = access, .attributes = attributes };
++@@ -2633,6 +2669,9 @@
++     SERVER_END_REQ;
++ 
++     assert( !status );
+++#ifdef WINE_INPROCESS_SERVER
+++    bootstrap_tid = data->tid;
+++#endif
++     signal_start_thread( main_image_info.TransferAddress, peb, data->teb );
++ }
++ 
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -253,6 +253,8 @@
++ extern void start_server( BOOL debug );
++ 
++ extern unsigned int server_call_unlocked( void *req_ptr );
+++extern unsigned int server_call_view( void *req_ptr, BOOL image );
+++extern void server_finish_bootstrap( unsigned int tid );
++ extern unsigned int server_try_fast_mutex( HANDLE handle, int release, const LARGE_INTEGER *timeout,
++                                            LONG *prev_count );
++ extern void server_clear_fast_mutex_hint( HANDLE handle );
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4932,7 +4932,7 @@
++             req->base    = wine_server_client_ptr( view->base );
++             req->size    = size;
++             req->start   = offset.QuadPart;
++-            res = wine_server_call( req );
+++            res = server_call_view( req, FALSE );
++         }
++         SERVER_END_REQ;
++     }
++@@ -8602,7 +8602,7 @@
++     SERVER_START_REQ( unmap_view )
++     {
++         req->base = wine_server_client_ptr( view->base );
++-        status = wine_server_call( req );
+++        status = server_call_view( req, !!(view->protect & SEC_IMAGE) );
++     }
++     SERVER_END_REQ;
++     if (!status)
++diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
++--- a/dlls/ntdll/unix/signal_x86_64.c
+++++ b/dlls/ntdll/unix/signal_x86_64.c
++@@ -1374,7 +1374,18 @@
++     NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
++ 
++     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
++-        get_syscall_frame(get_thread_data())->restore_flags |= CONTEXT_INTEGER;
+++    {
+++        struct thread_data *data = get_thread_data();
+++        struct syscall_frame *frame = get_syscall_frame( data );
+++        frame->restore_flags |= CONTEXT_INTEGER;
+++#ifdef __PROSPERO__
+++        /* Use the accepted context in the syscall frame, never a second
+++         * fetch of the guest instruction pointer. */
+++        if ((frame->restore_flags & CONTEXT_CONTROL) == CONTEXT_CONTROL &&
+++            frame->rip == (ULONG_PTR)pRtlUserThreadStart)
+++            server_finish_bootstrap( data->tid );
+++#endif
+++    }
++     return status;
++ }
++ 

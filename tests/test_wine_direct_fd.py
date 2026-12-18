@@ -21,6 +21,7 @@ def main():
     request = (src / "server/request.c").read_text()
     file = (src / "server/file.c").read_text()
     client = (src / "dlls/ntdll/unix/server.c").read_text()
+    signal = (src / "dlls/ntdll/unix/signal_x86_64.c").read_text()
     symbol = "pw_wineserver_get_handle_fd_v1"
     assert f'get_local_fd = dlsym( module, "{symbol}" )' in client
     with tempfile.TemporaryDirectory(prefix="pc5-direct-fd-") as tmp:
@@ -38,6 +39,10 @@ def main():
             function(request, "DECLSPEC_EXPORT int pw_wineserver_alloc_file_handle_v1("),
         ]))
         (work / "client.inc").write_text("\n".join([
+            function(client, "static inline int local_io_enabled("),
+            function(client, "void server_finish_bootstrap("),
+            function(client, "unsigned int server_call_view("),
+            function(signal, "NTSTATUS signal_set_full_context("),
             function(client, "static void ps5_take_loan("),
             function(client, "void server_put_unix_fd("),
             function(client, "static NTSTATUS request_handle_fd("),
