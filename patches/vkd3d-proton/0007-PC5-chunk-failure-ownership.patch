@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 01:30:00 +0700
+Subject: [PATCH] vkd3d: keep failed chunk and address assignments private
+
+Reserve the first free range before allocating backing. Propagate a
+failed GPU address assignment after unwinding the allocation.
+---
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1516,7 +1516,7 @@
+             if (FAILED(hr = vkd3d_allocation_assign_gpu_address(allocation, device, allocator)))
+             {
+                 vkd3d_memory_allocation_free(allocation, device, allocator);
+-                return hresult_from_vk_result(vr);
++                return hr;
+             }
+         }
+     }
+@@ -1734,8 +1734,17 @@
+ 
+     memset(object, 0, sizeof(*object));
+ 
++    /* A chunk without its first free range cannot serve any request.
++     * Reserve metadata before asking the driver for backing. */
++    if (!vkd3d_array_reserve((void **)&object->free_ranges, &object->free_ranges_size,
++            1, sizeof(*object->free_ranges)))
++    {
++        vkd3d_free(object);
++        return E_OUTOFMEMORY;
++    }
+     if (FAILED(hr = vkd3d_memory_allocation_init(&object->allocation, device, allocator, info)))
+     {
++        vkd3d_free(object->free_ranges);
+         vkd3d_free(object);
+         return hr;
+     }
+@@ -1749,7 +1758,9 @@
+                 VK_OBJECT_TYPE_DEVICE_MEMORY, name_buffer);
+     }
+ 
+-    vkd3d_memory_chunk_insert_range(object, 0, 0, object->allocation.resource.size);
++    object->free_ranges[0].offset = 0;
++    object->free_ranges[0].length = object->allocation.resource.size;
++    object->free_ranges_count = 1;
+     *chunk = object;
+ 
+     TRACE("Created chunk %p (allocation %p).\n", object, &object->allocation);
