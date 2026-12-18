@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:59:00 +0700
+Subject: [PATCH] Wine: acquire idle SRW locks directly and avoid writes to busy locks
+
+diff --git a/wine/patches/1182-ntdll-ps5-srw-locks.patch b/wine/patches/1182-ntdll-ps5-srw-locks.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1182-ntdll-ps5-srw-locks.patch
+@@ -0,0 +1,255 @@
++Subject: [PATCH] ntdll: acquire idle SRW locks once and leave busy locks read-only
++
++diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
++--- a/dlls/ntdll/sync.c
+++++ b/dlls/ntdll/sync.c
++@@ -490,6 +490,15 @@
++ };
++ C_ASSERT( sizeof(struct srw_lock) == 4 );
++
+++union srw_state
+++{
+++    struct srw_lock s;
+++    LONG l;
+++};
+++
+++static const union srw_state srw_exclusive = { .s = { 1, 1 } };
+++static const union srw_state srw_reader = { .s = { 0, 1 } };
+++
++ /***********************************************************************
++  *              RtlInitializeSRWLock (NTDLL.@)
++  *
++@@ -505,6 +514,31 @@
++     lock->Ptr = NULL;
++ }
++
+++/* Publish writer intent once. Readers stop joining at that point. A
+++ * release before registration is caught by the load below or by the
+++ * locked address recheck inside RtlWaitOnAddress. */
+++static __attribute__((noinline)) void acquire_srw_writer( RTL_SRWLOCK *lock )
+++{
+++    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+++    union srw_state old, new;
+++
+++    InterlockedExchangeAdd16( &u.s->exclusive_waiters, 2 );
+++    for (;;)
+++    {
+++        old.l = ReadNoFence( u.l );
+++        if (old.s.owners)
+++        {
+++            RtlWaitOnAddress( &u.s->owners, &old.s.owners, sizeof(short), NULL );
+++            continue;
+++        }
+++        new = old;
+++        new.s.owners = 1;
+++        new.s.exclusive_waiters -= 2;
+++        new.s.exclusive_waiters |= 1;
+++        if (InterlockedCompareExchange( u.l, new.l, old.l ) == old.l) return;
+++    }
+++}
+++
++ /***********************************************************************
++  *              RtlAcquireSRWLockExclusive (NTDLL.@)
++  *
++@@ -515,37 +549,28 @@
++  */
++ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
++ {
++-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
++-
++-    InterlockedExchangeAdd16( &u.s->exclusive_waiters, 2 );
++-
++-    for (;;)
++-    {
++-        union { struct srw_lock s; LONG l; } old, new;
++-        BOOL wait;
++-
++-        do
++-        {
++-            old.s = *u.s;
++-            new.s = old.s;
++-
++-            if (!old.s.owners)
++-            {
++-                /* Not locked exclusive or shared. We can try to grab it. */
++-                new.s.owners = 1;
++-                new.s.exclusive_waiters -= 2;
++-                new.s.exclusive_waiters |= 1;
++-                wait = FALSE;
++-            }
++-            else
++-            {
++-                wait = TRUE;
++-            }
++-        } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++-
++-        if (!wait) return;
++-        RtlWaitOnAddress( &u.s->owners, &new.s.owners, sizeof(short), NULL );
++-    }
+++    LONG *state = (LONG *)lock;
+++
+++    /* Only bypass the waiter protocol for an entirely idle lock. */
+++    if (!ReadNoFence( state ) && !InterlockedCompareExchange( state, srw_exclusive.l, 0 )) return;
+++    acquire_srw_writer( lock );
+++}
+++
+++/* Return zero on acquisition, otherwise the nonzero writer state to
+++ * compare while registering for a wake. Never issue a same-value CAS. */
+++static inline LONG try_srw_reader( LONG *state )
+++{
+++    union srw_state old;
+++    LONG previous;
+++
+++    old.l = ReadNoFence( state );
+++    while (!old.s.exclusive_waiters)
+++    {
+++        previous = InterlockedCompareExchange( state, (ULONG)old.l + srw_reader.l, old.l );
+++        if (previous == old.l) return 0;
+++        old.l = previous;
+++    }
+++    return old.l;
++ }
++
++ /***********************************************************************
++@@ -557,34 +582,10 @@
++  */
++ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
++ {
++-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
++-
++-    for (;;)
++-    {
++-        union { struct srw_lock s; LONG l; } old, new;
++-        BOOL wait;
++-
++-        do
++-        {
++-            old.s = *u.s;
++-            new = old;
++-
++-            if (!old.s.exclusive_waiters)
++-            {
++-                /* Not locked exclusive, and no exclusive waiters.
++-                 * We can try to grab it. */
++-                ++new.s.owners;
++-                wait = FALSE;
++-            }
++-            else
++-            {
++-                wait = TRUE;
++-            }
++-        } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++-
++-        if (!wait) return;
++-        RtlWaitOnAddress( u.s, &new.s, sizeof(struct srw_lock), NULL );
++-    }
+++    LONG busy;
+++
+++    while ((busy = try_srw_reader( (LONG *)lock )))
+++        RtlWaitOnAddress( lock, &busy, sizeof(busy), NULL );
++ }
++
++ /***********************************************************************
++@@ -620,20 +621,15 @@
++ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
++ {
++     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
++-    union { struct srw_lock s; LONG l; } old, new;
++-
++-    do
++-    {
++-        old.s = *u.s;
++-        new = old;
++-
++-        if (old.s.exclusive_waiters & 1) ERR("Lock %p is owned exclusive!\n", lock);
++-        else if (!old.s.owners) ERR("Lock %p is not owned shared!\n", lock);
++-
++-        --new.s.owners;
++-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++-
++-    if (!new.s.owners && address_waiters( &u.s->owners ))
+++    union srw_state old;
+++
+++    /* A reader owns one unit in the upper half. Subtract it and take
+++     * the writer snapshot in one operation, even under reader churn. */
+++    old.l = InterlockedExchangeAdd( u.l, -srw_reader.l );
+++    if (old.s.exclusive_waiters & 1) ERR("Lock %p is owned exclusive!\n", lock);
+++    else if (!old.s.owners) ERR("Lock %p is not owned shared!\n", lock);
+++
+++    if (old.s.owners == 1 && old.s.exclusive_waiters && address_waiters( &u.s->owners ))
++         RtlWakeAddressSingle( &u.s->owners );
++ }
++
++@@ -646,29 +642,18 @@
++  */
++ BOOLEAN WINAPI RtlTryAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
++ {
++-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
++-    union { struct srw_lock s; LONG l; } old, new;
++-    BOOLEAN ret;
++-
++-    do
++-    {
++-        old.s = *u.s;
++-        new.s = old.s;
++-
++-        if (!old.s.owners)
++-        {
++-            /* Not locked exclusive or shared. We can try to grab it. */
++-            new.s.owners = 1;
++-            new.s.exclusive_waiters |= 1;
++-            ret = TRUE;
++-        }
++-        else
++-        {
++-            ret = FALSE;
++-        }
++-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++-
++-    return ret;
+++    LONG *state = (LONG *)lock;
+++    union srw_state old;
+++    LONG previous;
+++
+++    old.l = ReadNoFence( state );
+++    while (!old.s.owners)
+++    {
+++        previous = InterlockedCompareExchange( state, old.l | srw_exclusive.l, old.l );
+++        if (previous == old.l) return TRUE;
+++        old.l = previous;
+++    }
+++    return FALSE;
++ }
++
++ /***********************************************************************
++@@ -676,29 +661,7 @@
++  */
++ BOOLEAN WINAPI RtlTryAcquireSRWLockShared( RTL_SRWLOCK *lock )
++ {
++-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
++-    union { struct srw_lock s; LONG l; } old, new;
++-    BOOLEAN ret;
++-
++-    do
++-    {
++-        old.s = *u.s;
++-        new.s = old.s;
++-
++-        if (!old.s.exclusive_waiters)
++-        {
++-            /* Not locked exclusive, and no exclusive waiters.
++-             * We can try to grab it. */
++-            ++new.s.owners;
++-            ret = TRUE;
++-        }
++-        else
++-        {
++-            ret = FALSE;
++-        }
++-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++-
++-    return ret;
+++    return !try_srw_reader( (LONG *)lock );
++ }
++
++ /***********************************************************************
