@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] vkd3d: leave retirement to RADV and shrink failed chunks
+
+Never drain the device while allocating. The queues may require work
+from a thread blocked on the allocator. Recover once with a smaller
+pool chunk before trying another domain. Propagate device loss.
+---
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -991,15 +991,9 @@
+     /* In case we get address binding callbacks, ensure driver knows it's not a sparse bind that happens async. */
+     vkd3d_address_binding_tracker_mark_user_thread();
+ 
++    /* The caller may own the allocator mutex or the ReBAR budget lock.
++     * Only the winsys knows which submitted BOs can satisfy this request. */
+     vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, &allocation->vk_memory));
+-    if (vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || vr == VK_ERROR_OUT_OF_HOST_MEMORY)
+-    {
+-        /* On unified-memory consoles (PS5), a level reload / respawn can request
+-         * a large heap while freed resources from the previous frame are still
+-         * waiting on GPU retirement. Drain the device and retry once. */
+-        VK_CALL(vkDeviceWaitIdle(device->vk_device));
+-        vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, &allocation->vk_memory));
+-    }
+ 
+     if (vr == VK_SUCCESS)
+     {
+@@ -1052,8 +1046,10 @@
+     if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET)
+         vkd3d_report_memory_budget(device);
+ 
++    if (vr == VK_ERROR_DEVICE_LOST)
++        return DXGI_ERROR_DEVICE_REMOVED;
+     if (vr != VK_SUCCESS)
+-        return E_OUTOFMEMORY;
++        return hresult_from_vk_result(vr);
+ 
+     allocation->vk_memory_type = allocate_info.memoryTypeIndex;
+     allocation->size = size;
+@@ -1081,7 +1077,7 @@
+     hr = vkd3d_try_allocate_device_memory(device, size, type_flags,
+             type_mask, pNext, respect_budget, allocation);
+ 
+-    if (FAILED(hr) && (type_flags & optional_flags))
++    if (hr == E_OUTOFMEMORY && (type_flags & optional_flags))
+     {
+         /* If we're allocating pure DEVICE_LOCAL_BIT memory, we should never need to fallback allocate ourselves.
+          * Allocating ReBAR can still fail. */
+@@ -1137,6 +1133,8 @@
+         FAILED(hr = vkd3d_try_allocate_device_memory(device, size,
+             type_flags, type_mask, &import_info, true, allocation)))
+     {
++        if (hr == DXGI_ERROR_DEVICE_REMOVED)
++            return hr;
+         if (FAILED(hr))
+             WARN("Failed to import host memory, hr %#x.\n", hr);
+         /* If we failed, fall back to a host-visible allocation. Generally
+@@ -1858,7 +1856,15 @@
+         return E_OUTOFMEMORY;
+     }
+ 
+-    if (FAILED(hr = vkd3d_memory_chunk_create(device, allocator, &alloc_info, &object)))
++    hr = vkd3d_memory_chunk_create(device, allocator, &alloc_info, &object);
++    if (hr == E_OUTOFMEMORY && minimum_size && minimum_size <= VKD3D_MEMORY_IMAGE_HEAP_SUBALLOCATE_THRESHOLD)
++    {
++        /* One smaller request for pooled allocations only. The first slice
++         * starts at offset zero. Keep the VA trie granularity and all flags. */
++        alloc_info.memory_requirements.size = align(minimum_size, VKD3D_VA_BLOCK_SIZE);
++        hr = vkd3d_memory_chunk_create(device, allocator, &alloc_info, &object);
++    }
++    if (FAILED(hr))
+         return hr;
+ 
+     allocator->chunks[allocator->chunks_count++] = *chunk = object;
+@@ -1960,7 +1966,7 @@
+             &memory_requirements, optional_mask, 0, &info->heap_properties,
+             info->heap_flags, info->explicit_global_buffer_usage, allocation);
+ 
+-    if (FAILED(hr) && (required_mask & ~optional_mask))
++    if (hr == E_OUTOFMEMORY && (required_mask & ~optional_mask))
+     {
+         hr = vkd3d_memory_allocator_try_suballocate_memory(allocator, device,
+                 &memory_requirements, required_mask & ~optional_mask,

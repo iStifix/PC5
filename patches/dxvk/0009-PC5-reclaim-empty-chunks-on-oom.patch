@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 01:10:00 +0700
+Subject: [PATCH] dxvk: return idle chunks across the shared PS5 memory pool
+
+Both heaps compete for the same physical memory. Only retry an OOM
+after removing at least one empty chunk under the allocator mutex.
+Keep normal allocations, active pages and fallback sizes unchanged.
+---
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1165,12 +1165,19 @@
+-    // Try to allocate memory. If this fails, free any remaining
+-    // unused memory from the heap and try again.
+     DxvkDeviceMemory result = { };
+     result.size = size;
+ 
+-    if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory)) {
+-      freeEmptyChunksInHeap(*type.heap, VkDeviceSize(-1), high_resolution_clock::time_point());
++    const VkResult allocStatus = vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory);
++    if (allocStatus != VK_SUCCESS) {
++      if (allocStatus != VK_ERROR_OUT_OF_DEVICE_MEMORY && allocStatus != VK_ERROR_OUT_OF_HOST_MEMORY)
++        return DxvkDeviceMemory();
++
++      // PC5 exposes local and non-local heaps backed by the same pool.
++      // The caller owns m_mutex. Let the existing page allocators decide
++      // which chunks are idle and RADV defer backing still used by the GPU.
++      bool freed = false;
++      for (uint32_t i = 0; i < m_memHeapCount; i++)
++        freed |= freeEmptyChunksInHeap(m_memHeaps[i], VkDeviceSize(-1), high_resolution_clock::time_point());
+ 
+-      if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory))
++      if (!freed || vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory) != VK_SUCCESS)
+         return DxvkDeviceMemory();
+     }
+ 
+@@ -1498,4 +1505,4 @@
+-  void DxvkMemoryAllocator::freeEmptyChunksInHeap(
++  bool DxvkMemoryAllocator::freeEmptyChunksInHeap(
+     const DxvkMemoryHeap&       heap,
+           VkDeviceSize          allocationSize,
+           high_resolution_clock::time_point time) {
+@@ -1511,5 +1518,7 @@
+     if (freed)
+       updateMemoryHeapStats(heap.index);
++
++    return freed;
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -1372,4 +1372,4 @@
+-    void freeEmptyChunksInHeap(
++    bool freeEmptyChunksInHeap(
+       const DxvkMemoryHeap&       heap,
+             VkDeviceSize          allocationSize,
+             high_resolution_clock::time_point time);
