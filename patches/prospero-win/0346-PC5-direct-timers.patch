@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:33:00 +0700
+Subject: [PATCH] Wine: Set and cancel waitable timers on the client thread
+
+diff --git a/wine/patches/1175-server-ps5-direct-timers.patch b/wine/patches/1175-server-ps5-direct-timers.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1175-server-ps5-direct-timers.patch
+@@ -0,0 +1,16 @@
++Subject: [PATCH] Set and cancel waitable timers on the client thread
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -593,6 +593,10 @@
++     case REQ_map_view:
++     case REQ_unmap_view:
++     case REQ_release_fd_loan:
+++    /* set_timer adds deadlines through inprocess_timeout_added. Callback
+++     * addresses are opaque until user APC dispatch on the target thread. */
+++    case REQ_set_timer:
+++    case REQ_cancel_timer:
++     case REQ_get_timer_info:
++     /* Only inline fields cross the lock. Keep the normal handlers for
++      * queue ownership, APC priority and wakeups. A pending removal still

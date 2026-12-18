@@ -28,7 +28,12 @@ def main():
     fd = (server / "fd.c").read_text()
     code.append(fd[fd.index("struct ps5_loan\n{"):fd.index("static struct ps5_loan *ps5_lend_fd(")])
     code.append(function(fd, "static void ps5_return_loan("))
+    code.append(function(fd, "static void inprocess_timeout_added("))
+    timer = (server / "timer.c").read_text()
+    code.append(function(timer, "static int cancel_timer("))
+    code.append(function(timer, "static int set_timer("))
     for module, name in (("completion", "query_completion"), ("timer", "get_timer_info"),
+                         ("timer", "set_timer"), ("timer", "cancel_timer"),
                          ("thread", "get_thread_times"), ("mapping", "map_view"),
                          ("mapping", "unmap_view"), ("fd", "release_fd_loan")):
         for kind in ("request", "reply"):

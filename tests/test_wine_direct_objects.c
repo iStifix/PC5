@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include "list.inc"
 #define __PROSPERO__ 1
 #define PS5_PARK_FILES 1
@@ -19,11 +20,19 @@ struct __server_request_info {
 #define DECL_HANDLER(name) static void req_##name(const struct name##_request *req, \
     struct name##_reply *reply __attribute__((unused)))
 enum { TIMER_QUERY_STATE = 1, IO_COMPLETION_QUERY_STATE = 2, THREAD_QUERY_LIMITED_INFORMATION = 4 };
-static struct timer { int64_t when; int signaled; } timer = {INT64_C(0x100000002), 1};
+static struct timer {
+    int64_t when;
+    int signaled, manual;
+    unsigned period;
+    uint64_t callback, arg;
+    struct thread *thread;
+    void *timeout, *sync;
+    struct { int marker; } obj;
+} timer = { .when = INT64_C(0x100000002), .signaled = 1 };
 static struct completion { unsigned depth; } completion = {329};
 static struct thread { int64_t creation_time, exit_time; int unix_pid, unix_tid; } thread = {19, 23, 51, 53};
 static struct { int process; } client = {3}, *current = &client;
-static int timer_ops, references, denied;
+static int timer_ops, references, denied, timer_refs;
 static unsigned allowed;
 
 static void *resolve(unsigned handle, unsigned rights, void *object)
@@ -90,6 +99,7 @@ static const mem_size_t page_mask = 4095;
 static void set_error(unsigned status) { error = status; }
 static void *grab_object(void *obj)
 {
+    if (obj == current) { ++timer_refs; return obj; }
     if (obj == &backing) ++backing.refs;
     else if (obj == &committed) ++committed.refs;
     else { assert(obj == &dmem); ++dmem.refs; }
@@ -142,6 +152,7 @@ static void free_memory_view(int process, struct memory_view *view)
 
 static void release_object(void *object)
 {
+    if (object == current) { assert(--timer_refs == 0); return; }
     if (object == &backing) {
         assert(backing.refs > 0);
         if (!--backing.refs) ++final_fd_release;
@@ -154,7 +165,65 @@ static void release_object(void *object)
     --references;
 }
 
+enum { TIMER_MODIFY_STATE = 8, APC_USER = 1 };
+#define TIMEOUT_INFINITE INT64_MAX
+#define max(a,b) ((a) > (b) ? (a) : (b))
+static timeout_t current_time = 20000, monotonic_time = 5000, inprocess_sleep_until;
+static int inprocess_wake_fd, timer_reset, cancelled;
+static void inprocess_timeout_added(abstime_t when);
+static void timer_callback(void *ctx) { (void)ctx; assert(0); }
+static void *add_timeout_user(timeout_t expire, void (*callback)(void *), void *ctx)
+{
+    assert(callback == timer_callback && ctx == &timer);
+    inprocess_timeout_added(expire <= 0 ? expire - monotonic_time : expire);
+    return &timer;
+}
+static void remove_timeout_user(void *to) { assert(to == &timer); }
+static void reset_sync(void *sync) { assert(sync == timer.sync); ++timer_reset; }
+static void thread_cancel_apc(struct thread *t, void *obj, int kind)
+{
+    assert((void *)t == (void *)current && obj == &timer.obj && kind == APC_USER);
+    ++cancelled;
+}
+
+#define write(fd, data, size) assert(write(fd, data, size) == (ssize_t)(size))
 #include "queries.inc"
+#undef write
+
+static void test_timer_delivery(void)
+{
+    int pipefd[2];
+    char byte;
+    struct set_timer_request set = { .handle = 4, .period = 16, .expire = -100,
+                                     .callback = 0x123456789, .arg = 0xaaaaaaaa11111111 };
+    struct set_timer_reply armed = {0};
+    struct cancel_timer_request cancel = { .handle = 4 };
+    struct cancel_timer_reply stopped = {0};
+    assert(!pipe(pipefd));
+    inprocess_wake_fd = pipefd[1];
+    inprocess_sleep_until = 6000;
+    allowed = TIMER_QUERY_STATE;
+    req_set_timer(&set, &armed);
+    assert(!timer.timeout && !timer_refs && !references);
+    allowed = TIMER_MODIFY_STATE;
+    req_set_timer(&set, &armed);
+    assert(armed.signaled && timer.when == -5100 && timer.period == 16);
+    assert(timer.callback == set.callback && timer.arg == set.arg && timer_refs == 1);
+    assert(!inprocess_sleep_until && read(pipefd[0], &byte, 1) == 1 && !byte);
+    inprocess_sleep_until = 6000;
+    timer.manual = 1;
+    set.expire = 22000;
+    req_set_timer(&set, &armed);
+    assert(timer_reset == 1 && !timer.period && !timer.signaled && timer.when == 22000);
+    assert(cancelled == 1 && timer_refs == 1 && inprocess_sleep_until == 6000);
+    req_cancel_timer(&cancel, &stopped);
+    assert(!stopped.signaled && !timer.timeout && !timer.thread && !timer_refs && cancelled == 2);
+    req_cancel_timer(&cancel, &stopped);
+    assert(!references && cancelled == 2);
+    close(pipefd[1]);
+    assert(read(pipefd[0], &byte, 1) == 0);
+    close(pipefd[0]);
+}
 
 static void test_views(void)
 {
@@ -219,7 +288,7 @@ int main(void)
         REQ_get_thread_info, REQ_get_process_info, REQ_get_image_map_address,
         REQ_add_mapping_committed_range, REQ_add_completion, REQ_remove_completion,
         REQ_get_thread_completion, REQ_get_apc_result,
-        REQ_map_view, REQ_unmap_view, REQ_release_fd_loan
+        REQ_map_view, REQ_unmap_view, REQ_release_fd_loan, REQ_set_timer, REQ_cancel_timer
     };
     struct __server_request_info info = {0};
     for (unsigned i = 0; i < sizeof(queries) / sizeof(queries[0]); ++i) {
@@ -270,6 +339,7 @@ int main(void)
     assert(denied == 4 && !references);
     test_views();
     test_loan_return();
+    test_timer_delivery();
     puts("Wine direct objects: routing, framing, access checks, references and fresh reads passed");
     return 0;
 }
