@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:12:00 +0700
+Subject: [PATCH] vkd3d: release returned scratch buffers on large allocation failure
+
+Detach idle buffers in small batches with a nonblocking device lock.
+Skip any pending clears, borrowed memory, active command allocators and
+pool chunks. Leave all physical retirement to the Vulkan driver.
+---
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1288,6 +1288,59 @@
+     vkd3d_free_device_memory(device, &allocation->device_allocation);
+ }
+ 
++/* The device scratch pools contain only returned buffers. Never inspect
++ * an active command allocator or take its lock. Limit the stack footprint
++ * and work even when producers continuously replenish the pools. */
++static __attribute__((noinline)) VkDeviceSize vkd3d_pc5_trim_idle_scratch(struct d3d12_device *device)
++{
++    struct vkd3d_memory_allocation batch[16];
++    VkDeviceSize released = 0;
++    unsigned int pass, kind;
++    size_t count, i;
++
++    /* The three RADV pools hold at most 32 + 128 + 32 buffers. */
++    for (pass = 0; pass < 12; ++pass)
++    {
++#ifdef _WIN32
++        if (!TryAcquireSRWLockExclusive(&device->mutex.lock))
++#else
++        if (pthread_mutex_trylock(&device->mutex))
++#endif
++            break;
++        count = 0;
++        for (kind = 0; kind < VKD3D_SCRATCH_POOL_KIND_COUNT && count < ARRAY_SIZE(batch); ++kind)
++        {
++            struct d3d12_device_scratch_pool *pool = &device->scratch_pools[kind];
++
++            for (i = pool->scratch_buffer_count; i && count < ARRAY_SIZE(batch); --i)
++            {
++                struct vkd3d_scratch_buffer *candidate = &pool->scratch_buffers[i - 1];
++                const struct vkd3d_memory_allocation *allocation = &candidate->allocation;
++
++                if (!(allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) ||
++                        !allocation->device_allocation.vk_memory || allocation->chunk || allocation->clear_semaphore_value)
++                    continue;
++                batch[count++] = *allocation;
++                *candidate = pool->scratch_buffers[--pool->scratch_buffer_count];
++            }
++        }
++        pthread_mutex_unlock(&device->mutex);
++
++        /* All destruction happens outside device->mutex. No pending
++         * transfer or suballocation can require a wait or allocator lock. */
++        for (i = 0; i < count; ++i)
++        {
++            released += batch[i].device_allocation.size;
++            vkd3d_free_memory(device, &device->memory_allocator, &batch[i]);
++        }
++        if (count < ARRAY_SIZE(batch))
++            break;
++    }
++    if (released)
++        vkd3d_pc5_large_memory("scratch_return", released, VK_NULL_HANDLE, 0, 0, 0);
++    return released;
++}
++
+ static bool vkd3d_is_imported_allocation(const struct vkd3d_allocate_memory_info *info)
+ {
+     const VkBaseInStructure *next = info->pNext;
+@@ -1476,6 +1529,14 @@
+     {
+         hr = vkd3d_allocate_device_memory(device, memory_requirements.size, type_flags,
+                 type_mask, &flags_info, allocation->heap_type == D3D12_HEAP_TYPE_UPLOAD, &allocation->device_allocation);
++        /* budget_lock is released by the low-level allocator. Private
++         * heaps and buffers get just one retry after actual releases. */
++        if (hr == E_OUTOFMEMORY && memory_requirements.size >= VKD3D_PC5_LARGE_BYTES &&
++                !info->pNext && !(info->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) &&
++                vkd3d_pc5_trim_idle_scratch(device))
++            hr = vkd3d_allocate_device_memory(device, memory_requirements.size, type_flags,
++                    type_mask, &flags_info, allocation->heap_type == D3D12_HEAP_TYPE_UPLOAD,
++                    &allocation->device_allocation);
+     }
+ 
+     if (FAILED(hr))
