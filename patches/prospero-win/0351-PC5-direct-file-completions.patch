@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:59:00 +0700
+Subject: [PATCH] Wine: dispatch file completion requests in process
+
+The client already passes the file and port handles, key, status, byte
+count and notification flags by value. Retain the original server handlers
+for rights, fd lifetime, skip policy and waking pending IOCP removals.
+
+diff --git a/wine/patches/1180-server-ps5-direct-file-completions.patch b/wine/patches/1180-server-ps5-direct-file-completions.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1180-server-ps5-direct-file-completions.patch
+@@ -0,0 +1,15 @@
++Subject: [PATCH] server: dispatch file completion requests under the in-process lock
++
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -603,6 +603,9 @@
++      * queue ownership, APC priority and wakeups. A pending removal still
++      * waits on the server's completion object after dispatch returns. */
++     case REQ_add_completion:
+++    case REQ_add_fd_completion:
+++    case REQ_set_completion_info:
+++    case REQ_set_fd_completion_mode:
++     case REQ_remove_completion:
++     case REQ_get_thread_completion:
++     case REQ_get_apc_result:
