@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Reduce internal span rounding and keep same-size native maps
+
+diff --git a/wine/ps5/pw_wine_heap.c b/wine/ps5/pw_wine_heap.c
+--- a/wine/ps5/pw_wine_heap.c
++++ b/wine/ps5/pw_wine_heap.c
+@@ -9,7 +9,7 @@
+ #endif
+
+ enum {
+-    HEADER=16,MIN_SHIFT=4,MAX_SHIFT=16,CLASSES=MAX_SHIFT-MIN_SHIFT+1,
++    HEADER=16,MIN_SHIFT=4,MAX_SHIFT=16,CLASSES=4+4*(MAX_SHIFT-7),
+     SPAN_BYTES=1u<<20,MAX_SPANS=4096,MAX_LARGE=65536,
+     PAGE=16384      /* mapping granularity on the console */
+ };
+@@ -65,13 +65,21 @@
+     stats.live_bytes+=(uint64_t)delta;
+     if(stats.live_bytes>stats.peak_live_bytes)stats.peak_live_bytes=stats.live_bytes;
+ }
++/* Four classes per doubling beyond 128 bytes. Include the header
++ * before choosing a class so an exact power-of-two payload no longer
++ * needs twice its size. The low four classes retain their old sizes. */
+ static unsigned class_for(size_t bytes)
+ {
+-    unsigned index=0;size_t block=(size_t)1<<MIN_SHIFT;
+-    while(block<bytes+HEADER){block<<=1;index++;}
+-    return index;
++    unsigned last=(unsigned)bytes+HEADER-1;
++    if(last<128) return 32u-__builtin_clz(last)-MIN_SHIFT;
++    unsigned shift=31u-__builtin_clz(last);
++    return 4u+4u*(shift-7u)+((last>>(shift-2u))&3u);
++}
++static size_t class_bytes(unsigned index)
++{
++    if(index<4)return (size_t)1<<(MIN_SHIFT+index);
++    return (size_t)(5u+(index&3u))<<(4u+(index>>2));
+ }
+-static size_t class_bytes(unsigned index){return (size_t)1<<(MIN_SHIFT+index);}
+ /* Spans are kept sorted so ownership is a binary search. */
+ static int owned_span(const void *pointer)
+ {
+@@ -250,6 +258,18 @@
+         stats.failures++;pthread_mutex_unlock(&lock);return NULL;
+     }
+     size_t old=header->requested;
++    /* Same native page count, no reason to create a second mapping or
++     * touch the registry. Larger shrinks still release the tail by moving. */
++    if(header->magic==MAGIC_LARGE && bytes<=UINT32_MAX-PAGE) {
++        LargeHeader *large=(LargeHeader *)header-1;
++        size_t total=bytes+sizeof(*large)+HEADER;
++        if(total>large->mapped-PAGE && total<=large->mapped) {
++            note_live((int64_t)bytes-(int64_t)old);
++            large->requested=bytes;
++            header->requested=(uint32_t)bytes;
++            pthread_mutex_unlock(&lock);return pointer;
++        }
++    }
+     if(header->magic==MAGIC_SMALL && bytes+HEADER<=class_bytes(header->class_index) &&
+        bytes<=UINT32_MAX) {
+         note_live((int64_t)bytes-(int64_t)old);header->requested=(uint32_t)bytes;
