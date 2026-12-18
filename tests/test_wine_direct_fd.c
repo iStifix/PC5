@@ -51,6 +51,15 @@ static void ps5_mutex_server_end(void) { assert(!current && active-- == 1); }
 static struct thread *get_thread_from_id(unsigned tid) { return tid == 10 ? &thread : NULL; }
 static void set_current_time(void) { ++monotonic_time; }
 static void set_error(unsigned error) { current->error = error; }
+static void file_set_error(void)
+{
+    if (errno == EBADF) set_error(STATUS_INVALID_HANDLE);
+    else if (errno == EACCES) set_error(STATUS_ACCESS_DENIED);
+    else {
+        assert(errno == EMFILE || errno == ENFILE);
+        set_error(STATUS_TOO_MANY_OPENED_FILES);
+    }
+}
 static void clear_error(void) { set_error(0); }
 static struct file { int fd; } imported = {-1};
 static int sent_fd = -1, fail_create, fail_handle;
@@ -133,6 +142,10 @@ static int send_client_fd(void *process, int fd, HANDLE handle)
 /* Exercise both platform duplication paths and transient failures. */
 static int client_fcntl(int fd, int operation, int arg)
 {
+    if (operation == F_SETFD && refuse_cloexec == 2) {
+        errno = EACCES;
+        return -1;
+    }
     if (operation == F_DUPFD_CLOEXEC && refuse_cloexec) {
         errno = EINVAL;
         return -1;
@@ -283,6 +296,9 @@ int main(void)
     alloc_local_handle = pw_wineserver_alloc_file_handle_v1;
     check_import(file.unix_fd, 0, 0);
     check_import(-1, STATUS_INVALID_HANDLE, 0);
+    refuse_cloexec = 2;
+    check_import(file.unix_fd, STATUS_ACCESS_DENIED, 0);
+    refuse_cloexec = 0;
     thread.unix_pid++;
     check_import(file.unix_fd, 0, 1);
     thread.unix_pid--;

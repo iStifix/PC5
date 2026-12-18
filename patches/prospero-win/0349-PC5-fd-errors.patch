@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:33:00 +0700
+Subject: [PATCH] Wine: Preserve native descriptor errors across cleanup in both transfer directions
+
+diff --git a/wine/patches/1178-server-ps5-fd-errors.patch b/wine/patches/1178-server-ps5-fd-errors.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1178-server-ps5-fd-errors.patch
+@@ -0,0 +1,36 @@
++Subject: [PATCH] Preserve native descriptor errors across cleanup in both transfer directions
++
++diff --git a/server/fd.c b/server/fd.c
++--- a/server/fd.c
+++++ b/server/fd.c
++@@ -4038,7 +4038,9 @@
++     copy = dup( fd );
++     if (copy != -1 && fcntl( copy, F_SETFD, FD_CLOEXEC ) == -1)
++     {
+++        int saved_errno = errno;
++         close( copy );
+++        errno = saved_errno;
++         return -1;
++     }
++     return copy;
++@@ -4079,7 +4081,7 @@
++         {
++             /* A transient descriptor limit must never poison the cache. */
++             reply->cacheable = 0;
++-            set_error( STATUS_TOO_MANY_OPENED_FILES );
+++            file_set_error();
++         }
++     }
++     else failed = send_client_fd( current->process, unix_fd, handle );
++diff --git a/server/request.c b/server/request.c
++--- a/server/request.c
+++++ b/server/request.c
++@@ -939,7 +939,7 @@
++     if (!begin_local_fd_call( &call, tid, teb, REQ_alloc_file_handle )) return 0;
++     memset( reply, 0, sizeof(*reply) );
++     if ((copy = duplicate_client_fd( req->fd )) == -1)
++-        set_error( errno == EBADF ? STATUS_INVALID_HANDLE : STATUS_TOO_MANY_OPENED_FILES );
+++        file_set_error();
++     else
++         alloc_client_file_handle( req, reply, copy );
++     reply->__header.error = end_local_fd_call( &call );
