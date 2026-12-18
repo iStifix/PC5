@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define WINE_INPROCESS_SERVER
@@ -141,9 +142,10 @@ static int send_client_fd(void *process, int fd, HANDLE handle)
     return 0;
 }
 
-/* Exercise both platform duplication paths and transient failures. */
+/* The PS5 path must also work on anonymous shared sections. */
 static int client_fcntl(int fd, int operation, int arg)
 {
+    if (operation == F_DUPFD_CLOEXEC && refuse_cloexec == 3) return fd;
     if (operation == F_SETFD && refuse_cloexec == 2) {
         errno = EACCES;
         return -1;
@@ -396,6 +398,19 @@ int main(void)
         assert(!loan.id && fcntl(fd, F_GETFD) == -1 && errno == EBADF);
     }
     assert(returned == 4102 && read(file.unix_fd, &byte, 1) == 1 && byte == 'b');
+    for (size_t size = 4096; size <= 2097152; size *= 512) {
+        int shared = memfd_create("pc5-shared", MFD_CLOEXEC);
+        assert(shared >= 0 && !ftruncate(shared, size));
+        refuse_cloexec = 3;
+        int copy = duplicate_client_fd(shared);
+        assert(copy >= 0 && copy != shared && fcntl(copy, F_GETFD) == FD_CLOEXEC);
+        unsigned char *view = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, copy, 0);
+        assert(view != MAP_FAILED && !close(copy));
+        view[size - 1] = 0x45;
+        assert(pread(shared, &byte, 1, size - 1) == 1 && byte == 0x45);
+        assert(!munmap(view, size) && !close(shared));
+    }
+    refuse_cloexec = 0;
     file.cacheable = 1;
     test_fd_pressure();
     int fd = lookup(4, FILE_READ_DATA, 0);

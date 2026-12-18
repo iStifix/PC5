@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: duplicate shared descriptors using native dup and diagnose failed views
+
+Preserve direct transport after bootstrap. Use a distinct descriptor on
+Prospero and retain the original errno for failed views. The diagnostic
+runs only on the first few failures.
+---
+diff --git a/wine/patches/1190-ntdll-ps5-shared-views.patch b/wine/patches/1190-ntdll-ps5-shared-views.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1190-ntdll-ps5-shared-views.patch
+@@ -0,0 +1,53 @@
++Subject: [PATCH] Wine: duplicate shared descriptors using native dup and diagnose failed views
++
++diff --git a/server/fd.c b/server/fd.c
++--- a/server/fd.c
+++++ b/server/fd.c
++@@ -4041,7 +4041,10 @@
++ int duplicate_client_fd( int fd )
++ {
++     int copy;
++-#ifdef F_DUPFD_CLOEXEC
+++    /* Use the platform dup operation on Prospero. A command number in
+++     * the build headers alone does not establish a working CLOEXEC dup
+++     * for shm_open descriptors. Publish only after setting FD_CLOEXEC. */
+++#if defined(F_DUPFD_CLOEXEC) && !defined(__PROSPERO__)
++     copy = fcntl( fd, F_DUPFD_CLOEXEC, 0 );
++     if (copy != -1 || (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP)) return copy;
++ #endif
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3443,6 +3443,22 @@
++         if (mmap( host_addr, host_size, prot, flags, fd, offset ) != MAP_FAILED)
++             return STATUS_SUCCESS;
++ 
+++#ifdef __PROSPERO__
+++        if (flags & MAP_SHARED)
+++        {
+++            static unsigned int refused;
+++            const int error = errno;
+++            if (refused < 12)
+++            {
+++                struct stat st;
+++                int result = fstat( fd, &st );
+++                ++refused;
+++                fprintf( stderr, "wine-ps5: shared mmap failed fd=%d size=%zu file=%lld prot=%x vprot=%x flags=%x errno=%d fstat=%d\n",
+++                         fd, host_size, result ? -1LL : (long long)st.st_size, prot, vprot, flags, error, result );
+++            }
+++            errno = error;
+++        }
+++#endif
++         switch (errno)
++         {
++         case EINVAL:  /* file offset is not page-aligned, fall back to read() */
++@@ -4937,7 +4953,8 @@
++         }
++         SERVER_END_REQ;
++     }
++-    else ERR( "mapping %p %lx %s failed\n", view->base, size, wine_dbgstr_longlong(offset.QuadPart) );
+++    else ERR( "mapping %p %lx %s failed status=%08x fd=%d access=%x flags=%x\n",
+++              view->base, size, wine_dbgstr_longlong(offset.QuadPart), res, unix_handle, access, sec_flags );
++ 
++     if (NT_SUCCESS(res))
++     {
