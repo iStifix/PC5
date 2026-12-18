@@ -130,6 +130,7 @@ static int wine_server_call(struct request *req)
         assert(H(req->dst_process) == NtCurrentProcess());
         assert(req->access == 0x81 && req->attributes == 2);
         if (H(req->src_process) == DENIED) return STATUS_ACCESS_DENIED;
+        if (H(req->src_process) == INVALID) return STATUS_INVALID_HANDLE;
         state.alias_count = H(req->src_process) == REMOTE ? 9 : state.server_count;
         if (req->options & DUPLICATE_CLOSE_SOURCE)
         {
@@ -208,6 +209,10 @@ int main(void)
         assert(!ps5_slot_matches(OBJECT, FALSE));
         assert(!duplicate(SELF, OBJECT, &out, 0));
         assert(state.transfers == 1 && state.duplicates == 2 && state.alias_count == count);
+        assert(state.compares == 1 && state.info == 1);
+        assert(duplicate(DENIED, OBJECT, &out, 0) == STATUS_ACCESS_DENIED && !out);
+        assert(duplicate(INVALID, OBJECT, &out, 0) == STATUS_INVALID_HANDLE && !out);
+        assert(state.compares == 1 && state.info == 1 && state.duplicates == 4);
     }
 
     prepare(0, 2);
@@ -244,7 +249,8 @@ int main(void)
     assert(!duplicate(NtCurrentProcess(), OBJECT, &out, 0));
     assert(!pthread_join(worker, NULL));
     assert(out != other && state.transfers == 1 && state.duplicates == 2);
-    assert(state.compares == 1 && state.info == 1 && state.alias_count == 2);
+    /* The pseudo-handle path can win and transfer before the real handle. */
+    assert(state.compares <= 1 && state.info == state.compares && state.alias_count == 2);
     puts("Wine self duplication: event, semaphore, rights, remote, close, reuse, concurrency passed");
     return 0;
 }

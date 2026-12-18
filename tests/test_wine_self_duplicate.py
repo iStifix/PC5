@@ -23,9 +23,7 @@ def main():
             body(sync, "void ps5_fast_sem_close("),
             body(sync, "NTSTATUS ps5_fast_sem_demote("),
             body(server, "NTSTATUS WINAPI NtCompareObjects(")]
-    helper = "static NTSTATUS ps5_prepare_duplicate_source("
-    if helper in server:
-        code.append(body(server, helper))
+    code.append(body(sync, "NTSTATUS ps5_prepare_duplicate_source("))
     code.append(body(server, "NTSTATUS WINAPI NtDuplicateObject("))
     apc = server.index("    case APC_DUP_HANDLE:")
     with tempfile.TemporaryDirectory(prefix="wine-self-duplicate-") as tmp:

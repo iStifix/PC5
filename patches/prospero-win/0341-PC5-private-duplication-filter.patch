@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 18 Dec 2026 23:33:00 +0700
+Subject: [PATCH] Wine: Skip process probes when duplication has no private state to transfer
+
+diff --git a/wine/patches/1170-ntdll-ps5-private-duplication-filter.patch b/wine/patches/1170-ntdll-ps5-private-duplication-filter.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1170-ntdll-ps5-private-duplication-filter.patch
+@@ -0,0 +1,94 @@
++Subject: [PATCH] Skip process probes when duplication has no private state to transfer
++
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -2667,36 +2667,6 @@
++     return ret;
++ }
++ 
++-#ifdef __PROSPERO__
++-/* fd_cache_mutex serializes this lookup and the following dup_handle with
++- * close and same-number access rewrites. Remote handles can have exactly
++- * the same value as an unrelated private event or semaphore here. */
++-static NTSTATUS ps5_prepare_duplicate_source( HANDLE process, HANDLE source )
++-{
++-    NTSTATUS status;
++-
++-    if (!source) return STATUS_SUCCESS;
++-    if (process != NtCurrentProcess())
++-    {
++-        status = NtCompareObjects( process, NtCurrentProcess() );
++-        if (status == STATUS_NOT_SAME_OBJECT) return STATUS_SUCCESS;
++-        if (status) return status;
++-
++-        /* Object identity alone grants no rights. Check the actual process
++-         * handle before transferring the private count to the server. */
++-        SERVER_START_REQ( get_object_info )
++-        {
++-            req->handle = wine_server_obj_handle( process );
++-            status = server_call_unlocked( req );
++-            if (!status && !(reply->access & PROCESS_DUP_HANDLE)) status = STATUS_ACCESS_DENIED;
++-        }
++-        SERVER_END_REQ;
++-        if (status) return status;
++-    }
++-    return ps5_fast_sem_demote( source );
++-}
++-#endif
++-
++ /******************************************************************************
++  *           NtDuplicateObject
++  */
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1573,6 +1573,37 @@
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++     if (links) ps5_fast_sem_wake_links( links );
++     return STATUS_SUCCESS;
+++}
+++
+++/* fd_cache_mutex serializes this lookup and the following dup_handle with
+++ * close and same-number access rewrites. Remote handles can have exactly
+++ * the same value as an unrelated private event or semaphore here. */
+++NTSTATUS ps5_prepare_duplicate_source( HANDLE process, HANDLE source )
+++{
+++    NTSTATUS status;
+++
+++    if (process != NtCurrentProcess())
+++    {
+++        /* Only an unpublished private count needs a separate identity and
+++         * access check. The normal dup_handle validates all other handles. */
+++        if (!ps5_slot_matches( source, FALSE )) return STATUS_SUCCESS;
+++
+++        status = NtCompareObjects( process, NtCurrentProcess() );
+++        if (status == STATUS_NOT_SAME_OBJECT) return STATUS_SUCCESS;
+++        if (status) return status;
+++
+++        /* Object identity alone grants no rights. Check the actual process
+++         * handle before transferring the private count to the server. */
+++        SERVER_START_REQ( get_object_info )
+++        {
+++            req->handle = wine_server_obj_handle( process );
+++            status = server_call_unlocked( req );
+++            if (!status && !(reply->access & PROCESS_DUP_HANDLE)) status = STATUS_ACCESS_DENIED;
+++        }
+++        SERVER_END_REQ;
+++        if (status) return status;
+++    }
+++    return ps5_fast_sem_demote( source );
++ }
++ #endif
++ 
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -530,6 +530,7 @@
++ 
++ #ifdef __PROSPERO__
++ extern NTSTATUS ps5_fast_sem_demote( HANDLE h );
+++extern NTSTATUS ps5_prepare_duplicate_source( HANDLE process, HANDLE source );
++ #endif
++ 
++ static inline struct async_data server_async( HANDLE handle, struct async_fileio *user, HANDLE event,
