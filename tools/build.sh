@@ -571,6 +571,8 @@ radv_cache_revision() {
                 113c2750a934974d69e6418478b77f70ea4f5e63c98cd058aecdd3558a6124ac) ;; # 0077, completed BO retirement
                 4918c7b4c8cb1c443281056b8acee40b0563f9c53cfd42f641b96e15c1c7183c) ;; # 0078, ordinary BO placement and allocation reports
                 6dd4a3145888ab6c5151605d73b444c73c39a376875fab625a515b82baddb7ef) ;; # 0079, dynamic extent backing
+                73db1995cb011b0def35965d00247a111df784664c09cab49793487d757495b8) ;; # 0080, shader window physical backing
+                6fda6fee6bd8b3dc38e8845d9baa384ec9146935578e172aa757f43b069d88c5) ;; # 0081, queue timing only
                 *) continue ;;
             esac
         fi

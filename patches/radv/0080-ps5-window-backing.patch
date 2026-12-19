@@ -1,0 +1,152 @@
+Subject: [PATCH] radv/ps5: recover coherent private uploads in the shader window
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -57,5 +57,9 @@
+    int64_t physical;
+    uint64_t bytes;
+ };
++
++#if defined(__PROSPERO__)
++bool radv_ps5_memory_alloc_window_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out);
++#endif
+ 
+ /* Initialises AGC once per process. It has to run from the title's own
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -615,6 +615,113 @@
+ 
+ static bool radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical);
+ 
++/* A private coherent upload can still require a 32-bit shader address.
++ * Its physical ranges need not be contiguous. Reserve one complete,
++ * aligned window VA before replacing any part of it. Never use the
++ * ordinary full-address region or the capture/replay allocator here. */
++bool
++radv_ps5_memory_alloc_window_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
++{
++   const uint64_t page = RADV_PS5_PAGE_BYTES;
++   const uint64_t step = PS5_KERNEL_DIRECT_ALIGNMENT;
++   const int64_t pool = sceKernelGetDirectMemorySize();
++   uint64_t done = 0;
++   uint32_t count = 0;
++   int32_t rc = 0, unmap = 0;
++   const uint64_t start_ns = radv_ps5_now_ns();
++   const char *stage = "metadata";
++   size_t extent = 0, last = 0;
++   uint64_t align_phys = 0;
++   static unsigned reports[2];
++   void *reserved = NULL;
++
++   if (pool <= 0 || !bytes || bytes > RADV_PS5_WINDOW_BYTES || alignment > RADV_PS5_WINDOW_BYTES)
++      return false;
++   bytes = align64(bytes, page);
++   alignment = util_next_power_of_two64(MAX2(alignment, bytes >= RADV_PS5_LARGE_BYTES ? RADV_PS5_LARGE_BYTES : step));
++   const uint32_t limit = bytes / page < 2048 ? (uint32_t)(bytes / page) : 2048;
++   struct radv_ps5_block *blocks = malloc(limit * sizeof(*blocks));
++   if (!blocks)
++      goto failed;
++   stage = "reserve";
++   rc = sceKernelReserveVirtualRange(&reserved, bytes, 0, alignment);
++   if (rc || !radv_ps5_window_contains((uintptr_t)reserved, bytes) || ((uintptr_t)reserved & (alignment - 1))) {
++      if (!rc && reserved) {
++         stage = "window";
++         unmap = sceKernelMunmap(reserved, bytes);
++      }
++      goto failed;
++   }
++
++   uint8_t *const base = reserved;
++   stage = "limit";
++   while (done < bytes && count < limit) {
++      int64_t start = -1, physical = -1;
++      size_t largest = 0;
++      align_phys = done ? step : alignment;
++      if (count && !(count & 31) && radv_ps5_now_ns() - start_ns >= UINT64_C(50000000)) {
++         stage = "deadline";
++         break;
++      }
++      stage = "available";
++      rc = sceKernelAvailableDirectMemorySize(0, pool, align_phys, &start, &largest);
++      if (!count) extent = largest;
++      last = largest;
++      if (rc || largest < page)
++         break;
++      uint64_t size = (largest < bytes - done ? largest : bytes - done) / page * page;
++      stage = "allocate";
++      rc = sceKernelAllocateDirectMemory(0, pool, size, align_phys, RADV_PS5_DIRECT_TYPE, &physical);
++      if (rc)
++         break;
++      void *at = base + done;
++      stage = "map";
++      rc = sceKernelMapDirectMemory(&at, size, RADV_PS5_PROTECTION, PS5_KERNEL_MAP_FIXED, physical, page);
++      if (rc || at != base + done) {
++         if (rc || (at && !sceKernelMunmap(at, size)))
++            sceKernelReleaseDirectMemory(physical, size);
++         if (!rc) stage = "misplaced";
++         break;
++      }
++      blocks[count++] = (struct radv_ps5_block){.physical = physical, .bytes = size};
++      done += size;
++      stage = "limit";
++   }
++
++   if (done != bytes) {
++      /* The suffix is still reserved. Release it exactly once, then
++       * unwind only successfully mapped prefixes in physical order. */
++      unmap = sceKernelMunmap(base + done, bytes - done);
++      radv_ps5_blocks_give(base, blocks, count);
++      goto failed;
++   }
++
++   *out = (struct radv_ps5_memory){
++      .cpu = base,
++      .bytes = bytes,
++      .physical = -1,
++      .blocks = blocks,
++      .block_count = count,
++   };
++   stage = "success";
++   goto report;
++
++failed:
++   free(blocks);
++report:
++   {
++      const unsigned failed = done != bytes;
++      if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) < 32 &&
++          __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) < 32)
++         fprintf(stderr, "radv/ps5: window32=1 stage=%s bytes=%" PRIu64 " direct=%" PRIu64
++                         " blocks=%u align=%" PRIu64 " phys_align=%" PRIu64 " pool=%" PRIi64
++                         " first=%zu last=%zu rc=%#x unmap=%#x us=%" PRIu64 "\n",
++                 stage, bytes, done, count, alignment, align_phys, pool, extent, last,
++                 (unsigned)rc, (unsigned)unmap, (radv_ps5_now_ns() - start_ns) / 1000);
++      return !failed;
++   }
++}
++
+ /* A replayable window buffer, in the window's replay range: captured from its
+  * top, replayed at the captured address. */
+ static bool
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -575,6 +575,15 @@
+       if (allocated || !radv_ps5_reclaim_for_allocation(ws->queue, size, flags, replay_address, &reclaim_stage))
+          break;
+    }
++#ifdef __PROSPERO__
++   /* Only coherent private CPU uploads after bounded ordinary recovery.
++    * Whitelist exact flags. Never change WC, bypass, replay, sparse,
++    * import, sharing or protected allocation semantics. */
++   if (!allocated && ordinary && !p_atomic_read(&ws->queue->lost) && size >= RADV_PS5_PAGE_BYTES * 2 &&
++       (flags & ~RADEON_FLAG_ZERO_VRAM) == (RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
++                                            RADEON_FLAG_32BIT | RADEON_FLAG_PREFER_LOCAL_BO))
++      allocated = radv_ps5_memory_alloc_window_blocks(size, alignment, &bo->memory);
++#endif
+    if (!allocated) {
+       free(bo);
+       return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;

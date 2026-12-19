@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] radv/ps5: correlate CP and EOP gaps with submission wall times
+
+Read existing timestamps on retirement, emit cumulative measurements from the HUD thread.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1265,6 +1265,110 @@
+    return clock;
+ }
+ 
++#if defined(__PROSPERO__) && !PC5_TRACE
++/* PC5 HW begin */
++/* There is one physical graphics queue. Writers already hold submit_lock.
++ * Pair relaxed scalar accesses with a generation, so the title loop can
++ * skip a moving sample without waiting or taking a lock. No GPU packets. */
++struct radv_ps5_hw_stats {
++   uint64_t generation, stamps, bad, gap_ticks, gap1, gap5, jobs, words, parts, ready_ns, lock_ns, build_ns, agc_ns;
++};
++static struct radv_ps5_hw_stats radv_ps5_hw __attribute__((used, aligned(64)));
++static bool radv_ps5_hw_skip_gap;
++#define HW_LOAD(x) __atomic_load_n(&radv_ps5_hw.x, __ATOMIC_RELAXED)
++#define HW_ADD(x, v) __atomic_store_n(&radv_ps5_hw.x, HW_LOAD(x) + (v), __ATOMIC_RELAXED)
++
++static inline void
++radv_ps5_hw_begin(void)
++{
++   HW_ADD(generation, 1);
++   __atomic_thread_fence(__ATOMIC_RELEASE);
++}
++
++static inline void
++radv_ps5_hw_end(void)
++{
++   __atomic_store_n(&radv_ps5_hw.generation, HW_LOAD(generation) + 1, __ATOMIC_RELEASE);
++}
++
++static inline void
++radv_ps5_hw_stamp(uint64_t start, uint64_t end, uint64_t previous)
++{
++   radv_ps5_hw_begin();
++   if (!start || !end || end < start) {
++      HW_ADD(bad, 1);
++      radv_ps5_hw_skip_gap = true;
++   } else {
++      HW_ADD(stamps, 1);
++      if (!radv_ps5_hw_skip_gap && previous && start > previous) {
++         const uint64_t gap = start - previous;
++         HW_ADD(gap_ticks, gap);
++         HW_ADD(gap1, gap >= 100000);
++         HW_ADD(gap5, gap >= 500000);
++      }
++      radv_ps5_hw_skip_gap = false;
++   }
++   radv_ps5_hw_end();
++}
++
++static inline void
++radv_ps5_hw_submit(uint32_t words, uint32_t parts, const uint64_t t[5])
++{
++   radv_ps5_hw_begin();
++   HW_ADD(jobs, 1);
++   HW_ADD(words, words);
++   HW_ADD(parts, parts);
++   HW_ADD(ready_ns, t[1] > t[0] ? t[1] - t[0] : 0);
++   HW_ADD(lock_ns, t[2] > t[1] ? t[2] - t[1] : 0);
++   HW_ADD(build_ns, t[3] > t[2] ? t[3] - t[2] : 0);
++   HW_ADD(agc_ns, t[4] > t[3] ? t[4] - t[3] : 0);
++   radv_ps5_hw_end();
++}
++
++static bool
++radv_ps5_hw_read(struct radv_ps5_hw_stats *out)
++{
++   for (unsigned i = 0; i < 3; ++i) {
++      const uint64_t gen = __atomic_load_n(&radv_ps5_hw.generation, __ATOMIC_ACQUIRE);
++      if (gen & 1)
++         continue;
++      *out = (struct radv_ps5_hw_stats){
++         gen, HW_LOAD(stamps), HW_LOAD(bad), HW_LOAD(gap_ticks), HW_LOAD(gap1), HW_LOAD(gap5),
++         HW_LOAD(jobs), HW_LOAD(words), HW_LOAD(parts), HW_LOAD(ready_ns), HW_LOAD(lock_ns),
++         HW_LOAD(build_ns), HW_LOAD(agc_ns),
++      };
++      __atomic_thread_fence(__ATOMIC_ACQUIRE);
++      if (gen == HW_LOAD(generation))
++         return true;
++   }
++   return false;
++}
++#undef HW_ADD
++#undef HW_LOAD
++/* PC5 HW end */
++
++static void
++radv_ps5_hw_report(struct radv_ps5_queue *queue)
++{
++   struct radv_ps5_hw_stats v;
++   if (!radv_ps5_hw_read(&v))
++      return;
++   const unsigned long long ns = os_time_get_nano();
++   const unsigned long long completed = p_atomic_read(&queue->completed_seq);
++   const unsigned long long submitted = p_atomic_read(&queue->submitted_seq);
++   const unsigned long long busy = p_atomic_read(&queue->busy_ticks);
++   fprintf(stderr, "radv/ps5: hwq ns=%llu submitted=%llu completed=%llu busy_ticks=%llu gap_ticks=%llu"
++                   " stamps=%llu bad=%llu gap1=%llu gap5=%llu\n",
++           ns, submitted, completed, busy, (unsigned long long)v.gap_ticks, (unsigned long long)v.stamps,
++           (unsigned long long)v.bad, (unsigned long long)v.gap1, (unsigned long long)v.gap5);
++   fprintf(stderr, "radv/ps5: hwcpu ns=%llu jobs=%llu words=%llu parts=%llu ready_ns=%llu"
++                   " lock_ns=%llu build_ns=%llu agc_ns=%llu\n",
++           ns, (unsigned long long)v.jobs, (unsigned long long)v.words, (unsigned long long)v.parts,
++           (unsigned long long)v.ready_ns, (unsigned long long)v.lock_ns, (unsigned long long)v.build_ns,
++           (unsigned long long)v.agc_ns);
++}
++#endif
++
+ /* The GPU's time (radv_ps5_gpu_busy_ns): a submission's words start with a
+  * COPY_DATA of the 100 MHz GPU clock, written when the command processor
+  * reaches them, and end, before the completion, with a bottom-of-pipe
+@@ -1321,6 +1425,8 @@
+    const uint64_t start = slot[0], end = slot[1];
+ #if PC5_TRACE
+    radv_ps5_finish_cuts(seq, start, end, queue->stamp_last_end);
++#elif defined(__PROSPERO__)
++   radv_ps5_hw_stamp(start, end, queue->stamp_last_end);
+ #endif
+    if (!start || !end || end < start)
+       return;
+@@ -1796,6 +1902,9 @@
+    const bool same_thread = latest && latest->ready_thread == (uintptr_t)pthread_self();
+    t[0] = os_time_get_nano();
+    const uint64_t entry_cpu = same_thread ? radv_ps5_thread_clock() : UINT64_MAX;
++#elif defined(__PROSPERO__)
++   uint64_t hw[5];
++   hw[0] = os_time_get_nano();
+ #endif
+    uint64_t depends = 0;
+    VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, submit->cs_count ? NULL : &depends);
+@@ -1804,10 +1913,14 @@
+ 
+ #if PC5_TRACE
+    t[1] = os_time_get_nano();
++#elif defined(__PROSPERO__)
++   hw[1] = os_time_get_nano();
+ #endif
+    simple_mtx_lock(&queue->submit_lock);
+ #if PC5_TRACE
+    t[2] = os_time_get_nano();
++#elif defined(__PROSPERO__)
++   hw[2] = os_time_get_nano();
+ #endif
+    if (p_atomic_read(&queue->lost)) {
+       simple_mtx_unlock(&queue->submit_lock);
+@@ -2023,6 +2136,8 @@
+    struct radv_ps5_agc_sample agc = {0};
+ #endif
+    t[PS5_AGC] = os_time_get_nano();
++#elif defined(__PROSPERO__)
++   hw[3] = os_time_get_nano();
+ #endif
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t end = i + 1 < parts ? starts[i] : count;
+@@ -2034,6 +2149,12 @@
+          submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
+       start = end;
+    }
++#if defined(__PROSPERO__) && !PC5_TRACE
++   if (!submitted) {
++      hw[4] = os_time_get_nano();
++      radv_ps5_hw_submit(count, parts, hw);
++   }
++#endif
+    /* If any part failed, a later submission must never skip the missing
+     * marker and retire a possibly still-active prefix of this stream. */
+    if (submitted != 0)
+@@ -2085,6 +2206,9 @@
+       radv_ps5_report_phases();
+       radv_ps5_report_rt();
+    }
++#elif defined(__PROSPERO__)
++   if (queue && queue->stamps.cpu)
++      radv_ps5_hw_report(queue);
+ #endif
+ #if defined(ENABLE_SHADER_CACHE) && defined(RADV_PS5)
+    if (queue)
