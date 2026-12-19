@@ -82,8 +82,14 @@ static int take(size_t n, int64_t *p)
     return 0;
 }
 #define sceKernelAllocateDirectMemory(l,h,n,a,t,p) take(n,p)
-#define sceKernelMapDirectMemory(p,n,pr,f,o,a) (mappings++,0)
-#define sceKernelReleaseDirectMemory(o,n) do { assert(live >= (n)); live -= (n); extents[o] += (n); } while (0)
+#define sceKernelMapDirectMemory(p,n,pr,f,o,a) (assert((a) >= RADV_PS5_PAGE_BYTES), mappings++,0)
+static int sceKernelReleaseDirectMemory(int64_t o, size_t n)
+{
+    assert(o >= 0 && o < 32 && live >= n);
+    live -= n;
+    extents[o] += n;
+    return 0;
+}
 #include "split.inc"
 
 int main(void)
