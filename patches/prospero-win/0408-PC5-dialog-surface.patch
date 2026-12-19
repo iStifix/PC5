@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 05:00:00 +0700
+Subject: [PATCH] win32u: preserve dialog output over large desktops and pass cropped surfaces directly
+
+Keep the GDI mailbox and native Vulkan scanout independent. Use the existing
+synchronous pitch contract for cursor-free presentation.
+---
+diff --git a/wine/patches/1215-pc5-dialog-surface.patch b/wine/patches/1215-pc5-dialog-surface.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1215-pc5-dialog-surface.patch
+@@ -0,0 +1,85 @@
++Subject: [PATCH] win32u: preserve dialog output over large desktops and pass cropped surfaces directly
++
++diff --git a/dlls/win32u/ps5drv.c b/dlls/win32u/ps5drv.c
++--- a/dlls/win32u/ps5drv.c
+++++ b/dlls/win32u/ps5drv.c
++@@ -240,20 +240,35 @@
++ static RECT view_rect(void)
++ {
++     RECT box = {0, 0, 0, 0};
++-    const RECT *window;
+++    RECT prompts = {0, 0, 0, 0};
+++    const RECT *window = mode_window();
++     UINT i, shown = 0;
++     BOOL dialog = FALSE;
++ 
++-    if ((window = mode_window())) return *window;
++-    if (!view_windows) return content;
+++    if (!view_windows) return window ? *window : content;
++     for (i = 0; i < window_count; i++)
++     {
++         if (!windows[i].shown) continue;
++         union_rect( &box, &box, &windows[i].visible );
++         dialog = windows[i].dialog;
+++        if (dialog) union_rect( &prompts, &prompts, &windows[i].visible );
++         shown++;
++     }
++-    if (!intersect_rect( &box, &box, &content )) return content;
+++    if (window) box = *window;
+++    else if (!intersect_rect( &box, &box, &content )) return content;
+++    /* A 1440p desktop exceeds the PC5 mailbox. Preserve the full
+++     * native pixels of visible dialogs over an inactive game window.
+++     * Never crop a frame that was accepted by the existing sink. */
+++    if ((UINT64)(box.right - box.left) * (box.bottom - box.top) > 1920u * 1200 &&
+++        intersect_rect( &prompts, &prompts, &content ) &&
+++        (UINT64)max( 960, prompts.right - prompts.left ) *
+++                max( 540, prompts.bottom - prompts.top ) <= 1920u * 1200)
+++    {
+++        box = prompts;
+++        shown = 1;
+++        dialog = TRUE;
+++    }
+++    else if (window) return box;
++     /* The presenter scales the whole crop. Leave room around a lone
++      * dialog without changing the window or the cursor coordinate space. */
++     if (shown == 1 && dialog)
++@@ -278,16 +293,18 @@
++     view = view_rect();
++     width = view.right - view.left;
++     height = view.bottom - view.top;
++-    if ((!cursor_shown() || !frame) && width == (INT)screen_width && height == (INT)screen_height &&
++-        !view.left && !view.top)
++-    {
++-        present_frame( screen, screen_width, screen_height, screen_width * 4 );
+++    /* The synchronous sink copies each row with the supplied pitch
+++     * while screen_lock still protects the source. Only software cursor
+++     * composition requires a packed writable copy. */
+++    if (!cursor_shown() || !frame)
+++    {
+++        present_frame( screen + (size_t)view.top * screen_width + view.left,
+++                       width, height, screen_width * 4 );
++         return;
++     }
++-    if (!frame) return;
++     for (y = 0; y < height; y++)
++         memcpy( frame + y * width, screen + (view.top + y) * screen_width + view.left, width * 4 );
++-    if (cursor_shown()) draw_cursor( frame, (POINT){view.left, view.top}, width, height );
+++    draw_cursor( frame, (POINT){view.left, view.top}, width, height );
++     present_frame( frame, width, height, width * 4 );
++ }
++ 
++@@ -614,6 +631,14 @@
++         window->dialog = dialog;
++     }
++     pthread_mutex_unlock( &screen_lock );
+++    if (just_shown && dialog)
+++    {
+++        static unsigned int prompts;
+++        if (__atomic_fetch_add( &prompts, 1, __ATOMIC_RELAXED ) < 16)
+++            fprintf( stderr, "wine-ps5: dialog tid=%04x width=%d height=%d desktop=%ux%u\n",
+++                     (unsigned int)GetCurrentThreadId(), (int)(visible->right - visible->left),
+++                     (int)(visible->bottom - visible->top), screen_width, screen_height );
+++    }
++     /* A top-level window of a window's size shown (not a 10x10 probe or a strip): the game
++      * runs. ntdll counts it for the title's loading screen (how far the start is). */
++     if (just_shown && new_rects->visible.right - new_rects->visible.left >= 320 &&
