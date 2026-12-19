@@ -180,6 +180,30 @@ int main(int argc, char **argv)
     assert(!__wine_ps5_discard_private(base + 2 * PAGE) && pages == 4);
     assert(!__wine_ps5_zero_commit(base + 2 * PAGE, PAGE));
     assert(!base[2 * PAGE] && !base[3 * PAGE - 1] && base[PAGE] == 2);
+    /* Model backing pressure with a real unlinked file. Reuse the
+     * displaced page for a different VA and verify a later readback
+     * cannot overwrite the new owner, even after a failed publication. */
+    discard = 0;
+    for (unsigned i = 0; i < PAGE; ++i) snapshot[i] = (unsigned char)(i * 31 + 17);
+    memcpy(base + PAGE, snapshot, PAGE);
+    char tmp[] = "/tmp/pc5-rw-XXXXXX";
+    pc5_swap_fd = mkstemp(tmp);
+    assert(pc5_swap_fd >= 0 && !unlink(tmp));
+    assert(!__wine_ps5_save_rw(base + PAGE) && pages == 4 && private_writes == 1);
+    assert(!__wine_ps5_zero_commit(base + 5 * PAGE, PAGE));
+    memset(base + 5 * PAGE, 0xc9, PAGE);
+    assert(!__wine_ps5_save_rw(base + 2 * PAGE) && private_writes == 1);
+    assert(pc5_store_active() == 2 && pages == 4);
+    fault = TARGET_FAIL;
+    assert(__wine_ps5_load_rw(base + PAGE) == -1 && pages == 4);
+    assert(pc5_store_active() == 2 && private_reads == 1);
+    fault = OK;
+    assert(!__wine_ps5_load_rw(base + PAGE) && private_reads == 2);
+    assert(!__wine_ps5_load_rw(base + 2 * PAGE) && pages == 6);
+    assert(!pc5_store_active() && pc5_swap_fd == -1);
+    assert(!memcmp(base + PAGE, snapshot, PAGE));
+    for (unsigned i = 0; i < PAGE; ++i)
+        assert(!base[2 * PAGE + i] && base[5 * PAGE + i] == 0xc9);
     assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, 8 * PAGE, 0));
     assert(!pages && !alias && !dmem.run_count && !dmem.stats.backed_bytes);
     assert(!munmap(raw, 9 * PAGE) && !close(physical));
