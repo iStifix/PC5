@@ -31,6 +31,28 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_native_faults_and_owner_samples(self):
+        lock = "WINE 0134:err:sync: wait timed out in thread 0134, blocked by 0028, retrying"
+        parked = "wine-ps5: parked tid4=.........R"
+        result = summarize("wine-ps5: pool reserve_kib=1008 drawn_zero=0 drawn_load=1 empty=0",
+                           "wine-ps5: page_failure tid=00af page=0x123456 pc=0xabcdef restore=1",
+                           "wine-ps5: terminate tid=0028 code=0xc0000006 final=0", parked, lock)
+        self.assertEqual(result["last"]["pool"]["drawn_load"], 1)
+        self.assertEqual(result["page_failures"][0]["tid"], "00af")
+        self.assertEqual(result["terminating"][0]["code"], 0xc0000006)
+        self.assertNotIn("page", result["page_failures"][0])
+        self.assertNotIn("pc", result["page_failures"][0])
+        self.assertTrue(result["blocked"][0]["same_generation"])
+        self.assertEqual(result["blocked"][0]["owner_park"], "server")
+        self.assertNotIn("owner_park", summarize(parked, *(["tick"] * 6), lock)["blocked"][0])
+        self.assertNotIn("owner_park", summarize(parked, parked + "?", lock)["blocked"][0])
+        _, state = PROBE["summarize"](6, ID.strip(), {1: rec(1, parked[:-1] + "a")})
+        result, _ = PROBE["summarize"](6, ID.strip(), {2: rec(2, lock)}, 1, state)
+        self.assertEqual(result["blocked"][0]["owner_park"], "alert")
+        self.assertFalse(result["blocked"][0]["same_generation"])
+        result, _ = PROBE["summarize"](6, ID.strip(), {3: rec(3, lock)}, 1, state)
+        self.assertNotIn("owner_park", result["blocked"][0])
+
     def test_rotated_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

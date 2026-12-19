@@ -42,7 +42,8 @@ GAUGES = {
     "timeline": ("created", "freed", "errors"),
     "pthread": ("attempts", "active", "attr_bad", "create_bad"),
     "pthread_failure": ("stage", "rc", "active"),
-    "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib"),
+    "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib",
+             "reserve_kib", "drawn_zero", "drawn_load", "empty"),
     "memory": ("flexible_free", "dmem", "dmem_peak", "runs", "runs_peak", "runs_max",
                "runs_full", "dmem_failures", "heap", "heap_dmem", "heap_spill"),
     "pulse": ("available_kib", "goal_kib", "hints", "hot_hints", "hot_out", "saved_kib", "worst_us"),
@@ -54,6 +55,10 @@ MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|allocation|window32=1|timeline|p
                      rb"|wine-ps5: (swap_io|pool|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
+PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
+BLOCKED = re.compile(rb"wait timed out in thread ([0-9a-fA-F]{4,8}), blocked by ([0-9a-fA-F]{4,8})\b")
+PAGE_EVENT = re.compile(rb"wine-ps5: (page_failure|terminate) tid=([0-9a-fA-F]{4,8})\b")
+PARK_KINDS = {"s": "single", "m": "multi", "a": "alert", "r": "server"}
 
 
 def read_file(args, name):
@@ -207,6 +212,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     prev = after if base and after else new[0] - 1
     first_failure = base.get("first_failure")
     exhaustion = []
+    park = base.get("park")
+    blocked, faults, terminating = [], [], []
     post_frames = post_ns = 0
     last_hud = base.get("last_hud", -1)
     first_tick = None
@@ -225,6 +232,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             misses += n - prev - 1
             streak = 0
             pacing.header = None
+            park = None
         prev = n
         if b"pw_pc5_hud:" in line or b"direct memory free=" in line:
             for _, _, tag, data in PERF["records"](io.BytesIO(line + b"\n")):
@@ -268,6 +276,29 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             exhaustion.append(dict(seq=n, t=round(tick / NS, 6)))
         if b"wait timed out in thread " in line:
             waits += 1
+            if pair := BLOCKED.search(line):
+                event = dict(seq=n, t=round(tick / NS, 6), waiter=pair[1].decode().lower(),
+                             owner=pair[2].decode().lower())
+                owner = int(pair[2], 16)
+                if park and 0 <= tick - park[0] <= 6 * NS and 0 < owner <= 1024 and owner % 4 == 0:
+                    code = park[1][owner // 4 - 1:owner // 4]
+                    event["sample_age_ms"] = round((tick - park[0]) / 1e6, 3)
+                    event["owner_park"] = PARK_KINDS.get(code.lower(), "unobserved")
+                    event["same_generation"] = code.isupper()
+                blocked.append(event)
+        if b"wine-ps5: parked" in line:
+            sample = PARK.search(line)
+            park = (tick, sample[1].decode()) if sample else None
+            continue
+        if event_match := PAGE_EVENT.search(line):
+            data = {x[1]: int(x[2], 16 if x[2].startswith(b"0x") else 10)
+                    for x in NUMBER.finditer(line, event_match.end())}
+            event = dict(seq=n, t=round(tick / NS, 6), tid=event_match[2].decode().lower())
+            if event_match[1] == b"page_failure" and data.get(b"restore") in (0, 1):
+                faults.append(dict(event, restore=data[b"restore"]))
+            if event_match[1] == b"terminate" and data.get(b"final") in (0, 1) and b"code" in data:
+                terminating.append(dict(event, code=data[b"code"], final=data[b"final"]))
+            continue
         m = MESSAGE.search(line)
         if not m:
             continue
@@ -305,7 +336,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         if tag == "UMA probe":
             keys = ("bytes", "available", "largest", "query_us", "total_us", "saved_kib", "hot_out")
             if all(data.get(k, -1) >= 0 for k in keys):
-                probes.append(dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys}))
+                probes.append(dict(seq=n, t=round(tick / NS, 6),
+                                   **{k: data[k] for k in keys + ("clean_kib", "cpu_kib") if k in data}))
         if tag == "private small_kib=" and "small_kib" in data:
             last["small_commit"] = {k: data[k] for k in ("small_kib", "filled_mib", "issued_mib") if k in data}
         if tag in ("UMA recover", "UMA retry", "page_tail", "split refused"):
@@ -342,6 +374,12 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         report.update(failures=failed[-6:])
     if exhaustion:
         report.update(pthread_warnings=exhaustion[-6:])
+    if blocked:
+        report.update(blocked=blocked[-6:])
+    if faults:
+        report.update(page_failures=faults[-8:])
+    if terminating:
+        report.update(terminating=terminating[-4:])
     if first_failure is not None:
         report.update(post_failure_frames=post_frames, post_failure_s=round(post_ns / NS, 3))
     if descriptors:
@@ -389,7 +427,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     report["deltas"] = {k: delta(k, v) for k, v in counters.items() if len(v) >= 2}
     state = {k: v[-1] for k, v in counters.items() if v}
     state.update(last_tick=last_tick, last_hud=last_hud, first_failure=first_failure,
-                 pending_hw=pending_hw, pacing=pacing, streak=streak)
+                 pending_hw=pending_hw, pacing=pacing, streak=streak, park=park)
     return report, state
 
 
