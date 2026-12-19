@@ -369,6 +369,38 @@ static void batched_io(void)
     }
 }
 
+static void disk_index_pressure(void)
+{
+    static struct pc5_disk_list disk;
+    static unsigned char occupied[PC5_STORE_DISK];
+    pc5_batch.active = 1;
+    for (unsigned i = 0; i < PC5_STORE_DISK; ++i) {
+        unsigned id = pc5_disk_take(&disk);
+        assert(id == i + 1);
+        occupied[i] = 1;
+    }
+    assert(!pc5_disk_take(&disk));
+    for (unsigned round = 0; round < 5; ++round) {
+        for (unsigned i = 0; i < PC5_STORE_DISK; ++i) {
+            unsigned slot = (i * 65537u + round) % PC5_STORE_DISK;
+            if (slot % 3 && slot / 32 % 13) continue;
+            assert(occupied[slot]);
+            occupied[slot] = 0;
+            pc5_disk_put(&disk, slot + 1);
+        }
+        while (disk.used < PC5_STORE_DISK) {
+            unsigned id = pc5_disk_take(&disk);
+            assert(id && id <= PC5_STORE_DISK && !occupied[id - 1]);
+            occupied[id - 1] = 1;
+            pc5_batch.base = (id - 1) & ~31u;
+            pc5_batch.mask = 1;
+        }
+        assert(!pc5_disk_take(&disk) && !disk.hint && !disk.any.top[0] && !disk.any.top[1]);
+        assert(!disk.full.top[0] && !disk.full.top[1]);
+    }
+    pc5_batch.active = pc5_batch.mask = pc5_batch.base = 0;
+}
+
 static void fragmented_slots(void)
 {
     fresh_batch();
@@ -497,6 +529,7 @@ int main(void)
     assert(private_errors && private_saves == private_restores + 1 && unlinks + 1 == closes);
     read_write();
     batched_io();
+    disk_index_pressure();
     fragmented_slots();
     read_window();
     assert(private_read_calls && private_write_calls && private_read_bytes && private_write_bytes);

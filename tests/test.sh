@@ -93,7 +93,7 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined
 "$out/test_wine_heap_classes"
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_flip_probes.py "$PW"
-    for check in direct_fd fd_cache demand_zero vulkan_import server_io direct_submit; do
+    for check in direct_fd fd_cache demand_zero vulkan_import server_io direct_submit pthread_report; do
         python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
     done
     bash tests/test_wine_dialog_view.sh "$PW/.deps/wine-ps5/source"
@@ -106,7 +106,7 @@ if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
 fi
 if [[ -f $B/PS5_Vulkan/.deps/work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c ]]; then
     python3 tests/test_radv_ps5_tail.py "$B/PS5_Vulkan/.deps/work/radv-src"
-    for check in window hw; do
+    for check in window hw timeline; do
         CFLAGS="-O2 -fsanitize=address,undefined -fno-sanitize-recover=all" \
             python3 "tests/test_radv_ps5_$check.py" "$B/PS5_Vulkan/.deps/work/radv-src"
     done
