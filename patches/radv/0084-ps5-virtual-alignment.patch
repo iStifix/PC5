@@ -1,0 +1,265 @@
+Subject: [PATCH] radv/ps5: align private buffer VA independently of fragmented backing
+PC5-Cache-Compatible: yes
+
+A private, non-window allocation may have pages available without a
+single physical range starting at a 2 MiB boundary. Keep the full VA
+alignment. After the ordinary contiguous and whole-granule paths fail,
+allow the first range to use the same hardware page sizes as the tail.
+Check free direct capacity before publishing this layout.
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -32,8 +32,8 @@
+  * CPU's address space. */
+ #define RADV_PS5_GPU_ADDRESS_LIMIT (UINT64_C(1) << 47)
+ 
+-/* Direct memory is granted in 16 KiB pages; allocations of at least 2 MiB get
+- * 2 MiB alignment, which is also the granule of the device-memory region. */
++/* Direct memory is granted in 16 KiB pages. Large buffers receive 2 MiB
++ * VA alignment even when their physical pages are fragmented. */
+ #define RADV_PS5_PAGE_BYTES UINT64_C(0x4000)
+ #define RADV_PS5_LARGE_BYTES UINT64_C(0x200000)
+ 
+@@ -77,6 +77,8 @@
+ 
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
++bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool private_pages,
++                              struct radv_ps5_memory *out);
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);
+ /* Memory for capture and replay. A capture outside the window goes at the
+  * top of the device-memory region, away from everything else; a replay goes
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -506,6 +506,22 @@
+    return (progress || ready) && !p_atomic_read(&queue->lost);
+ }
+ 
++#if defined(__PROSPERO__)
++/* Imports have a different creation path. Preserve the existing physical
++ * placement rules for exports, windows, replay, sparse, protected, GL2
++ * bypass and all unknown flag combinations. WC affects the CPU mapping
++ * policy. The split layout uses the same type-12 backing pages. */
++static bool
++radv_ps5_private_page_layout(unsigned flags)
++{
++   const unsigned layout = flags & ~RADEON_FLAG_ZERO_VRAM;
++   const unsigned local = RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO;
++   return layout == (local | RADEON_FLAG_CPU_ACCESS) ||
++          layout == (local | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC) ||
++          layout == (local | RADEON_FLAG_NO_CPU_ACCESS);
++}
++#endif
++
+ static VkResult
+ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
+                        enum radeon_bo_flag flags, unsigned priority, uint64_t replay_address,
+@@ -570,8 +586,15 @@
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    bool allocated = reused;
+    while (!allocated) {
+-      allocated = replayable ? radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
+-                             : radv_ps5_memory_alloc(size, alignment, window32, &bo->memory);
++      if (replayable)
++         allocated = radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory);
++      else
++#ifdef __PROSPERO__
++         allocated = radv_ps5_memory_alloc_bo(size, alignment, window32,
++                                              ordinary && radv_ps5_private_page_layout(flags), &bo->memory);
++#else
++         allocated = radv_ps5_memory_alloc(size, alignment, window32, &bo->memory);
++#endif
+       if (allocated || !radv_ps5_reclaim_for_allocation(ws->queue, size, flags, replay_address, &reclaim_stage))
+          break;
+    }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -365,6 +365,12 @@
+ }
+ 
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++static inline bool
++radv_ps5_extent_shortage(int32_t rc, bool private_pages)
++{
++   return (uint32_t)rc == 0x8002000cu || (private_pages && (uint32_t)rc == 0x80020023u);
++}
++
+ /* An emergency tail may reach the same 16 KiB holes used by a Wine
+  * page-in. Check for a small amount of remaining physical capacity
+  * before publishing it. Only count disjoint ranges. A bounded scan
+@@ -413,8 +419,11 @@
+  * Every mapping lands exactly at the requested address or the
+  * buffer is given up, as in radv_ps5_memory_alloc. */
+ static bool
+-radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
+-{
++radv_ps5_memory_alloc_split(uint64_t bytes, uint64_t alignment, bool private_pages, struct radv_ps5_memory *out)
++{
++#if !defined(__PROSPERO__) && !defined(PC5_TEST_PAGE_EXTENTS)
++   (void)private_pages;
++#endif
+    const uint64_t unit = MAX2(alignment, RADV_PS5_LARGE_BYTES);
+    const int64_t pool = sceKernelGetDirectMemorySize();
+    struct radv_ps5_block prefix_blocks[RADV_PS5_LARGE_BLOCKS + 1];
+@@ -481,11 +490,9 @@
+       done += size;
+       size = bytes - done;
+    }
+-   /* Keep the default layout whenever possible. If even the flexible
+-    * reserve cannot cover the tail, reuse smaller direct extents. The
+-    * leading VA and physical alignment stay unchanged. Every new range
+-    * uses the same cache type, permissions and exact adjacent address.
+-    * Only ordinary non-window buffers enter this function. */
++   /* Granules already guarantee VA alignment. Keep the contiguous and
++    * whole-granule fast paths above. On private buffers, a physical
++    * 2 MiB boundary is not required to map a smaller first range. */
+    const uint64_t prefix = done;
+    const uint64_t step = PS5_KERNEL_DIRECT_ALIGNMENT;
+    uint64_t tail = bytes - done;
+@@ -494,6 +501,8 @@
+    /* Preserve flexible headroom for later bursts. Try up to 32
+     * direct fragments before considering an all-flexible suffix. */
+    bool page_level = false, flex_checked = false, headroom_failed = false;
++   const bool split_start = private_pages && !prefix && alignment == RADV_PS5_LARGE_BYTES;
++   uint64_t first_align = 0;
+    uint32_t skip_queries = 0, skipped = 0;
+    const uint64_t recovery_ns = radv_ps5_now_ns();
+    if (!map_failed && tail && (alignment != RADV_PS5_LARGE_BYTES || tail <= RADV_PS5_LARGE_BYTES)) {
+@@ -514,6 +523,8 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+          if (page_level)
+             physical_align = RADV_PS5_PAGE_BYTES;
++         else if (split_start)
++            physical_align = step;
+ #endif
+ #if defined(__PROSPERO__) || defined(PC5_TEST_ALLOC_CLOCK)
+          /* Limit extended searches. The time check cannot bound a single
+@@ -543,17 +554,19 @@
+                break;
+             }
+          }
+-         if (done && !page_level && ((!last_rc && largest < RADV_PS5_PAGE_BYTES) || (uint32_t)last_rc == 0x8002000cu)) {
++         if ((done || split_start) && !page_level &&
++             ((!last_rc && largest < RADV_PS5_PAGE_BYTES) || radv_ps5_extent_shortage(last_rc, private_pages))) {
+             page_level = true;
++            skip_queries = 0;
+             continue;
+          }
+-         if (probed && done && !last_rc && largest == RADV_PS5_PAGE_BYTES)
++         if (probed && (done || split_start) && !last_rc && largest == RADV_PS5_PAGE_BYTES)
+             skip_queries = 31;
+ #endif
+-         if (last_rc || largest < RADV_PS5_PAGE_BYTES || (!done && largest >= bytes))
++         /* A complete range with looser physical alignment is a new
++          * candidate, unlike a repeated call with the original request. */
++         if (last_rc || largest < RADV_PS5_PAGE_BYTES || (!done && physical_align == alignment && largest >= bytes))
+             break;
+-         /* The leading VA and physical extent preserve the original
+-          * alignment. Use native page alignment only for the suffix. */
+          size = (largest < tail ? largest : tail) / RADV_PS5_PAGE_BYTES * RADV_PS5_PAGE_BYTES;
+          if (count == capacity) {
+             const uint32_t next = capacity < RADV_PS5_MAX_BLOCKS / 4 ? capacity * 4 : RADV_PS5_MAX_BLOCKS;
+@@ -571,7 +584,8 @@
+          last_rc = sceKernelAllocateDirectMemory(0, pool, size, physical_align, RADV_PS5_DIRECT_TYPE, &physical);
+          if (last_rc) {
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-            if (done && !page_level && size == RADV_PS5_PAGE_BYTES && (uint32_t)last_rc == 0x8002000cu) {
++            if (!page_level && radv_ps5_extent_shortage(last_rc, private_pages) &&
++                (split_start || (done && (private_pages || size == RADV_PS5_PAGE_BYTES)))) {
+                skip_queries = 0;
+                page_level = true;
+                continue;
+@@ -590,6 +604,9 @@
+             map_failed = true;
+             break;
+          }
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++         if (!done) first_align = physical_align;
++#endif
+          blocks[count++] = (struct radv_ps5_block){.physical = physical, .bytes = size};
+          done += size;
+          tail -= size;
+@@ -597,7 +614,7 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+       if (!map_failed && !flexible && tail && (done > prefix || !flex_checked))
+          flexible = radv_ps5_flex_tail(base + done, tail);
+-      if (page_level && (!tail || flexible))
++      if ((page_level || (split_start && first_align)) && (!tail || flexible))
+          headroom_failed = !radv_ps5_page_headroom(pool, recovery_ns);
+ #else
+       if (!map_failed && done > prefix && tail)
+@@ -619,15 +636,15 @@
+       }
+    }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-   if (page_level || skipped) {
++   if (split_start || page_level || skipped) {
+       static unsigned reports[2];
+       const unsigned failed = done != bytes || blocks == prefix_blocks || headroom_failed;
+       if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) < 32 &&
+           __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) < 32)
+          fprintf(stderr, "radv/ps5: page_tail bytes=%" PRIu64 " blocks=%u page_level=%u skipped=%u"
+-                         " reserve_failed=%u failed=%u rc=%#x us=%" PRIu64 "\n",
++                         " reserve_failed=%u failed=%u rc=%#x us=%" PRIu64 " first_align=%" PRIu64 "\n",
+                  bytes, count, (unsigned)page_level, skipped, (unsigned)headroom_failed, failed, (unsigned)last_rc,
+-                 (radv_ps5_now_ns() - recovery_ns) / 1000);
++                 (radv_ps5_now_ns() - recovery_ns) / 1000, prefix ? alignment : first_align);
+    }
+    if (headroom_failed || done != bytes || blocks == prefix_blocks) {
+ #else
+@@ -659,8 +676,21 @@
+    return true;
+ }
+ 
++static bool
++radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
++{
++   return radv_ps5_memory_alloc_split(bytes, alignment, false, out);
++}
++
+ bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
++{
++   return radv_ps5_memory_alloc_bo(bytes, alignment, window32, false, out);
++}
++
++bool
++radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool private_pages,
++                         struct radv_ps5_memory *out)
+ {
+    *out = (struct radv_ps5_memory){.physical = -1};
+    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
+@@ -671,8 +701,13 @@
+ 
+    int64_t physical = -1;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, alignment,
+-                                     RADV_PS5_DIRECT_TYPE, &physical) != 0)
+-      return !window32 && radv_ps5_memory_alloc_blocks(bytes, alignment, out);
++                                     RADV_PS5_DIRECT_TYPE, &physical) != 0) {
++      if (window32)
++         return false;
++      if (private_pages)
++         return radv_ps5_memory_alloc_split(bytes, alignment, true, out);
++      return radv_ps5_memory_alloc_blocks(bytes, alignment, out);
++   }
+ 
+    /* A window buffer goes where the kernel puts a mapping it is given no
+     * address for, which is the window (PS5_Vulkan R86); anything else goes in
+@@ -1286,6 +1321,14 @@
+ }
+ 
+ bool
++radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool private_pages,
++                         struct radv_ps5_memory *out)
++{
++   (void)private_pages;
++   return radv_ps5_memory_alloc(bytes, alignment, window32, out);
++}
++
++bool
+ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window32, uint64_t replay_va,
+                                  struct radv_ps5_memory *out)
+ {
