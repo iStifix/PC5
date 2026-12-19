@@ -81,6 +81,7 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-s
     -Wl,--gc-sections -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
     tests/test_wine_spill_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_spill_commit"
 "$out/test_wine_spill_commit"
+"$out/test_wine_spill_commit" --deny-probe
 for check in page_codec page_store private_store; do
     cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
         -fno-sanitize-recover=all -I"$PW/wine/ps5" "tests/test_wine_$check.c" -o "$out/test_wine_$check"

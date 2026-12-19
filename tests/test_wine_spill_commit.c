@@ -114,7 +114,7 @@ static void cycle(unsigned index, int cleanup_error)
     assert(dmem.run_count == 1 && dmem.stats.backed_bytes == 5 * PAGE);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     unsigned char *raw = mmap(NULL, 9 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(raw != MAP_FAILED);
@@ -149,6 +149,21 @@ int main(void)
      * together. The first independent probe cannot affect the guest VA. */
     dmem.run_capacity = RUNS;
     assert(!mprotect(base + PAGE, 2 * PAGE, PROT_NONE));
+    if (argc > 1) {
+        assert(argc == 2 && !strcmp(argv[1], "--deny-probe"));
+        fault = TARGET_FAIL;
+        assert(__wine_ps5_save_closed(base + PAGE) == -1);
+        assert(!pc5_store_active() && !alias && !zero_pending.bytes && pages == 5);
+        fault = OK;
+        assert(__wine_ps5_save_closed(base + PAGE) == -1);
+        assert(!pc5_store_active() && !alias && !zero_pending.bytes && pages == 5);
+        assert(!mprotect(base + PAGE, 2 * PAGE, PROT_READ | PROT_WRITE));
+        assert(base[PAGE] == 2 && base[2 * PAGE - 1] == 0xa7);
+        assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, 8 * PAGE, 0));
+        assert(!munmap(raw, 9 * PAGE) && !close(physical));
+        puts("Wine private spill: unsupported closed mappings preserve the original and stop further probes");
+        return 0;
+    }
     assert(!__wine_ps5_save_closed(base + PAGE));
     assert(!__wine_ps5_save_closed(base + 2 * PAGE));
     assert(probes == 1 && !closed_maps && pages == 3 && pc5_store_active() == 2);

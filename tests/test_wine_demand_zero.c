@@ -29,6 +29,12 @@ static int force_exec_prot, use_kernel_writewatch, reserved = 1, loader, pressur
 static int server_private_ready(void) { return loader; }
 static BOOL ps5_saved_pages;
 enum { PS5_QUERY, PS5_RESTORE, PS5_DROP, page_size = 4096 };
+/* Exercise the actual x64 four-byte protection comparison. */
+#define _WIN64 1
+enum { page_shift = 12, pages_vprot_shift = 20, pages_vprot_size = 3, pages_vprot_mask = (1 << 20) - 1 };
+static BYTE leaf[1 << pages_vprot_shift];
+static const BYTE *pages_vprot[pages_vprot_size] = { NULL, NULL, leaf };
+static BYTE *subpages(const void *p) { return leaf + (((UINT_PTR)p >> page_shift) & pages_vprot_mask); }
 static int subpage_guard = -1, saved_page = -1;
 int __wine_ps5_private_pressure(size_t n) { assert(n); return pressure; }
 int __wine_ps5_can_defer(void *p, size_t n) { assert(p && n); return can_defer; }
@@ -44,6 +50,7 @@ static unsigned index_for(const void *p)
 static void set_page_vprot(void *p, SIZE_T n, BYTE value)
 {
     memset(guest + index_for(p), value, n / host_page_size);
+    memset(subpages(p), value, n / page_size);
 }
 static BYTE get_host_page_vprot(const void *p) { return guest[index_for(p)]; }
 static BYTE get_page_vprot(const void *p)
@@ -167,10 +174,16 @@ int main(void)
     assert(__wine_ps5_prepare_host_access(start, 4 * page));
     assert(contents[0] == 0x7f && live[3] && !live[4]);
     max_pages = 16;
+    /* A union of 0x23 can still hide an uncommitted 4 KiB neighbour. */
+    subpages(start + 5 * page)[3] = 0;
+    assert(get_host_page_vprot(start + 5 * page) == PS5_ZERO_RW);
+    assert(!ps5_first_touch_rw(start + 5 * page));
+    subpages(start + 5 * page)[3] = VPROT_GUARD;
     guest[5] |= VPROT_GUARD;
     assert(!__wine_ps5_prepare_host_access(start + 4 * page, 3 * page));
     assert(live[4] && !live[5] && !live[6]);
     guest[5] = PS5_ZERO_RW;
+    subpages(start + 5 * page)[3] = PS5_ZERO_RW;
     pthread_t threads[16];
     before = attempts;
     for (unsigned i = 0; i < 16; ++i) assert(!pthread_create(&threads[i], NULL, prepare, start + 80 * page));
