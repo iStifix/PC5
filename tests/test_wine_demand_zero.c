@@ -40,6 +40,12 @@ static BYTE *subpages(const void *p) { return leaf + (((UINT_PTR)p >> page_shift
 static int subpage_guard = -1, saved_page = -1, io_error;
 static unsigned char was_saved[MODEL_PAGES], stored[MODEL_PAGES];
 static SIZE_T free_pool = 10ull << 30;
+static unsigned pressure_callbacks;
+void __wine_ps5_file_gpu_pressure(SIZE_T bytes, SIZE_T available)
+{
+    assert(available < bytes + (64u << 20));
+    ++pressure_callbacks;
+}
 static struct file_view *owner;
 SIZE_T __wine_ps5_pool_available(SIZE_T n, SIZE_T *pool)
 {
@@ -225,6 +231,7 @@ static void test_quiet_interval(struct file_view *view)
     model_clock = 5000000000000ULL;
     ps5_head = ps5_depth = ps5_cooldown = ps5_peak_gpu = 0;
     ps5_in = ps5_out = ps5_backoff_ns = ps5_fault_errors = 0;
+    ps5_slow_streak = ps5_next_feedback = ps5_next_restore = 0;
     ps5_check_ns = ps5_idle_debt = ps5_deadline_ns = 0;
     model_len = view->size = (SIZE_T)MODEL_PAGES * p;
     free_pool = 3500 * mib;
@@ -238,7 +245,12 @@ static void test_quiet_interval(struct file_view *view)
     assert(ps5_prepare_io(start + p, 256 * p));
     __wine_ps5_gpu_budget(860 * mib);
     assert(!ps5_out);
+    /* No work at the R85 high watermark. Simulate a later decline. */
     free_pool = 1528 * mib;
+    __wine_ps5_private_pulse();
+    assert(!ps5_out);
+    model_clock += 500000000;
+    free_pool = 1400 * mib;
     assert(!pthread_mutex_lock(&virtual_mutex));
     __wine_ps5_private_pulse();
     assert(!ps5_out && !batch_open);
@@ -253,12 +265,15 @@ static void test_quiet_interval(struct file_view *view)
     assert(ps5_out == 1 && errno == EDOM && !batch_open);
     __wine_ps5_private_pulse();
     assert(ps5_out == 1);
+    /* Replay the same pool trajectory as the R85 regression, including
+     * the initial interval above the new background target. */
+    ps5_idle_debt = ps5_check_ns = 0;
     for (unsigned tick = 0; tick < 77 * 60; ++tick) {
         ULONG64 before = ps5_out;
         model_clock += 16666667;
         free_pool = (1528 - (SIZE_T)tick * 940 / (77 * 60)) * mib + ps5_out * p;
         __wine_ps5_private_pulse();
-        assert(ps5_out - before <= PS5_CLUSTER && !batch_open);
+        assert(ps5_out - before <= 8 && !batch_open);
     }
     assert(free_pool >= 892 * mib && ps5_out && !ps5_fault_errors);
     for (unsigned i = 1; i <= 256; ++i) assert(live[i] && !was_saved[i]);
@@ -271,6 +286,8 @@ static void test_quiet_interval(struct file_view *view)
     ps5_idle_debt = 4 * mib;
     ps5_check_ns = model_clock + 1000000000;
     ps5_backoff_ns = 0;
+    ps5_next_feedback = ps5_out;
+    ps5_next_restore = ps5_in;
     batch_error = 1;
     unsigned before = batches;
     __wine_ps5_private_pulse();
@@ -284,6 +301,43 @@ static void test_quiet_interval(struct file_view *view)
     __wine_ps5_private_pulse();
     assert(batches == before + 1);
     puts("Wine pressure pulse passed 77 s quiet interval, busy VM, pacing, writer error and shutdown");
+}
+
+static void test_refault_isolation(void)
+{
+    const SIZE_T p = host_page_size, mib = 1u << 20;
+    unsigned scanned;
+    ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+    ps5_cooldown = ps5_peak_gpu = ps5_backoff_ns = 0;
+    ps5_out = ps5_in = ps5_urgent_out = ps5_next_feedback = ps5_next_restore = 0;
+    ps5_cpu_window = ps5_goal = 0;
+    /* Old R85 demoted 4097 restored pages within a handful of scans.
+     * Replaying stale hints may not strip refault protection. */
+    for (unsigned i = 0; i < 4097; ++i) {
+        char *page = start + i * p;
+        host_prot_record(page, p, PS5_ZERO_HOT);
+        ps5_protect_refault(page);
+        ps5_queue_page(page);
+    }
+    assert(ps5_prepare_io(start, p));
+    for (unsigned i = 0; i < 100; ++i)
+        assert(!ps5_age_batch(PS5_CLUSTER, 0, &scanned));
+    assert(ps5_depth == 0 && ps5_recent_count == 4097 && !ps5_out);
+    free_pool = 430 * mib;
+    ps5_peak_gpu = 892 * mib;
+    for (unsigned i = 0; i < 128; ++i) {
+        ps5_private_commit_pressure(32 * mib);
+        __wine_ps5_gpu_budget(32 * mib);
+    }
+    assert(!ps5_out && !ps5_urgent_out && ps5_recent_count == 4097);
+    __wine_ps5_gpu_budget(500 * mib);
+    assert(ps5_urgent_out == 2048 && ps5_out == 2048 && ps5_recent_count == PS5_HOT_KEEP);
+    assert(live[0] && !live[1] && live[2049]);
+    assert(ps5_zero_prepare(start, 4097 * p));
+    assert(ps5_in == ps5_out && !ps5_depth);
+    for (unsigned i = 0; i < 4097; ++i)
+        assert(live[i] && !was_saved[i]);
+    puts("Wine refault isolation passed 4097 stale hints, 128 small GPU requests, pinned and urgent pages");
 }
 
 int main(void)
@@ -419,8 +473,12 @@ int main(void)
     assert(ps5_prepare_io(start + 8 * page, 2 * page));
     assert(contents[8] == 0xc8 && contents[9] == 0xc9);
     assert(ps5_age_batch(2, 0, &scanned) == 2 && was_saved[10] && was_saved[11]);
-    assert(!ps5_age_batch(1, 2, &scanned) && scanned == 2 && live[6]);
-    assert(*host_prot_entry((UINT_PTR)(start + 6 * page) >> 14, 0) == PS5_ZERO_READY);
+    assert(!ps5_age_batch(1, 2, &scanned) && !scanned && live[6]);
+    /* Stale hints and repeated full turns cannot evict this refault. */
+    for (unsigned i = 0; i < 4097; ++i) ps5_queue_page(start + 6 * page);
+    for (unsigned i = 0; i < 64; ++i) assert(!ps5_age_batch(32, 0, &scanned));
+    assert(live[6] && !ps5_depth);
+    assert(*host_prot_entry((UINT_PTR)(start + 6 * page) >> 14, 0) == PS5_ZERO_HOT);
     assert(ps5_prepare_io(start + 10 * page, 2 * page));
     assert(!ps5_age_batch(1, ps5_depth, &scanned));
     assert(ps5_working_target(12ull << 30, 1ull << 30) > (1ull << 30));
@@ -444,8 +502,16 @@ int main(void)
         for (unsigned i = 0; i < 4096; ++i) ps5_queue_page(start + 7 * page);
         assert(ps5_prepare_io(start + 7 * page, 1));
         ULONG64 out_before = ps5_out;
+        unsigned previous = pressure_callbacks;
         __wine_ps5_gpu_budget(request);
-        assert(ps5_out == out_before + 32 * wanted && live[7]);
+        assert(ps5_out == out_before && live[7] && pressure_callbacks == previous);
+        ps5_cpu_window = ps5_goal = ps5_cooldown = 0;
+        ps5_private_commit_pressure(32u << 20);
+        assert(ps5_out == out_before);
+        free_pool = request - page;
+        ps5_recent_count = ps5_recent_head = 0;
+        __wine_ps5_gpu_budget(request);
+        assert(ps5_out == out_before + PAGES - 1 && live[7] && pressure_callbacks == previous + 1);
         assert(ps5_prepare_io(start, LENGTH));
         for (unsigned i = 0; i < PAGES; ++i) {
             assert(live[i] && !was_saved[i] && contents[i] == (i ^ 0x42));
@@ -456,9 +522,11 @@ int main(void)
     ps5_refault_feedback();
     assert(ps5_cooldown);
     SIZE_T cool = ps5_cooldown;
+    for (unsigned i = 0; i < 4097; ++i) ps5_queue_page(start + 7 * page);
     ps5_private_commit_pressure(page);
     assert(ps5_cooldown == cool - page);
     test_shared_pool_bursts(&view);
+    test_refault_isolation();
     test_quiet_interval(&view);
     puts("Wine demand-zero passed cross-leaf preparation, budgets, retry, guard and 16 concurrent imports");
     return 0;

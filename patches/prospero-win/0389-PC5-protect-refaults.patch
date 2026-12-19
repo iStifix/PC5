@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: isolate the faulted-in working set and avoid speculative IO on small commits
+
+Keep recently restored pages out of routine eviction, reserving their
+oldest entries for a real allocation shortfall. Avoid rescanning ranges
+of displaced pages and coalesce pressure signals across CPU and GPU.
+---
+diff --git a/wine/patches/1202-ntdll-protect-refaults.patch b/wine/patches/1202-ntdll-protect-refaults.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1202-ntdll-protect-refaults.patch
+@@ -0,0 +1,376 @@
++Subject: [PATCH] Wine: isolate the faulted-in working set and avoid speculative IO on small commits
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3726,6 +3726,23 @@
++  * never authority to detach memory. Revalidate current ownership at use. */
++ enum { PS5_HISTORY = 1u << 20, PS5_CLUSTER = 32 };
++ static unsigned int ps5_history[PS5_HISTORY], ps5_head, ps5_depth;
+++/* Refaults go to their own FIFO. A stale normal hint can never turn a
+++ * newly restored page back into a cold candidate. Only a physical
+++ * shortfall may borrow from the old end of the protected queue. */
+++enum { PS5_RECENT = 65536, PS5_HOT_KEEP = 2048 };
+++static unsigned int ps5_recent[PS5_RECENT], ps5_recent_head, ps5_recent_count;
+++static ULONG64 ps5_urgent_out, ps5_next_feedback, ps5_next_restore;
+++static unsigned int ps5_slow_streak;
+++extern void __wine_ps5_file_gpu_pressure( SIZE_T request, SIZE_T available );
+++
+++static void ps5_protect_refault( const char *page )
+++{
+++    UINT_PTR id = (UINT_PTR)page >> 14;
+++    if (id > 0xffffffffu) return;
+++    ps5_recent[(ps5_recent_head + ps5_recent_count) & (PS5_RECENT - 1)] = (unsigned int)id;
+++    if (ps5_recent_count < PS5_RECENT) ++ps5_recent_count;
+++    else ps5_recent_head = (ps5_recent_head + 1) & (PS5_RECENT - 1);
+++}
++ static ULONG64 ps5_out, ps5_in, ps5_scanned, ps5_fault_errors;
++ static SIZE_T ps5_peak_gpu, ps5_cpu_window, ps5_next_check, ps5_goal;
++ static unsigned int ps5_cooldown, ps5_bad_passes;
++@@ -3757,7 +3774,7 @@
++     }
++     ps5_walking = 0;
++     *entry = PS5_ZERO_HOT;
++-    ps5_queue_page( page );
+++    ps5_protect_refault( page );
++     ++ps5_in;
++     return 0;
++ }
++@@ -3777,39 +3794,50 @@
++     return desired;
++ }
++ 
++-static unsigned int ps5_age_batch( unsigned int pages, unsigned int keep, unsigned int *examined )
+++static unsigned int ps5_take_batch( unsigned int pages, unsigned int keep, unsigned int *examined,
+++                                    BOOL urgent )
++ {
++     unsigned int taken = 0;
++     *examined = 0;
++     if (ps5_walking) return 0;
++     ps5_walking = 1;
++     __wine_ps5_batch_begin();
++-    while (ps5_depth > keep && taken < pages && *examined < 8 * PS5_CLUSTER)
+++    while (taken < pages && *examined < 8 * PS5_CLUSTER &&
+++           (ps5_depth > keep || (urgent && ps5_recent_count > PS5_HOT_KEEP)))
++     {
++         struct file_view *view;
++-        UINT_PTR id = ps5_history[ps5_head];
++-        char *page = (char *)(id << 14);
++-        unsigned char *entry = host_prot_entry( id, 0 );
++-        ps5_head = (ps5_head + 1) & (PS5_HISTORY - 1);
++-        --ps5_depth;
+++        BOOL hot = ps5_depth <= keep;
+++        UINT_PTR id;
+++        char *page;
+++        unsigned char *entry;
+++        if (hot)
+++        {
+++            id = ps5_recent[ps5_recent_head];
+++            ps5_recent_head = (ps5_recent_head + 1) & (PS5_RECENT - 1);
+++            --ps5_recent_count;
+++        }
+++        else
+++        {
+++            id = ps5_history[ps5_head];
+++            ps5_head = (ps5_head + 1) & (PS5_HISTORY - 1);
+++            --ps5_depth;
+++        }
++         ++*examined;
++-        if (!entry || (*entry != PS5_ZERO_READY && *entry != PS5_ZERO_HOT)) continue;
++-        if (*entry == PS5_ZERO_HOT)
++-        {
++-            *entry = PS5_ZERO_READY;
++-            ps5_queue_page( page );
++-            continue;
++-        }
+++        entry = host_prot_entry( id, 0 );
+++        if (!entry || *entry != (hot ? PS5_ZERO_HOT : PS5_ZERO_READY)) continue;
+++        page = (char *)(id << 14);
++         if (!ps5_first_touch_rw( page ) || !(view = find_view( page, host_page_size )) ||
++             !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
++             (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED))) continue;
++         if (__wine_ps5_save_rw( page ))
++         {
++-            ps5_queue_page( page );
+++            if (hot) ps5_protect_refault( page );
+++            else ps5_queue_page( page );
++             ++ps5_fault_errors;
++             break;
++         }
++         *entry = PS5_ZERO_SAVED;
+++        if (hot) ++ps5_urgent_out;
++         ps5_saved_pages = TRUE;
++         ++taken;
++     }
++@@ -3822,6 +3850,11 @@
++     return taken;
++ }
++ 
+++static unsigned int ps5_age_batch( unsigned int pages, unsigned int keep, unsigned int *examined )
+++{
+++    return ps5_take_batch( pages, keep, examined, FALSE );
+++}
+++
++ /* A refault-heavy interval means the useful working set is getting
++  * evicted. Slow the background hand but still honor a real GPU request.
++  * Repeated calls without headway get a finite backoff. */
++@@ -3829,15 +3862,26 @@
++ static ULONG64 ps5_uma_now(void);
++ static void ps5_refault_feedback(void)
++ {
++-    static ULONG64 prev_out, prev_in;
++-    if (ps5_out - prev_out < 1024) return;
++-    if (ps5_in - prev_in > (ps5_out - prev_out) / 2)
++-    {
+++    ULONG64 out, in;
+++    if (ps5_out < ps5_next_feedback || ps5_in < ps5_next_restore)
+++    {
+++        ps5_next_feedback = ps5_out;
+++        ps5_next_restore = ps5_in;
+++        return;
+++    }
+++    out = ps5_out - ps5_next_feedback;
+++    in = ps5_in - ps5_next_restore;
+++    if (out < 256 && in < 128) return;
+++    if (in > out / 2)
+++    {
+++        if (ps5_slow_streak < 4) ++ps5_slow_streak;
++         ps5_cooldown = 64u << 20;
++-        ps5_backoff_ns = ps5_uma_now() + 2000000000ULL;
++-    }
++-    prev_out = ps5_out;
++-    prev_in = ps5_in;
+++        ps5_backoff_ns = ps5_uma_now() + (125000000ULL << ps5_slow_streak);
+++        ps5_goal = 0;
+++    }
+++    else if (ps5_slow_streak) --ps5_slow_streak;
+++    ps5_next_feedback = ps5_out;
+++    ps5_next_restore = ps5_in;
++ }
++ 
++ /* The native title loop is independent of guest allocations. Register
++@@ -3875,7 +3919,7 @@
++     SIZE_T pool, moved;
++     unsigned int scanned;
++     int saved = errno, log = 0;
++-    ULONG64 saved_kib = 0, restored = 0, worst = 0, calls = 0;
+++    ULONG64 saved_kib = 0, restored = 0, worst = 0, calls = 0, protected_depth = 0, urgent = 0;
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || !server_private_ready()) return;
++     start = ps5_uma_now();
++     if (!start || start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED ) ||
++@@ -3889,6 +3933,8 @@
++         start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED )) goto unlock;
++     __atomic_store_n( &ps5_deadline_ns, start + 16000000, __ATOMIC_RELAXED );
++     if (ps5_depth <= 4096 || !ps5_peak_gpu || start < ps5_backoff_ns) goto unlock;
+++    ps5_refault_feedback();
+++    if (start < ps5_backoff_ns) goto unlock;
++     if (start >= ps5_check_ns)
++     {
++         SIZE_T reserve;
++@@ -3905,7 +3951,10 @@
++             ps5_peak_until = start + 1000000000;
++         }
++         reserve = ps5_working_target( pool, 0 );
++-        ps5_idle_target = reserve + pool / 32;
+++        /* Stop chasing the previous high watermark when the recent set
+++         * keeps faulting back. Actual GPU deficits use the urgent path. */
+++        ps5_idle_target = ps5_slow_streak ? ps5_peak_gpu + pool / 64 : reserve + pool / 64;
+++        if (ps5_idle_target > pool / 4) ps5_idle_target = pool / 4;
++         if (ps5_idle_available < ps5_idle_target)
++             ps5_idle_debt = ps5_idle_target - ps5_idle_available;
++         now = ps5_uma_now();
++@@ -3913,7 +3962,9 @@
++     }
++     if (!ps5_idle_debt) goto unlock;
++     errors = ps5_fault_errors;
++-    moved = ps5_age_batch( PS5_CLUSTER, 4096, &scanned ) * host_page_size;
+++    /* Keep a slow I/O batch off the next heartbeat. A scan can skip
+++     * stale or pinned hints without counting them as physical progress. */
+++    moved = ps5_age_batch( ps5_slow_streak ? 4 : 8, 4096, &scanned ) * host_page_size;
++     ps5_idle_debt -= moved < ps5_idle_debt ? moved : ps5_idle_debt;
++     ps5_idle_saved += moved;
++     ++ps5_idle_calls;
++@@ -3928,7 +3979,8 @@
++     elapsed = now >= start ? now - start : 0;
++     if (elapsed > ps5_idle_worst) ps5_idle_worst = elapsed;
++     if (elapsed > 4000000)
++-        __atomic_store_n( &ps5_deadline_ns, now + 32000000, __ATOMIC_RELAXED );
+++        __atomic_store_n( &ps5_deadline_ns, now + (elapsed > 12000000 ? 64000000 : 32000000),
+++                          __ATOMIC_RELAXED );
++     if (errors != ps5_fault_errors) ps5_backoff_ns = start + 1000000000;
++     if (start >= ps5_idle_report)
++     {
++@@ -3940,6 +3992,8 @@
++         calls = ps5_idle_calls;
++         ps5_idle_worst = 0;
++         depth = ps5_depth;
+++        protected_depth = ps5_recent_count;
+++        urgent = ps5_urgent_out;
++         available = ps5_idle_available >> 10;
++         goal = ps5_idle_target >> 10;
++     }
++@@ -3947,10 +4001,11 @@
++     pthread_mutex_unlock( &virtual_mutex );
++     pthread_mutex_unlock( &ps5_pulse_gate );
++     if (log)
++-        fprintf( stderr, "wine-ps5: UMA pulse available_kib=%llu goal_kib=%llu hints=%llu calls=%llu saved_kib=%llu restored=%llu worst_us=%llu\n",
+++        fprintf( stderr, "wine-ps5: UMA pulse available_kib=%llu goal_kib=%llu hints=%llu calls=%llu saved_kib=%llu restored=%llu worst_us=%llu hot_hints=%llu hot_out=%llu\n",
++                  (unsigned long long)available, (unsigned long long)goal, (unsigned long long)depth,
++                  (unsigned long long)calls, (unsigned long long)saved_kib,
++-                 (unsigned long long)restored, (unsigned long long)worst );
+++                 (unsigned long long)restored, (unsigned long long)worst,
+++                 (unsigned long long)protected_depth, (unsigned long long)urgent );
++ done:
++     errno = saved;
++ }
++@@ -3970,19 +4025,20 @@
++         ps5_cpu_window -= bytes;
++         return;
++     }
++-    ps5_cpu_window = ps5_goal ? 256u << 10 : 8u << 20;
+++    ps5_cpu_window = ps5_goal ? 1u << 20 : 8u << 20;
+++    if (ps5_uma_now() < ps5_backoff_ns) return;
++     if (!ps5_goal || !ps5_next_check)
++     {
++-        available = __wine_ps5_pool_available( ps5_peak_gpu + (1u << 30), &pool );
++-        if (!pool || available >= pool / 3) { ps5_goal = 0; return; }
++-        if (ps5_peak_gpu && ps5_uma_now() >= ps5_peak_until) ps5_peak_gpu -= ps5_peak_gpu / 256;
++-        ps5_goal = ps5_working_target( pool, 0 );
++-        ps5_goal = available < ps5_goal ? ps5_goal - available : 0;
++-        ps5_next_check = 32;
+++        /* A CPU commit is not a request for the largest previous GPU
+++         * buffer. Charge only a modest reserve under physical pressure. */
+++        available = __wine_ps5_pool_available( (SIZE_T)512 << 20, &pool );
+++        if (!pool || available >= pool / 64) { ps5_goal = 0; return; }
+++        ps5_goal = pool / 64 - available;
+++        ps5_next_check = 8;
++     }
++     if (!ps5_goal) return;
++     --ps5_next_check;
++-    taken = ps5_age_batch( PS5_CLUSTER, 4096, &scanned );
+++    taken = ps5_age_batch( 8, 4096, &scanned );
++     if (!taken && ++ps5_bad_passes >= 8)
++     {
++         ps5_cooldown = 16u << 20;
++@@ -4004,7 +4060,8 @@
++     struct timespec begin, now;
++     sigset_t sigset;
++     SIZE_T pool, free_bytes, target, goal, reclaimed = 0, scanned = 0, attempts = 0;
++-    ULONG64 restored, errors;
+++    ULONG64 restored, errors, hot_before;
+++    BOOL urgent;
++     unsigned int stalled = 0, n, count;
++     int saved = errno;
++     if (bytes < (16u << 20) || bytes > ((ULONG64)1 << 36)) return;
++@@ -4017,17 +4074,25 @@
++     target = ps5_working_target( pool, bytes );
++     ps5_check_ns = 0;
++     ps5_idle_debt = 0;
++-    if (target <= free_bytes || ps5_depth <= 4096) goto done;
++-    if (ps5_cooldown && free_bytes >= bytes + pool / 64) goto done;
++     if (ps5_foreground) goto done;
+++    /* Small allocations that fit must not pay for a historical peak.
+++     * Budget surplus in the title loop, separate from the allocation. */
+++    if (free_bytes >= bytes + pool / 192) goto done;
+++    urgent = free_bytes < bytes;
+++    __wine_ps5_file_gpu_pressure( bytes, free_bytes );
+++    if (target <= free_bytes || (ps5_depth <= 4096 && (!urgent || ps5_recent_count <= PS5_HOT_KEEP))) goto done;
+++    if (!urgent && (ps5_cooldown || ps5_uma_now() < ps5_backoff_ns)) goto done;
++     ps5_foreground = 1;
++     goal = target - free_bytes;
+++    hot_before = ps5_urgent_out;
++     restored = ps5_in;
++     errors = ps5_fault_errors;
++-    while (reclaimed < goal && ps5_depth > 4096 && attempts < PS5_HISTORY)
+++    while (reclaimed < goal && attempts < PS5_HISTORY &&
+++           (ps5_depth > 4096 || (urgent && ps5_recent_count > PS5_HOT_KEEP)))
++     {
++         ULONG64 elapsed;
++-        n = ps5_age_batch( PS5_CLUSTER, 4096, &count );
+++        if (ps5_depth <= 4096 && reclaimed + free_bytes >= bytes + pool / 192) break;
+++        n = ps5_take_batch( PS5_CLUSTER, 4096, &count, urgent );
++         scanned += count;
++         attempts += count + 1;
++         reclaimed += n * host_page_size;
++@@ -4040,14 +4105,15 @@
++         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++         if (ps5_in - restored > (reclaimed / host_page_size) / 2 + PS5_CLUSTER) break;
++     }
+++    hot_before = ps5_urgent_out - hot_before;
++     ps5_foreground = 0;
++     ps5_goal = 0;
++     ps5_refault_feedback();
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (reclaimed || free_bytes < bytes)
++-        fprintf( stderr, "wine-ps5: UMA request_kib=%zu available_kib=%zu target_kib=%zu scanned=%zu saved_kib=%zu\n",
+++        fprintf( stderr, "wine-ps5: UMA request_kib=%zu available_kib=%zu target_kib=%zu scanned=%zu saved_kib=%zu hot_out=%llu\n",
++                  (size_t)(bytes >> 10), (size_t)(free_bytes >> 10), (size_t)(target >> 10),
++-                 (size_t)scanned, (size_t)(reclaimed >> 10) );
+++                 (size_t)scanned, (size_t)(reclaimed >> 10), (unsigned long long)hot_before );
++     errno = saved;
++     return;
++ done:
++@@ -4127,19 +4193,22 @@
++         SIZE_T first = (UINT_PTR)page / host_page_size;
++         SIZE_T count = host_prot_span( first, (end - 1) / host_page_size + 1 );
++         unsigned char *entry = host_prot_entry( first, 0 );
++-        unsigned char *pending = entry ? memchr( entry, PS5_ZERO_PENDING, count ) : NULL;
++-        if (entry && ps5_saved_pages)
++-        {
++-            unsigned char *saved = memchr( entry, PS5_ZERO_SAVED, pending ? (SIZE_T)(pending - entry) : count );
++-            if (saved) pending = saved;
++-        }
++-        if (!pending) page += count * host_page_size;
++-        else
++-        {
++-            page += (pending - entry) * host_page_size;
++-            if (ps5_zero_fill( page, end - (UINT_PTR)page )) return FALSE;
++-            page += host_page_size;
++-        }
+++        SIZE_T index;
+++        /* Visit each host protection byte at most once in this pass.
+++         * A SAVED-only range would otherwise repeatedly scan the entire
+++         * suffix for a nonexistent PENDING marker. Faults never replace
+++         * the leaf holding a published private marker. */
+++        if (entry)
+++        {
+++            for (index = 0; index < count; ++index)
+++            {
+++                char *at;
+++                if (entry[index] != PS5_ZERO_PENDING && entry[index] != PS5_ZERO_SAVED) continue;
+++                at = page + index * host_page_size;
+++                if (ps5_zero_fill( at, end - (UINT_PTR)at )) return FALSE;
+++            }
+++        }
+++        page += count * host_page_size;
++     }
++     return TRUE;
++ }
++@@ -4294,6 +4363,17 @@
++                            *entry != PS5_ZERO_HOT)) break;
++         }
++         if (done == size) return STATUS_SUCCESS;
+++    }
+++    if (is_view_valloc( view ) && !(protect & PAGE_NOACCESS))
+++    {
+++        SIZE_T fresh = 0;
+++        for (i = 0; i < count; ++i)
+++            if (!(runs[i].vprot & VPROT_COMMITTED)) fresh += runs[i].size;
+++        if (fresh)
+++        {
+++            __wine_ps5_file_commit_pressure( fresh );
+++            ps5_private_commit_pressure( fresh );
+++        }
++     }
++     if (count == 1 && !(runs[0].vprot & VPROT_COMMITTED) && protect == PAGE_READWRITE &&
++         size >= 256 * 1024 && ps5_defer_commit( size ) &&
++@@ -7934,7 +8014,8 @@
++ 
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++ #ifdef __PROSPERO__
++-    if ((type & MEM_COMMIT) && !(type & MEM_RESET) && !(protect & PAGE_NOACCESS))
+++    if ((type & MEM_COMMIT) && !(type & MEM_RESET) && !(protect & PAGE_NOACCESS) &&
+++        ((type & MEM_RESERVE) || !base))
++     {
++         __wine_ps5_file_commit_pressure( size );
++         ps5_private_commit_pressure( size );
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -35,7 +35,7 @@
+     uint32_t records_free, records_high, pending;
+     struct pc5_store_list ram, disk;
+     uint32_t ram_next[PC5_STORE_CELLS], disk_next[PC5_STORE_DISK];
+-    unsigned active;
++    unsigned active, closed;
+     unsigned char cells[PC5_STORE_CELLS][PC5_STORE_CELL];
+     unsigned char capture[PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+     unsigned char encoded[PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+@@ -94,6 +94,7 @@
+     r->next = 0;
+     *link = pc5_store.pending = id;
+     ++pc5_store.active;
++    if (kind == PC5_KIND_CLOSED) ++pc5_store.closed;
+     return pc5_store.capture;
+ }
+ 
+@@ -104,6 +105,7 @@
+     pc5_store.records[id - 1].next = pc5_store.records_free;
+     pc5_store.records_free = id;
+     if (pc5_store.pending == id) pc5_store.pending = 0;
++    if (pc5_store.records[id - 1].kind == PC5_KIND_CLOSED) --pc5_store.closed;
+     --pc5_store.active;
+ }
+ 
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -250,6 +250,10 @@
+     int saved = errno, rc = 0;
+     if (end < start || op < 0 || op > 4) return -1;
+     if (!bytes || !pc5_store_active()) return 0;
++    /* Most checks on IPC pins and protection updates need closed
++     * records alone. Avoid a hash probe per page in RW-only sessions. */
++    if (op <= 1 && !pc5_store.closed) return 0;
++    if (op == 4 && pc5_store.active == pc5_store.closed) return 0;
+     if ((end - 1 - first) / PC5_CODEC_BYTES < PC5_STORE_BUCKETS) {
+         for (uintptr_t at = first; ; at += PC5_CODEC_BYTES) {
+             uint32_t *link = pc5_store_find(at);
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -790,12 +790,14 @@
+         uint64_t restores = CACHE_GET(private_restores), total = saves + restores + errors;
+         uint64_t old = CACHE_GET(reported);
+         zero_report();
+-        if (total > old && (old < 16 || total - old >= old / 4) &&
++        if (total > old && (old < 16 || total - old >= old / 4 || total - old >= 8192) &&
+             __atomic_compare_exchange_n(&reported, &old, total, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+-            fprintf(stderr, "wine-ps5: private saved=%llu restored=%llu disk_out=%llu disk_in=%llu errors=%llu\n",
++            fprintf(stderr, "wine-ps5: private saved=%llu restored=%llu disk_out=%llu disk_in=%llu errors=%llu pread_calls=%llu pread_kib=%llu window_hits=%llu\n",
+                     (unsigned long long)saves, (unsigned long long)restores,
+                     (unsigned long long)CACHE_GET(private_writes), (unsigned long long)CACHE_GET(private_reads),
+-                    (unsigned long long)errors);
++                    (unsigned long long)errors, (unsigned long long)CACHE_GET(private_read_calls),
++                    (unsigned long long)(CACHE_GET(private_read_bytes) >> 10),
++                    (unsigned long long)CACHE_GET(private_read_hits));
+     }
+     values[0] = dmem_stats.backed_bytes;
+     values[1] = dmem_stats.peak_backed_bytes;

@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 15:10:00 +0700
+Subject: [PATCH] Wine: reuse the checked DMEM insertion point on private faults
+
+The allocation and publication callbacks cannot mutate the locked run
+table. Use the validated gap position for the final neighbor checks.
+Keep the lookup for callers whose operations can shift the table.
+
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -109,10 +109,10 @@
+ 
+ /* Record a run whose range no run touches, joining the runs on either side
+- * that continue it; one table entry is free. */
+-static void add_run(PwWineDmem *d, PwWineDmemRun run)
++ * that continue it. One entry is free and i is first_after(d, run.address)
++ * from the same locked table, without intervening insertions or removals. */
++static void add_run_at(PwWineDmem *d, PwWineDmemRun run, uint32_t i)
+ {
+     const int caller = run.offset == PW_WINE_DMEM_CALLER;
+-    uint32_t i = first_after(d, run.address);
+     PwWineDmemRun *before = i ? &d->runs[i - 1] : NULL;
+     PwWineDmemRun *after = i < d->run_count ? &d->runs[i] : NULL;
+ 
+@@ -140,6 +140,11 @@
+     }
+ }
+ 
++static __attribute__((noinline)) void add_run(PwWineDmem *d, PwWineDmemRun run)
++{
++    add_run_at(d, run, first_after(d, run.address));
++}
++
+ /* At most this many blocks back one range. */
+ enum { MAX_BLOCKS = 32 };
+ 
+@@ -563,7 +568,8 @@
+         goto done;
+     }
+     if (publish(address, bytes, contents, &offset, &d->stats)) goto done;
+-    add_run(d, (PwWineDmemRun){address, bytes, offset});
++    /* publish maps the validated gap and updates statistics only. */
++    add_run_at(d, (PwWineDmemRun){address, bytes, offset}, i);
+     note_backed(d, address, bytes, 1);
+     status = 0;
+ done:
