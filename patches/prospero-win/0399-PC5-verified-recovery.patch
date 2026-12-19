@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 02:40:00 +0700
+Subject: [PATCH] Wine: reclaim verified backing on GPU OOM and retry a single ordinary allocation
+
+Prefer READY over HOT when under physical pressure. Bound both scans and synchronous recovery. Recount free extents after driver unwind and release VM state before retry.
+---
+diff --git a/wine/patches/1207-ntdll-verified-recovery.patch b/wine/patches/1207-ntdll-verified-recovery.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1207-ntdll-verified-recovery.patch
+@@ -0,0 +1,189 @@
++Subject: [PATCH] Wine: reclaim verified backing on GPU OOM and retry a single ordinary allocation
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4065,7 +4065,7 @@
++     ULONG64 budget_ns;
++     BOOL urgent, tight, report = FALSE;
++     static unsigned int probes;
++-    unsigned int stalled = 0, n, count;
+++    unsigned int stalled = 0, n, count, keep = 4096;
++     int saved = errno;
++     if (bytes < (16u << 20) || bytes > ((ULONG64)1 << 36)) return;
++     if (clock_gettime( CLOCK_MONOTONIC, &begin )) return;
++@@ -4086,7 +4086,16 @@
++      * Honour refault backoff on this path. The emergency case remains
++      * available only for a real shortage. */
++     tight = free_bytes >= bytes && extent < bytes && free_bytes - bytes < pool / 768;
++-    urgent = free_bytes < bytes || tight;
+++    urgent = free_bytes < bytes;
+++    /* A fixed 4096-entry floor kept 64 MiB of READY hints out of
+++     * reach while the next 32 MiB request re-evicted recent refaults.
+++     * Prefer the oldest unpinned READY pages when there is a shortfall.
+++     * Leave the normal age window alone on all speculative paths. */
+++    if (urgent)
+++    {
+++        SIZE_T need = (bytes - free_bytes + bytes / 8 + host_page_size - 1) / host_page_size + PS5_CLUSTER;
+++        keep -= need < 3072 ? (unsigned int)need : 3072;
+++    }
++     if (probes < 64)
++     {
++         ++probes;
++@@ -4111,7 +4120,7 @@
++         if (!deficit) target = bytes + pool / (tight ? 768 : 192);
++         budget_ns = deficit ? 1000000000ULL : tight ? 2000000ULL : 8000000ULL;
++     }
++-    if (target <= free_bytes || (ps5_depth <= 4096 && (!urgent || ps5_recent_count <= PS5_HOT_KEEP))) goto done;
+++    if (target <= free_bytes || (ps5_depth <= keep && (!urgent || ps5_recent_count <= PS5_HOT_KEEP))) goto done;
++     if (free_bytes >= bytes && (ps5_cooldown || ps5_uma_now() < ps5_backoff_ns)) goto done;
++     if (ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns) goto done;
++     ps5_foreground = 1;
++@@ -4120,14 +4129,14 @@
++     restored = ps5_in;
++     errors = ps5_fault_errors;
++     while (reclaimed < goal && attempts < PS5_HISTORY &&
++-           (ps5_depth > 4096 || (urgent && ps5_recent_count > PS5_HOT_KEEP)))
+++           (ps5_depth > keep || (urgent && ps5_recent_count > PS5_HOT_KEEP)))
++     {
++         ULONG64 elapsed;
++-        if (ps5_depth <= 4096 && reclaimed + free_bytes >= bytes + pool / 192) break;
+++        if (ps5_depth <= keep && reclaimed + free_bytes >= bytes + pool / 192) break;
++         /* A single delayed write or competing VM owner must not trigger
++          * another batch after the request's time budget expired. */
++         if (attempts && ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns) break;
++-        n = ps5_take_batch( PS5_CLUSTER, 4096, &count, urgent );
+++        n = ps5_take_batch( PS5_CLUSTER, keep, &count, urgent );
++         scanned += count;
++         attempts += count + 1;
++         reclaimed += n * host_page_size;
++@@ -4160,6 +4169,87 @@
++                  (size_t)(bytes >> 10), (size_t)(free_bytes >> 10), (size_t)(target >> 10),
++                  (size_t)scanned, (size_t)(reclaimed >> 10), (unsigned long long)hot_before );
++     errno = saved;
+++}
+++
+++extern SIZE_T __wine_ps5_file_emergency( SIZE_T requested );
+++extern SIZE_T __wine_ps5_pool_recount( SIZE_T threshold, SIZE_T *pool, SIZE_T *extent );
+++
+++/* A driver refusal happens outside virtual_mutex and after RADV has
+++ * relinquished its partial allocation. Recount the physical pool there.
+++ * The normal 512-query sample is a lower bound on a heavily fragmented
+++ * pool. Do not add it to the bytes from a failed allocation.
+++ *
+++ * One leader, no waits for a competing recovery, no GPU calls under
+++ * virtual_mutex. Advance by actual clean releases and eligible private
+++ * pages only. A final native query decides whether to retry. */
+++DECLSPEC_EXPORT int __wine_ps5_gpu_recover( SIZE_T bytes )
+++{
+++    sigset_t sigset;
+++    static unsigned int reports;
+++    static ULONG64 retry_after;
+++    ULONG64 start, now, deadline, hot, errors, restored;
+++    SIZE_T pool, extent = 0, before, after, clean = 0, moved = 0, target, margin;
+++    unsigned int scanned = 0, reports_left, empty = 0;
+++    int saved = errno, retry = 0;
+++    if (!bytes || bytes > ((ULONG64)1 << 36) || !server_private_ready() ||
+++        __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return 0;
+++    start = ps5_uma_now();
+++    if (!start) goto done;
+++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++    if (ps5_walking || ps5_foreground || start < retry_after) goto unlock;
+++    margin = bytes / 8;
+++    if (margin < (2u << 20)) margin = 2u << 20;
+++    if (margin > (16u << 20)) margin = 16u << 20;
+++    target = bytes + margin;
+++    before = __wine_ps5_pool_recount( target, &pool, &extent );
+++    if (!pool || bytes >= pool) goto unlock;
+++    ps5_foreground = 1;
+++    deadline = start + 192000000;
+++    hot = ps5_urgent_out;
+++    errors = ps5_fault_errors;
+++    restored = ps5_in;
+++    if (before < target) clean = __wine_ps5_file_emergency( target - before );
+++    while (before + clean + moved < bytes + margin / 2 && scanned < 16384 &&
+++           (ps5_depth > 512 || ps5_recent_count > PS5_HOT_KEEP))
+++    {
+++        unsigned int count, n;
+++        SIZE_T left = target - before - clean - moved;
+++        unsigned int pages = (left + host_page_size - 1) / host_page_size;
+++        now = ps5_uma_now();
+++        if (!now || now < start || now >= deadline || ps5_fault_errors != errors ||
+++            __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
+++        n = ps5_take_batch( pages < PS5_CLUSTER ? pages : PS5_CLUSTER, 512, &count, TRUE );
+++        scanned += count;
+++        moved += n * host_page_size;
+++        if (n) empty = 0;
+++        else if (!count || ++empty >= 16) break;
+++        if (ps5_fault_errors != errors || before + clean + moved >= target) break;
+++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++        if (ps5_in - restored > moved / host_page_size / 2 + PS5_CLUSTER) break;
+++    }
+++    hot = ps5_urgent_out - hot;
+++    ps5_foreground = 0;
+++    ps5_check_ns = ps5_idle_debt = 0;
+++    ps5_refault_feedback();
+++    after = __wine_ps5_pool_recount( target, &pool, &extent );
+++    now = ps5_uma_now();
+++    retry = pool && after >= bytes && (clean || moved || before < bytes) &&
+++            ps5_fault_errors == errors && !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE );
+++    if (!retry && now) retry_after = now + 50000000;
+++    reports_left = reports < 64;
+++    if (reports_left) ++reports;
+++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++    if (reports_left)
+++        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu\n",
+++                 (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
+++                 (size_t)after, (size_t)extent, scanned, retry, (unsigned long long)(now >= start ? (now - start) / 1000 : 0) );
+++    goto done;
+++unlock:
+++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++done:
+++    errno = saved;
+++    return retry;
++ }
++ 
++ static inline BOOL ps5_has_backing_fault( const char *page )
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -26,6 +26,7 @@
++ 
++ #include <dlfcn.h>
++ #include <pthread.h>
+++#include <stdio.h>
++ #include <unistd.h>
++ 
++ #include "ntstatus.h"
++@@ -197,6 +198,7 @@
++ #ifdef __PROSPERO__
++ extern int __wine_ps5_prepare_host_access( const void *, SIZE_T );
++ extern void __wine_ps5_gpu_budget( SIZE_T );
+++extern int __wine_ps5_gpu_recover( SIZE_T );
++ extern void __wine_ps5_private_pulse(void);
++ #endif
++ 
++@@ -1044,9 +1046,20 @@
++ #endif
++     if ((res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory )))
++     {
++-        /* An output handle is not valid on failure. */
+++        /* An output handle is not valid on failure. Never repeat an
+++         * import or export. The retry is outside the VM and driver locks. */
++         host_device_memory = VK_NULL_HANDLE;
++-        goto failed;
+++#ifdef __PROSPERO__
+++        if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY && !mapping && !pointer_info && !import_win32 && !export_info &&
+++            alloc_info->allocationSize <= ~(SIZE_T)0 && __wine_ps5_gpu_recover( alloc_info->allocationSize ))
+++        {
+++            res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory );
+++            if (res) host_device_memory = VK_NULL_HANDLE;
+++            fprintf( stderr, "wine-ps5: UMA retry bytes=%zu type=%u result=%d\n",
+++                     (size_t)alloc_info->allocationSize, alloc_info->memoryTypeIndex, (int)res );
+++        }
+++#endif
+++        if (res) goto failed;
++     }
++ 
++     if (export_info)
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -79,7 +79,7 @@
+  * minute line reads it): with the largest free block, it tells a full pool
+  * (little free) from a fragmented one (much free, no large block). At most
+  * 512 questions to the kernel; no allocation. */
+-static size_t free_bytes_until(size_t pool, size_t threshold)
++static size_t pc5_free_bytes_bounded(size_t pool, size_t threshold, unsigned limit)
+ {
+     struct range { int64_t low, high; } waiting[64], now = { 0, (int64_t)pool };
+     const size_t alignment = 0x4000;
+@@ -90,24 +90,36 @@
+         int64_t start = 0;
+         size_t size = 0;
+ 
+-        if (now.high - now.low >= (int64_t)alignment && questions++ < 512 &&
++        if (now.high - now.low >= (int64_t)alignment && questions++ < limit &&
+             !sceKernelAvailableDirectMemorySize(now.low, now.high, alignment, &start, &size) && size &&
+-            start >= now.low && size <= (uint64_t)(now.high - start)) {
++            start >= now.low && start < now.high && size <= (uint64_t)(now.high - start)) {
+             struct range after = { start + (int64_t)size, now.high };
+ 
+             free_bytes += size;
+             /* Once the pager knows enough space remains, the sizes of
+              * hundreds of smaller holes cannot affect its decision. */
+             if (free_bytes >= threshold) return free_bytes;
++            /* Visit the smaller side first. The stack then grows only
++             * logarithmically even when every hole is at one edge. */
++            now.high = start;
++            if (after.high - after.low < now.high - now.low) {
++                struct range swap = after;
++                after = now;
++                now = swap;
++            }
+             if (after.high - after.low >= (int64_t)alignment && count < sizeof(waiting) / sizeof(waiting[0]))
+                 waiting[count++] = after;
+-            now.high = start;
+             continue;
+         }
+         if (!count) break;
+         now = waiting[--count];
+     }
+     return free_bytes;
++}
++
++static size_t free_bytes_until(size_t pool, size_t threshold)
++{
++    return pc5_free_bytes_bounded(pool, threshold, 512);
+ }
+ 
+ /* A refused direct-memory call, for the title's log: the step, the kernel's
+@@ -1220,3 +1232,19 @@
+     }
+     return largest >= threshold ? largest : free_bytes_until(pool, threshold);
+ }
++
++/* Called only after an allocation failure with VM serialization. A
++ * 32 MiB request may need 2048 isolated pages and an equal number
++ * of empty subranges. Keep the frequent path at its old cost. */
++size_t __wine_ps5_pool_recount(size_t threshold, size_t *capacity, size_t *extent)
++{
++    PwWineDmemStats usage;
++    *capacity = *extent = 0;
++    if (state <= 0 || pc5_store.pending) return 0;
++    pw_wine_dmem_stats(&dmem, &usage);
++    if (usage.runs >= RUNS - RUNS / 8) return 0;
++    size_t pool = sceKernelGetDirectMemorySize();
++    if (!pool || largest_free_block(pool, extent) || *extent > pool) return 0;
++    *capacity = pool;
++    return *extent >= threshold ? *extent : pc5_free_bytes_bounded(pool, threshold, 8192);
++}
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -477,7 +477,7 @@
+         pw_wine_set_pad_at pw_wine_rumble_at pw_wine_pad_at pw_wine_set_rumble_at \
+         pw_wine_set_dualsense pw_wine_dualsense_output pw_wine_dualsense pw_wine_dualsense_report pw_wine_pad_changes \
+         pw_wine_set_audio_sink pw_wine_audio_available pw_wine_audio_output \
+-        __wine_ps5_private_pulse __wine_ps5_gpu_budget __wine_ps5_prepare_host_access __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
++        __wine_ps5_private_pulse __wine_ps5_gpu_budget __wine_ps5_gpu_recover __wine_ps5_prepare_host_access __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
+         __wine_ps5_set_segv_hook __wine_ps5_set_segv_unresolved_hook pw_wine_set_display_release pw_wine_release_display \
+         __wine_ps5_set_spawn __wine_ps5_set_remote_kill __wine_ps5_set_thread_registry \
+         --optional-from "$build/dlls/ntdll/ntdll.so" --nm "$sdk/bin/prospero-nm" \

@@ -85,10 +85,26 @@ int sceKernelReleaseDirectMemory(int64_t offset, size_t bytes)
 }
 static size_t pool = (size_t)12 << 30, largest_extent;
 static unsigned polls;
-static int fail_poll;
+static int fail_poll, fragmented;
 size_t sceKernelGetDirectMemorySize(void) { return pool; }
 int sceKernelAvailableDirectMemorySize(int64_t start, int64_t end, size_t alignment, int64_t *at, size_t *bytes)
 {
+    if (fragmented) {
+        assert(start >= 0 && end > start && (size_t)end <= pool && alignment == PAGE);
+        ++polls;
+        if (fragmented == 3) {
+            *at = end + PAGE;
+            *bytes = PAGE;
+            return 0;
+        }
+        /* Each even page is a hole. Deliberately choose the leftmost
+         * or rightmost hole on each query to stress the range stack. */
+        int64_t lo = (start / PAGE + 1) & ~1LL, hi = (end / PAGE - 1) & ~1LL;
+        if (lo > hi) return -1;
+        *at = (fragmented == 1 ? lo : hi) * PAGE;
+        *bytes = PAGE;
+        return 0;
+    }
     assert(!start && (size_t)end == pool && alignment == PAGE);
     ++polls;
     *at = 0;
@@ -124,6 +140,25 @@ static void test_pressure(void)
     assert(!__wine_ps5_private_pressure(window));
     assert(polls == 9 && errno == EDOM);
 }
+static void test_recount(void)
+{
+    size_t capacity, extent;
+    size_t original = pool;
+    pool = 4096 * (size_t)PAGE;
+    for (fragmented = 1; fragmented <= 2; ++fragmented) {
+        polls = 0;
+        assert(free_bytes_until(pool, pool) < 2048 * PAGE && polls == 512);
+        polls = 0;
+        assert(__wine_ps5_pool_recount(pool, &capacity, &extent) == 2048 * PAGE);
+        assert(capacity == pool && extent == PAGE && polls <= 4097);
+        polls = 0;
+        assert(__wine_ps5_pool_recount(7 * PAGE, &capacity, &extent) == 7 * PAGE && polls <= 16);
+    }
+    assert(!pc5_free_bytes_bounded(pool, pool, 8192));
+    fragmented = 0;
+    pool = original;
+    puts("Direct memory recount passed 2048 disjoint pages in both orders and rejected invalid ranges");
+}
 static void *race(void *addr)
 {
     return (void *)(intptr_t)__wine_ps5_zero_commit(addr, PAGE);
@@ -143,6 +178,7 @@ int main(void)
     assert(!__wine_ps5_private_pressure(PAGE) && !polls);
     state = 1;
     test_pressure();
+    test_recount();
     assert(__wine_ps5_can_defer(base, 32 * PAGE));
     assert(!__wine_ps5_can_defer(base + 1, PAGE));
     assert(!__wine_ps5_can_defer(base, 33 * PAGE));

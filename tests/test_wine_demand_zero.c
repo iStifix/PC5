@@ -41,6 +41,25 @@ static int subpage_guard = -1, saved_page = -1, io_error;
 static unsigned char was_saved[MODEL_PAGES], stored[MODEL_PAGES];
 static SIZE_T free_pool = 10ull << 30;
 static SIZE_T largest_extent = ~(SIZE_T)0;
+static SIZE_T clean_pool, recount_base, reclaim_spent;
+static unsigned int recount_calls, recovery_budget;
+static int competing;
+SIZE_T __wine_ps5_file_emergency(SIZE_T n)
+{
+    SIZE_T amount = n < clean_pool ? n : clean_pool;
+    clean_pool -= amount;
+    reclaim_spent += amount;
+    return amount;
+}
+SIZE_T __wine_ps5_pool_recount(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
+{
+    *pool = 12ull << 30;
+    *extent = 65536;
+    ++recount_calls;
+    assert(n > 0);
+    if (competing) return recount_base;
+    return recount_base + reclaim_spent + (budget - recovery_budget) * (SIZE_T)host_page_size;
+}
 static unsigned pressure_callbacks;
 void __wine_ps5_file_gpu_pressure(SIZE_T bytes, SIZE_T available)
 {
@@ -334,7 +353,7 @@ static void test_refault_isolation(void)
     assert(!ps5_out && !ps5_urgent_out && ps5_recent_count == 4097);
     /* Enough aggregate free bytes, no 16 MiB contiguous extent. Neither
      * a contiguous fit nor a refault backoff may consume the hot queue.
-     * In the fragmented case reclaim only to the small margin. */
+     * Even a tight fit must not evict a recently restored page. */
     free_pool = 29 * mib;
     model_clock = 1000000000;
     __wine_ps5_gpu_budget(16 * mib + 128);
@@ -348,8 +367,7 @@ static void test_refault_isolation(void)
     assert(!ps5_out);
     ps5_backoff_ns = 0;
     __wine_ps5_gpu_budget(16 * mib + 128);
-    assert(ps5_out * p >= mib + 144 && ps5_out * p < mib + 144 + PS5_CLUSTER * p);
-    assert(ps5_urgent_out == ps5_out && live[0]);
+    assert(!ps5_out && !ps5_urgent_out && live[0]);
     /* The observed 304 KiB shortage previously paid for a 892 MiB peak. */
     ULONG64 prior = ps5_out;
     free_pool = 33243136;
@@ -367,6 +385,63 @@ static void test_refault_isolation(void)
     for (unsigned i = 0; i < 4097; ++i)
         assert(live[i] && !was_saved[i]);
     puts("Wine refault isolation passed 4097 stale hints, 128 small GPU requests, pinned and urgent pages");
+}
+
+static void test_verified_recovery(void)
+{
+    const SIZE_T mib = 1u << 20, page = host_page_size;
+    const SIZE_T request = 32 * mib;
+    model_clock = 9000000000ULL;
+    ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+    ps5_backoff_ns = ps5_next_feedback = ps5_next_restore = 0;
+    ps5_out = ps5_in = ps5_fault_errors = ps5_urgent_out = 0;
+    for (unsigned i = 0; i < 4096; ++i) {
+        char *at = start + i * page;
+        host_prot_record(at, page, PS5_ZERO_READY);
+        ps5_queue_page(at);
+    }
+    assert(ps5_prepare_io(start, page));
+    for (unsigned i = 4096; i < 8192; ++i) {
+        char *at = start + i * page;
+        host_prot_record(at, page, PS5_ZERO_HOT);
+        ps5_protect_refault(at);
+    }
+    /* R88 first counted 6304 KiB. A READY queue at the 4096-hint
+     * floor must now be consumed before an already restored page. */
+    free_pool = 6455296;
+    largest_extent = 65536;
+    __wine_ps5_gpu_budget(request);
+    assert(ps5_out && ps5_depth < 4096 && live[0] && !ps5_urgent_out);
+    assert(ps5_zero_prepare(start, 8192 * page) && ps5_in == ps5_out);
+    /* Refusal with both observed direct prefixes. Clean memory alone
+     * can cover either shortfall. No private write is needed here. */
+    recovery_budget = budget;
+    for (unsigned k = 0; k < 2; ++k) {
+        recount_base = k ? 20643840 : 22528000;
+        reclaim_spent = recount_calls = 0;
+        clean_pool = 16 * mib;
+        errno = EDOM;
+        assert(__wine_ps5_gpu_recover(request) && errno == EDOM);
+        assert(recount_calls == 2 && reclaim_spent <= 16 * mib && recovery_budget == budget);
+    }
+    /* A concurrent allocator can consume a verified release. Do not
+     * count a nominal eviction as a successful physical recovery. */
+    ps5_recent_count = ps5_depth = 0;
+    clean_pool = 16 * mib;
+    reclaim_spent = 0;
+    competing = 1;
+    assert(!__wine_ps5_gpu_recover(request) && reclaim_spent > 0);
+    competing = 0;
+    recount_calls = 0;
+    assert(!__wine_ps5_gpu_recover(request) && !recount_calls);
+    model_clock += 100000000;
+    ps5_foreground = 1;
+    assert(!__wine_ps5_gpu_recover(request) && !recount_calls);
+    ps5_foreground = 0;
+    assert(!__wine_ps5_gpu_recover(0) && !recount_calls);
+    largest_extent = ~(SIZE_T)0;
+    model_clock = 0;
+    puts("Wine physical recovery passed two actual deficits, pinned ranges, competition and backoff");
 }
 
 int main(void)
@@ -393,6 +468,14 @@ int main(void)
     loader = 1;
     pressure = 0;
     assert(!ps5_defer_commit(LENGTH));
+    pressure = 1;
+    assert(!ps5_defer_commit(65536) && !ps5_zero_mark(&view, start, 65536));
+    pressure = 2;
+    assert(!ps5_defer_commit(49152) && ps5_defer_commit(65536));
+    assert(!ps5_zero_mark(&view, start, 65536 - page));
+    assert(ps5_zero_mark(&view, start, 65536) && zero_small == 65536);
+    assert(!ps5_zero_mark(&view, start, 65536));
+    host_prot_record(start, 65536, HOST_PROT_KNOWN | PROT_NONE);
     pressure = 1;
     assert(ps5_defer_commit(LENGTH));
     can_defer = 0;
@@ -556,6 +639,7 @@ int main(void)
     assert(ps5_cooldown == cool - page);
     test_shared_pool_bursts(&view);
     test_refault_isolation();
+    test_verified_recovery();
     test_quiet_interval(&view);
     puts("Wine demand-zero passed cross-leaf preparation, budgets, retry, guard and 16 concurrent imports");
     return 0;

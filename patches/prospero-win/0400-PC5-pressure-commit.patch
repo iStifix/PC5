@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 02:40:00 +0700
+Subject: [PATCH] ntdll: admit smaller fresh private RW commits under high pressure
+
+Keep the ordinary 256 KiB threshold and only lower it to 64 KiB under
+level 2 pressure. Recommit must preserve existing state even after
+pressure falls. Measure newly admitted bytes at bounded milestones.
+---
+diff --git a/wine/patches/1208-ntdll-pressure-commit.patch b/wine/patches/1208-ntdll-pressure-commit.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1208-ntdll-pressure-commit.patch
+@@ -0,0 +1,90 @@
++Subject: [PATCH] ntdll: admit smaller fresh private RW commits under high pressure
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3641,23 +3641,32 @@
++ extern int __wine_ps5_zero_commit( void *addr, size_t bytes );
++ extern int __wine_ps5_can_defer( void *addr, size_t bytes );
++ extern int __wine_ps5_private_pressure( size_t bytes );
++-static ULONG64 zero_deferred, zero_filled;
+++static ULONG64 zero_deferred, zero_filled, zero_small;
++ static int ps5_zero_level;
+++enum { PS5_PRIVATE_MIN = 64 * 1024, PS5_PRIVATE_NORMAL = 256 * 1024 };
+++
+++/* Only admit smaller fresh ranges under high pressure. Do not infer
+++ * ownership from an existing RW mapping. The usual guarded, shared,
+++ * imported, partial and already backed ranges remain ineligible. */
+++static inline BOOL ps5_private_size( SIZE_T size )
+++{
+++    return size >= (ps5_zero_level == 2 ? PS5_PRIVATE_MIN : PS5_PRIVATE_NORMAL);
+++}
++ 
++ /* Called once per eligible commit, never on the page-fault path. Leave
++  * bootstrap allocations and the low-pressure working set resident. */
++ static BOOL ps5_defer_commit( SIZE_T bytes )
++ {
++-    if (!server_private_ready()) return FALSE;
+++    if (bytes < PS5_PRIVATE_MIN || !server_private_ready()) return FALSE;
++     ps5_zero_level = __wine_ps5_private_pressure( bytes );
++-    return ps5_zero_level != 0;
+++    return ps5_zero_level && ps5_private_size( bytes );
++ }
++ 
++ static BOOL ps5_zero_mark( struct file_view *view, void *base, SIZE_T size )
++ {
++     struct host_prot_range pages;
++-    static unsigned int reports;
++-    if (host_page_size != 16384 || size < 256 * 1024 || (((UINT_PTR)base | size) & host_page_mask) ||
+++    static unsigned int reports, small_reports;
+++    if (host_page_size != 16384 || !ps5_private_size( size ) || (((UINT_PTR)base | size) & host_page_mask) ||
++         !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
++         (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)) ||
++         (UINT_PTR)base < 0x100000000ULL || mmap_is_in_reserved_area( base, size ) != 1)
++@@ -3679,6 +3688,19 @@
++     host_prot_store( pages, PS5_ZERO_PENDING );
++     set_page_vprot( base, size, PS5_ZERO_RW );
++     zero_deferred += size;
+++    if (size < PS5_PRIVATE_NORMAL)
+++    {
+++        /* Cumulative admissions, not physical bytes saved. Sample at
+++         * exponentially spaced thresholds without logging in faults. */
+++        zero_small += size;
+++        if (small_reports < 13 && zero_small >= ((ULONG64)PS5_PRIVATE_MIN << small_reports))
+++        {
+++            ++small_reports;
+++            fprintf( stderr, "wine-ps5: private small_kib=%llu issued_mib=%llu filled_mib=%llu\n",
+++                     (unsigned long long)(zero_small >> 10), (unsigned long long)(zero_deferred >> 20),
+++                     (unsigned long long)(zero_filled >> 20) );
+++        }
+++    }
++     if (reports < 32 && size >= 16 * 1024 * 1024)
++     {
++         ++reports;
++@@ -4390,7 +4412,7 @@
++ 
++ #ifdef __PROSPERO__
++     if (count == 1 && runs[0].vprot == PS5_ZERO_RW && protect == PAGE_READWRITE &&
++-        size >= 256 * 1024 && !(((UINT_PTR)base | size) & host_page_mask) &&
+++        size >= PS5_PRIVATE_MIN && !(((UINT_PTR)base | size) & host_page_mask) &&
++         is_view_valloc( view ) && !force_exec_prot && !use_kernel_writewatch &&
++         !(view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)))
++     {
++@@ -4417,7 +4439,7 @@
++         }
++     }
++     if (count == 1 && !(runs[0].vprot & VPROT_COMMITTED) && protect == PAGE_READWRITE &&
++-        size >= 256 * 1024 && ps5_defer_commit( size ) &&
+++        !(((UINT_PTR)base | size) & host_page_mask) && ps5_defer_commit( size ) &&
++         ps5_zero_mark( view, base, size )) return STATUS_SUCCESS;
++ #endif
++     errno = 0;
++@@ -8076,7 +8098,7 @@
++             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
++ #ifdef __PROSPERO__
++             else if ((type & ~(MEM_TOP_DOWN | MEM_RESERVE)) == MEM_COMMIT && protect == PAGE_READWRITE &&
++-                     !attributes && !force_exec_prot && size >= 256 * 1024 && !(size & host_page_mask) &&
+++                     !attributes && !force_exec_prot && !(size & host_page_mask) &&
++                      ps5_defer_commit( size ))
++             {
++                 status = map_view( &view, base, size, type, vprot & ~VPROT_COMMITTED, limit_low, limit_high,

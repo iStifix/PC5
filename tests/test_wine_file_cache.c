@@ -721,6 +721,112 @@ static void test_scan_pressure(unsigned char *base, int fd, const char *file)
     check_clock();
 }
 
+static void test_emergency_cache(unsigned char *base, int fd, const char *file)
+{
+    const size_t mib = 1u << 20;
+    available = 7 * mib;
+    file_limit = FILE_URGENT_SLOTS;
+    file_urgent = 1;
+    file_relief = 0;
+    file_park_limit = 0;
+    struct file_cache_view *v = __wine_ps5_file_begin(base, FILE_URGENT_SLOTS * FILE_BLOCK, 0, fd, file);
+    assert(v);
+    for (unsigned i = 1; i < FILE_URGENT_SLOTS; ++i)
+        assert(!__wine_ps5_file_fault(v, base + i * FILE_BLOCK));
+    assert(file_used == FILE_URGENT_SLOTS && cache_bytes == 24 * mib && !parked_count);
+    for (unsigned i = 0; i < file_initialized; ++i)
+        if (file_slots[i].view) file_slots[i].credit = FILE_WARM;
+    assert(!__wine_ps5_file_emergency(0));
+    ++v->pins;
+    assert(!__wine_ps5_file_emergency(SIZE_MAX));
+    --v->pins;
+    ++v->modified.tv_sec;
+    assert(!__wine_ps5_file_emergency(SIZE_MAX));
+    --v->modified.tv_sec;
+    refuse_reservation = 1;
+    assert(!__wine_ps5_file_emergency(SIZE_MAX));
+    refuse_reservation = 0;
+    assert(file_used == FILE_URGENT_SLOTS && file_limit == FILE_URGENT_SLOTS);
+
+    fail_release = 1;
+    assert(!__wine_ps5_file_emergency(SIZE_MAX));
+    assert(parked_count == 1 && cache_bytes == 24 * mib);
+    assert(!__wine_ps5_file_emergency(1));
+    fail_release = 0;
+    assert(__wine_ps5_file_emergency(1) == FILE_BLOCK);
+    assert(!parked_count && cache_bytes == 24 * mib - FILE_BLOCK);
+    /* R88 split attempt held 20,643,840 of 33,554,432 bytes. */
+    size_t deficit = 33554432 - 20643840;
+    size_t given = 0;
+    errno = EDOM;
+    for (unsigned i = 0; i < 8 && given < deficit; ++i) {
+        int before = count;
+        size_t returned = __wine_ps5_file_emergency(deficit - given);
+        assert(errno == EDOM && returned == (size_t)(before - count) * PAGE);
+        given += returned;
+    }
+    assert(given >= deficit && given - deficit < FILE_BLOCK);
+    assert(file_used == file_limit && cache_bytes == (size_t)count * PAGE);
+    size_t cap = cache_bytes;
+    for (unsigned i = 0; i < FILE_URGENT_SLOTS; ++i) {
+        unsigned char *p = base + i * FILE_BLOCK;
+        assert(!__wine_ps5_file_fault(v, p) && p[1] == i + 1 && p[FILE_BLOCK-1] == i + 1);
+        assert(cache_bytes == cap);
+    }
+    for (unsigned i = 0; i < 8 && file_used > FILE_WINDOW; ++i)
+        __wine_ps5_file_emergency(SIZE_MAX);
+    assert(file_used == FILE_WINDOW && file_limit == FILE_WINDOW);
+    assert(!__wine_ps5_file_emergency(SIZE_MAX));
+    assert(file_sample_floor(96 * mib, 0) == FILE_WINDOW);
+    assert(file_sample_floor(95 * mib, 0) == FILE_WINDOW);
+    assert(file_sample_floor(96 * mib, 0) == FILE_WINDOW);
+    assert(file_sample_floor(96 * mib, 0) == FILE_MIN_SLOTS);
+    assert(!file_urgent && file_limit == FILE_MIN_SLOTS);
+    __wine_ps5_file_end(v);
+    assert(!count && !file_used && !cache_bytes);
+    check_clock();
+    printf("Emergency file recovery freed %zu KiB for %zu KiB shortage, preserved pins and restored hysteresis\n",
+           given >> 10, deficit >> 10);
+}
+
+static void test_distant_scan(unsigned char *base, int fd, const char *file)
+{
+    enum { SLOTS = 176, PASSES = 6 };
+    const size_t bytes = SLOTS * FILE_BLOCK;
+    void *raw = mmap(NULL, bytes + PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(raw != MAP_FAILED);
+    unsigned char *areas[] = {base, (void *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1))};
+    struct file_cache_view *views[2];
+    available = 7u << 20;
+    file_limit = FILE_URGENT_SLOTS;
+    file_urgent = 1;
+    file_recent = file_relief = 0;
+    cache_misses = (cache_misses + FILE_WINDOW - 1) / FILE_WINDOW * FILE_WINDOW;
+    last_refaults = cache_refaults;
+    for (unsigned j = 0; j < 2; ++j) {
+        views[j] = __wine_ps5_file_begin(areas[j], bytes, 0, fd, file);
+        assert(views[j]);
+    }
+    uint64_t before = 0;
+    for (unsigned pass = 0; pass < PASSES + 2; ++pass) {
+        if (pass == 2) before = cache_misses;
+        for (unsigned j = 0; j < 2; ++j) {
+            for (unsigned i = 0; i < SLOTS; ++i) {
+                unsigned char *p = areas[j] + i * FILE_BLOCK;
+                assert(!__wine_ps5_file_fault(views[j], p) && p[1] == i+1);
+                assert(cache_bytes <= 24u << 20);
+            }
+        }
+        check_clock();
+    }
+    printf("Distant file cycle: %llu reads for %u requests in 24 MiB\n",
+           (unsigned long long)(cache_misses - before), 2 * SLOTS * PASSES);
+    assert(file_scan == 2 && cache_misses - before < 2 * SLOTS * PASSES * 9 / 10);
+    for (unsigned j = 0; j < 2; ++j) __wine_ps5_file_end(views[j]);
+    assert(!count && !file_used && !cache_bytes && !file_urgent);
+    assert(!munmap(raw, bytes + PAGE));
+}
+
 int main(void)
 {
     test_budget();
@@ -861,6 +967,8 @@ int main(void)
     test_commit_pressure(base, fd, file);
     test_hot_floor(base, fd, file);
     test_scan_pressure(base, fd, file);
+    test_emergency_cache(base, fd, file);
+    test_distant_scan(base, fd, file);
     struct timespec when[2] = {{.tv_sec = 100}, {.tv_sec = 100, .tv_nsec = 1}};
     assert(!futimens(fd, when));
     view = __wine_ps5_file_begin(base, LENGTH, 0, fd, file);

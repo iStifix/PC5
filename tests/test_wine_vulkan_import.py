@@ -50,7 +50,7 @@ FIXTURE = r"""
 #define d3dkmt_destroy_sync(...)
 enum { VK_SUCCESS, VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
        VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-       MEM_COMMIT, PAGE_READWRITE, MEM_RELEASE, VK_ERROR_OUT_OF_HOST_MEMORY = -1,
+       MEM_COMMIT, PAGE_READWRITE, MEM_RELEASE, VK_ERROR_OUT_OF_HOST_MEMORY = -1, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2,
        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 1, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 2 };
 typedef int VkResult;
 typedef size_t SIZE_T;
@@ -71,6 +71,13 @@ struct vulkan_device {
 };
 static unsigned owned, grants, allocated;
 static int fault;
+static unsigned recovery, attempts;
+static int __wine_ps5_gpu_recover(size_t size)
+{
+    assert(!owned && size == (32u << 20));
+    ++recovery;
+    return fault != 10;
+}
 static char storage;
 static const void *borrowed = (const void *)(uintptr_t)UINT64_C(0x120000000);
 static int NtAllocateVirtualMemory(int p, void **addr, int bits, size_t *n, int type, int prot) {
@@ -98,6 +105,17 @@ static int props(int d, int type, void *addr, VkMemoryHostPointerPropertiesEXT *
 }
 static int allocate(int d, VkMemoryAllocateInfo *info, void *unused, int *out) {
     assert(!d && !unused && !*out);
+    ++attempts;
+    if (fault >= 9) {
+        assert(info->allocationSize == (32u << 20) && !owned);
+        *out = 7;
+        if (fault == 13) return -4;
+        if (fault == 14) return -1;
+        if (attempts == 1 || fault == 11) return -2;
+        if (fault == 12) return -4;
+        ++allocated;
+        return 0;
+    }
     if (owned) assert(info->allocationSize == 32768 && info->memoryTypeIndex == 1 && info->pNext);
     else assert(info->allocationSize == 16385 && info->memoryTypeIndex == 0);
     *out = 7;
@@ -121,10 +139,12 @@ static int run(int failure, int explicit, uint64_t size)
     VkImportMemoryHostPointerInfoEXT *pointer_info = explicit ? &import : NULL;
     VkMemoryAllocateInfo request = {size, 0, pointer_info}, *alloc_info = &request;
     struct memory { void *vm_map; int semaphore; } *memory;
-    int res, host_device_memory = 0, import_win32 = 0;
+    int res, host_device_memory = 0, import_win32 = failure == 15, export_info = failure == 16;
     unsigned mem_flags;
     void *mapping = NULL;
     fault = failure;
+    if (fault >= 9) physical.external_memory_align = 0;
+    recovery = attempts = 0;
 #ifdef __PROSPERO__
 @SETUP@
 @ALLOC@
@@ -145,7 +165,14 @@ int main(void) {
         assert(run(i, 1, 16385) == ((i == 1 || i == 3) ? 0 : expected[i]));
         assert(!allocated && !owned);
     }
-    puts("Wine Vulkan: WOW64 ownership, x64 borrowed range, rollback and error propagation passed");
+    int results[] = {0, -2, -2, -4, -4, -1, -2, -2};
+    for (int i = 9; i <= 16; ++i) {
+        assert(run(i, 0, 32u << 20) == results[i - 9]);
+        assert(recovery == (unsigned)(i <= 12));
+        assert(attempts == (unsigned)(i == 9 || i == 11 || i == 12 ? 2 : 1));
+        assert(!allocated && !owned);
+    }
+    puts("Wine Vulkan: import ownership, bounded OOM recovery, retry failure and device loss passed");
 }
 """
 

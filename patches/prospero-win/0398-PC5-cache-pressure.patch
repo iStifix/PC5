@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 02:40:00 +0700
+Subject: [PATCH] Wine: isolate long scans and return verified clean blocks after OOM
+
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -500,7 +500,7 @@
+ static unsigned file_floor(size_t available)
+ {
+     if (available < (256u << 20)) file_hot = file_quiet = 0;
+-    if (file_urgent) return FILE_URGENT_SLOTS;
++    if (file_urgent) return file_limit < FILE_URGENT_SLOTS ? file_limit : FILE_URGENT_SLOTS;
+     return file_hot == 2 ? FILE_HOT_SLOTS : FILE_MIN_SLOTS;
+ }
+ 
+@@ -517,13 +517,17 @@
+         if (available < (96u << 20)) file_relief = 0;
+         else if (++file_relief >= 2) {
+             file_urgent = file_relief = 0;
+-            if (file_limit >= FILE_URGENT_SLOTS && file_limit < FILE_MIN_SLOTS)
++            if (file_limit >= FILE_WINDOW && file_limit < FILE_MIN_SLOTS)
+                 file_limit = FILE_MIN_SLOTS;
+         }
+     }
+     if (available >= (320u << 20) || file_limit > FILE_MIN_SLOTS) {
+         file_scan = file_calm = 0;
+-    } else if (repeats >= 3 * FILE_WINDOW / 4 && near >= FILE_WINDOW / 2) {
++    } else if ((repeats >= 3 * FILE_WINDOW / 4 && near >= FILE_WINDOW / 2) ||
++               repeats >= FILE_WINDOW - 1) {
++        /* A cycle longer than the near-history window can still be almost
++         * entirely refaults. Isolate it without borrowing another page.
++         * The admission gate for the larger working set stays unchanged. */
+         if (file_scan < 2) ++file_scan;
+         file_calm = 0;
+     } else if (file_scan < 2 || ++file_calm >= 3) {
+@@ -602,17 +606,18 @@
+            (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec < deadline;
+ }
+ 
+-static void file_reclaim_idle(size_t avail, unsigned floor, uint64_t deadline)
+-{
++static size_t file_reclaim_idle(size_t avail, unsigned floor, uint64_t deadline, unsigned budget)
++{
++    const unsigned initial = budget;
++    const int emergency = floor == FILE_WINDOW;
+     if (avail < (768u << 20)) {
+-        unsigned budget = FILE_WINDOW;
+         file_park_limit = 0;
+         /* Parked blocks have no users or VA. Retain ownership if the
+          * kernel rejects a release and stop this pass immediately. */
+         while (parked_head && budget && file_before_deadline(deadline)) {
+             if (sceKernelReleaseDirectMemory(parked[parked_head - 1].physical, FILE_BLOCK)) {
+                 CACHE_ADD(cache_errors, 1);
+-                return;
++                return (size_t)(initial - budget) * FILE_BLOCK;
+             }
+             file_take_parked(parked_head);
+             --budget;
+@@ -621,19 +626,21 @@
+         /* Preserve the ordinary working-set floor and the CLOCK hand.
+          * Reclaim only clean data with a verified open source. Skip
+          * readers and recent refaults. Bound the walk even if the
+-         * entire cache is busy, with at most four descriptor checks. */
++         * entire cache is busy. The emergency path may verify up to
++         * one ring of descriptors and scan an extra two windows. */
+         if (avail < (512u << 20) && budget) {
+             struct file_cache_view *checked = NULL;
+-            unsigned checks = 4;
++            unsigned checks = emergency ? FILE_HANDLES : 4;
+             int valid = 0;
+-            unsigned scan = file_used < 2 * FILE_WINDOW ? file_used : 2 * FILE_WINDOW;
++            unsigned scan = emergency ? 4 * FILE_WINDOW : 2 * FILE_WINDOW;
++            if (scan > file_used) scan = file_used;
+             while (scan-- && budget && file_used > floor && file_before_deadline(deadline)) {
+                 struct file_cache_slot *s = &file_slots[file_hand - 1];
+                 struct file_cache_view *v = s->view;
+                 file_hand = s->next;
+                 size_t pos = (size_t)s->index * FILE_BLOCK;
+                 if (v->pins || v->fd < 0 || pos + FILE_BLOCK > v->payload) continue;
+-                if (s->credit && floor != FILE_URGENT_SLOTS) { --s->credit; continue; }
++                if (s->credit && !emergency && floor != FILE_URGENT_SLOTS) { --s->credit; continue; }
+                 if (v != checked) {
+                     if (!checks) break;
+                     --checks;
+@@ -657,9 +664,36 @@
+         /* Leave room for outstanding fills. Restore the budget through
+          * the ordinary high-watermark policy, only on renewed demand. */
+         unsigned occupied = file_used + file_inflight + parked_count;
+-        if (avail < (512u << 20) && occupied < file_limit && file_limit > floor)
++        if (avail < (512u << 20) && occupied < file_limit && file_limit > floor &&
++            (!emergency || initial != budget))
+             file_limit = occupied < floor ? floor : occupied;
+     }
++    return (size_t)(initial - budget) * FILE_BLOCK;
++}
++
++/* Only after an actual allocation refusal. The VM owner asks for the
++ * shortfall, not the full allocation. Count successful kernel releases,
++ * keep at least 32 slots in the active CLOCK and prevent immediate refill.
++ * Normal pressure and hot-set admission never enter this path. */
++size_t __wine_ps5_file_emergency(size_t requested)
++{
++    if (!requested || (!parked_head && file_used <= FILE_WINDOW)) return 0;
++    int saved = errno;
++    struct timespec ts;
++    size_t released = 0;
++    if (!clock_gettime(CLOCK_MONOTONIC, &ts)) {
++        size_t blocks = (requested - 1) / FILE_BLOCK + 1;
++        unsigned budget = blocks > 2 * FILE_WINDOW ? 2 * FILE_WINDOW : (unsigned)blocks;
++        uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + 4000000;
++        released = file_reclaim_idle(0, FILE_WINDOW, deadline, budget);
++        if (released && file_limit < FILE_MIN_SLOTS) {
++            file_hot = file_quiet = file_near = file_relief = 0;
++            file_urgent = 1;
++            file_cool = 4;
++        }
++    }
++    errno = saved;
++    return released;
+ }
+ 
+ /* Called under virtual_mutex before a large non-imported GPU request.
+@@ -684,7 +718,7 @@
+     unsigned target = file_urgent ? FILE_URGENT_SLOTS : FILE_MIN_SLOTS;
+     if ((parked_head || file_used > target) && !clock_gettime(CLOCK_MONOTONIC, &ts)) {
+         uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + 2000000;
+-        file_reclaim_idle(0, target, deadline);
++        file_reclaim_idle(0, target, deadline, FILE_WINDOW);
+     }
+     errno = saved;
+ }
+@@ -705,7 +739,7 @@
+     until_sample = WINDOW_BYTES;
+     int saved = errno;
+     size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), 768u << 20);
+-    file_reclaim_idle(avail, file_floor(avail), 0);
++    file_reclaim_idle(avail, file_floor(avail), 0, FILE_WINDOW);
+     errno = saved;
+ }
+ 
+@@ -1139,8 +1173,9 @@
+     if (!--file_views) {
+         file_hot = file_near = file_quiet = 0;
+         file_scan = file_calm = file_admit = 0;
++        if (file_urgent && file_limit >= FILE_WINDOW && file_limit < FILE_MIN_SLOTS)
++            file_limit = FILE_MIN_SLOTS;
+         file_urgent = file_relief = 0;
+-        if (file_limit >= FILE_URGENT_SLOTS && file_limit < FILE_MIN_SLOTS) file_limit = FILE_MIN_SLOTS;
+         while (parked_head) file_release_parked();
+     }
+     for (unsigned i = 0; (size_t)i * FILE_BLOCK < v->size; ++i) {
