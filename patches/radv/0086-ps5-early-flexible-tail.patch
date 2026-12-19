@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 05:10:00 +0700
+Subject: [PATCH] radv/ps5: preserve direct pages when private native tails fit flexible memory
+
+Check the flexible suffix on a native transition caused by allocation
+failure. Remember the limiting size and revalidate once the suffix fits.
+Keep the ordinary aperture, VA, physical reserve and ownership checks.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -298,16 +298,26 @@
+ static uint64_t radv_ps5_flex_bytes;
+ 
+ static bool
+-radv_ps5_flex_tail(void *hint, uint64_t bytes)
++radv_ps5_flex_tail(void *hint, uint64_t bytes, uint64_t *fit)
+ {
+    size_t available;
+    bool ok = false;
++   /* A finite bound is a hint for this search only. Neither a mapping
++    * refusal nor a failed query should be retried on every direct page. */
++   *fit = RADV_PS5_FLEX_LIMIT;
+    if (!bytes || bytes > RADV_PS5_FLEX_LIMIT)
+       return false;
+ 
+    simple_mtx_lock(&radv_ps5_flex_lock);
+-   if (bytes <= RADV_PS5_FLEX_LIMIT - radv_ps5_flex_bytes &&
+-       !sceKernelAvailableFlexibleMemorySize(&available) && available >= RADV_PS5_FLEX_RESERVE + bytes) {
++   const uint64_t quota = RADV_PS5_FLEX_LIMIT - radv_ps5_flex_bytes;
++   *fit = UINT64_MAX;
++   if (bytes > quota) {
++      *fit = quota;
++   } else if (sceKernelAvailableFlexibleMemorySize(&available)) {
++      /* Keep the existing last-chance attempt after direct progress. */
++   } else if (available < RADV_PS5_FLEX_RESERVE + bytes) {
++      *fit = available > RADV_PS5_FLEX_RESERVE ? available - RADV_PS5_FLEX_RESERVE : 0;
++   } else {
+       void *at = mmap(hint, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+       if (at != MAP_FAILED) {
+          /* Anonymous pages use the same GPU access grant as an imported
+@@ -532,7 +542,7 @@
+     * 2 MiB boundary is not required to map a smaller first range. */
+    const uint64_t prefix = done;
+    const uint64_t step = PS5_KERNEL_DIRECT_ALIGNMENT;
+-   uint64_t tail = bytes - done;
++   uint64_t tail = bytes - done, flex_fit = 0;
+    bool flexible = false;
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+    /* Preserve flexible headroom for later bursts. Try up to 32
+@@ -544,10 +554,10 @@
+    const uint64_t recovery_ns = radv_ps5_now_ns();
+    if (!map_failed && tail && (alignment != RADV_PS5_LARGE_BYTES || tail <= RADV_PS5_LARGE_BYTES)) {
+       flex_checked = true;
+-      flexible = radv_ps5_flex_tail(base + done, tail);
++      flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+    }
+ #else
+-   flexible = !map_failed && tail && radv_ps5_flex_tail(base + done, tail);
++   flexible = !map_failed && tail && radv_ps5_flex_tail(base + done, tail, &flex_fit);
+ #endif
+    if (!map_failed && !flexible && tail && alignment == RADV_PS5_LARGE_BYTES) {
+ #if defined(__PROSPERO__) || defined(PC5_TEST_ALLOC_CLOCK)
+@@ -572,6 +582,21 @@
+          }
+ #endif
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++         /* A 64 KiB allocation may fail even after a successful query.
++          * The next iteration is already native, bypassing the normal
++          * 32-fragment probe. Protect mandatory CPU pages by trying the
++          * flexible suffix before consuming the remaining 16 KiB holes.
++          * If size prevented the previous attempt, recheck only when
++          * the remaining suffix actually reaches the observed budget. */
++         if (private_pages && ((!flex_checked && cursor.native) ||
++                               (flex_fit != UINT64_MAX && tail <= flex_fit))) {
++            flex_checked = true;
++            if (radv_ps5_flex_tail(base + done, tail, &flex_fit)) {
++               flexible = true;
++               last_rc = 0;
++               break;
++            }
++         }
+          last_rc = radv_ps5_extent_query(&cursor, pool, physical_align, done || split_start, &start, &largest);
+ #else
+          last_rc = sceKernelAvailableDirectMemorySize(0, pool, physical_align, &start, &largest);
+@@ -579,7 +604,7 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+          if (!cursor.native && !flex_checked && (count >= 32 || last_rc || largest < RADV_PS5_PAGE_BYTES)) {
+             flex_checked = true;
+-            if (radv_ps5_flex_tail(base + done, tail)) {
++            if (radv_ps5_flex_tail(base + done, tail, &flex_fit)) {
+                flexible = true;
+                break;
+             }
+@@ -633,13 +658,14 @@
+          tail -= size;
+       }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-      if (!map_failed && !flexible && tail && (done > prefix || !flex_checked))
+-         flexible = radv_ps5_flex_tail(base + done, tail);
++      if (!map_failed && !flexible && tail && (done > prefix || !flex_checked) &&
++          (!private_pages || !flex_checked || tail <= flex_fit))
++         flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+       if ((cursor.native || (split_start && first_align)) && (!tail || flexible))
+          headroom_failed = !radv_ps5_page_headroom(pool, recovery_ns);
+ #else
+       if (!map_failed && done > prefix && tail)
+-         flexible = radv_ps5_flex_tail(base + done, tail);
++         flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+ #endif
+    }
+    const uint64_t small = done - prefix;

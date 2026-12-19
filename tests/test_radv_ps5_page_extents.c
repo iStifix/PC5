@@ -44,6 +44,7 @@ static struct mapping { uintptr_t va; int64_t pa; size_t len; } pieces[2049];
 static unsigned count, released, unmapped, queries, page_calls, timed, flex_calls;
 static unsigned aligned, first_pages, extra_pages, gaps, deny_map, move_map, no_gpu, forced;
 static unsigned first_alignment, short_attempts, first_pages_r89, reject_after;
+static unsigned flex_queries, split_r93, flex_pressure;
 static int32_t reject_status;
 static size_t flex_free, mapped, flex_len;
 static uintptr_t flex_va;
@@ -91,7 +92,14 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes, s
 {
     assert(!lo && hi == sceKernelGetDirectMemorySize() && type == RADV_PS5_DIRECT_TYPE);
     assert(count < 2049 && bytes && !(bytes % PAGE));
-    if (requested_mib == 8) {
+    if (split_r93) {
+        assert(alignment != 2 * MiB);
+        if (alignment == PS5_KERNEL_DIRECT_ALIGNMENT && count == reject_after) {
+            ++short_attempts;
+            return TRY_AGAIN;
+        }
+        if (!count) first_alignment = alignment;
+    } else if (requested_mib == 8) {
         if (alignment == 2 * MiB) return NO_MEMORY;
         if (alignment == PS5_KERNEL_DIRECT_ALIGNMENT && count == reject_after && reject_status) {
             ++short_attempts;
@@ -128,7 +136,12 @@ static int sceKernelReleaseDirectMemory(int64_t pa, size_t bytes)
     ++released;
     return 0;
 }
-static int sceKernelAvailableFlexibleMemorySize(size_t *avail) { *avail = flex_free; return 0; }
+static int sceKernelAvailableFlexibleMemorySize(size_t *avail)
+{
+    ++flex_queries;
+    *avail = flex_pressure && flex_va ? 96 * MiB - PAGE : flex_free;
+    return 0;
+}
 static void *mock_mmap(void *at, size_t bytes)
 {
     assert(!flex_va && (uintptr_t)at == RADV_PS5_REGION_BASE + mapped);
@@ -265,6 +278,83 @@ static void test_first_page(void)
     puts("RADV private VA: R89 8 MiB request, 192 KiB holes, relaxed physical starts and CPU reserve passed");
 }
 
+/* Reproduce the direct prefix reported on R93. Of 662 descriptors,
+ * one held the flexible suffix. The first successful 64 KiB query
+ * races with the allocation and the allocator must change alignment.
+ * A 32 MiB allocation using all 830 pages leaves no 32-page reserve. */
+static void r93(unsigned available_pages, unsigned runs, unsigned before_failure,
+                size_t free_flex, size_t prior_flex, size_t suffix, bool success)
+{
+    assert(available_pages >= runs && available_pages <= 2 * runs && runs <= 2048);
+    requested_mib = 32;
+    aligned = runs;
+    first_pages = available_pages;
+    extra_pages = 0;
+    split_r93 = 1;
+    reject_after = before_failure;
+    count = released = unmapped = queries = page_calls = gaps = flex_calls = 0;
+    short_attempts = first_alignment = flex_queries = 0;
+    flex_free = free_flex;
+    radv_ps5_flex_bytes = prior_flex;
+    mapped = 0;
+    struct radv_ps5_memory mem = {0};
+    assert(radv_ps5_memory_alloc_split(32 * MiB, 2 * MiB, radv_ps5_private_page_layout(0x644), &mem)
+           == success);
+    assert(short_attempts == (before_failure < runs && before_failure < 32));
+    if (success) {
+        assert(mem.bytes == 32 * MiB && mem.granules == 16 && mem.blocks);
+        assert((uintptr_t)mem.cpu == RADV_PS5_REGION_BASE && mem.block_count == count + 1);
+        assert(mem.blocks[count].physical == -1 && mem.blocks[count].bytes == suffix);
+        assert(mapped + suffix == mem.bytes && flex_free == free_flex - suffix);
+        assert(flex_free >= 96 * MiB && radv_ps5_flex_bytes == prior_flex + suffix);
+        assert(radv_ps5_flex_bytes <= 128 * MiB && flex_calls == 1);
+        assert(radv_ps5_blocks_give(mem.cpu, mem.blocks, mem.block_count));
+        radv_ps5_granules_give(&radv_ps5_region, mem.granule, mem.granules);
+        free(mem.blocks);
+    } else assert(!mem.cpu && !mem.blocks);
+    assert(!va_busy && !flex_va && radv_ps5_flex_bytes == prior_flex && flex_free == free_flex);
+    assert(count == released && unmapped == count);
+    radv_ps5_flex_bytes = 0;
+    split_r93 = no_gpu = flex_pressure = timed = 0;
+}
+
+static void test_r93_flex(void)
+{
+    const size_t observed = 23855104;
+    /* A transition before any data was mapped can use flexible memory
+     * directly. This leaves all 830 direct pages available for the CPU. */
+    r93(830, 661, 0, 192 * MiB, 0, 32 * MiB, true);
+    assert(!count && !mapped && !page_calls && flex_queries == 2);
+    r93(830, 661, 7, 192 * MiB, 0, 32 * MiB - 14 * PAGE, true);
+    assert(count == 7 && !page_calls && flex_queries == 2);
+    r93(830, 661, 661, 192 * MiB, 0, 31 * MiB, true);
+    assert(count == 32 && !page_calls && flex_queries == 2);
+
+    /* Only recheck a rejected size once enough direct backing exists.
+     * Exercise the kernel reserve and the independent per-driver cap. */
+    r93(830, 661, 0, 96 * MiB + observed, 0, observed, true);
+    assert(count == 423 && page_calls == count && flex_queries == 3);
+    r93(830, 661, 0, 192 * MiB, 128 * MiB - observed, observed, true);
+    assert(count == 423 && page_calls == count && flex_queries == 2);
+    r93(830, 661, 0, 96 * MiB, 0, 0, false);
+    assert(mapped == 13598720 && count == 661 && !flex_calls && flex_queries == 1);
+    r93(830, 661, 0, 192 * MiB, 128 * MiB, 0, false);
+    assert(count == 661 && !flex_calls && !flex_queries);
+    r93(32, 32, 0, 128 * MiB, 0, 32 * MiB, true);
+    r93(31, 31, 0, 128 * MiB, 0, 0, false);
+    assert(!count && flex_calls == 1);
+    no_gpu = 1;
+    r93(830, 661, 0, 192 * MiB, 0, 0, false);
+    assert(count == 661 && flex_calls == 2);
+    flex_pressure = 1;
+    r93(830, 661, 0, 192 * MiB, 0, 0, false);
+    assert(count == 661 && flex_calls == 2 && flex_queries == 4);
+    timed = 192;
+    r93(830, 661, 0, 96 * MiB + observed, 0, 0, false);
+    assert(count == 192 && !flex_calls && flex_queries == 1);
+    puts("RADV R93: native allocation refusal, adaptive flexible suffix, quota, pressure and rollback passed");
+}
+
 int main(void)
 {
     run(1375, 1038, 673+32, 86, true);
@@ -292,5 +382,6 @@ int main(void)
     run(1375, 1038, 1000, 127, true);
     assert(flex_calls && page_calls == 673);
     test_first_page();
+    test_r93_flex();
     puts("RADV 32 MiB: 16 KiB emergency extents, hybrid tails, reserve, bounded probes and exact cleanup passed");
 }
