@@ -40,6 +40,7 @@ static BYTE *subpages(const void *p) { return leaf + (((UINT_PTR)p >> page_shift
 static int subpage_guard = -1, saved_page = -1, io_error;
 static unsigned char was_saved[MODEL_PAGES], stored[MODEL_PAGES];
 static SIZE_T free_pool = 10ull << 30;
+static SIZE_T largest_extent = ~(SIZE_T)0;
 static unsigned pressure_callbacks;
 void __wine_ps5_file_gpu_pressure(SIZE_T bytes, SIZE_T available)
 {
@@ -47,10 +48,11 @@ void __wine_ps5_file_gpu_pressure(SIZE_T bytes, SIZE_T available)
     ++pressure_callbacks;
 }
 static struct file_view *owner;
-SIZE_T __wine_ps5_pool_available(SIZE_T n, SIZE_T *pool)
+SIZE_T __wine_ps5_pool_available(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
 {
     assert(n);
     *pool = 12ull << 30;
+    if (extent) *extent = largest_extent < free_pool ? largest_extent : free_pool;
     return free_pool;
 }
 int __wine_ps5_private_pressure(size_t n) { assert(n); return pressure; }
@@ -330,6 +332,24 @@ static void test_refault_isolation(void)
         __wine_ps5_gpu_budget(32 * mib);
     }
     assert(!ps5_out && !ps5_urgent_out && ps5_recent_count == 4097);
+    /* Enough aggregate free bytes, no 16 MiB contiguous extent. Neither
+     * a contiguous fit nor a refault backoff may consume the hot queue.
+     * In the fragmented case reclaim only to the small margin. */
+    free_pool = 29 * mib;
+    model_clock = 1000000000;
+    __wine_ps5_gpu_budget(16 * mib + 128);
+    assert(!ps5_out);
+    largest_extent = 4833280;
+    ps5_backoff_ns = 2000000000;
+    __wine_ps5_gpu_budget(16 * mib + 128);
+    assert(!ps5_out);
+    ps5_backoff_ns = 0;
+    __wine_ps5_gpu_budget(16 * mib + 128);
+    assert(ps5_out * p >= 3 * mib + 128 && ps5_out * p < 3 * mib + 128 + PS5_CLUSTER * p);
+    assert(ps5_urgent_out == ps5_out && live[0]);
+    model_clock = 0;
+    largest_extent = ~(SIZE_T)0;
+    free_pool = 430 * mib;
     __wine_ps5_gpu_budget(500 * mib);
     assert(ps5_urgent_out == 2048 && ps5_out == 2048 && ps5_recent_count == PS5_HOT_KEEP);
     assert(live[0] && !live[1] && live[2049]);

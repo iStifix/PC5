@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 04:15:00 +0700
+Subject: [PATCH] Wine: Isolate cyclic file traffic within the existing CLOCK budget
+
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -60,6 +60,13 @@
+  * 80 MiB cache. A long sequential reread cannot earn the same loan. */
+ enum { FILE_HOT_SLOTS = FILE_MIN_SLOTS + 6 * FILE_WINDOW };
+ static unsigned file_near, file_hot, file_quiet, file_cool;
++/* Mixing scan traffic with protected data in the existing CLOCK needs
++ * no new slots. At the pressure floor a second chance for every page in
++ * a cyclic scan degenerates into FIFO. Keep a moving probation interval
++ * at the tail and rotate the ordinary CLOCK on every eighth admission. */
++static unsigned file_scan, file_calm, file_admit;
++enum { FILE_URGENT_SLOTS = FILE_MIN_SLOTS - FILE_WINDOW };
++static unsigned file_urgent, file_relief;
+ static unsigned file_inflight;
+
+ struct file_load {
+@@ -415,6 +422,16 @@
+         else file_release_parked();
+         return 1;
+     }
++    /* file_claim appends just before the hand. Preserve the last 31
++     * arrivals for parallel readers. Bound the walk to one window and
++     * use the full CLOCK on an ineligible or unrevokable candidate. */
++    if (file_scan == 2 && bytes && file_limit <= FILE_MIN_SLOTS && file_used > FILE_WINDOW &&
++        (file_admit++ & 7)) {
++        uint16_t id = file_hand;
++        for (unsigned n = 0; n < FILE_WINDOW; ++n) id = file_slots[id - 1].prev;
++        struct file_cache_slot *s = &file_slots[id - 1];
++        if (!s->view->pins && !file_drop(s, 1, bytes, reused)) return 1;
++    }
+     /* Failures cannot be repaired by repeatedly unmapping the same victim.
+      * Retry only entries that still have second-chance credit. */
+     for (unsigned pass = 0; pass <= FILE_WARM; ++pass) {
+@@ -483,6 +500,7 @@
+ static unsigned file_floor(size_t available)
+ {
+     if (available < (256u << 20)) file_hot = file_quiet = 0;
++    if (file_urgent) return FILE_URGENT_SLOTS;
+     return file_hot == 2 ? FILE_HOT_SLOTS : FILE_MIN_SLOTS;
+ }
+
+@@ -493,6 +511,24 @@
+ {
+     unsigned near = file_near;
+     file_near = 0;
++    /* No new loan below the existing hot floor admission threshold.
++     * An emergency contraction persists until two samples above 96 MiB. */
++    if (file_urgent) {
++        if (available < (96u << 20)) file_relief = 0;
++        else if (++file_relief >= 2) {
++            file_urgent = file_relief = 0;
++            if (file_limit >= FILE_URGENT_SLOTS && file_limit < FILE_MIN_SLOTS)
++                file_limit = FILE_MIN_SLOTS;
++        }
++    }
++    if (available >= (320u << 20) || file_limit > FILE_MIN_SLOTS) {
++        file_scan = file_calm = 0;
++    } else if (repeats >= 3 * FILE_WINDOW / 4 && near >= FILE_WINDOW / 2) {
++        if (file_scan < 2) ++file_scan;
++        file_calm = 0;
++    } else if (file_scan < 2 || ++file_calm >= 3) {
++        file_scan = file_calm = 0;
++    }
+     if (file_cool) {
+         --file_cool;
+         file_hot = file_quiet = 0;
+@@ -597,7 +633,7 @@
+                 file_hand = s->next;
+                 size_t pos = (size_t)s->index * FILE_BLOCK;
+                 if (v->pins || v->fd < 0 || pos + FILE_BLOCK > v->payload) continue;
+-                if (s->credit) { --s->credit; continue; }
++                if (s->credit && floor != FILE_URGENT_SLOTS) { --s->credit; continue; }
+                 if (v != checked) {
+                     if (!checks) break;
+                     --checks;
+@@ -636,9 +672,19 @@
+     struct timespec ts;
+     file_hot = file_quiet = file_near = 0;
+     file_cool = 4;
+-    if ((parked_head || file_used > FILE_MIN_SLOTS) && !clock_gettime(CLOCK_MONOTONIC, &ts)) {
+-        uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + 2000000;
+-        file_reclaim_idle(0, FILE_MIN_SLOTS, deadline);
++    /* Only an explicit GPU request can shrink a full 32 MiB cache
++     * further. Preserve pins and source checks, waive CLOCK credit for
++     * this one bounded pass. Never compound the reduction. */
++    if (request >= (16u << 20) && available < (64u << 20) &&
++        (available <= request || available - request < (16u << 20)) &&
++        file_used > FILE_URGENT_SLOTS && file_used <= FILE_MIN_SLOTS) {
++        file_urgent = 1;
++        file_relief = 0;
++    }
++    unsigned target = file_urgent ? FILE_URGENT_SLOTS : FILE_MIN_SLOTS;
++    if ((parked_head || file_used > target) && !clock_gettime(CLOCK_MONOTONIC, &ts)) {
++        uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + 2000000;
++        file_reclaim_idle(0, target, deadline);
+     }
+     errno = saved;
+ }
+@@ -1092,6 +1138,9 @@
+     file_close(v);
+     if (!--file_views) {
+         file_hot = file_near = file_quiet = 0;
++        file_scan = file_calm = file_admit = 0;
++        file_urgent = file_relief = 0;
++        if (file_limit >= FILE_URGENT_SLOTS && file_limit < FILE_MIN_SLOTS) file_limit = FILE_MIN_SLOTS;
+         while (parked_head) file_release_parked();
+     }
+     for (unsigned i = 0; (size_t)i * FILE_BLOCK < v->size; ++i) {

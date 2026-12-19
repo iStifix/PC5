@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 04:15:00 +0700
+Subject: [PATCH] Wine: Measure physical swap I/O time directly on the native path
+
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -766,6 +766,47 @@
+     }
+ }
+
++/* Called after the allocator snapshots released their locks. This
++ * title-loop probe never walks fragmented extents, enters the VM, or
++ * changes the number or units of existing memory_stats counters. */
++static void pc5_pager_report(const PwWineDmemStats *d)
++{
++    int saved = errno;
++    unsigned seq = CACHE_GET(private_io_seq);
++    if (!(seq & 1)) {
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        uint64_t reads = CACHE_GET(private_read_calls), writes = CACHE_GET(private_write_calls);
++        uint64_t in = CACHE_GET(private_read_bytes), out = CACHE_GET(private_write_bytes);
++        uint64_t r_ns = CACHE_GET(private_read_time.ns), w_ns = CACHE_GET(private_write_time.ns);
++        uint64_t r_max = CACHE_GET(private_read_time.max_ns), w_max = CACHE_GET(private_write_time.max_ns);
++        uint64_t r_bad = CACHE_GET(private_read_time.bad), w_bad = CACHE_GET(private_write_time.bad);
++        uint64_t clock_bad = CACHE_GET(private_clock_bad), hits = CACHE_GET(private_read_hits);
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        if (seq == CACHE_GET(private_io_seq) && (reads || writes)) {
++#define PC5_U64(v) ((unsigned long long)(v))
++            fprintf(stderr, "wine-ps5: swap_io pread_calls=%llu pread_bytes=%llu pread_us=%llu pread_max_us=%llu"
++                    " pread_bad=%llu pwrite_calls=%llu pwrite_bytes=%llu pwrite_us=%llu pwrite_max_us=%llu"
++                    " pwrite_bad=%llu window_hits=%llu clock_bad=%llu\n",
++                    PC5_U64(reads), PC5_U64(in), PC5_U64(r_ns / 1000), PC5_U64(r_max / 1000), PC5_U64(r_bad),
++                    PC5_U64(writes), PC5_U64(out), PC5_U64(w_ns / 1000), PC5_U64(w_max / 1000), PC5_U64(w_bad),
++                    PC5_U64(hits), PC5_U64(clock_bad));
++#undef PC5_U64
++        }
++    }
++#ifdef __PROSPERO__
++    extern int sceKernelAvailableFlexibleMemorySize(size_t *);
++    size_t pool = sceKernelGetDirectMemorySize(), largest = 0, flex = 0;
++    if (pool && !largest_free_block(pool, &largest) && largest <= pool &&
++        !sceKernelAvailableFlexibleMemorySize(&flex))
++        fprintf(stderr, "wine-ps5: pool direct_kib=%zu largest_kib=%zu flex_kib=%zu dmem_kib=%llu file_kib=%llu\n",
++                pool >> 10, largest >> 10, flex >> 10, (unsigned long long)(d->backed_bytes >> 10),
++                (unsigned long long)(CACHE_GET(cache_bytes) >> 10));
++#else
++    (void)d;
++#endif
++    errno = saved;
++}
++
+ /* For the title's log, as __wine_virtual_stats: direct memory backed now and
+  * at most, its runs and refused calls, the heap's mapped and peak mapped
+  * bytes, then the direct memory backed below 4 GiB now and at most, then
+@@ -784,6 +825,7 @@
+
+     if (state > 0) pw_wine_dmem_stats(&dmem, &dmem_stats);
+     pw_wine_heap_stats(&heap_stats);
++    if (count >= 36) pc5_pager_report(&dmem_stats);
+     if (count >= 13) {
+         static uint64_t reported;
+         uint64_t saves = CACHE_GET(private_saves), errors = CACHE_GET(private_errors);
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -10,6 +10,7 @@
+ #include <unistd.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <time.h>
+
+ extern int __real_open(const char *, int, ...);
+ extern int __real_close(int);
+@@ -53,6 +54,45 @@
+     if (i < PC5_READ_PAGES) pc5_window.valid &= ~(1u << i);
+ }
+
++/* One VM writer. Publish each completed syscall as a consistent set of
++ * counters. Readers can skip a torn snapshot without stalling the pager. */
++struct pc5_io_timing {
++    uint64_t ns, max_ns, bad;
++};
++static struct pc5_io_timing private_read_time, private_write_time;
++static uint64_t private_write_calls, private_write_bytes, private_clock_bad;
++static unsigned private_io_seq;
++
++static inline uint64_t pc5_io_stamp(void)
++{
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
++    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
++}
++
++static inline void pc5_io_complete(struct pc5_io_timing *time, uint64_t started, uint64_t ended,
++                                   ssize_t transferred, size_t requested)
++{
++    const unsigned seq = __atomic_load_n(&private_io_seq, __ATOMIC_RELAXED);
++    __atomic_store_n(&private_io_seq, seq + 1, __ATOMIC_RELAXED);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    uint64_t *calls = time == &private_read_time ? &private_read_calls : &private_write_calls;
++    uint64_t *bytes = time == &private_read_time ? &private_read_bytes : &private_write_bytes;
++    PRIVATE_TICK(*calls);
++    if (transferred > 0)
++        __atomic_store_n(bytes, __atomic_load_n(bytes, __ATOMIC_RELAXED) + (uint64_t)transferred, __ATOMIC_RELAXED);
++    if (transferred != (ssize_t)requested) PRIVATE_TICK(time->bad);
++    if (!started || ended < started) {
++        PRIVATE_TICK(private_clock_bad);
++    } else {
++        uint64_t ns = ended - started;
++        __atomic_store_n(&time->ns, __atomic_load_n(&time->ns, __ATOMIC_RELAXED) + ns, __ATOMIC_RELAXED);
++        if (ns > __atomic_load_n(&time->max_ns, __ATOMIC_RELAXED))
++            __atomic_store_n(&time->max_ns, ns, __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&private_io_seq, seq + 2, __ATOMIC_RELEASE);
++}
++
+ static int pc5_write_run(unsigned slot, const void *page, unsigned count)
+ {
+     if (pc5_swap_fd < 0) {
+@@ -70,7 +110,10 @@
+     /* A failed batch may still have rewritten a prefix. */
+     if (pc5_window.valid)
+         for (unsigned i = 0; i < count; ++i) pc5_invalidate_read(slot + i);
+-    if (pwrite(pc5_swap_fd, page, bytes, (off_t)slot * PC5_CODEC_BYTES) != (ssize_t)bytes) return -1;
++    uint64_t started = pc5_io_stamp();
++    ssize_t written = pwrite(pc5_swap_fd, page, bytes, (off_t)slot * PC5_CODEC_BYTES);
++    pc5_io_complete(&private_write_time, started, pc5_io_stamp(), written, bytes);
++    if (written != (ssize_t)bytes) return -1;
+     if (slot + count > pc5_window.high) pc5_window.high = slot + count;
+     /* Preserve the existing telemetry unit of physical pages written. */
+     __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
+@@ -125,11 +168,9 @@
+ static int pc5_read_run(unsigned first, void *dst, unsigned count)
+ {
+     size_t bytes = (size_t)count * PC5_CODEC_BYTES;
+-    ssize_t got = pread(pc5_swap_fd, dst, bytes, (off_t)first * PC5_CODEC_BYTES);
+-    PRIVATE_TICK(private_read_calls);
+-    if (got > 0) __atomic_store_n(&private_read_bytes,
+-                                  __atomic_load_n(&private_read_bytes, __ATOMIC_RELAXED) + (uint64_t)got,
+-                                  __ATOMIC_RELAXED);
++    uint64_t started = pc5_io_stamp();
++    ssize_t got = pread(pc5_swap_fd, dst, bytes, (off_t)first * PC5_CODEC_BYTES);
++    pc5_io_complete(&private_read_time, started, pc5_io_stamp(), got, bytes);
+     return got == (ssize_t)bytes ? 0 : -1;
+ }
+

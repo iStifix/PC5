@@ -478,6 +478,18 @@ int main(void)
     read_write();
     batched_io();
     read_window();
+    assert(private_read_calls && private_write_calls && private_read_bytes && private_write_bytes);
+    assert(private_read_time.bad && private_write_time.bad && !(private_io_seq & 1));
+    assert(private_read_time.ns >= private_read_time.max_ns);
+    assert(private_write_time.ns >= private_write_time.max_ns);
+    uint64_t calls = private_write_calls, bytes = private_write_bytes;
+    uint64_t ns = private_write_time.ns, errors = private_write_time.bad, clocks = private_clock_bad;
+    pc5_io_complete(&private_write_time, 100, 300, 16, 16);
+    pc5_io_complete(&private_write_time, 300, 200, 8, 16);
+    pc5_io_complete(&private_write_time, 0, 400, -1, 16);
+    assert(private_write_calls == calls + 3 && private_write_bytes == bytes + 24);
+    assert(private_write_time.bad == errors + 2 && private_clock_bad == clocks + 2);
+    assert(private_write_time.ns == ns + 200 && private_write_time.max_ns >= 200 && !(private_io_seq & 1));
     assert(!rmdir(directory));
     puts("Wine private store: real unlinked I/O, CRC, short reads/writes, range retry and reuse passed");
 }

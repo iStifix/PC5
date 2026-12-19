@@ -655,6 +655,72 @@ static void test_hot_floor(unsigned char *base, int fd, const char *file)
     puts("hot file floor: 40 MiB repeat pass without I/O, hysteresis and bounded GPU reclaim passed");
 }
 
+static void test_scan_pressure(unsigned char *base, int fd, const char *file)
+{
+    enum { SLOTS = 180, PASSES = 8 };
+    const size_t mib = 1u << 20;
+    file_limit = FILE_MIN_SLOTS;
+    file_cool = file_recent = 0;
+    available = 148 * mib;
+    cache_misses = (cache_misses + FILE_WINDOW - 1) / FILE_WINDOW * FILE_WINDOW;
+    last_refaults = cache_refaults;
+    struct file_cache_view *v = __wine_ps5_file_begin(base, SLOTS * FILE_BLOCK, 0, fd, file);
+    assert(v);
+    uint64_t before = 0;
+    for (unsigned pass = 0; pass < PASSES + 2; ++pass) {
+        if (pass == 2) before = cache_misses;
+        for (unsigned i = 0; i < SLOTS; ++i) {
+            unsigned char *p = base + i * FILE_BLOCK;
+            assert(!__wine_ps5_file_fault(v, p));
+            assert(p[1] == i + 1 && p[FILE_BLOCK - 1] == i + 1);
+            assert(file_limit == FILE_MIN_SLOTS && cache_bytes <= FILE_MIN_SLOTS * FILE_BLOCK);
+        }
+        check_clock();
+    }
+    assert(cache_misses - before < (uint64_t)SLOTS * PASSES * 3 / 4);
+    assert(file_scan == 2 && file_used == FILE_MIN_SLOTS);
+    printf("file scan: %llu reads for %u requests in 32 MiB\n",
+           (unsigned long long)(cache_misses - before), SLOTS * PASSES);
+    for (unsigned n = 0; n < 3; ++n) {
+        file_near = 0;
+        assert(file_sample_floor(available, 0) == FILE_MIN_SLOTS);
+        assert(file_scan == (n == 2 ? 0u : 2u));
+    }
+
+    for (unsigned i = 0; i < file_initialized; ++i)
+        if (file_slots[i].view) file_slots[i].credit = FILE_WARM;
+    __wine_ps5_file_gpu_pressure(16 * mib, 32 * mib);
+    assert(!file_urgent && file_used == FILE_MIN_SLOTS);
+    available = 29 * mib;
+    ++v->pins;
+    __wine_ps5_file_gpu_pressure(16 * mib + 128, available);
+    assert(file_urgent && file_used == FILE_MIN_SLOTS);
+    --v->pins;
+    ++v->changed.tv_sec;
+    __wine_ps5_file_gpu_pressure(16 * mib + 128, available);
+    assert(file_used == FILE_MIN_SLOTS);
+    --v->changed.tv_sec;
+    for (unsigned i = 0; i < 8 && file_used > FILE_URGENT_SLOTS; ++i)
+        __wine_ps5_file_gpu_pressure(16 * mib + 128, available);
+    assert(file_limit == FILE_URGENT_SLOTS && file_used == FILE_URGENT_SLOTS);
+    assert(cache_bytes == 24 * mib && count * PAGE == (int)cache_bytes);
+    __wine_ps5_file_gpu_pressure(16 * mib + 128, 0);
+    assert(file_used == FILE_URGENT_SLOTS);
+    for (unsigned i = 0; i < SLOTS; ++i) {
+        unsigned char *p = base + i * FILE_BLOCK;
+        assert(!__wine_ps5_file_fault(v, p) && p[1] == i + 1);
+        assert(cache_bytes <= 24 * mib);
+    }
+    assert(file_sample_floor(96 * mib, 0) == FILE_URGENT_SLOTS);
+    assert(file_sample_floor(95 * mib, 0) == FILE_URGENT_SLOTS);
+    assert(file_sample_floor(96 * mib, 0) == FILE_URGENT_SLOTS);
+    assert(file_sample_floor(96 * mib, 0) == FILE_MIN_SLOTS);
+    assert(file_limit == FILE_MIN_SLOTS && cache_bytes == 24 * mib);
+    __wine_ps5_file_end(v);
+    assert(!file_scan && !file_urgent && !count && !file_used && !cache_bytes);
+    check_clock();
+}
+
 int main(void)
 {
     test_budget();
@@ -794,6 +860,7 @@ int main(void)
     test_reader_saturation(fd, file);
     test_commit_pressure(base, fd, file);
     test_hot_floor(base, fd, file);
+    test_scan_pressure(base, fd, file);
     struct timespec when[2] = {{.tv_sec = 100}, {.tv_sec = 100, .tv_nsec = 1}};
     assert(!futimens(fd, when));
     view = __wine_ps5_file_begin(base, LENGTH, 0, fd, file);

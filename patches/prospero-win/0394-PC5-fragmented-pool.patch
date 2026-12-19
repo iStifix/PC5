@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] ntdll: budget fragmented direct memory from the native extent query
+
+Bound foreground sampling at the current request margin. Protect the newest refaults and time a low-water sample outside VM locks.
+---
+diff --git a/wine/patches/1204-ntdll-fragmented-pool.patch b/wine/patches/1204-ntdll-fragmented-pool.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1204-ntdll-fragmented-pool.patch
+@@ -0,0 +1,114 @@
++Subject: [PATCH] ntdll: budget fragmented direct memory from the native extent query
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3751,7 +3751,7 @@
++ extern int __wine_ps5_batch_end(void);
++ extern int __wine_ps5_save_rw( void *addr );
++ extern int __wine_ps5_load_rw( void *addr );
++-extern SIZE_T __wine_ps5_pool_available( SIZE_T threshold, SIZE_T *capacity );
+++extern SIZE_T __wine_ps5_pool_available( SIZE_T threshold, SIZE_T *capacity, SIZE_T *extent );
++ 
++ static void ps5_queue_page( const void *page )
++ {
++@@ -3940,7 +3940,7 @@
++         SIZE_T reserve;
++         ps5_check_ns = start + 250000000;
++         ps5_idle_debt = 0;
++-        ps5_idle_available = __wine_ps5_pool_available( ps5_peak_gpu + ((SIZE_T)2 << 30), &pool );
+++        ps5_idle_available = __wine_ps5_pool_available( ps5_peak_gpu + ((SIZE_T)2 << 30), &pool, NULL );
++         if (!pool) goto unlock;
++         /* A temporary allocation replaces its predecessor after overlap.
++          * Hold a burst margin, and keep the observed peak long enough to
++@@ -4031,7 +4031,7 @@
++     {
++         /* A CPU commit is not a request for the largest previous GPU
++          * buffer. Charge only a modest reserve under physical pressure. */
++-        available = __wine_ps5_pool_available( (SIZE_T)512 << 20, &pool );
+++        available = __wine_ps5_pool_available( (SIZE_T)512 << 20, &pool, NULL );
++         if (!pool || available >= pool / 64) { ps5_goal = 0; return; }
++         ps5_goal = pool / 64 - available;
++         ps5_next_check = 8;
++@@ -4060,14 +4060,16 @@
++     struct timespec begin, now;
++     sigset_t sigset;
++     SIZE_T pool, free_bytes, target, goal, reclaimed = 0, scanned = 0, attempts = 0;
++-    ULONG64 restored, errors, hot_before;
++-    BOOL urgent;
+++    ULONG64 restored, errors, hot_before = 0, sampled = 0;
+++    SIZE_T extent = 0;
+++    BOOL urgent, tight, report = FALSE;
+++    static unsigned int probes;
++     unsigned int stalled = 0, n, count;
++     int saved = errno;
++     if (bytes < (16u << 20) || bytes > ((ULONG64)1 << 36)) return;
++     if (clock_gettime( CLOCK_MONOTONIC, &begin )) return;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-    free_bytes = __wine_ps5_pool_available( bytes + ((SIZE_T)2 << 30), &pool );
+++    free_bytes = __wine_ps5_pool_available( bytes, &pool, &extent );
++     if (!pool || bytes >= pool || ps5_walking) goto done;
++     if (bytes >= ps5_peak_gpu)
++         ps5_peak_until = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + 120000000000ULL;
++@@ -4078,10 +4080,23 @@
++     /* Small allocations that fit must not pay for a historical peak.
++      * Budget surplus in the title loop, separate from the allocation. */
++     if (free_bytes >= bytes + pool / 192) goto done;
++-    urgent = free_bytes < bytes;
+++    /* Aggregate free bytes may fit while no single extent can. Keep a
+++     * small physical margin for concurrent page-ins during split mapping.
+++     * Honour refault backoff on this path. The emergency case remains
+++     * available only for a real shortage. */
+++    tight = free_bytes >= bytes && extent < bytes && free_bytes - bytes < pool / 768;
+++    urgent = free_bytes < bytes || tight;
+++    if (probes < 32)
+++    {
+++        ++probes;
+++        report = TRUE;
+++        sampled = ps5_uma_now();
+++    }
++     __wine_ps5_file_gpu_pressure( bytes, free_bytes );
+++    if (free_bytes >= bytes) target = bytes + pool / (tight ? 768 : 192);
++     if (target <= free_bytes || (ps5_depth <= 4096 && (!urgent || ps5_recent_count <= PS5_HOT_KEEP))) goto done;
++-    if (!urgent && (ps5_cooldown || ps5_uma_now() < ps5_backoff_ns)) goto done;
+++    if (free_bytes >= bytes && (ps5_cooldown || ps5_uma_now() < ps5_backoff_ns)) goto done;
+++    if (tight && ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + 2000000) goto done;
++     ps5_foreground = 1;
++     goal = target - free_bytes;
++     hot_before = ps5_urgent_out;
++@@ -4100,7 +4115,7 @@
++         else if (++stalled == 256) break;
++         if (ps5_fault_errors != errors || clock_gettime( CLOCK_MONOTONIC, &now )) break;
++         elapsed = (now.tv_sec - begin.tv_sec) * 1000000000ULL + now.tv_nsec - begin.tv_nsec;
++-        if (elapsed >= (free_bytes < bytes ? 1000000000ULL : 8000000ULL)) break;
+++        if (elapsed >= (free_bytes < bytes ? 1000000000ULL : tight ? 2000000ULL : 8000000ULL)) break;
++         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++         if (ps5_in - restored > (reclaimed / host_page_size) / 2 + PS5_CLUSTER) break;
++@@ -4109,15 +4124,21 @@
++     ps5_foreground = 0;
++     ps5_goal = 0;
++     ps5_refault_feedback();
+++done:
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++-    if (reclaimed || free_bytes < bytes)
+++    if (report)
+++    {
+++        ULONG64 t0 = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec, t1 = ps5_uma_now();
+++        fprintf( stderr, "wine-ps5: UMA probe bytes=%zu available=%zu largest=%zu query_us=%llu total_us=%llu saved_kib=%zu hot_out=%llu\n",
+++                 (size_t)bytes, (size_t)free_bytes, (size_t)extent,
+++                 (unsigned long long)(sampled >= t0 ? (sampled - t0) / 1000 : 0),
+++                 (unsigned long long)(t1 >= t0 ? (t1 - t0) / 1000 : 0),
+++                 (size_t)(reclaimed >> 10), (unsigned long long)hot_before );
+++    }
+++    if (reclaimed || (scanned && free_bytes < bytes))
++         fprintf( stderr, "wine-ps5: UMA request_kib=%zu available_kib=%zu target_kib=%zu scanned=%zu saved_kib=%zu hot_out=%llu\n",
++                  (size_t)(bytes >> 10), (size_t)(free_bytes >> 10), (size_t)(target >> 10),
++                  (size_t)scanned, (size_t)(reclaimed >> 10), (unsigned long long)hot_before );
++-    errno = saved;
++-    return;
++-done:
++-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     errno = saved;
++ }
++ 
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1156,7 +1156,7 @@
+ /* Kernel free intervals already reflect every Wine and GPU allocation.
+  * Stop at the requested threshold. No addition of the Vulkan heap sizes.
+  * Leave metadata for distant, non-coalescing restores and live requests. */
+-size_t __wine_ps5_pool_available(size_t threshold, size_t *capacity)
++size_t __wine_ps5_pool_available(size_t threshold, size_t *capacity, size_t *extent)
+ {
+     PwWineDmemStats usage;
+     *capacity = 0;
+@@ -1166,5 +1166,11 @@
+     size_t pool = sceKernelGetDirectMemorySize(), largest = 0;
+     if (!pool || largest_free_block(pool, &largest)) return 0;
+     *capacity = pool;
++    if (extent) {
++        /* Foreground only cares about the request and the recovery margin.
++         * Stop counting once those fit, even after a large historic peak. */
++        *extent = largest;
++        threshold += pool / 192;
++    }
+     return largest >= threshold ? largest : free_bytes_until(pool, threshold);
+ }
