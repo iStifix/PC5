@@ -6,14 +6,16 @@
 #include <assert.h>
 #define __real_open open
 #define __real_close close
+#define __real_unlink unlink
 #include "pw_wine_dmem_ps5.c"
 
-enum { OK, ALLOC_FAIL, TEMP_FAIL, UNMAP_FAIL, FIXED_FAIL, RELEASE_FAIL, WRONG_ADDRESS };
+enum { OK, ALLOC_FAIL, TEMP_FAIL, UNMAP_FAIL, FIXED_FAIL, RELEASE_FAIL, WRONG_ADDRESS, COMPAT_ONLY };
 static int fault, physical;
 static int64_t used;
 static void *alias;
 static unsigned attempts, publications;
 static unsigned char dirty[16 * PAGE];
+static const unsigned char *expected;
 
 int sceKernelReserveVirtualRange(void **p, size_t bytes, int flags, size_t alignment)
 {
@@ -34,18 +36,19 @@ int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, 
 }
 int sceKernelMapDirectMemory(void **p, size_t bytes, int prot, int flags, int64_t offset, size_t alignment)
 {
-    assert(dmem.lock && alignment == PAGE && prot == (PROT_READ | PROT_WRITE) && !alias);
+    assert(dmem.lock && alignment == PAGE && !alias);
+    assert(prot == CPU_READ_WRITE || (!flags && prot == CPU_GPU_READ_WRITE));
     if (!flags) {
         assert(!*p);
-        if (fault == TEMP_FAIL || fault == RELEASE_FAIL) {
+        if (fault == TEMP_FAIL || fault == RELEASE_FAIL || (fault == COMPAT_ONLY && prot == CPU_READ_WRITE)) {
             *p = MAP_FAILED;
-            return -1;
+            return (int)0x80020016;
         }
     } else {
         assert(flags == KERNEL_FIXED && *p);
         unsigned char check[16 * PAGE];
         assert(pread(physical, check, bytes, offset) == (ssize_t)bytes);
-        for (size_t i = 0; i < bytes; i++) assert(check[i] == 0);
+        for (size_t i = 0; i < bytes; i++) assert(check[i] == (expected ? expected[i] : 0));
         ++publications;
         if (fault == FIXED_FAIL) return -1;
         if (fault == WRONG_ADDRESS) {
@@ -53,7 +56,7 @@ int sceKernelMapDirectMemory(void **p, size_t bytes, int prot, int flags, int64_
             *p = NULL;
         }
     }
-    *p = mmap(*p, bytes, prot, MAP_SHARED | (flags ? MAP_FIXED : 0), physical, offset);
+    *p = mmap(*p, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | (flags ? MAP_FIXED : 0), physical, offset);
     assert(*p != MAP_FAILED);
     if (!flags) alias = *p;
     else {
@@ -80,11 +83,46 @@ int sceKernelReleaseDirectMemory(int64_t offset, size_t bytes)
     used -= bytes;
     return 0;
 }
-size_t sceKernelGetDirectMemorySize(void) { return 32 * PAGE; }
+static size_t pool = (size_t)12 << 30, largest_extent;
+static unsigned polls;
+static int fail_poll;
+size_t sceKernelGetDirectMemorySize(void) { return pool; }
 int sceKernelAvailableDirectMemorySize(int64_t start, int64_t end, size_t alignment, int64_t *at, size_t *bytes)
 {
-    (void)start; (void)end; (void)alignment; (void)at; (void)bytes;
-    return -1;
+    assert(!start && (size_t)end == pool && alignment == PAGE);
+    ++polls;
+    *at = 0;
+    *bytes = largest_extent;
+    errno = ENOMEM;
+    return fail_poll;
+}
+
+static void test_pressure(void)
+{
+    const size_t window = 16u << 20, high = (size_t)8 << 30, low = 1536u << 20, band = 256u << 20;
+    largest_extent = high + PAGE;
+    errno = EDOM;
+    assert(!__wine_ps5_private_pressure(PAGE) && polls == 1 && errno == EDOM);
+    largest_extent = high;
+    for (size_t n = PAGE; n < window; n += PAGE)
+        assert(!__wine_ps5_private_pressure(PAGE) && polls == 1);
+    assert(__wine_ps5_private_pressure(PAGE) == 1 && polls == 2);
+    largest_extent = high + band - PAGE;
+    assert(__wine_ps5_private_pressure(window + 1) == 1 && polls == 3);
+    largest_extent += PAGE;
+    assert(!__wine_ps5_private_pressure(window) && polls == 4);
+    largest_extent = low;
+    assert(__wine_ps5_private_pressure(window) == 2);
+    largest_extent = low + band - PAGE;
+    assert(__wine_ps5_private_pressure(window) == 2);
+    largest_extent += PAGE;
+    assert(__wine_ps5_private_pressure(window) == 1);
+    fail_poll = 1;
+    largest_extent = pool;
+    assert(__wine_ps5_private_pressure(window) == 1 && errno == EDOM);
+    fail_poll = 0;
+    assert(!__wine_ps5_private_pressure(window));
+    assert(polls == 9 && errno == EDOM);
 }
 static void *race(void *addr)
 {
@@ -101,7 +139,19 @@ int main(void)
     assert(!pw_wine_dmem_init(&dmem, &ops, runs, RUNS, 1));
     assert(!pw_wine_dmem_add_region(&dmem, (uintptr_t)base, 32 * PAGE, 1));
     assert(__wine_ps5_zero_commit(base, PAGE) == -1);
+    assert(!__wine_ps5_can_defer(base, PAGE));
+    assert(!__wine_ps5_private_pressure(PAGE) && !polls);
     state = 1;
+    test_pressure();
+    assert(__wine_ps5_can_defer(base, 32 * PAGE));
+    assert(!__wine_ps5_can_defer(base + 1, PAGE));
+    assert(!__wine_ps5_can_defer(base, 33 * PAGE));
+    assert(!__wine_ps5_can_defer(base, 0));
+    dmem.run_capacity = 63;
+    assert(!__wine_ps5_can_defer(base, 32 * PAGE));
+    dmem.run_capacity = 64;
+    assert(__wine_ps5_can_defer(base, 32 * PAGE));
+    dmem.run_capacity = RUNS;
     assert(__wine_ps5_zero_commit(base + 1, PAGE) == -1);
     assert(__wine_ps5_zero_commit(base, PAGE - 1) == -1);
     assert(__wine_ps5_zero_commit(base, 17 * PAGE) == -1);
@@ -128,6 +178,13 @@ int main(void)
     assert(__wine_ps5_zero_commit(base + PAGE, PAGE) == -1);
     assert(__wine_ps5_zero_commit(base + 16 * PAGE, 2 * PAGE) == -1);
     assert(!pw_wine_dmem_adopt(&dmem, (uintptr_t)base + 20 * PAGE, PAGE));
+    assert(__wine_ps5_can_defer(base, PAGE));
+    assert(!__wine_ps5_can_defer(base, 2 * PAGE));
+    assert(!__wine_ps5_can_defer(base + 2 * PAGE, PAGE));
+    assert(!__wine_ps5_can_defer(base + 16 * PAGE, 2 * PAGE));
+    assert(__wine_ps5_can_defer(base + 17 * PAGE, 3 * PAGE));
+    assert(!__wine_ps5_can_defer(base + 17 * PAGE, 4 * PAGE));
+    assert(!__wine_ps5_can_defer(base + 20 * PAGE, PAGE));
     assert(__wine_ps5_zero_commit(base + 20 * PAGE, PAGE) == -1);
     dmem.run_capacity = dmem.run_count;
     assert(__wine_ps5_zero_commit(base, PAGE) == -1 && dmem.stats.table_full);
@@ -149,6 +206,38 @@ int main(void)
     assert(!used && !dmem.run_count && !dmem.stats.backed_bytes);
     /* Adjacent physical blocks coalesced into one release. */
     assert(dmem.stats.allocations == dmem.stats.releases + 1);
+    assert(zero_events[ZERO_REGION].count && zero_events[ZERO_FULL].count);
+    assert(zero_events[ZERO_OVERLAP].count && zero_events[ZERO_CALLER].count);
+    assert(zero_events[ZERO_ALLOC].count && zero_events[ZERO_FIXED].count);
+    assert(zero_events[ZERO_ALIAS].rc == 0x80020016u && zero_events[ZERO_COMPAT].count);
+    assert(zero_events[ZERO_ALIAS].protection == CPU_READ_WRITE);
+    assert(zero_events[ZERO_COMPAT].protection == CPU_GPU_READ_WRITE);
+    assert(zero_events[ZERO_TARGET].count && zero_events[ZERO_UNMAP].count && zero_events[ZERO_RELEASE].count);
+    assert(__wine_ps5_restore_commit(base, NULL, PAGE) == -1);
+    assert(__wine_ps5_restore_commit(base, base - 1, PAGE) == -1);
+    assert(__wine_ps5_restore_commit(base, base + 1, PAGE) == -1);
+    static unsigned char snapshot[16 * PAGE];
+    for (size_t i = 0; i < sizeof(snapshot); ++i) snapshot[i] = (unsigned char)(i * 53 + 1);
+    expected = snapshot;
+    fault = FIXED_FAIL;
+    assert(__wine_ps5_restore_commit(base, snapshot, PAGE) == -1);
+    assert(!used && !dmem.run_count && !dmem.stats.backed_bytes);
+    fault = COMPAT_ONLY;
+    prior = publications;
+    assert(!__wine_ps5_restore_commit(base, snapshot, sizeof(snapshot)));
+    assert(!memcmp(base, snapshot, sizeof(snapshot)-1) && base[sizeof(snapshot)-1] == 42);
+    assert(map_protection == CPU_READ_WRITE && zero_events[ZERO_RECOVERED].count == 1);
+    assert(publications == prior + 1 && dmem.stats.backed_bytes == sizeof(snapshot));
+    assert(__wine_ps5_restore_commit(base, snapshot, PAGE) == -1);
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, sizeof(snapshot), 0));
+    expected = NULL;
+    assert(!__wine_ps5_zero_commit(base, PAGE));
+    assert(!base[0] && base[PAGE-1] == 42 && zero_events[ZERO_RECOVERED].count == 2);
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, PAGE, 0));
+    assert(!used && !dmem.run_count && !dmem.stats.backed_bytes);
+    zero_report();
+    zero_report();
+    assert(zero_events[ZERO_RECOVERED].reported == 2);
     assert(!munmap(raw, 33 * PAGE) && !close(physical));
-    puts("Wine pre-zeroed 16-256 KiB, rejected overlaps, recovered aliases and published once to 16 callers");
+    puts("Wine initialized 16-256 KiB, rejected overlaps, restored contents and published once to 16 callers");
 }

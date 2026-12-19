@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: pin host buffers and preserve closed private pages under pressure
+
+Evict only on explicit NOACCESS after validating the whole native page.
+Restore before changing permissions. Forget on decommit, release or
+replacement. MEM_RESET can discard data directly without storing it.
+---
+diff --git a/wine/patches/1196-ntdll-cold-private-pages.patch b/wine/patches/1196-ntdll-cold-private-pages.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1196-ntdll-cold-private-pages.patch
+@@ -0,0 +1,293 @@
++Subject: [PATCH] Wine: pin host buffers and preserve closed private pages under pressure
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -287,6 +287,11 @@
++ extern void *__wine_ps5_mmap( void *addr, size_t len, int prot, int flags, int fd, off_t off );
++ extern int __wine_ps5_munmap( void *addr, size_t len );
++ extern int __wine_ps5_mprotect( void *addr, size_t len, int prot );
+++extern int __wine_ps5_closed_range( const void *addr, size_t bytes, int op );
+++/* Set once on the first successful spill. The backing store is authoritative
+++ * even if an intervening mprotect invalidates the host protection cache. */
+++static BOOL ps5_saved_pages;
+++enum { PS5_QUERY, PS5_RESTORE, PS5_DROP };
++ extern int __wine_ps5_prepare_file( void *addr, size_t len );
++ extern void __wine_ps5_dmem_region( void *base, size_t size );
++ extern size_t __wine_ps5_resident_bytes(void);
++@@ -2415,6 +2420,11 @@
++     assert( !((UINT_PTR)start & host_page_mask) );
++     size = ROUND_SIZE( 0, size, host_page_mask );
++ 
+++#ifdef __PROSPERO__
+++    /* The caller has committed to destroying the view. Never let a new
+++     * owner inherit a record, even on failed host unmapping. */
+++    if (ps5_saved_pages) __wine_ps5_closed_range( start, size, PS5_DROP );
+++#endif
++     if (!(size = unmap_area_above_user_limit( start, size ))) return;
++ 
++     end = (char *)start + size;
++@@ -2732,6 +2742,12 @@
++ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
++ {
++ #ifdef __PROSPERO__
+++    if (ps5_saved_pages && is_view_valloc( view ) &&
+++        __wine_ps5_closed_range( base, size, PS5_RESTORE ))
+++    {
+++        errno = ENOMEM;
+++        return FALSE;
+++    }
++     /* Resolve outstanding anonymous pages under their original permissions
++      * before replacing protection metadata. Do not issue syscalls on an
++      * ordinary no-op recommit or materialize unrelated neighbour pages. */
++@@ -3599,6 +3615,10 @@
++  * replaces the cache byte. No second VA index or allocation on a fault. */
++ #define PS5_ZERO_PENDING 0x40
++ #define PS5_ZERO_READY 0x43
+++#define PS5_ZERO_PINNED 0x47
+++extern int __wine_ps5_save_closed( void *addr );
+++extern int __wine_ps5_discard_private( void *addr );
+++static UINT_PTR ps5_private_low = ~(UINT_PTR)0, ps5_private_high;
++ #define PS5_ZERO_RW (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE)
++ extern int __wine_ps5_zero_commit( void *addr, size_t bytes );
++ extern int __wine_ps5_can_defer( void *addr, size_t bytes );
++@@ -3627,6 +3647,12 @@
++ 
++     pages = host_prot_pages( base, size );
++     if (!host_prot_matches( pages, PROT_NONE ) || !__wine_ps5_can_defer( base, size )) return FALSE;
+++    /* Publish a conservative envelope for I/O probes. Only the VM owner
+++     * widens it. Ordinary buffers outside it need no mutex or cache walk. */
+++    if ((UINT_PTR)base < __atomic_load_n( &ps5_private_low, __ATOMIC_RELAXED ))
+++        __atomic_store_n( &ps5_private_low, (UINT_PTR)base, __ATOMIC_RELEASE );
+++    if ((UINT_PTR)base + size > __atomic_load_n( &ps5_private_high, __ATOMIC_RELAXED ))
+++        __atomic_store_n( &ps5_private_high, (UINT_PTR)base + size, __ATOMIC_RELEASE );
++     host_prot_store( pages, PS5_ZERO_PENDING );
++     set_page_vprot( base, size, PS5_ZERO_RW );
++     zero_deferred += size;
++@@ -3674,7 +3700,8 @@
++ static BOOL ps5_zero_peer( const void *page, const void *pc, const void **last_page, const void **last_pc )
++ {
++     const unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
++-    if (!entry || *entry != PS5_ZERO_READY || (*last_page == page && *last_pc == pc)) return FALSE;
+++    if (!entry || (*entry != PS5_ZERO_READY && *entry != PS5_ZERO_PINNED) ||
+++        (*last_page == page && *last_pc == pc)) return FALSE;
++     *last_page = page;
++     *last_pc = pc;
++     return TRUE;
++@@ -3710,9 +3737,90 @@
++     if ((UINT_PTR)base + len < (UINT_PTR)base) return 0;
++     if ((UINT_PTR)base >= (UINT_PTR)user_space_limit) return 1;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-    ok = ps5_zero_prepare( base, len );
+++    ok = !(ps5_saved_pages && __wine_ps5_closed_range( base, len, PS5_QUERY )) &&
+++         ps5_zero_prepare( base, len );
+++    if (ok && len && (UINT_PTR)base < ps5_private_high && (UINT_PTR)base + len > ps5_private_low)
+++    {
+++        struct host_prot_range range = host_prot_pages( base, len );
+++        while (range.first < range.last)
+++        {
+++            SIZE_T count = host_prot_span( range.first, range.last );
+++            unsigned char *entry = host_prot_entry( range.first, 0 );
+++            if (entry)
+++            {
+++                SIZE_T i;
+++                for (i = 0; i < count; ++i)
+++                    if (entry[i] == PS5_ZERO_READY) entry[i] = PS5_ZERO_PINNED;
+++            }
+++            range.first += count;
+++        }
+++    }
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     return ok;
+++}
+++
+++/* Never infer that a buffer has left a device or an async I/O request.
+++ * Pin until a real remap, or a protection change permanently removes the
+++ * READY eligibility byte. Only a new physical publication can set READY. */
+++static BOOL ps5_pin_io( const void *base, SIZE_T len )
+++{
+++    UINT_PTR start = (UINT_PTR)base, end = start + len;
+++    if (end < start) return FALSE;
+++    if (!len || start >= __atomic_load_n( &ps5_private_high, __ATOMIC_ACQUIRE ) ||
+++        end <= __atomic_load_n( &ps5_private_low, __ATOMIC_ACQUIRE )) return TRUE;
+++    return __wine_ps5_prepare_host_access( base, len );
+++}
+++
+++static BOOL ps5_uniform_page( char *page, BYTE expected )
+++{
+++    SIZE_T i;
+++    for (i = 0; i < host_page_size; i += page_size)
+++        if (get_page_vprot( page + i ) != expected) return FALSE;
+++    return TRUE;
+++}
+++
+++/* At most 16 pages per request. No scan of the working set, stack
+++ * sampling or temporary protection changes to detect coldness. */
+++static unsigned int ps5_candidates( struct file_view *view, char *base, SIZE_T size, int level )
+++{
+++    unsigned int mask = 0, i;
+++    if (host_page_size != 16384 || ((UINT_PTR)base & host_page_mask) || size < host_page_size ||
+++        !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
+++        (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)) ||
+++        (UINT_PTR)base >= ps5_private_high || (UINT_PTR)base + size <= ps5_private_low ||
+++        __wine_ps5_private_pressure( size ) < level) return 0;
+++    for (i = 0; i < 16 && (i + 1) * host_page_size <= size; ++i)
+++    {
+++        char *page = base + i * host_page_size;
+++        unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
+++        if (entry && *entry == PS5_ZERO_READY && ps5_uniform_page( page, PS5_ZERO_RW ))
+++            mask |= 1u << i;
+++    }
+++    return mask;
+++}
+++
+++static void ps5_save_pages( char *base, unsigned int mask )
+++{
+++    while (mask)
+++    {
+++        char *page = base + __builtin_ctz( mask ) * host_page_size;
+++        mask &= mask - 1;
+++        if (!ps5_uniform_page( page, VPROT_COMMITTED ) ||
+++            !host_prot_matches( host_prot_pages( page, host_page_size ), PROT_NONE )) continue;
+++        if (__wine_ps5_save_closed( page )) break;
+++        ps5_saved_pages = TRUE;
+++    }
+++}
+++
+++static void ps5_discard_pages( char *base, unsigned int mask )
+++{
+++    while (mask)
+++    {
+++        char *page = base + __builtin_ctz( mask ) * host_page_size;
+++        mask &= mask - 1;
+++        if (__wine_ps5_discard_private( page )) break;
+++        host_prot_record( page, host_page_size, PS5_ZERO_PENDING );
+++    }
++ }
++ #endif
++ 
++@@ -3817,7 +3925,8 @@
++              * The caller passes exactly one shared edge per invocation. */
++             host_page = ROUND_ADDR( page, host_page_mask );
++ #ifdef __PROSPERO__
++-            if (ps5_zero_fill( host_page, host_page_size )) return STATUS_NO_MEMORY;
+++            if ((ps5_saved_pages && __wine_ps5_closed_range( host_page, host_page_size, PS5_RESTORE )) ||
+++                ps5_zero_fill( host_page, host_page_size )) return STATUS_NO_MEMORY;
++ #endif
++             if (mprotect_exec( host_page, host_page_size,
++                                get_unix_prot( get_host_page_vprot( host_page ) ) | PROT_READ | PROT_WRITE ))
++@@ -3845,6 +3954,9 @@
++         status = STATUS_NO_MEMORY;
++     if (!status)
++     {
+++#ifdef __PROSPERO__
+++        if (ps5_saved_pages && first < last) __wine_ps5_closed_range( first, last - first, PS5_DROP );
+++#endif
++         clear_committed_pages( base, first, FALSE );
++         clear_committed_pages( last, end, FALSE );
++         set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
++@@ -3954,6 +4066,9 @@
++         if (status) return status;
++     }
++ 
+++#ifdef __PROSPERO__
+++    if (ps5_saved_pages) __wine_ps5_closed_range( view->base, view->size, PS5_DROP );
+++#endif
++     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
++     set_page_vprot( view->base, view->size, 0 );
++     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
++@@ -3999,6 +4114,10 @@
++         }
++     }
++ 
+++#ifdef __PROSPERO__
+++    if (base < host_base && ps5_saved_pages && __wine_ps5_closed_range( base, 1, PS5_RESTORE ))
+++        return STATUS_NO_MEMORY;
+++#endif
++     status = remove_pages_from_view( view, base, size );
++     if (!status)
++     {
++@@ -6879,6 +6998,14 @@
++     BOOL has_write_watch = FALSE;
++     int err = EFAULT;
++ 
+++#ifdef __PROSPERO__
+++    for (i = 0; i < hdr->msg_iovlen; i++)
+++        if (!ps5_pin_io( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len ))
+++        {
+++            errno = EFAULT;
+++            return -1;
+++        }
+++#endif
++     ssize_t ret = recvmsg( fd, hdr, flags );
++     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++ 
++@@ -6927,6 +7054,9 @@
++     if (!size) return TRUE;
++     if (!ptr) return FALSE;
++ 
+++#ifdef __PROSPERO__
+++    if (!ps5_pin_io( ptr, size )) return FALSE;
+++#endif
++     __TRY
++     {
++         volatile const char *p = ptr;
++@@ -6961,6 +7091,9 @@
++     if (!size) return TRUE;
++     if (!ptr) return FALSE;
++ 
+++#ifdef __PROSPERO__
+++    if (!ps5_pin_io( ptr, size )) return FALSE;
+++#endif
++     __TRY
++     {
++         volatile char *p = ptr;
++@@ -7428,6 +7561,17 @@
++     else if (type & MEM_RESET)
++     {
++         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+++#ifdef __PROSPERO__
+++        else if (is_view_valloc( view ))
+++        {
+++            char *first = (char *)ROUND_SIZE( 0, base, host_page_mask );
+++            char *end = (char *)base + size;
+++            unsigned int discard = first < end ? ps5_candidates( view, first, end - first, 1 ) : 0;
+++            if (discard) ps5_discard_pages( first, discard );
+++            else if (!ps5_saved_pages || !__wine_ps5_closed_range( base, size, PS5_QUERY ))
+++                reset_pages( base, size );
+++        }
+++#endif
++         else reset_pages( base, size );
++     }
++     else  /* commit the pages */
++@@ -7853,6 +7997,12 @@
++              * would lose modifications when the cache evicts a block. */
++             if (view->file_cache) status = new_prot == PAGE_READONLY ? STATUS_SUCCESS : STATUS_INVALID_PAGE_PROTECTION;
++             else if (view->growing_file) status = new_prot == old ? STATUS_SUCCESS : STATUS_INVALID_PAGE_PROTECTION;
+++            else if (new_prot == PAGE_NOACCESS)
+++            {
+++                unsigned int cold = ps5_candidates( view, base, size, 2 );
+++                status = set_protection( view, base, size, new_prot );
+++                if (!status && cold) ps5_save_pages( base, cold );
+++            }
++             else
++ #endif
++                 status = set_protection( view, base, size, new_prot );
++diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
++--- a/dlls/ntdll/unix/file.c
+++++ b/dlls/ntdll/unix/file.c
++@@ -7211,7 +7211,13 @@
++     status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
++     if (status && status != STATUS_BAD_DEVICE_TYPE) return status;
++ 
++-    if (!virtual_check_buffer_for_write( buffer, length )) return STATUS_ACCESS_VIOLATION;
+++    if (!virtual_check_buffer_for_write( buffer, length ))
+++    {
+++#ifdef __PROSPERO__
+++        if (!status && needs_close) server_put_unix_fd( unix_handle );
+++#endif
+++        return STATUS_ACCESS_VIOLATION;
+++    }
++ 
++     if (status == STATUS_BAD_DEVICE_TYPE)
++         return server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1038,3 +1038,29 @@
+     errno = saved;
+     return (int)level;
+ }
++
++/* MEM_RESET authorizes discard without retaining a snapshot. Commit
++ * bookkeeping stays with Wine. Only full, sole-owner READY pages qualify. */
++static int discard_private_page(uintptr_t va, int64_t offset, void *unused, PwWineDmemStats *stats)
++{
++    void *target = (void *)va;
++    (void)unused;
++    if (zero_pending.bytes && zero_cleanup(stats)) return -1;
++    if (sceKernelReserveVirtualRange(&target, PAGE, KERNEL_FIXED, PAGE) || (uintptr_t)target != va) return -1;
++    zero_pending.alias = NULL;
++    zero_pending.bytes = PAGE;
++    zero_pending.offset = offset;
++    zero_pending.address = va;
++    zero_pending.protection = 0;
++    (void)zero_cleanup(stats);
++    return 0;
++}
++
++int __wine_ps5_discard_private(void *addr)
++{
++    int saved = errno, rc;
++    if (state <= 0 || !addr) return -1;
++    rc = pw_wine_dmem_spill_page(&dmem, (uintptr_t)addr, NULL, discard_private_page);
++    errno = saved;
++    return rc;
++}

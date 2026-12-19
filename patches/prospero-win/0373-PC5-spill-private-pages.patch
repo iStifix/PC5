@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Revoke a private mapping before taking a stable page snapshot
+
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -569,5 +569,47 @@
+ done:
+     if (status) d->stats.failures++;
+     unlock(d);
+     return status;
+ }
++
++/* Caller holds virtual_mutex and excludes outstanding GPU and I/O users.
++ * Each operation evicts one entire native page. Validate ownership and
++ * reserve the split slot before the adapter can revoke write access. */
++int pw_wine_dmem_spill_page(PwWineDmem *d, uintptr_t address, void *contents,
++                            int (*spill)(uintptr_t, int64_t, void *, PwWineDmemStats *));
++int pw_wine_dmem_spill_page(PwWineDmem *d, uintptr_t address, void *contents,
++                            int (*spill)(uintptr_t, int64_t, void *, PwWineDmemStats *))
++{
++    const size_t bytes = d->ops.page;
++    int status = -1;
++    lock(d);
++    if (!valid(d, address, bytes)) goto done;
++    uint32_t index = first_after(d, address);
++    if (index >= d->run_count) goto done;
++    PwWineDmemRun run = d->runs[index];
++    if (run.address > address || run.offset == PW_WINE_DMEM_CALLER ||
++        end_of(&run) < address + bytes) goto done;
++    size_t left = address - run.address, right = end_of(&run) - address - bytes;
++    /* Each surviving side consumes a record. Keep the original slot
++     * available for a subsequent non-coalescing page restoration. */
++    uint32_t sides = (left != 0) + (right != 0);
++    if (sides > d->run_capacity - d->run_count) {
++        d->stats.table_full++;
++        goto done;
++    }
++    int64_t offset = run.offset + (int64_t)left;
++    if (spill(address, offset, contents, &d->stats)) goto done;
++    /* The snapshot is authoritative from here. All remaining operations
++     * use memory reserved before publication. No fallible callbacks. */
++    if (left) d->runs[index].bytes = left;
++    if (right) {
++        PwWineDmemRun tail = { address + bytes, right, offset + (int64_t)bytes };
++        if (left) insert_at(d, index + 1, tail);
++        else d->runs[index] = tail;
++    } else if (!left) remove_at(d, index);
++    note_backed(d, address, bytes, -1);
++    status = 0;
++done:
++    unlock(d);
++    return status;
++}
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -946,5 +946,55 @@
+ int __wine_ps5_restore_commit(void *addr, const void *contents, size_t bytes)
+ {
+     if (!contents) return -1;
+     return commit_private(addr, contents, bytes);
+ }
++
++extern int pw_wine_dmem_spill_page(PwWineDmem *, uintptr_t, void *,
++                                   int (*)(uintptr_t, int64_t, void *, PwWineDmemStats *));
++
++/* Keep a private alias until the snapshot is complete. A fixed reservation
++ * replaces the target without a vacant-address window. It also revokes
++ * concurrent stores before reading the first byte. Failure before that
++ * point leaves the application's original RW mapping and run untouched. */
++static void *spill_alias_pending;
++static int spill_page(uintptr_t address, int64_t offset, void *contents, PwWineDmemStats *stats)
++{
++    void *alias = NULL, *target = (void *)address;
++    int protection = map_protection;
++    if (spill_alias_pending) {
++        if (sceKernelMunmap(spill_alias_pending, PAGE)) return -1;
++        spill_alias_pending = NULL;
++    }
++    if (zero_pending.bytes && zero_cleanup(stats)) return -1;
++    if (sceKernelMapDirectMemory(&alias, PAGE, protection, 0, offset, PAGE) ||
++        !alias || alias == MAP_FAILED) return -1;
++    if (sceKernelReserveVirtualRange(&target, PAGE, KERNEL_FIXED, PAGE) ||
++        (uintptr_t)target != address) {
++        if (sceKernelMunmap(alias, PAGE)) spill_alias_pending = alias;
++        return -1;
++    }
++    memcpy(contents, alias, PAGE);
++    zero_pending.alias = alias;
++    zero_pending.bytes = PAGE;
++    zero_pending.offset = offset;
++    zero_pending.address = address;
++    zero_pending.protection = protection;
++    /* An error here can delay physical release. Returning failure would
++     * incorrectly discard the only snapshot of an already revoked VA. */
++    (void)zero_cleanup(stats);
++    return 0;
++}
++
++/* The caller supplies one exclusively owned, pinned PAGE of scratch
++ * storage and keeps it alive until it has committed the spill record. */
++int __wine_ps5_spill_commit(void *addr, void *contents)
++{
++    uintptr_t va = (uintptr_t)addr, dest = (uintptr_t)contents;
++    if (state <= 0 || !addr || !contents || (va & (PAGE - 1)) ||
++        va > UINTPTR_MAX - PAGE || dest > UINTPTR_MAX - PAGE ||
++        (dest < va + PAGE && va < dest + PAGE)) return -1;
++    int saved = errno;
++    int result = pw_wine_dmem_spill_page(&dmem, va, contents, spill_page);
++    errno = saved;
++    return result;
++}

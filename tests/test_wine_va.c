@@ -35,6 +35,14 @@ static void *host_addr_space_limit = VA(1024);
 #define user_space_limit host_addr_space_limit
 #define is_view_valloc(v) 1
 #define ps5_zero_prepare(base,size) 1
+enum { PS5_RESTORE = 1 };
+static int ps5_saved_pages, restore_calls, refuse_restore;
+static int __wine_ps5_closed_range(const void *p, size_t bytes, int op)
+{
+    assert(p && bytes && op == PS5_RESTORE);
+    ++restore_calls;
+    return refuse_restore ? -1 : 0;
+}
 static struct reserved_area ranges[16];
 static unsigned used, fixed_queries, upper_queries;
 static int refuse_upper, refuse_probe;
@@ -169,6 +177,18 @@ static void test_uniform_protection(void)
     }
 
     BYTE rw = VPROT_COMMITTED | VPROT_READ | VPROT_WRITE;
+    ps5_saved_pages = refuse_restore = 1;
+    assert(set_vprot(&test_view, base, host_page_size, VPROT_COMMITTED));
+    assert(!restore_calls);
+    protects = 0;
+    assert(!set_vprot(&test_view, base, host_page_size, rw) && errno == ENOMEM);
+    assert(restore_calls == 1 && !protects && get_page_vprot(base) == VPROT_COMMITTED);
+    assert(!set_vprot(&test_view, base + page_size, page_size, VPROT_COMMITTED));
+    assert(restore_calls == 2 && !protects);
+    refuse_restore = 0;
+    assert(set_vprot(&test_view, base, host_page_size, rw));
+    assert(restore_calls == 3 && protects == 1);
+    ps5_saved_pages = 0;
     assert(set_vprot(&test_view, base, host_page_size, VPROT_COMMITTED | VPROT_READ));
     lookups = 0;
     assert(set_vprot(&test_view, base + page_size, host_page_size - page_size, rw));

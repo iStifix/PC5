@@ -19,7 +19,7 @@ def main():
     end = virtual.index("\n}", virtual.index("BOOL host_prot_matches(", start)) + 2
     cache = virtual[start:end].replace("sysconf( _SC_PAGESIZE )", "host_page_size")
     start = virtual.index("#define PS5_ZERO_PENDING")
-    end = virtual.index("\n}", virtual.index("int __wine_ps5_prepare_host_access(", start)) + 2
+    end = virtual.index("\n}", virtual.index("static void ps5_discard_pages(", start)) + 2
     helpers = virtual[start:end]
     with tempfile.TemporaryDirectory(prefix="pc5-zero-") as tmp:
         work = Path(tmp)

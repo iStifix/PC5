@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: check all subpages and distinguish repeated first-touch publications
+
+Pin socket buffers before hand-off. Preserve closed and pinned pages on
+recommit. Keep the single-writer telemetry free of locked RMWs.
+---
+diff --git a/wine/patches/1197-ntdll-private-page-lifetime.patch b/wine/patches/1197-ntdll-private-page-lifetime.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1197-ntdll-private-page-lifetime.patch
+@@ -0,0 +1,139 @@
++Subject: [PATCH] Wine: check all subpages and distinguish repeated first-touch publications
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -2743,6 +2743,7 @@
++ {
++ #ifdef __PROSPERO__
++     if (ps5_saved_pages && is_view_valloc( view ) &&
+++        (vprot != VPROT_COMMITTED || (((UINT_PTR)base | size) & host_page_mask)) &&
++         __wine_ps5_closed_range( base, size, PS5_RESTORE ))
++     {
++         errno = ENOMEM;
++@@ -3639,7 +3640,7 @@
++ {
++     struct host_prot_range pages;
++     static unsigned int reports;
++-    if (size < 1024 * 1024 || (((UINT_PTR)base | size) & host_page_mask) ||
+++    if (host_page_size != 16384 || size < 1024 * 1024 || (((UINT_PTR)base | size) & host_page_mask) ||
++         !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
++         (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)) ||
++         (UINT_PTR)base < 0x100000000ULL || mmap_is_in_reserved_area( base, size ) != 1)
++@@ -3675,14 +3676,37 @@
++  * decommit and competing readers. Commit a short sequential run, falling
++  * back to a single page if the pool is fragmented. Only the demanded
++  * page is mandatory. A previously published page is never re-zeroed. */
+++/* Four Windows protection bytes describe a PS5 page. One unaligned-safe
+++ * scalar load also rejects a partially committed page whose bitwise OR
+++ * happened to look like an ordinary RW page. */
+++static inline BOOL ps5_first_touch_rw( const char *page )
+++{
+++#ifdef _WIN64
+++    size_t idx = (UINT_PTR)page >> page_shift;
+++    const BYTE *leaf;
+++    uint32_t value;
+++    if (host_page_size != 16384 || page_size != 4096 ||
+++        (idx >> pages_vprot_shift) >= pages_vprot_size ||
+++        !(leaf = pages_vprot[idx >> pages_vprot_shift])) return FALSE;
+++    memcpy( &value, leaf + (idx & pages_vprot_mask), sizeof(value) );
+++    return value == 0x01010101u * PS5_ZERO_RW;
+++#else
+++    return get_host_page_vprot( page ) == PS5_ZERO_RW;
+++#endif
+++}
+++
+++/* Versioned retry cookies, never dereferenced. A slot collision evicts
+++ * an old tag but cannot grant unlimited retries on an unchanged page. */
+++static UINT_PTR ps5_retry_tags[4096];
+++
++ static int ps5_zero_fill( char *page, SIZE_T limit )
++ {
++     SIZE_T bytes = host_page_size;
++     if (!ps5_zero_pending( page )) return 0;
++-    if (get_host_page_vprot( page ) != PS5_ZERO_RW) return -1;
+++    if (!ps5_first_touch_rw( page )) return -1;
++     if (ps5_zero_level == 2 && limit > 4 * host_page_size) limit = 4 * host_page_size;
++     while (bytes < limit && bytes < 256 * 1024 && ps5_zero_pending( page + bytes ) &&
++-           get_host_page_vprot( page + bytes ) == PS5_ZERO_RW)
+++           ps5_first_touch_rw( page + bytes ))
++         bytes += host_page_size;
++     if (__wine_ps5_zero_commit( page, bytes ))
++     {
++@@ -3690,6 +3714,15 @@
++         bytes = host_page_size;
++     }
++     host_prot_record( page, bytes, PS5_ZERO_READY );
+++    {
+++        SIZE_T pos;
+++        for (pos = 0; pos < bytes; pos += host_page_size)
+++        {
+++            UINT_PTR va = (UINT_PTR)page + pos;
+++            UINT_PTR *slot = &ps5_retry_tags[(va >> 14) & 4095];
+++            *slot = va | ((*slot + 1) & 0x3fff);
+++        }
+++    }
++     zero_filled += bytes;
++     return 0;
++ }
++@@ -3700,9 +3733,12 @@
++ static BOOL ps5_zero_peer( const void *page, const void *pc, const void **last_page, const void **last_pc )
++ {
++     const unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
++-    if (!entry || (*entry != PS5_ZERO_READY && *entry != PS5_ZERO_PINNED) ||
++-        (*last_page == page && *last_pc == pc)) return FALSE;
++-    *last_page = page;
+++    UINT_PTR tag;
+++    if (!entry || (*entry != PS5_ZERO_READY && *entry != PS5_ZERO_PINNED)) return FALSE;
+++    tag = ps5_retry_tags[((UINT_PTR)page >> 14) & 4095];
+++    if ((tag & ~(UINT_PTR)0x3fff) != (UINT_PTR)page) tag = (UINT_PTR)page;
+++    if (*last_page == (const void *)tag && *last_pc == pc) return FALSE;
+++    *last_page = (const void *)tag;
++     *last_pc = pc;
++     return TRUE;
++ }
++@@ -3868,7 +3904,8 @@
++         for (done = 0; done < size; done += host_page_size)
++         {
++             const unsigned char *entry = host_prot_entry( ((UINT_PTR)base + done) / host_page_size, 0 );
++-            if (!entry || (*entry != PS5_ZERO_PENDING && *entry != PS5_ZERO_READY)) break;
+++            if (!entry || (*entry != PS5_ZERO_PENDING && *entry != PS5_ZERO_READY &&
+++                           *entry != PS5_ZERO_PINNED)) break;
++         }
++         if (done == size) return STATUS_SUCCESS;
++     }
++@@ -6998,14 +7035,7 @@
++     BOOL has_write_watch = FALSE;
++     int err = EFAULT;
++ 
++-#ifdef __PROSPERO__
++-    for (i = 0; i < hdr->msg_iovlen; i++)
++-        if (!ps5_pin_io( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len ))
++-        {
++-            errno = EFAULT;
++-            return -1;
++-        }
++-#endif
+++    /* sock_recv has already validated and pinned all destination iovecs. */
++     ssize_t ret = recvmsg( fd, hdr, flags );
++     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++ 
++diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
++--- a/dlls/ntdll/unix/socket.c
+++++ b/dlls/ntdll/unix/socket.c
++@@ -1220,6 +1220,15 @@
++     ULONG options;
++ 
++ #ifdef __PROSPERO__
+++    unsigned int i;
+++    for (i = 0; i < async->count; ++i)
+++    {
+++        if (!virtual_check_buffer_for_read( async->iov[i].iov_base, async->iov[i].iov_len ))
+++        {
+++            release_fileio( &async->io );
+++            return STATUS_ACCESS_VIOLATION;
+++        }
+++    }
++     if (event && (status = ps5_fast_sem_demote( event )))
++     {
++         release_fileio( &async->io );
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -17,7 +17,8 @@
+ extern int __wine_ps5_closed_spill(void *, void *);
+ static int pc5_swap_fd = -1;
+ static uint64_t private_saves, private_reads, private_writes, private_restores, private_errors;
+-#define PRIVATE_TICK(counter) ((void)__atomic_fetch_add(&(counter), 1, __ATOMIC_RELAXED))
++/* Only the VM owner writes. Telemetry reads without taking that lock. */
++#define PRIVATE_TICK(counter) __atomic_store_n(&(counter), __atomic_load_n(&(counter), __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED)
+ 
+ static int pc5_disk_write(unsigned slot, const void *page)
+ {

@@ -77,6 +77,15 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-s
     -Wl,--gc-sections -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
     tests/test_wine_zero_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_zero_commit"
 "$out/test_wine_zero_commit"
+cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
+    tests/test_wine_spill_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_spill_commit"
+"$out/test_wine_spill_commit"
+for check in page_codec page_store private_store; do
+    cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -fno-sanitize-recover=all -I"$PW/wine/ps5" "tests/test_wine_$check.c" -o "$out/test_wine_$check"
+    "$out/test_wine_$check"
+done
 cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined \
     -fno-sanitize-recover=all -I"$PW/wine/ps5" tests/test_wine_heap_classes.c -o "$out/test_wine_heap_classes"
 "$out/test_wine_heap_classes"
@@ -106,7 +115,7 @@ for case_name in test_pw_wine_dmem test_pw_wine_dmem_ps5; do
     adapter=()
     if [[ $case_name == test_pw_wine_dmem_ps5 ]]; then
         adapter=("$PW/wine/ps5/pw_wine_dmem_ps5.c" "$PW/wine/ps5/pw_wine_heap.c"
-                 -DPW_WINE_HEAP_SLOTS=16 -D__real_open=open -D__real_close=close)
+                 -DPW_WINE_HEAP_SLOTS=16 -D__real_open=open -D__real_close=close -D__real_unlink=unlink)
     fi
     cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         -pthread "$PW/tests/$case_name.c" "$PW/wine/ps5/pw_wine_dmem.c" "${adapter[@]}" -o "$out/$case_name"

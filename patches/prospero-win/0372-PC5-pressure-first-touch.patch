@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: gate private commitment on loader completion, ownership and pressure
+
+Keep eager allocation while the title pool is roomy. Verify the complete
+DMEM gap and preserve deferred ranges on equivalent RW recommit.
+---
+diff --git a/wine/patches/1195-ntdll-pressure-first-touch.patch b/wine/patches/1195-ntdll-pressure-first-touch.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1195-ntdll-pressure-first-touch.patch
+@@ -0,0 +1,111 @@
++Subject: [PATCH] Wine: gate private commitment on loader completion, ownership and pressure
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3601,7 +3601,19 @@
++ #define PS5_ZERO_READY 0x43
++ #define PS5_ZERO_RW (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE)
++ extern int __wine_ps5_zero_commit( void *addr, size_t bytes );
+++extern int __wine_ps5_can_defer( void *addr, size_t bytes );
+++extern int __wine_ps5_private_pressure( size_t bytes );
++ static ULONG64 zero_deferred, zero_filled;
+++static int ps5_zero_level;
+++
+++/* Called once per eligible commit, never on the page-fault path. Leave
+++ * bootstrap allocations and the low-pressure working set resident. */
+++static BOOL ps5_defer_commit( SIZE_T bytes )
+++{
+++    if (!server_private_ready()) return FALSE;
+++    ps5_zero_level = __wine_ps5_private_pressure( bytes );
+++    return ps5_zero_level != 0;
+++}
++ 
++ static BOOL ps5_zero_mark( struct file_view *view, void *base, SIZE_T size )
++ {
++@@ -3614,7 +3626,7 @@
++         return FALSE;
++ 
++     pages = host_prot_pages( base, size );
++-    if (!host_prot_matches( pages, PROT_NONE )) return FALSE;
+++    if (!host_prot_matches( pages, PROT_NONE ) || !__wine_ps5_can_defer( base, size )) return FALSE;
++     host_prot_store( pages, PS5_ZERO_PENDING );
++     set_page_vprot( base, size, PS5_ZERO_RW );
++     zero_deferred += size;
++@@ -3642,6 +3654,7 @@
++     SIZE_T bytes = host_page_size;
++     if (!ps5_zero_pending( page )) return 0;
++     if (get_host_page_vprot( page ) != PS5_ZERO_RW) return -1;
+++    if (ps5_zero_level == 2 && limit > 4 * host_page_size) limit = 4 * host_page_size;
++     while (bytes < limit && bytes < 256 * 1024 && ps5_zero_pending( page + bytes ) &&
++            get_host_page_vprot( page + bytes ) == PS5_ZERO_RW)
++         bytes += host_page_size;
++@@ -3737,7 +3750,22 @@
++     }
++ 
++ #ifdef __PROSPERO__
+++    if (count == 1 && runs[0].vprot == PS5_ZERO_RW && protect == PAGE_READWRITE &&
+++        size >= 1024 * 1024 && !(((UINT_PTR)base | size) & host_page_mask) &&
+++        is_view_valloc( view ) && !force_exec_prot && !use_kernel_writewatch &&
+++        !(view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)))
+++    {
+++        /* Recommit of an unchanged private range keeps its original
+++         * bytes and commitment. Never fault in an untouched reservation. */
+++        for (done = 0; done < size; done += host_page_size)
+++        {
+++            const unsigned char *entry = host_prot_entry( ((UINT_PTR)base + done) / host_page_size, 0 );
+++            if (!entry || (*entry != PS5_ZERO_PENDING && *entry != PS5_ZERO_READY)) break;
+++        }
+++        if (done == size) return STATUS_SUCCESS;
+++    }
++     if (count == 1 && !(runs[0].vprot & VPROT_COMMITTED) && protect == PAGE_READWRITE &&
+++        size >= 1024 * 1024 && ps5_defer_commit( size ) &&
++         ps5_zero_mark( view, base, size )) return STATUS_SUCCESS;
++ #endif
++     errno = 0;
++@@ -3788,6 +3816,9 @@
++             /* A protected neighbour can keep the whole host page closed.
++              * The caller passes exactly one shared edge per invocation. */
++             host_page = ROUND_ADDR( page, host_page_mask );
+++#ifdef __PROSPERO__
+++            if (ps5_zero_fill( host_page, host_page_size )) return STATUS_NO_MEMORY;
+++#endif
++             if (mprotect_exec( host_page, host_page_size,
++                                get_unix_prot( get_host_page_vprot( host_page ) ) | PROT_READ | PROT_WRITE ))
++                 return STATUS_ACCESS_DENIED;
++@@ -7370,7 +7401,8 @@
++             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
++ #ifdef __PROSPERO__
++             else if ((type & ~(MEM_TOP_DOWN | MEM_RESERVE)) == MEM_COMMIT && protect == PAGE_READWRITE &&
++-                     !attributes && !force_exec_prot && size >= 1024 * 1024 && !(size & host_page_mask))
+++                     !attributes && !force_exec_prot && size >= 1024 * 1024 && !(size & host_page_mask) &&
+++                     ps5_defer_commit( size ))
++             {
++                 status = map_view( &view, base, size, type, vprot & ~VPROT_COMMITTED, limit_low, limit_high,
++                                    align ? align - 1 : granularity_mask );
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -319,6 +319,11 @@
++ static inline int local_io_enabled(void)
++ {
++     return __atomic_load_n( &local_io_ready, __ATOMIC_ACQUIRE );
+++}
+++
+++int server_private_ready(void)
+++{
+++    return local_io_enabled();
++ }
++ 
++ void server_finish_bootstrap( unsigned int tid )
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -257,6 +257,7 @@
++ 
++ extern unsigned int server_call_unlocked( void *req_ptr );
++ extern unsigned int server_call_view( void *req_ptr, BOOL image );
+++extern int server_private_ready(void);
++ extern void server_finish_bootstrap( unsigned int tid );
++ extern unsigned int server_try_fast_mutex( HANDLE handle, int release, const LARGE_INTEGER *timeout,
++                                            LONG *prev_count );

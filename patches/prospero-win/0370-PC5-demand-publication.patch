@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Publish initialized private data and diagnose DMEM refusals
+
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -543,22 +543,26 @@
+ /* The caller holds virtual_mutex and has selected a reserved private RW
+  * range. Check for direct AND caller-backed runs before any fixed map.
+  * Reserve a table slot even if the new run could coalesce. */
+-int pw_wine_dmem_zero_gap(PwWineDmem *d, uintptr_t address, size_t bytes,
+-                          int (*publish)(uintptr_t, size_t, int64_t *, PwWineDmemStats *));
+-int pw_wine_dmem_zero_gap(PwWineDmem *d, uintptr_t address, size_t bytes,
+-                          int (*publish)(uintptr_t, size_t, int64_t *, PwWineDmemStats *))
+-{
+-    int status = -1;
+-    int64_t offset;
+-    lock(d);
+-    if (!valid(d, address, bytes)) goto done;
+-    uint32_t i = first_after(d, address);
+-    if (i < d->run_count && d->runs[i].address < address + bytes) goto done;
+-    if (d->run_count >= d->run_capacity) {
+-        d->stats.table_full++;
+-        goto done;
+-    }
+-    if (publish(address, bytes, &offset, &d->stats)) goto done;
++int pw_wine_dmem_zero_gap(PwWineDmem *d, uintptr_t address, size_t bytes, const void *contents,
++                          int (*publish)(uintptr_t, size_t, const void *, int64_t *, PwWineDmemStats *));
++int pw_wine_dmem_zero_gap(PwWineDmem *d, uintptr_t address, size_t bytes, const void *contents,
++                          int (*publish)(uintptr_t, size_t, const void *, int64_t *, PwWineDmemStats *))
++{
++    int status = -1;
++    int64_t offset;
++    lock(d);
++    if (!valid(d, address, bytes)) { status = -2; goto done; }
++    uint32_t i = first_after(d, address);
++    if (i < d->run_count && d->runs[i].address < address + bytes) {
++        status = d->runs[i].offset == PW_WINE_DMEM_CALLER ? -4 : -3;
++        goto done;
++    }
++    if (d->run_count >= d->run_capacity) {
++        d->stats.table_full++;
++        status = -5;
++        goto done;
++    }
++    if (publish(address, bytes, contents, &offset, &d->stats)) goto done;
+     add_run(d, (PwWineDmemRun){address, bytes, offset});
+     note_backed(d, address, bytes, 1);
+     status = 0;
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -711,6 +711,53 @@
+ }
+ #endif
+
++/* One immutable first failure per stage. The signal path never waits
++ * for a reader and never logs. Counters describe attempts, so a failed
++ * speculative run and a successful single-page retry are distinct. */
++enum zero_stage {
++    ZERO_INVALID, ZERO_REGION, ZERO_OVERLAP, ZERO_CALLER, ZERO_FULL, ZERO_ALLOC,
++    ZERO_ALIAS, ZERO_COMPAT, ZERO_UNMAP, ZERO_FIXED, ZERO_TARGET, ZERO_RELEASE,
++    ZERO_RECOVERED, ZERO_STAGES
++};
++struct zero_event {
++    uint64_t count, reported;
++    uintptr_t address;
++    size_t bytes;
++    unsigned protection, rc, ready;
++};
++static struct zero_event zero_events[ZERO_STAGES];
++
++static void zero_note(enum zero_stage stage, uintptr_t address, size_t bytes, int protection, int rc)
++{
++    struct zero_event *event = &zero_events[stage];
++    if (__atomic_fetch_add(&event->count, 1, __ATOMIC_RELAXED)) return;
++    event->address = address;
++    event->bytes = bytes;
++    event->protection = (unsigned)protection;
++    event->rc = (unsigned)rc;
++    __atomic_store_n(&event->ready, 1, __ATOMIC_RELEASE);
++}
++
++static void zero_report(void)
++{
++    static const char *const names[ZERO_STAGES] = {
++        "invalid", "region", "overlap", "caller", "table", "allocate", "alias",
++        "alias_compat", "unmap", "fixed", "target", "release", "recovered"
++    };
++    for (unsigned i = 0; i < ZERO_STAGES; ++i) {
++        struct zero_event *event = &zero_events[i];
++        if (!__atomic_load_n(&event->ready, __ATOMIC_ACQUIRE)) continue;
++        uint64_t count = __atomic_load_n(&event->count, __ATOMIC_RELAXED);
++        uint64_t old = __atomic_load_n(&event->reported, __ATOMIC_RELAXED);
++        if (count <= old || (old >= 16 && count - old < old)) continue;
++        if (!__atomic_compare_exchange_n(&event->reported, &old, count, 0,
++                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
++        fprintf(stderr, "wine-ps5: private stage=%s count=%llu first_addr=%#llx bytes=%zu prot=%#x status=%#x\n",
++                names[i], (unsigned long long)count, (unsigned long long)event->address,
++                event->bytes, event->protection, event->rc);
++    }
++}
++
+ /* For the title's log, as __wine_virtual_stats: direct memory backed now and
+  * at most, its runs and refused calls, the heap's mapped and peak mapped
+  * bytes, then the direct memory backed below 4 GiB now and at most, then
+@@ -729,6 +776,7 @@
+
+     if (state > 0) pw_wine_dmem_stats(&dmem, &dmem_stats);
+     pw_wine_heap_stats(&heap_stats);
++    if (count >= 13) zero_report();
+     values[0] = dmem_stats.backed_bytes;
+     values[1] = dmem_stats.peak_backed_bytes;
+     values[2] = dmem_stats.runs;
+@@ -773,67 +821,130 @@
+     return total;
+ }
+
+-extern int pw_wine_dmem_zero_gap(PwWineDmem *, uintptr_t, size_t,
+-                                 int (*)(uintptr_t, size_t, int64_t *, PwWineDmemStats *));
+-
+-/* Under the DMEM lock. Keep at most one unpublished block if a kernel
+- * cleanup operation fails. Never release pages with a live alias or
+- * allocate another block until cleanup has succeeded. */
+-static struct {
+-    void *alias;
+-    int64_t offset;
+-    size_t bytes;
+-} zero_pending;
+-
+-static int zero_cleanup(PwWineDmemStats *stats)
+-{
+-    if (zero_pending.alias) {
+-        if (sceKernelMunmap(zero_pending.alias, zero_pending.bytes)) return -1;
+-        zero_pending.alias = NULL;
+-    }
+-    if (sceKernelReleaseDirectMemory(zero_pending.offset, zero_pending.bytes)) return -1;
+-    zero_pending.bytes = 0;
+-    stats->releases++;
+-    return 0;
+-}
+-
+-/* These calls can run inside a fault. Use the established protection
+- * without watchdogs, log formatting, heap calls or a fixed-map retry. */
+-static int zero_publish(uintptr_t address, size_t bytes, int64_t *offset, PwWineDmemStats *stats)
+-{
+-    void *alias = NULL, *dst = (void *)address;
+-    if (zero_pending.bytes && zero_cleanup(stats)) return -1;
+-    if (sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset)) return -1;
+-    stats->allocations++;
+-    zero_pending.offset = *offset;
+-    zero_pending.bytes = bytes;
+-    if (sceKernelMapDirectMemory(&alias, bytes, map_protection, 0, *offset, PAGE) ||
+-        !alias || alias == MAP_FAILED) goto failed;
+-    zero_pending.alias = alias;
+-    if ((uintptr_t)alias < address + bytes && (uintptr_t)alias + bytes > address) goto failed;
+-    memset(alias, 0, bytes);
+-    if (sceKernelMunmap(alias, bytes)) goto failed;
+-    zero_pending.alias = NULL;
+-    if (sceKernelMapDirectMemory(&dst, bytes, map_protection, KERNEL_FIXED, *offset, PAGE)) goto failed;
+-    if ((uintptr_t)dst != address) {
+-        zero_pending.alias = dst;
+-        goto failed;
+-    }
+-    zero_pending.bytes = 0;
+-    stats->maps++;
+-    return 0;
+-
+-failed:
+-    (void)zero_cleanup(stats);
+-    return -1;
+-}
+-
+-int __wine_ps5_zero_commit(void *addr, size_t bytes)
+-{
+-    if (state <= 0 || !addr || bytes < PAGE || bytes > 16 * PAGE ||
+-        (((uintptr_t)addr | bytes) & (PAGE - 1)) || (uintptr_t)addr > UINTPTR_MAX - bytes) return -1;
+-    int saved = errno;
+-    int result = pw_wine_dmem_zero_gap(&dmem, (uintptr_t)addr, bytes, zero_publish);
+-    errno = saved;
+-    return result;
+-}
++extern int pw_wine_dmem_zero_gap(PwWineDmem *, uintptr_t, size_t, const void *,
++                                 int (*)(uintptr_t, size_t, const void *, int64_t *, PwWineDmemStats *));
++
++/* Under the DMEM lock. Keep at most one unpublished block if a kernel
++ * cleanup operation fails. The source buffer never escapes the call. */
++static struct {
++    void *alias;
++    int64_t offset;
++    size_t bytes;
++    uintptr_t address;
++    int protection;
++} zero_pending;
++
++static int zero_cleanup(PwWineDmemStats *stats)
++{
++    int rc;
++    if (zero_pending.alias) {
++        rc = sceKernelMunmap(zero_pending.alias, zero_pending.bytes);
++        if (rc) {
++            zero_note(ZERO_UNMAP, zero_pending.address, zero_pending.bytes, zero_pending.protection, rc);
++            return -1;
++        }
++        zero_pending.alias = NULL;
++    }
++    rc = sceKernelReleaseDirectMemory(zero_pending.offset, zero_pending.bytes);
++    if (rc) {
++        zero_note(ZERO_RELEASE, zero_pending.address, zero_pending.bytes, zero_pending.protection, rc);
++        return -1;
++    }
++    zero_pending.bytes = 0;
++    stats->releases++;
++    return 0;
++}
++
++static int zero_publish(uintptr_t address, size_t bytes, const void *contents,
++                        int64_t *offset, PwWineDmemStats *stats)
++{
++    void *alias = NULL, *dst = (void *)address;
++    int rc, protection = map_protection;
++    if (zero_pending.bytes && zero_cleanup(stats)) return -1;
++    rc = sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset);
++    if (rc) {
++        zero_note(ZERO_ALLOC, address, bytes, protection, rc);
++        return -1;
++    }
++    stats->allocations++;
++    zero_pending.offset = *offset;
++    zero_pending.bytes = bytes;
++    zero_pending.address = address;
++    zero_pending.protection = protection;
++    rc = sceKernelMapDirectMemory(&alias, bytes, protection, 0, *offset, PAGE);
++    if (rc || !alias || alias == MAP_FAILED) {
++        zero_note(ZERO_ALIAS, address, bytes, protection, rc);
++        if (!rc || protection != CPU_READ_WRITE) goto failed;
++        /* Some kernels require GPU bits for a temporary mapping. Keep
++         * this retry private and do not relax the target protection. */
++        alias = NULL;
++        zero_pending.protection = CPU_GPU_READ_WRITE;
++        rc = sceKernelMapDirectMemory(&alias, bytes, CPU_GPU_READ_WRITE, 0, *offset, PAGE);
++        if (rc || !alias || alias == MAP_FAILED) {
++            zero_note(ZERO_COMPAT, address, bytes, CPU_GPU_READ_WRITE, rc);
++            goto failed;
++        }
++    }
++    zero_pending.alias = alias;
++    if ((uintptr_t)alias < address + bytes && (uintptr_t)alias + bytes > address) {
++        zero_note(ZERO_TARGET, address, bytes, zero_pending.protection, -1);
++        goto failed;
++    }
++    if (contents) memcpy(alias, contents, bytes);
++    else memset(alias, 0, bytes);
++    rc = sceKernelMunmap(alias, bytes);
++    if (rc) {
++        zero_note(ZERO_UNMAP, address, bytes, zero_pending.protection, rc);
++        return -1;
++    }
++    zero_pending.alias = NULL;
++    rc = sceKernelMapDirectMemory(&dst, bytes, protection, KERNEL_FIXED, *offset, PAGE);
++    if (rc) {
++        zero_note(ZERO_FIXED, address, bytes, protection, rc);
++        goto failed;
++    }
++    if ((uintptr_t)dst != address) {
++        zero_pending.alias = dst;
++        zero_note(ZERO_TARGET, address, bytes, protection, -1);
++        goto failed;
++    }
++    if (zero_pending.protection != protection)
++        zero_note(ZERO_RECOVERED, address, bytes, zero_pending.protection, 0);
++    zero_pending.bytes = 0;
++    stats->maps++;
++    return 0;
++
++failed:
++    (void)zero_cleanup(stats);
++    return -1;
++}
++
++static int commit_private(void *addr, const void *contents, size_t bytes)
++{
++    uintptr_t va = (uintptr_t)addr, source = (uintptr_t)contents;
++    if (state <= 0 || !addr || bytes < PAGE || bytes > 16 * PAGE ||
++        ((va | bytes) & (PAGE - 1)) || va > UINTPTR_MAX - bytes ||
++        (contents && (source > UINTPTR_MAX - bytes || (source < va + bytes && va < source + bytes)))) {
++        zero_note(ZERO_INVALID, va, bytes, 0, -1);
++        return -1;
++    }
++    int saved = errno;
++    int result = pw_wine_dmem_zero_gap(&dmem, va, bytes, contents, zero_publish);
++    if (result <= -2 && result >= -5)
++        zero_note((enum zero_stage)(-result - 1), va, bytes, 0, result);
++    errno = saved;
++    return result ? -1 : 0;
++}
++
++int __wine_ps5_zero_commit(void *addr, size_t bytes)
++{
++    return commit_private(addr, NULL, bytes);
++}
++
++/* The caller owns a resident, non-faulting source for the entire call.
++ * Only fully initialized pages can become visible at the target VA. */
++int __wine_ps5_restore_commit(void *addr, const void *contents, size_t bytes)
++{
++    if (!contents) return -1;
++    return commit_private(addr, contents, bytes);
++}

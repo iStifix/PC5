@@ -1,0 +1,172 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Build as test_wine_zero_commit.c, linking the matching DMEM owner.
+ * One memfd stands in for the physical pool. A store immediately before
+ * revocation checks that the snapshot comes from the surviving alias. */
+#define _GNU_SOURCE
+#include <assert.h>
+#define __real_open open
+#define __real_close close
+#define __real_unlink unlink
+#include "pw_wine_dmem_ps5.c"
+
+enum { PAGES = 32, OK = 0, ALIAS_FAIL, RESERVE_FAIL, UNMAP_FAIL, RELEASE_FAIL, TARGET_FAIL };
+static unsigned char occupied[PAGES], snapshot[PAGE], *base, *alias;
+static int physical, fault, pages, late_store, discard;
+static unsigned closed_maps, probes;
+
+int sceKernelReserveVirtualRange(void **p, size_t bytes, int flags, size_t alignment)
+{
+    assert(dmem.lock && alignment == PAGE && (flags & KERNEL_FIXED));
+    if (flags == KERNEL_FIXED) {
+        assert(bytes == PAGE && (alias || discard));
+        if (fault == RESERVE_FAIL) return -1;
+        if (late_store) ((unsigned char *)*p)[PAGE - 1] = 0xa7;
+    }
+    return mmap(*p, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != *p;
+}
+
+int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, int64_t *offset)
+{
+    assert(dmem.lock && alignment == PAGE && type == MEMORY_TYPE && !alias);
+    unsigned n = bytes / PAGE;
+    for (unsigned i = 0, run = 0; i < PAGES; ++i) {
+        run = occupied[i] ? 0 : run + 1;
+        if (run < n) continue;
+        memset(occupied + i + 1 - n, 1, n);
+        *offset = (i + 1 - n) * PAGE;
+        pages += n;
+        return 0;
+    }
+    return -1;
+}
+
+int sceKernelMapDirectMemory(void **p, size_t bytes, int prot, int flags, int64_t offset, size_t alignment)
+{
+    assert(dmem.lock && alignment == PAGE && occupied[offset / PAGE]);
+    assert(!alias || (flags == KERNEL_FIXED && alias == *p && !prot));
+    assert(prot == CPU_READ_WRITE || (flags == KERNEL_FIXED && !prot));
+    if (!flags && fault == ALIAS_FAIL) return -1;
+    if (flags && fault == TARGET_FAIL) return -1;
+    if (!prot) {
+        if (alias) ++probes;
+        else ++closed_maps;
+    }
+    *p = mmap(*p, bytes, prot, MAP_SHARED | (flags ? MAP_FIXED : 0), physical, offset);
+    assert(*p != MAP_FAILED);
+    if (!flags) alias = *p;
+    return 0;
+}
+
+int sceKernelMprotect(const void *p, size_t bytes, int prot) { return mprotect((void *)p, bytes, prot); }
+int sceKernelMunmap(void *p, size_t bytes)
+{
+    assert(dmem.lock);
+    if (p == alias) {
+        if (fault == UNMAP_FAIL) return -1;
+        alias = NULL;
+    }
+    return munmap(p, bytes);
+}
+int sceKernelReleaseDirectMemory(int64_t offset, size_t bytes)
+{
+    assert(dmem.lock && !alias);
+    if (fault == RELEASE_FAIL) return -1;
+    for (size_t i = 0; i < bytes; i += PAGE) {
+        assert(occupied[(offset + i) / PAGE]);
+        occupied[(offset + i) / PAGE] = 0;
+        --pages;
+    }
+    return 0;
+}
+size_t sceKernelGetDirectMemorySize(void) { return PAGES * PAGE; }
+int sceKernelAvailableDirectMemorySize(int64_t start, int64_t end, size_t alignment, int64_t *at, size_t *bytes)
+{
+    (void)start; (void)end; (void)alignment; (void)at; (void)bytes;
+    return -1;
+}
+
+static void cycle(unsigned index, int cleanup_error)
+{
+    unsigned char *page = base + index * PAGE;
+    fault = cleanup_error;
+    late_store = 1;
+    errno = EDOM;
+    assert(!__wine_ps5_spill_commit(page, snapshot));
+    assert(errno == EDOM && snapshot[PAGE-1] == 0xa7);
+    for (unsigned i = 0; i < PAGE-1; ++i) assert(snapshot[i] == index + 1);
+    assert(dmem.stats.backed_bytes == 4 * PAGE);
+    assert(!pw_wine_dmem_backed(&dmem, (uintptr_t)page, PAGE));
+    assert(dmem.run_count == (index && index < 4 ? 2u : 1u));
+    for (unsigned i = 0; i < 5; ++i)
+        if (i != index) assert(base[i * PAGE] == i + 1);
+    if (cleanup_error) {
+        assert(pages == 5 && zero_pending.bytes == PAGE);
+        assert(__wine_ps5_restore_commit(page, snapshot, PAGE) == -1);
+        assert(snapshot[PAGE-1] == 0xa7 && pages == 5);
+    } else assert(pages == 4);
+    late_store = 0;
+    fault = TARGET_FAIL;
+    assert(__wine_ps5_restore_commit(page, snapshot, PAGE) == -1);
+    assert(snapshot[PAGE-1] == 0xa7 && pages == 4);
+    fault = OK;
+    assert(!__wine_ps5_restore_commit(page, snapshot, PAGE));
+    assert(!memcmp(page, snapshot, PAGE) && pages == 5);
+    assert(dmem.run_count == 1 && dmem.stats.backed_bytes == 5 * PAGE);
+}
+
+int main(void)
+{
+    unsigned char *raw = mmap(NULL, 9 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(raw != MAP_FAILED);
+    base = (void *)page_down(raw + PAGE);
+    physical = memfd_create("spill", 0);
+    assert(physical >= 0 && !ftruncate(physical, PAGES * PAGE));
+    assert(!pw_wine_dmem_init(&dmem, &ops, runs, RUNS, 1));
+    assert(!pw_wine_dmem_add_region(&dmem, (uintptr_t)base, 8 * PAGE, 1));
+    state = 1;
+    assert(!__wine_ps5_zero_commit(base, 5 * PAGE));
+    for (unsigned i = 0; i < 5; ++i) memset(base + i * PAGE, i + 1, PAGE);
+    assert(__wine_ps5_spill_commit(base, base + 1) == -1);
+    assert(__wine_ps5_spill_commit(base + 1, snapshot) == -1);
+    assert(__wine_ps5_spill_commit(base + 5 * PAGE, snapshot) == -1);
+    assert(!pw_wine_dmem_adopt(&dmem, (uintptr_t)base + 6 * PAGE, PAGE));
+    assert(__wine_ps5_spill_commit(base + 6 * PAGE, snapshot) == -1);
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base + 6 * PAGE, PAGE, 0));
+    dmem.run_capacity = 1;
+    assert(__wine_ps5_spill_commit(base + PAGE, snapshot) == -1);
+    dmem.run_capacity = 2;
+    assert(__wine_ps5_spill_commit(base + PAGE, snapshot) == -1);
+    dmem.run_capacity = 3;
+    for (fault = ALIAS_FAIL; fault <= RESERVE_FAIL; ++fault) {
+        assert(__wine_ps5_spill_commit(base + PAGE, snapshot) == -1);
+        assert(!alias && !zero_pending.bytes && pages == 5 && dmem.run_count == 1);
+        assert(base[PAGE] == 2 && base[2 * PAGE - 1] == 2);
+    }
+    cycle(2, UNMAP_FAIL);
+    cycle(3, RELEASE_FAIL);
+    for (unsigned i = 0; i < 100; ++i) cycle(i % 5, OK);
+    /* Exercise the production store, page owner and real host protection
+     * together. The first independent probe cannot affect the guest VA. */
+    dmem.run_capacity = RUNS;
+    assert(!mprotect(base + PAGE, 2 * PAGE, PROT_NONE));
+    assert(!__wine_ps5_save_closed(base + PAGE));
+    assert(!__wine_ps5_save_closed(base + 2 * PAGE));
+    assert(probes == 1 && !closed_maps && pages == 3 && pc5_store_active() == 2);
+    fault = TARGET_FAIL;
+    assert(__wine_ps5_closed_range(base, 5 * PAGE, 1) == -1);
+    assert(pc5_store_active() == 2 && pages == 3 && !closed_maps);
+    fault = OK;
+    assert(!__wine_ps5_closed_range(base, 5 * PAGE, 1));
+    assert(closed_maps == 2 && pages == 5 && !pc5_store_active());
+    assert(!mprotect(base + PAGE, 2 * PAGE, PROT_READ | PROT_WRITE));
+    assert(base[PAGE] == 2 && base[2 * PAGE] == 3);
+    assert(base[2 * PAGE - 1] == 0xa7 && base[3 * PAGE - 1] == 0xa7);
+    discard = 1;
+    assert(!__wine_ps5_discard_private(base + 2 * PAGE) && pages == 4);
+    assert(!__wine_ps5_zero_commit(base + 2 * PAGE, PAGE));
+    assert(!base[2 * PAGE] && !base[3 * PAGE - 1] && base[PAGE] == 2);
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, 8 * PAGE, 0));
+    assert(!pages && !alias && !dmem.run_count && !dmem.stats.backed_bytes);
+    assert(!munmap(raw, 9 * PAGE) && !close(physical));
+    puts("Wine private spill passed final store, split, delayed cleanup, failed restoration and 100 cycles");
+}

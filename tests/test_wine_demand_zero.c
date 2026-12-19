@@ -25,7 +25,13 @@ static char *const start = (char *)((UINT_PTR)0x240000000ULL - LENGTH / 2);
 static const UINT_PTR user_space_limit = 1ull << 46;
 static unsigned char guest[PAGES], contents[PAGES], live[PAGES];
 static unsigned attempts, budget = PAGES, max_pages = 16;
-static int force_exec_prot, use_kernel_writewatch, reserved = 1;
+static int force_exec_prot, use_kernel_writewatch, reserved = 1, loader, pressure, can_defer = 1;
+static int server_private_ready(void) { return loader; }
+static BOOL ps5_saved_pages;
+enum { PS5_QUERY, PS5_RESTORE, PS5_DROP, page_size = 4096 };
+static int subpage_guard = -1, saved_page = -1;
+int __wine_ps5_private_pressure(size_t n) { assert(n); return pressure; }
+int __wine_ps5_can_defer(void *p, size_t n) { assert(p && n); return can_defer; }
 struct file_view { unsigned protect; BOOL private; void *base; SIZE_T size; };
 static BOOL is_view_valloc(struct file_view *view) { return view->private; }
 static int mmap_is_in_reserved_area(void *p, size_t n) { (void)p; (void)n; return reserved; }
@@ -40,6 +46,31 @@ static void set_page_vprot(void *p, SIZE_T n, BYTE value)
     memset(guest + index_for(p), value, n / host_page_size);
 }
 static BYTE get_host_page_vprot(const void *p) { return guest[index_for(p)]; }
+static BYTE get_page_vprot(const void *p)
+{
+    if ((int)(((UINT_PTR)p - (UINT_PTR)start) / page_size) == subpage_guard) return VPROT_GUARD;
+    return get_host_page_vprot(ROUND_ADDR(p, host_page_mask));
+}
+int __wine_ps5_save_closed(void *p)
+{
+    assert(saved_page == -1);
+    saved_page = index_for(p);
+    return 0;
+}
+int __wine_ps5_closed_range(const void *p, size_t n, int op)
+{
+    assert(op == PS5_QUERY);
+    const char *q = start + saved_page * host_page_size;
+    return saved_page >= 0 && (const char *)p < q + host_page_size && (const char *)p + n > q;
+}
+int __wine_ps5_discard_private(void *p)
+{
+    unsigned i = index_for(p);
+    assert(live[i]);
+    live[i] = 0;
+    ++budget;
+    return 0;
+}
 static pthread_mutex_t virtual_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void server_enter_uninterrupted_section(pthread_mutex_t *m, sigset_t *s)
 {
@@ -92,6 +123,16 @@ int main(void)
     reserved = 0;
     assert(!ps5_zero_mark(&view, start, LENGTH));
     reserved = 1;
+    pressure = 2;
+    assert(!ps5_defer_commit(LENGTH));
+    loader = 1;
+    pressure = 0;
+    assert(!ps5_defer_commit(LENGTH));
+    pressure = 1;
+    assert(ps5_defer_commit(LENGTH));
+    can_defer = 0;
+    assert(!ps5_zero_mark(&view, start, LENGTH));
+    can_defer = 1;
     assert(ps5_zero_mark(&view, start, LENGTH));
     assert(!ps5_zero_mark(&view, start, LENGTH));
     assert(!attempts && ps5_zero_pending(start) && ps5_zero_pending(start + LENGTH - page));
@@ -135,6 +176,34 @@ int main(void)
     for (unsigned i = 0; i < 16; ++i) assert(!pthread_create(&threads[i], NULL, prepare, start + 80 * page));
     for (unsigned i = 0; i < 16; ++i) assert(!pthread_join(threads[i], NULL));
     assert(attempts == before + 1 && live[80] && live[95] && !live[96]);
+    pressure = 2;
+    assert(ps5_defer_commit(LENGTH));
+    char *cold = start + 96 * page;
+    assert(!ps5_zero_fill(cold, 16 * page));
+    assert(live[99] && !live[100]);
+    assert(ps5_candidates(&view, cold - page, 5 * page, 2) == 30);
+    assert(ps5_pin_io(cold + page - 1, 2));
+    assert(ps5_candidates(&view, cold, 4 * page, 2) == 12);
+    subpage_guard = 98 * 4 + 2;
+    assert(ps5_candidates(&view, cold, 4 * page, 2) == 8);
+    subpage_guard = -1;
+    contents[98] = 42;
+    assert(ps5_zero_peer(cold + 2 * page, start, &retry_page, &retry_pc));
+    assert(!ps5_zero_peer(cold + 2 * page, start, &retry_page, &retry_pc));
+    ps5_discard_pages(cold, 4);
+    assert(!live[98] && ps5_zero_pending(cold + 2 * page));
+    assert(!ps5_zero_fill(cold + 2 * page, page) && !contents[98]);
+    assert(ps5_zero_peer(cold + 2 * page, start, &retry_page, &retry_pc));
+    assert(!ps5_zero_peer(cold + 2 * page, start, &retry_page, &retry_pc));
+    ps5_save_pages(cold, 8);
+    assert(saved_page == -1);
+    guest[99] = VPROT_COMMITTED;
+    host_prot_record(cold + 3 * page, page, HOST_PROT_KNOWN | PROT_NONE);
+    ps5_save_pages(cold, 8);
+    assert(saved_page == 99 && !ps5_pin_io(cold + 3 * page, 1));
+    saved_page = -1;
+    guest[99] = PS5_ZERO_RW;
+    host_prot_record(cold + 3 * page, page, HOST_PROT_KNOWN | PROT_READ | PROT_WRITE);
     assert(__wine_ps5_prepare_host_access(start + LENGTH - 1, 1));
     assert(live[PAGES - 1] && !live[PAGES - 2]);
     assert(__wine_ps5_prepare_host_access(start, LENGTH));

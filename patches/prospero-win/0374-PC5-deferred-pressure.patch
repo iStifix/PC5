@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Verify backing gaps and gate deferral on pool pressure
+
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -610,6 +610,28 @@
+     note_backed(d, address, bytes, -1);
+     status = 0;
+ done:
+     unlock(d);
+     return status;
+ }
++
++/* A host protection byte alone cannot distinguish an untouched
++ * reservation from a committed anonymous or imported NOACCESS run.
++ * The caller serializes VM changes under virtual_mutex. Check the
++ * run table over the whole interval, including a run crossing low. */
++int pw_wine_dmem_can_defer(PwWineDmem *d, uintptr_t address, size_t bytes);
++int pw_wine_dmem_can_defer(PwWineDmem *d, uintptr_t address, size_t bytes)
++{
++    int ok = 0;
++    lock(d);
++    if (valid(d, address, bytes)) {
++        uint32_t i = first_after(d, address);
++        uint32_t available = d->run_capacity - d->run_count;
++        /* Allow for an isolated first fault per page and leave another
++         * fragmented allocation room to progress. This is an admission
++         * check, not a reservation for future faults in other regions. */
++        ok = available > MAX_BLOCKS && bytes / d->ops.page <= available - MAX_BLOCKS &&
++             (i == d->run_count || d->runs[i].address >= address + bytes);
++    }
++    unlock(d);
++    return ok;
++}
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -996,5 +996,45 @@
+     int saved = errno;
+     int result = pw_wine_dmem_spill_page(&dmem, va, contents, spill_page);
+     errno = saved;
+     return result;
+ }
++
++extern int pw_wine_dmem_can_defer(PwWineDmem *, uintptr_t, size_t);
++
++int __wine_ps5_can_defer(void *addr, size_t bytes)
++{
++    return state > 0 && addr && pw_wine_dmem_can_defer(&dmem, (uintptr_t)addr, bytes);
++}
++
++/* Use the largest extent as a fragmentation-sensitive pressure signal.
++ * It is never advertised as a count of all free physical bytes.
++ * The high bit elects one sampler. A concurrent caller sees the last
++ * level without waiting for a kernel query or taking an allocator lock. */
++int __wine_ps5_private_pressure(size_t bytes)
++{
++    enum { WINDOW = 16u << 20, BUSY = 1u << 31 };
++    static unsigned sample;  /* low 2 bits level, bits 2..30 bytes remaining */
++    if (state <= 0) return 0;
++    unsigned current = __atomic_load_n(&sample, __ATOMIC_RELAXED);
++    unsigned level = current & 3, left = current >> 2;
++    if (current & BUSY) return (int)level;
++    unsigned next = bytes < left ? current - ((unsigned)bytes << 2) : current | BUSY;
++    if (next == current || !__atomic_compare_exchange_n(&sample, &current, next, 0,
++                                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++        return (int)(current & 3);
++    if (!(next & BUSY)) return (int)level;
++
++    int saved = errno;
++    size_t pool = sceKernelGetDirectMemorySize(), largest = 0;
++    if (pool && !largest_free_block(pool, &largest) && largest <= pool) {
++        const size_t high = pool - pool / 3;
++        const size_t low = pool / 8;
++        const size_t hysteresis = pool / 48;
++        if (largest <= low || (level == 2 && largest < low + hysteresis)) level = 2;
++        else if (largest <= high || (level && largest < high + hysteresis)) level = 1;
++        else level = 0;
++    }
++    __atomic_store_n(&sample, (WINDOW << 2) | level, __ATOMIC_RELAXED);
++    errno = saved;
++    return (int)level;
++}

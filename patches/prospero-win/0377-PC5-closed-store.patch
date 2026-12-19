@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: preserve closed pages in compressed RAM and an unlinked private file
+
+Restore closed data before granting access. Keep the record until a validated
+page is attached. Stop new captures on a failed write.
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -647,8 +647,16 @@
+     return status ? -1 : 0;
+ }
+ 
++#include "pw_wine_private_store.h"
++
+ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
+ {
++    /* Never page in data from a signal handler or let a lower-level
++     * protection change fill a closed page with unrelated bytes. */
++    if (protection && pc5_store_active() && __wine_ps5_closed_range(address, bytes, 0)) {
++        errno = ENOMEM;
++        return -1;
++    }
+     return protect_range(address, bytes, protection, map);
+ }
+ 
+@@ -776,7 +784,19 @@
+ 
+     if (state > 0) pw_wine_dmem_stats(&dmem, &dmem_stats);
+     pw_wine_heap_stats(&heap_stats);
+-    if (count >= 13) zero_report();
++    if (count >= 13) {
++        static uint64_t reported;
++        uint64_t saves = CACHE_GET(private_saves), errors = CACHE_GET(private_errors);
++        uint64_t restores = CACHE_GET(private_restores), total = saves + restores + errors;
++        uint64_t old = CACHE_GET(reported);
++        zero_report();
++        if (total > old && (old < 16 || total - old >= old / 4) &&
++            __atomic_compare_exchange_n(&reported, &old, total, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++            fprintf(stderr, "wine-ps5: private saved=%llu restored=%llu disk_out=%llu disk_in=%llu errors=%llu\n",
++                    (unsigned long long)saves, (unsigned long long)restores,
++                    (unsigned long long)CACHE_GET(private_writes), (unsigned long long)CACHE_GET(private_reads),
++                    (unsigned long long)errors);
++    }
+     values[0] = dmem_stats.backed_bytes;
+     values[1] = dmem_stats.peak_backed_bytes;
+     values[2] = dmem_stats.runs;
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -0,0 +1,118 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* The Wine VM lock serializes the store. Only an explicit protection
++ * transition to NOACCESS can put data here. No disk traffic on a signal,
++ * while holding the DMEM lock, or for a Windows discard request. */
++#ifndef PW_WINE_PRIVATE_STORE_H
++#define PW_WINE_PRIVATE_STORE_H
++#include <fcntl.h>
++#include <errno.h>
++#include <stdint.h>
++#include <unistd.h>
++#include <stdio.h>
++
++extern int __real_open(const char *, int, ...);
++extern int __real_close(int);
++extern int __real_unlink(const char *);
++extern int __wine_ps5_closed_restore(void *, const void *);
++extern int __wine_ps5_closed_spill(void *, void *);
++static int pc5_swap_fd = -1;
++static uint64_t private_saves, private_reads, private_writes, private_restores, private_errors;
++#define PRIVATE_TICK(counter) ((void)__atomic_fetch_add(&(counter), 1, __ATOMIC_RELAXED))
++
++static int pc5_disk_write(unsigned slot, const void *page)
++{
++    if (pc5_swap_fd < 0) {
++        /* One private descriptor for the process. Never overwrite a file
++         * or put process data into a named filesystem object. */
++        int fd = __real_open("/data/prospero-win/.pc5-page-store", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++        if (fd < 0) return -1;
++        if (__real_unlink("/data/prospero-win/.pc5-page-store")) {
++            __real_close(fd);
++            return -1;
++        }
++        pc5_swap_fd = fd;
++    }
++    if (pwrite(pc5_swap_fd, page, 16384, (off_t)slot * 16384) != 16384) return -1;
++    PRIVATE_TICK(private_writes);
++    return 0;
++}
++
++static int pc5_disk_read(unsigned slot, void *page)
++{
++    if (pc5_swap_fd < 0 || pread(pc5_swap_fd, page, 16384, (off_t)slot * 16384) != 16384) return -1;
++    PRIVATE_TICK(private_reads);
++    return 0;
++}
++
++#include "pw_page_store.h"
++
++int __wine_ps5_save_closed(void *addr)
++{
++    int saved = errno;
++    unsigned char *buf = pc5_store_begin((uintptr_t)addr);
++    if (!buf) return -1;
++    if (__wine_ps5_closed_spill(addr, buf)) {
++        pc5_store_cancel((uintptr_t)addr);
++        errno = saved;
++        PRIVATE_TICK(private_errors);
++        return -1;
++    }
++    /* From this point the capture buffer is authoritative, even on a
++     * short write. A HELD record prevents another eviction until recovery. */
++    pc5_store_finish((uintptr_t)addr);
++    if (pc5_store.pending) PRIVATE_TICK(private_errors);
++    PRIVATE_TICK(private_saves);
++    errno = saved;
++    return 0;
++}
++
++static int pc5_visit_closed(uintptr_t addr, int op)
++{
++    if (!op) return 1;
++    if (op == 1) {
++        const unsigned char *buf = pc5_store_load(addr);
++        if (!buf || __wine_ps5_closed_restore((void *)addr, buf)) {
++            PRIVATE_TICK(private_errors);
++            return -1;
++        }
++        PRIVATE_TICK(private_restores);
++    }
++    pc5_store_drop(addr);
++    return 0;
++}
++
++/* Query, reattach with no access, or forget after destructive VM change.
++ * A failing restore retains its record. Earlier successful restorations
++ * remain closed and can safely be skipped when the operation is retried.
++ * No full-VA walk for large reservations. Save next before unlinking. */
++int __wine_ps5_closed_range(const void *addr, size_t bytes, int op)
++{
++    const uintptr_t start = (uintptr_t)addr, end = start + bytes;
++    const uintptr_t first = start & ~(uintptr_t)(PC5_CODEC_BYTES - 1);
++    int saved = errno, rc = 0;
++    if (end < start || op < 0 || op > 2) return -1;
++    if (!bytes || !pc5_store_active()) return 0;
++    if ((end - 1 - first) / PC5_CODEC_BYTES < PC5_STORE_BUCKETS) {
++        for (uintptr_t at = first; ; at += PC5_CODEC_BYTES) {
++            uint16_t *link = pc5_store_find(at);
++            if (link && *link && (rc = pc5_visit_closed(at, op))) break;
++            if (end - at <= PC5_CODEC_BYTES) break;
++        }
++    } else {
++        for (unsigned i = 0; !rc && i < PC5_STORE_BUCKETS; ++i) {
++            for (uint16_t id = pc5_store.bucket[i]; id;) {
++                uintptr_t at = pc5_store.records[id - 1].addr;
++                id = pc5_store.links[id - 1];
++                if (at >= first && at < end && (rc = pc5_visit_closed(at, op))) break;
++            }
++        }
++    }
++    if (!pc5_store.disk.used && pc5_swap_fd >= 0) {
++        __real_close(pc5_swap_fd);
++        pc5_swap_fd = -1;
++    }
++    errno = saved;
++    return rc;
++}
++#undef PRIVATE_TICK
++#endif

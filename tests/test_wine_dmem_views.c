@@ -7,6 +7,7 @@
 #include <assert.h>
 #define __real_open open
 #define __real_close close
+#define __real_unlink unlink
 #include "pw_wine_dmem_ps5.c"
 
 /* One file represents physical direct memory. Aliases created by the adapter

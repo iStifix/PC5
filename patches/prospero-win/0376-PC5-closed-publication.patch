@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: probe closed fixed mappings before evicting inaccessible pages
+
+Use the same checked restore path for inaccessible data. Publish the
+initialized block with no permissions until Wine grants the new access.
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -855,8 +855,8 @@
+     return 0;
+ }
+ 
+-static int zero_publish(uintptr_t address, size_t bytes, const void *contents,
+-                        int64_t *offset, PwWineDmemStats *stats)
++static int private_publish(uintptr_t address, size_t bytes, const void *contents,
++                           int64_t *offset, PwWineDmemStats *stats, int closed)
+ {
+     void *alias = NULL, *dst = (void *)address;
+     int rc, protection = map_protection;
+@@ -898,6 +898,7 @@
+         return -1;
+     }
+     zero_pending.alias = NULL;
++    if (closed) protection = 0;
+     rc = sceKernelMapDirectMemory(&dst, bytes, protection, KERNEL_FIXED, *offset, PAGE);
+     if (rc) {
+         zero_note(ZERO_FIXED, address, bytes, protection, rc);
+@@ -908,7 +909,7 @@
+         zero_note(ZERO_TARGET, address, bytes, protection, -1);
+         goto failed;
+     }
+-    if (zero_pending.protection != protection)
++    if (!closed && zero_pending.protection != protection)
+         zero_note(ZERO_RECOVERED, address, bytes, zero_pending.protection, 0);
+     zero_pending.bytes = 0;
+     stats->maps++;
+@@ -919,7 +920,17 @@
+     return -1;
+ }
+ 
+-static int commit_private(void *addr, const void *contents, size_t bytes)
++static int zero_publish(uintptr_t va, size_t bytes, const void *contents, int64_t *off, PwWineDmemStats *stats)
++{
++    return private_publish(va, bytes, contents, off, stats, 0);
++}
++
++static int closed_publish(uintptr_t va, size_t bytes, const void *contents, int64_t *off, PwWineDmemStats *stats)
++{
++    return private_publish(va, bytes, contents, off, stats, 1);
++}
++
++static int commit_private(void *addr, const void *contents, size_t bytes, int closed)
+ {
+     uintptr_t va = (uintptr_t)addr, source = (uintptr_t)contents;
+     if (state <= 0 || !addr || bytes < PAGE || bytes > 16 * PAGE ||
+@@ -929,7 +940,7 @@
+         return -1;
+     }
+     int saved = errno;
+-    int result = pw_wine_dmem_zero_gap(&dmem, va, bytes, contents, zero_publish);
++    int result = pw_wine_dmem_zero_gap(&dmem, va, bytes, contents, closed ? closed_publish : zero_publish);
+     if (result <= -2 && result >= -5)
+         zero_note((enum zero_stage)(-result - 1), va, bytes, 0, result);
+     errno = saved;
+@@ -938,7 +949,7 @@
+ 
+ int __wine_ps5_zero_commit(void *addr, size_t bytes)
+ {
+-    return commit_private(addr, NULL, bytes);
++    return commit_private(addr, NULL, bytes, 0);
+ }
+ 
+ /* The caller owns a resident, non-faulting source for the entire call.
+@@ -946,7 +957,13 @@
+ int __wine_ps5_restore_commit(void *addr, const void *contents, size_t bytes)
+ {
+     if (!contents) return -1;
+-    return commit_private(addr, contents, bytes);
++    return commit_private(addr, contents, bytes, 0);
++}
++
++int __wine_ps5_closed_restore(void *addr, const void *contents)
++{
++    if (!contents) return -1;
++    return commit_private(addr, contents, PAGE, 1);
+ }
+ 
+ extern int pw_wine_dmem_spill_page(PwWineDmem *, uintptr_t, void *,
+@@ -983,6 +1000,55 @@
+      * incorrectly discard the only snapshot of an already revoked VA. */
+     (void)zero_cleanup(stats);
+     return 0;
++}
++
++/* Probe the exact removal and publication operations with an independent
++ * page. Do not touch the guest until the kernel accepts closed fixed maps.
++ * Under the DMEM lock, keep failed cleanup owned by zero_pending. */
++static int closed_probe(PwWineDmemStats *stats)
++{
++    static int supported;
++    void *tmp = NULL, *dst;
++    int64_t offset;
++    int ok = 0;
++    if (supported) return supported > 0;
++    if (zero_pending.bytes && zero_cleanup(stats)) return 0;
++    if (sceKernelAllocateMainDirectMemory(PAGE, PAGE, MEMORY_TYPE, &offset)) return 0;
++    stats->allocations++;
++    zero_pending.offset = offset;
++    zero_pending.bytes = PAGE;
++    zero_pending.alias = NULL;
++    zero_pending.protection = 0;
++    zero_pending.address = 0;
++    if (sceKernelMapDirectMemory(&tmp, PAGE, map_protection, 0, offset, PAGE) ||
++        !tmp || tmp == MAP_FAILED) goto done;
++    zero_pending.alias = tmp;
++    zero_pending.address = (uintptr_t)tmp;
++    dst = tmp;
++    if (sceKernelReserveVirtualRange(&dst, PAGE, KERNEL_FIXED, PAGE) || dst != tmp) goto done;
++    if (sceKernelMapDirectMemory(&dst, PAGE, 0, KERNEL_FIXED, offset, PAGE) || dst != tmp) goto done;
++    ok = 1;
++done:
++    supported = ok ? 1 : -1;
++    return !zero_cleanup(stats) && ok;
++}
++
++static int spill_closed(uintptr_t address, int64_t offset, void *contents, PwWineDmemStats *stats)
++{
++    if (!closed_probe(stats)) return -1;
++    return spill_page(address, offset, contents, stats);
++}
++
++int __wine_ps5_closed_spill(void *addr, void *contents)
++{
++    uintptr_t va = (uintptr_t)addr, dest = (uintptr_t)contents;
++    if (state <= 0 || !addr || !contents || (va & (PAGE - 1)) ||
++        va > UINTPTR_MAX - PAGE || dest > UINTPTR_MAX - PAGE ||
++        (dest < va + PAGE && va < dest + PAGE)) return -1;
++    int saved = errno;
++    int rc = pw_wine_dmem_spill_page(&dmem, va, contents, spill_closed);
++    errno = saved;
++    return rc;
+ }
+ 
+ /* The caller supplies one exclusively owned, pinned PAGE of scratch

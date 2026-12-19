@@ -1,0 +1,220 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+enum { LEN = 16384, N = 8 };
+static unsigned char source[N][LEN], restored[N][LEN], closed[N];
+static uintptr_t address[N];
+static unsigned opens, closes, unlinks, spills, restores;
+static int deny_open, deny_unlink, short_write, fail_spill = -1, fail_restore = -1;
+static char name[128];
+
+/* Redirect the title's file into our private temporary directory. Verify
+ * the original descriptor flags and use the actual host file operations. */
+int __real_open(const char *path, int flags, ...)
+{
+    va_list args;
+    va_start(args, flags);
+    int mode = va_arg(args, int);
+    va_end(args);
+    assert(path && mode == 0600 && (flags & O_ACCMODE) == O_RDWR);
+    assert((flags & (O_CREAT | O_EXCL | O_CLOEXEC)) == (O_CREAT | O_EXCL | O_CLOEXEC));
+    if (deny_open) { errno = EACCES; return -1; }
+    int fd = open(name, flags, mode);
+    if (fd >= 0) ++opens;
+    return fd;
+}
+int __real_close(int fd)
+{
+    ++closes;
+    return close(fd);
+}
+int __real_unlink(const char *path)
+{
+    assert(path);
+    if (deny_unlink) { errno = EACCES; return -1; }
+    ++unlinks;
+    return unlink(name);
+}
+static ssize_t write_record(int fd, const void *p, size_t size, off_t offset)
+{
+    struct stat st;
+    assert(!fstat(fd, &st) && !st.st_nlink && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    assert(size == LEN && offset >= 0 && offset < (off_t)LEN * 16384 && !(offset % LEN));
+    return pwrite(fd, p, short_write ? 97 : size, offset);
+}
+static unsigned index_of(const void *addr)
+{
+    for (unsigned i = 0; i < N; ++i) if ((uintptr_t)addr == address[i]) return i;
+    abort();
+}
+int __wine_ps5_closed_spill(void *addr, void *contents)
+{
+    unsigned i = index_of(addr);
+    assert(!closed[i]);
+    ++spills;
+    errno = EBUSY;
+    if ((int)i == fail_spill) return -1;
+    memcpy(contents, source[i], LEN);
+    closed[i] = 1;
+    return 0;
+}
+int __wine_ps5_closed_restore(void *addr, const void *contents)
+{
+    unsigned i = index_of(addr);
+    assert(closed[i] && !memcmp(contents, source[i], LEN));
+    ++restores;
+    errno = ENOMEM;
+    if ((int)i == fail_restore) return -1;
+    memcpy(restored[i], contents, LEN);
+    closed[i] = 0;
+    return 0;
+}
+
+#define pwrite write_record
+#include "pw_wine_private_store.h"
+#undef pwrite
+
+static int visit(uintptr_t at, size_t size, int op)
+{
+    errno = EDOM;
+    int rc = __wine_ps5_closed_range((void *)at, size, op);
+    assert(errno == EDOM);
+    return rc;
+}
+static void save(unsigned i)
+{
+    errno = EDOM;
+    assert(!__wine_ps5_save_closed((void *)address[i]) && errno == EDOM);
+    assert(closed[i] && visit(address[i], LEN, 0) == 1);
+}
+static void restore(unsigned i)
+{
+    assert(!visit(address[i], LEN, 1) && !closed[i]);
+    assert(!memcmp(restored[i], source[i], LEN) && !visit(address[i], LEN, 0));
+}
+static void empty(void)
+{
+    assert(!pc5_store_active() && pc5_swap_fd == -1 && opens == closes);
+}
+static void ranges(void)
+{
+    fail_spill = 0;
+    errno = EDOM;
+    assert(__wine_ps5_save_closed((void *)address[0]) == -1 && errno == EDOM);
+    assert(!closed[0] && spills == 1);
+    empty();
+    fail_spill = -1;
+    save(0);
+    assert(__wine_ps5_save_closed((void *)address[0]) == -1 && spills == 2);
+    assert(!visit(address[0] - 1, 1, 0) && !visit(address[0], 0, 0));
+    assert(visit(address[0] - 1, 2, 0) == 1 && visit(address[1] - 1, 1, 0) == 1);
+    assert(!visit(address[1], LEN, 0) && visit(UINTPTR_MAX - 2, 4, 0) == -1);
+    assert(visit(address[0], LEN, -1) == -1 && visit(address[0], LEN, 3) == -1);
+    save(1);
+    save(2);
+    assert(opens == 0 && !private_reads && !private_writes);
+    fail_restore = 1;
+    assert(visit(address[1] - 1, LEN + 2, 1) == -1);
+    assert(!closed[0] && closed[1] && closed[2] && pc5_store_active() == 2);
+    fail_restore = -1;
+    assert(!visit(address[1] - 1, LEN + 2, 1));
+    empty();
+    memset(source[0], 0x5e, LEN);
+    save(0);
+    restore(0);
+    empty();
+}
+static void raw_io(void)
+{
+    unsigned old = restores;
+    save(3);
+    save(4);
+    assert(opens == 1 && private_writes == 2 && pc5_swap_fd >= 0);
+    unsigned char byte;
+    assert(pread(pc5_swap_fd, &byte, 1, 11) == 1 && byte == source[3][11]);
+    byte ^= 0x80;
+    assert(pwrite(pc5_swap_fd, &byte, 1, 11) == 1);
+    assert(visit(address[3], LEN, 1) == -1 && restores == old && closed[3]);
+    assert(visit(address[3], 1, 0) == 1);
+    assert(pwrite(pc5_swap_fd, source[3], LEN, 0) == LEN);
+    restore(3);
+    assert(pc5_swap_fd >= 0 && !ftruncate(pc5_swap_fd, LEN + 89));
+    assert(visit(address[4], LEN, 1) == -1 && restores == old + 1 && closed[4]);
+    assert(pwrite(pc5_swap_fd, source[4], LEN, LEN) == LEN);
+    fail_restore = 4;
+    assert(visit(address[4], LEN, 1) == -1 && closed[4] && pc5_swap_fd >= 0);
+    fail_restore = -1;
+    restore(4);
+    empty();
+    source[3][108] ^= 0x3a;
+    save(3);
+    restore(3);
+    empty();
+}
+static void failed_write(void)
+{
+    for (int failure = 0; failure < 3; ++failure) {
+        deny_open = failure == 0;
+        deny_unlink = failure == 1;
+        short_write = failure == 2;
+        unsigned before = spills;
+        uint64_t reads = private_reads;
+        save(3);
+        assert(__wine_ps5_save_closed((void *)address[4]) == -1 && spills == before + 1);
+        if (deny_unlink) {
+            struct stat st;
+            assert(!stat(name, &st) && !st.st_size && !unlink(name));
+        }
+        restore(3);
+        assert(private_reads == reads);
+        empty();
+    }
+    deny_open = deny_unlink = short_write = 0;
+}
+static void large_range(void)
+{
+    save(0);
+    save(4);
+    save(6);
+    save(7);
+    assert(address[6] - address[0] > LEN * PC5_STORE_BUCKETS);
+    assert(visit(address[1], address[6] - address[1], 0) == 1);
+    uint64_t reads = private_reads;
+    assert(!visit(address[1], address[6] - address[1], 2));
+    closed[4] = 0; /* destructive decommit */
+    assert(!visit(address[4], LEN, 0) && reads == private_reads && pc5_store_active() == 3);
+    assert(!visit(address[0] + 1, address[7] - address[0], 1));
+    assert(!closed[0] && !closed[6] && !closed[7]);
+    empty();
+    save(4);
+    restore(4);
+    empty();
+}
+int main(void)
+{
+    char directory[] = "/tmp/pc5-store-XXXXXX";
+    assert(mkdtemp(directory));
+    int n = snprintf(name, sizeof(name), "%s/pages", directory);
+    assert(n > 0 && (size_t)n < sizeof(name));
+    for (unsigned i = 0; i < N; ++i) {
+        address[i] = UINT64_C(0x230000000) + i * LEN + (i >= 6 ? UINT64_C(0x40000000) : 0);
+        if (i >= 3) for (unsigned j = 0; j < LEN; ++j) source[i][j] = (unsigned char)(j * 29 + i);
+    }
+    ranges();
+    raw_io();
+    failed_write();
+    large_range();
+    assert(private_errors && private_saves == private_restores + 1 && unlinks + 1 == closes);
+    assert(!rmdir(directory));
+    puts("Wine private store: real unlinked I/O, CRC, short reads/writes, range retry and reuse passed");
+}
