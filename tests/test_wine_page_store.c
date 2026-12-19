@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { PAGE_BYTES = 16384, DISK_PAGES = 16384 };
+enum { PAGE_BYTES = 16384, DISK_PAGES = 262144 };
 static unsigned char mock[4][PAGE_BYTES], written[DISK_PAGES];
 static unsigned writes, reads;
 static int fail_write, fail_read, zero_disk;
@@ -41,7 +41,10 @@ static int pc5_disk_read(unsigned slot, void *page)
 }
 
 #include "pw_page_store.h"
+#define pc5_store_begin(addr) pc5_store_begin((addr), PC5_KIND_CLOSED)
 #define BASE UINT64_C(0x240000000)
+_Static_assert(PC5_STORE_DISK * (uint64_t)PAGE_BYTES == UINT64_C(1) << 32, "4 GiB store");
+_Static_assert(sizeof(pc5_store) <= 12u * 1024 * 1024, "bounded static pool");
 
 static uintptr_t va(unsigned i) { return BASE + (uintptr_t)i * PAGE_BYTES; }
 
@@ -146,7 +149,7 @@ static void collision(void)
     for (unsigned i = 0; i < 2000000; ++i) {
         uint64_t key = va(i) / PAGE_BYTES;
         key ^= key >> 17;
-        if ((key * UINT64_C(0x9e3779b97f4a7c15)) >> 51) continue;
+        if ((key * UINT64_C(0x9e3779b97f4a7c15)) >> 49) continue;
         if (n == PC5_STORE_DEPTH) {
             assert(!pc5_store_begin(va(i)));
             pc5_store_drop(va(bucket_ids[7]));
@@ -168,12 +171,29 @@ static void capacity(void)
 {
     static const unsigned char zero[PAGE_BYTES];
     const int count = PC5_STORE_CELLS + DISK_PAGES;
+    empty();
+    memset(&pc5_store, 0, sizeof(pc5_store));
     zero_disk = 1;
-    for (int i = 0; i < count; ++i) capture(i, zero);
+    /* Populate all metadata, but only transfer payloads at the boundaries.
+     * Rechecking CRC on 8 GiB would overwhelm the portable sanitizer run. */
+    for (int i = 0; i < count; ++i) {
+        if (i < PC5_STORE_CELLS || i == count - 1 || i == PC5_STORE_CELLS + 65535 ||
+            i == PC5_STORE_CELLS + 65536 || i == PC5_STORE_CELLS + 131072) {
+            capture(i, zero);
+        } else {
+            assert(pc5_store_begin(va(i)));
+            struct pc5_page_record *r = &pc5_store.records[pc5_store.pending - 1];
+            assert(r->first == (unsigned)i - PC5_STORE_CELLS + 1);
+            r->length = PC5_CODEC_BYTES;
+            pc5_store.pending = 0;
+        }
+    }
     assert(pc5_store_active() == count && !pc5_store_begin(va(count)));
     assert(pc5_store.ram.used == PC5_STORE_CELLS && pc5_store.disk.used == DISK_PAGES);
     for (int i = count; i-- > 0;) {
-        check(i, zero);
+        if (i < PC5_STORE_CELLS || written[i - PC5_STORE_CELLS]) check(i, zero);
+        uint32_t *link = pc5_store_find(va(i));
+        assert(link && *link && pc5_store.records[*link - 1].addr == va(i));
         pc5_store_drop(va(i));
     }
     empty();
@@ -188,6 +208,6 @@ int main(void)
     recovery();
     collision();
     capacity();
-    printf("PC5 page store: 32768 pages, collisions, full reuse, CRC and failed I/O passed, BSS=%zu\n",
-           sizeof(pc5_store));
+    printf("PC5 page store: %u records, collisions, full reuse, CRC and failed I/O passed, BSS=%zu\n",
+           PC5_STORE_RECORDS, sizeof(pc5_store));
 }

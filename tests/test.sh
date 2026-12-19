@@ -91,7 +91,7 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined
     -fno-sanitize-recover=all -I"$PW/wine/ps5" tests/test_wine_heap_classes.c -o "$out/test_wine_heap_classes"
 "$out/test_wine_heap_classes"
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
-    for check in direct_fd fd_cache demand_zero vulkan_import; do
+    for check in direct_fd fd_cache demand_zero vulkan_import server_io; do
         python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
     done
     bash tests/test_wine_dialog_view.sh "$PW/.deps/wine-ps5/source"

@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: preserve saved mappings on failed preparation and filter IPC spans
+
+Reject incidental protection sweeps before they can lose a displaced page.
+Avoid the VM lock on small IPC spans outside private allocation buckets.
+---
+diff --git a/wine/patches/1200-ntdll-preserve-saved-state.patch b/wine/patches/1200-ntdll-preserve-saved-state.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1200-ntdll-preserve-saved-state.patch
+@@ -0,0 +1,115 @@
++Subject: [PATCH] Wine: preserve saved mappings on failed preparation and filter IPC spans
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -2655,6 +2655,17 @@
++  */
++ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
++ {
+++#ifdef __PROSPERO__
+++    /* When preparation failed, an edge cleanup or a broad protection
+++     * sweep must not erase the sole SAVED marker via counted_mprotect.
+++     * Normal set_vprot has already restored active pages. Closed pages
+++     * may safely keep their existing NOACCESS permissions. */
+++    if (ps5_saved_pages && size && __wine_ps5_closed_range( base, size, 4 ))
+++    {
+++        errno = ENOMEM;
+++        return -1;
+++    }
+++#endif
++     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
++     {
++         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
++@@ -3622,6 +3633,10 @@
++ extern int __wine_ps5_save_closed( void *addr );
++ extern int __wine_ps5_discard_private( void *addr );
++ static UINT_PTR ps5_private_low = ~(UINT_PTR)0, ps5_private_high;
+++/* Monotonic 2 MiB buckets for the console VA partition. A set bit only
+++ * asks the VM owner to inspect a span. Stale positives never grant access.
+++ * Keep native stack and scalar IPC outside the VM lock wherever possible. */
+++static unsigned char ps5_private_regions[1u << 19];
++ #define PS5_ZERO_RW (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE)
++ extern int __wine_ps5_zero_commit( void *addr, size_t bytes );
++ extern int __wine_ps5_can_defer( void *addr, size_t bytes );
++@@ -3656,6 +3671,11 @@
++         __atomic_store_n( &ps5_private_low, (UINT_PTR)base, __ATOMIC_RELEASE );
++     if ((UINT_PTR)base + size > __atomic_load_n( &ps5_private_high, __ATOMIC_RELAXED ))
++         __atomic_store_n( &ps5_private_high, (UINT_PTR)base + size, __ATOMIC_RELEASE );
+++    {
+++        SIZE_T i, last = ((UINT_PTR)base + size - 1) >> 21;
+++        for (i = (UINT_PTR)base >> 21; i <= last && i < sizeof(ps5_private_regions); ++i)
+++            __atomic_store_n( &ps5_private_regions[i], 1, __ATOMIC_RELEASE );
+++    }
++     host_prot_store( pages, PS5_ZERO_PENDING );
++     set_page_vprot( base, size, PS5_ZERO_RW );
++     zero_deferred += size;
++@@ -3725,11 +3745,15 @@
++ 
++ static int ps5_readback( char *page, unsigned char *entry )
++ {
++-    if (ps5_walking || __wine_ps5_load_rw( page ))
+++    if (ps5_walking) return -1;
+++    ps5_walking = 1;
+++    if (__wine_ps5_load_rw( page ))
++     {
++         ++ps5_fault_errors;
+++        ps5_walking = 0;
++         return -1;
++     }
+++    ps5_walking = 0;
++     *entry = PS5_ZERO_HOT;
++     ps5_queue_page( page );
++     ++ps5_in;
++@@ -3809,7 +3833,7 @@
++ {
++     SIZE_T pool, available;
++     unsigned int scanned, taken;
++-    if (ps5_walking || ps5_depth < 4096 || !bytes) return;
+++    if (ps5_walking || ps5_depth <= 4096 || !bytes) return;
++     if (ps5_cooldown)
++     {
++         ps5_cooldown -= bytes < ps5_cooldown ? bytes : ps5_cooldown;
++@@ -3825,7 +3849,7 @@
++     {
++         available = __wine_ps5_pool_available( ps5_peak_gpu + (1u << 30), &pool );
++         if (!pool || available >= pool / 3) { ps5_goal = 0; return; }
++-        if (ps5_peak_gpu) ps5_peak_gpu -= ps5_peak_gpu / 128;
+++        if (ps5_peak_gpu) ps5_peak_gpu -= ps5_peak_gpu / 256;
++         ps5_goal = ps5_working_target( pool, 0 );
++         ps5_goal = available < ps5_goal ? ps5_goal - available : 0;
++         ps5_next_check = 32;
++@@ -3857,13 +3881,14 @@
++     ULONG64 restored, errors;
++     unsigned int stalled = 0, n, count;
++     int saved = errno;
++-    if (bytes < (16u << 20) || bytes > ((SIZE_T)1 << 36)) return;
+++    if (bytes < (16u << 20) || bytes > ((ULONG64)1 << 36)) return;
++     if (clock_gettime( CLOCK_MONOTONIC, &begin )) return;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++     free_bytes = __wine_ps5_pool_available( bytes + ((SIZE_T)2 << 30), &pool );
++     if (!pool || bytes >= pool || ps5_walking) goto done;
++     target = ps5_working_target( pool, bytes );
++     if (target <= free_bytes || ps5_depth <= 4096) goto done;
+++    if (ps5_cooldown && free_bytes >= bytes + pool / 64) goto done;
++     goal = target - free_bytes;
++     restored = ps5_in;
++     errors = ps5_fault_errors;
++@@ -3875,7 +3900,7 @@
++         attempts += count + 1;
++         reclaimed += n * host_page_size;
++         if (n) stalled = 0;
++-        else if (++stalled == 16) break;
+++        else if (++stalled == 256) break;
++         if (ps5_fault_errors != errors || clock_gettime( CLOCK_MONOTONIC, &now )) break;
++         elapsed = (now.tv_sec - begin.tv_sec) * 1000000000ULL + now.tv_nsec - begin.tv_nsec;
++         if (elapsed >= (free_bytes < bytes ? 1500000000ULL : 12000000ULL)) break;
++@@ -4024,6 +4049,8 @@
++     if (end < start) return FALSE;
++     if (!len || start >= __atomic_load_n( &ps5_private_high, __ATOMIC_ACQUIRE ) ||
++         end <= __atomic_load_n( &ps5_private_low, __ATOMIC_ACQUIRE )) return TRUE;
+++    if ((start >> 21) < sizeof(ps5_private_regions) && (start >> 21) == ((end - 1) >> 21) &&
+++        !__atomic_load_n( &ps5_private_regions[start >> 21], __ATOMIC_ACQUIRE )) return TRUE;
++     return __wine_ps5_prepare_host_access( base, len );
++ }
++ 
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -129,6 +129,7 @@
+ {
+     const struct pc5_page_record *r = &pc5_store.records[id - 1];
+     if (op == 3) return 1;
++    if (op == 4) return r->kind == PC5_KIND_RW;
+     if (op == 2) {
+         pc5_store_drop(r->addr);
+         return 0;
+@@ -139,7 +140,8 @@
+ }
+ 
+ /* 0 queries closed pages, 1 restores only closed pages, 2 discards both
+- * kinds on a destructive VM change, 3 queries either kind before mprotect.
++ * kinds on a destructive VM change, 3 queries either kind before mprotect,
++ * 4 checks for RW records before invalidating a VM cache entry.
+  * A failing restore retains its record. Earlier successful restorations
+  * remain closed and can safely be skipped when the operation is retried.
+  * No full-VA walk for large reservations. Save next before unlinking. */
+@@ -148,7 +150,7 @@
+     const uintptr_t start = (uintptr_t)addr, end = start + bytes;
+     const uintptr_t first = start & ~(uintptr_t)(PC5_CODEC_BYTES - 1);
+     int saved = errno, rc = 0;
+-    if (end < start || op < 0 || op > 3) return -1;
++    if (end < start || op < 0 || op > 4) return -1;
+     if (!bytes || !pc5_store_active()) return 0;
+     if ((end - 1 - first) / PC5_CODEC_BYTES < PC5_STORE_BUCKETS) {
+         for (uintptr_t at = first; ; at += PC5_CODEC_BYTES) {
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -653,7 +653,7 @@
+ {
+     /* Never page in data from a signal handler or let a lower-level
+      * protection change fill a closed page with unrelated bytes. */
+-    if (protection && pc5_store_active() && __wine_ps5_closed_range(address, bytes, 3)) {
++    if (protection && pc5_store_active() && __wine_ps5_closed_range(address, bytes, 0)) {
+         errno = ENOMEM;
+         return -1;
+     }

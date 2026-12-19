@@ -35,10 +35,23 @@ enum { page_shift = 12, pages_vprot_shift = 20, pages_vprot_size = 3, pages_vpro
 static BYTE leaf[1 << pages_vprot_shift];
 static const BYTE *pages_vprot[pages_vprot_size] = { NULL, NULL, leaf };
 static BYTE *subpages(const void *p) { return leaf + (((UINT_PTR)p >> page_shift) & pages_vprot_mask); }
-static int subpage_guard = -1, saved_page = -1;
+static int subpage_guard = -1, saved_page = -1, io_error;
+static unsigned char was_saved[PAGES], stored[PAGES];
+static SIZE_T free_pool = 10ull << 30;
+static struct file_view *owner;
+SIZE_T __wine_ps5_pool_available(SIZE_T n, SIZE_T *pool)
+{
+    assert(n);
+    *pool = 12ull << 30;
+    return free_pool;
+}
 int __wine_ps5_private_pressure(size_t n) { assert(n); return pressure; }
 int __wine_ps5_can_defer(void *p, size_t n) { assert(p && n); return can_defer; }
 struct file_view { unsigned protect; BOOL private; void *base; SIZE_T size; };
+static struct file_view *find_view(const void *p, SIZE_T bytes)
+{
+    return owner && p >= owner->base && (UINT_PTR)p + bytes <= (UINT_PTR)owner->base + owner->size ? owner : NULL;
+}
 static BOOL is_view_valloc(struct file_view *view) { return view->private; }
 static int mmap_is_in_reserved_area(void *p, size_t n) { (void)p; (void)n; return reserved; }
 static unsigned index_for(const void *p)
@@ -53,6 +66,28 @@ static void set_page_vprot(void *p, SIZE_T n, BYTE value)
     memset(subpages(p), value, n / page_size);
 }
 static BYTE get_host_page_vprot(const void *p) { return guest[index_for(p)]; }
+int __wine_ps5_save_rw(void *p)
+{
+    unsigned i = index_for(p);
+    assert(live[i] && !was_saved[i]);
+    if (io_error) return -1;
+    stored[i] = contents[i];
+    was_saved[i] = 1;
+    live[i] = 0;
+    ++budget;
+    return 0;
+}
+int __wine_ps5_load_rw(void *p)
+{
+    unsigned i = index_for(p);
+    assert(!live[i] && was_saved[i]);
+    if (io_error || !budget) return -1;
+    contents[i] = stored[i];
+    was_saved[i] = 0;
+    live[i] = 1;
+    --budget;
+    return 0;
+}
 static BYTE get_page_vprot(const void *p)
 {
     if ((int)(((UINT_PTR)p - (UINT_PTR)start) / page_size) == subpage_guard) return VPROT_GUARD;
@@ -67,6 +102,7 @@ int __wine_ps5_save_closed(void *p)
 int __wine_ps5_closed_range(const void *p, size_t n, int op)
 {
     assert(op == PS5_QUERY);
+    if (saved_page < 0) return 0;
     const char *q = start + saved_page * host_page_size;
     return saved_page >= 0 && (const char *)p < q + host_page_size && (const char *)p + n > q;
 }
@@ -115,6 +151,7 @@ static void *prepare(void *p)
 int main(void)
 {
     struct file_view view = {VPROT_READ | VPROT_WRITE, TRUE, start, LENGTH};
+    owner = &view;
     const size_t page = host_page_size;
     memset(contents, 0xa5, sizeof(contents));
     assert(!ps5_zero_mark(&view, start, LENGTH));
@@ -194,6 +231,9 @@ int main(void)
     char *cold = start + 96 * page;
     assert(!ps5_zero_fill(cold, 16 * page));
     assert(live[99] && !live[100]);
+    assert(!ps5_has_backing_fault(cold));
+    assert(ps5_has_backing_fault(cold + 4 * page));
+    assert(ps5_prepare_io(cold - page, 1));
     assert(ps5_candidates(&view, cold - page, 5 * page, 2) == 30);
     assert(ps5_pin_io(cold + page - 1, 2));
     assert(ps5_candidates(&view, cold, 4 * page, 2) == 12);
@@ -222,6 +262,64 @@ int main(void)
     assert(__wine_ps5_prepare_host_access(start, LENGTH));
     for (unsigned i = 0; i < PAGES; ++i) assert(live[i] && !ps5_zero_pending(start + i * page));
     assert(contents[63] == 0x5a && contents[0] == 0x7f);
+    /* Model ordinary CPU publications adjacent to an externally pinned
+     * page. Reclaim a prefix, fault one page, pin another and retry. */
+    ps5_head = ps5_depth = 0;
+    for (unsigned i = 6; i < 12; ++i) {
+        contents[i] = 0xc0 + i;
+        host_prot_record(start + i * page, page, PS5_ZERO_READY);
+        ps5_queue_page(start + i * page);
+    }
+    assert(ps5_prepare_io(start + 7 * page, 1));
+    unsigned scanned;
+    assert(ps5_age_batch(3, 0, &scanned) == 3 && scanned == 4);
+    assert(was_saved[6] && live[7] && was_saved[8] && was_saved[9]);
+    io_error = 1;
+    assert(ps5_zero_fill(start + 6 * page, page) < 0 && was_saved[6] && !live[6]);
+    io_error = 0;
+    assert(!ps5_zero_fill(start + 6 * page, page) && live[6] && contents[6] == 0xc6);
+    assert(ps5_prepare_io(start + 8 * page, 2 * page));
+    assert(contents[8] == 0xc8 && contents[9] == 0xc9);
+    assert(ps5_age_batch(2, 0, &scanned) == 2 && was_saved[10] && was_saved[11]);
+    assert(!ps5_age_batch(1, 2, &scanned) && scanned == 2 && live[6]);
+    assert(*host_prot_entry((UINT_PTR)(start + 6 * page) >> 14, 0) == PS5_ZERO_READY);
+    assert(ps5_prepare_io(start + 10 * page, 2 * page));
+    assert(!ps5_age_batch(1, ps5_depth, &scanned));
+    assert(ps5_working_target(12ull << 30, 1ull << 30) > (1ull << 30));
+    assert(ps5_working_target(12ull << 30, 2ull << 30) > (2ull << 30));
+    ps5_private_commit_pressure(page);
+    __wine_ps5_gpu_budget(16u << 20);
+    /* The same controller must recover different deficits. The 4096
+     * newest hints are retained across a burst. Pinned spans stay live. */
+    for (unsigned wanted = 1; wanted <= 3; ++wanted) {
+        ps5_head = ps5_depth = 0;
+        ps5_peak_gpu = ps5_cooldown = 0;
+        SIZE_T request = ((SIZE_T)wanted * 256 + 17) << 20;
+        SIZE_T goal = ps5_working_target(12ull << 30, request);
+        free_pool = goal - wanted * 32 * page;
+        for (unsigned i = 0; i < PAGES; ++i) {
+            assert(live[i] && !was_saved[i]);
+            contents[i] = i ^ 0x42;
+            host_prot_record(start + i * page, page, PS5_ZERO_READY);
+            ps5_queue_page(start + i * page);
+        }
+        for (unsigned i = 0; i < 4096; ++i) ps5_queue_page(start + 7 * page);
+        assert(ps5_prepare_io(start + 7 * page, 1));
+        ULONG64 out_before = ps5_out;
+        __wine_ps5_gpu_budget(request);
+        assert(ps5_out == out_before + 32 * wanted && live[7]);
+        assert(ps5_prepare_io(start, LENGTH));
+        for (unsigned i = 0; i < PAGES; ++i) {
+            assert(live[i] && !was_saved[i] && contents[i] == (i ^ 0x42));
+        }
+    }
+    ps5_out += 1024;
+    ps5_in += 900;
+    ps5_refault_feedback();
+    assert(ps5_cooldown);
+    SIZE_T cool = ps5_cooldown;
+    ps5_private_commit_pressure(page);
+    assert(ps5_cooldown == cool - page);
     puts("Wine demand-zero passed cross-leaf preparation, budgets, retry, guard and 16 concurrent imports");
     return 0;
 }

@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 14:00:00 +0700
+Subject: [PATCH] Wine: prepare private buffers before native server IPC
+
+diff --git a/wine/patches/1198-ntdll-ps5-private-server-io.patch b/wine/patches/1198-ntdll-ps5-private-server-io.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1198-ntdll-ps5-private-server-io.patch
+@@ -0,0 +1,83 @@
++Subject: [PATCH] ntdll: Prepare variable IPC buffers before server dispatch
++
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -862,8 +862,46 @@
++ }
++ 
++ 
+++#ifdef __PROSPERO__
+++/* Both transports can borrow the caller's buffers. Pipe writev/read
+++ * cannot resolve a private fault. A direct reply may be copied under
+++ * the server lock. Prepare every nonempty span before dispatch so an
+++ * allocation failure cannot leave half a request on the wire. */
+++static __attribute__((noinline)) unsigned int ps5_prepare_request( struct __server_request_info *req )
+++{
+++    data_size_t reply = req->u.req.request_header.reply_size;
+++    unsigned int i;
+++
+++    if (req->data_count > __SERVER_MAX_DATA) goto failed;
+++    for (i = 0; i < req->data_count; ++i)
+++        if (req->data[i].size && !ps5_prepare_io( req->data[i].ptr, req->data[i].size ))
+++            goto failed;
+++    /* SERVER_START_REQ does not initialize reply_data on scalar calls. */
+++    if (reply && !ps5_prepare_io( req->reply_data, reply )) goto failed;
+++    return STATUS_SUCCESS;
+++
+++failed:
+++    memset( &req->u.reply, 0, sizeof(req->u.reply) );
+++    return req->u.reply.reply_header.error = STATUS_ACCESS_VIOLATION;
+++}
+++#endif
+++
++ unsigned int server_call_unlocked( void *req_ptr )
++ {
+++#ifdef __PROSPERO__
+++    const struct __server_request_info *req = req_ptr;
+++    enum request op = req->u.req.request_header.req;
+++
+++    /* Only virtual_locked_server_call passes guest spans here. Its
+++     * recursive VM lock already excludes concurrent remapping. Other
+++     * internal callers have scalar or native thread-local buffers,
+++     * including get_thread_context under fd_cache_mutex. */
+++    if (op == REQ_ioctl || op == REQ_read || op == REQ_get_async_result)
+++    {
+++        unsigned int status = ps5_prepare_request( req_ptr );
+++        if (status) return status;
+++    }
+++#endif
++     return server_call_transport( req_ptr, TRUE );
++ }
++ 
++@@ -887,9 +925,17 @@
++ {
++     sigset_t old_set;
++     unsigned int ret;
++ 
+++#ifdef __PROSPERO__
+++    const struct __server_request_info *req = req_ptr;
+++    if (req->data_count || req->u.req.request_header.reply_size)
+++    {
+++        ret = ps5_prepare_request( req_ptr );
+++        if (ret) return ret;
+++    }
+++#endif
++     pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++-    ret = server_call_unlocked( req_ptr );
+++    ret = server_call_transport( req_ptr, TRUE );
++     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++     return ret;
++ }
++@@ -902,6 +948,11 @@
++  */
++ NTSTATUS unixcall_wine_server_call( void *args )
++ {
+++#ifdef __PROSPERO__
+++    /* A PE caller can put the request itself on a private stack. */
+++    if (!ps5_prepare_io( args, sizeof(struct __server_request_info) ))
+++        return STATUS_ACCESS_VIOLATION;
+++#endif
++     return wine_server_call( args );
++ }
++ 

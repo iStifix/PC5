@@ -49,7 +49,7 @@ static ssize_t write_record(int fd, const void *p, size_t size, off_t offset)
 {
     struct stat st;
     assert(!fstat(fd, &st) && !st.st_nlink && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
-    assert(size == LEN && offset >= 0 && offset < (off_t)LEN * 16384 && !(offset % LEN));
+    assert(size == LEN && offset >= 0 && offset < (off_t)LEN * 262144 && !(offset % LEN));
     return pwrite(fd, p, short_write ? 97 : size, offset);
 }
 static unsigned index_of(const void *addr)
@@ -78,6 +78,19 @@ int __wine_ps5_closed_restore(void *addr, const void *contents)
     memcpy(restored[i], contents, LEN);
     closed[i] = 0;
     return 0;
+}
+
+static unsigned rw_spills, rw_restores;
+int __wine_ps5_spill_commit(void *addr, void *contents)
+{
+    ++rw_spills;
+    return __wine_ps5_closed_spill(addr, contents);
+}
+int __wine_ps5_restore_commit(void *addr, const void *contents, size_t bytes)
+{
+    assert(bytes == LEN);
+    ++rw_restores;
+    return __wine_ps5_closed_restore(addr, contents);
 }
 
 #define pwrite write_record
@@ -119,7 +132,9 @@ static void ranges(void)
     assert(!visit(address[0] - 1, 1, 0) && !visit(address[0], 0, 0));
     assert(visit(address[0] - 1, 2, 0) == 1 && visit(address[1] - 1, 1, 0) == 1);
     assert(!visit(address[1], LEN, 0) && visit(UINTPTR_MAX - 2, 4, 0) == -1);
-    assert(visit(address[0], LEN, -1) == -1 && visit(address[0], LEN, 3) == -1);
+    assert(visit(address[0], LEN, -1) == -1 && visit(address[0], LEN, 5) == -1);
+    assert(!visit(address[0], LEN, 4));
+    assert(visit(address[0], LEN, 3) == 1);
     save(1);
     save(2);
     assert(opens == 0 && !private_reads && !private_writes);
@@ -200,6 +215,47 @@ static void large_range(void)
     restore(4);
     empty();
 }
+static void read_write(void)
+{
+    void *a = (void *)address[1], *b = (void *)address[3], *c = (void *)address[4];
+    save(1);
+    assert(__wine_ps5_load_rw(a) == -1 && __wine_ps5_drop_rw(a) == -1);
+    assert(__wine_ps5_save_rw(a) == -1 && !rw_spills);
+    assert(!__wine_ps5_save_rw(b) && rw_spills == 1);
+    assert(!visit(address[3], LEN, 0) && visit(address[3], LEN, 3) == 1);
+    assert(visit(address[3], LEN, 4) == 1);
+    assert(!visit(address[1], address[7]-address[1], 1));
+    assert(!closed[1] && closed[3] && !rw_restores);
+    fail_restore = 3;
+    assert(__wine_ps5_load_rw(b) == -1 && visit(address[3], LEN, 3));
+    fail_restore = -1;
+    assert(!__wine_ps5_load_rw(b) && rw_restores == 2 && !memcmp(source[3], restored[3], LEN));
+    empty();
+    short_write = 1;
+    assert(!__wine_ps5_save_rw(b) && pc5_store.pending);
+    assert(__wine_ps5_save_rw(c) == -1 && !closed[4]);
+    assert(!__wine_ps5_load_rw(b) && !pc5_store.pending);
+    short_write = 0;
+    empty();
+    assert(!__wine_ps5_save_rw(a));
+    assert(!__wine_ps5_drop_rw(a) && __wine_ps5_drop_rw(a) == -1);
+    closed[1] = 0;
+    save(1);
+    assert(!__wine_ps5_save_rw(b));
+    assert(!visit(address[1], address[7]-address[1], 2));
+    closed[1] = closed[3] = 0;
+    empty();
+    /* A single high slot addresses the last 16 KiB without reserving
+     * or writing a four-GiB file. The test filesystem stays sparse. */
+    memset(&pc5_store.disk, 0, sizeof(pc5_store.disk));
+    pc5_store.disk.high = PC5_STORE_DISK - 1;
+    assert(!__wine_ps5_save_rw(c));
+    struct stat st;
+    assert(!fstat(pc5_swap_fd, &st) && st.st_size == (off_t)PC5_STORE_DISK * LEN);
+    assert(!__wine_ps5_load_rw(c) && !memcmp(restored[4], source[4], LEN));
+    empty();
+}
+
 int main(void)
 {
     char directory[] = "/tmp/pc5-store-XXXXXX";
@@ -215,6 +271,7 @@ int main(void)
     failed_write();
     large_range();
     assert(private_errors && private_saves == private_restores + 1 && unlinks + 1 == closes);
+    read_write();
     assert(!rmdir(directory));
     puts("Wine private store: real unlinked I/O, CRC, short reads/writes, range retry and reuse passed");
 }

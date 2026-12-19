@@ -1,0 +1,432 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: recover private backing using shared physical demand and observed refaults
+
+Drive a second-chance queue from private publications. Recheck ownership
+under virtual_mutex, restore on fault, and release the VM lock between
+GPU recovery clusters. Bound scans and stop on refault storms or errors.
+---
+diff --git a/wine/patches/1199-ntdll-adaptive-private-pressure.patch b/wine/patches/1199-ntdll-adaptive-private-pressure.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1199-ntdll-adaptive-private-pressure.patch
+@@ -0,0 +1,374 @@
++Subject: [PATCH] Wine: recover private backing using shared physical demand and observed refaults
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3616,6 +3616,8 @@
++  * replaces the cache byte. No second VA index or allocation on a fault. */
++ #define PS5_ZERO_PENDING 0x40
++ #define PS5_ZERO_READY 0x43
+++#define PS5_ZERO_SAVED 0x41
+++#define PS5_ZERO_HOT 0x45
++ #define PS5_ZERO_PINNED 0x47
++ extern int __wine_ps5_save_closed( void *addr );
++ extern int __wine_ps5_discard_private( void *addr );
++@@ -3699,11 +3701,222 @@
++  * an old tag but cannot grant unlimited retries on an unchanged page. */
++ static UINT_PTR ps5_retry_tags[4096];
++ 
+++/* The publication FIFO supplies age without observing every CPU access.
+++ * An actual refault earns a second pass. Records are only address hints,
+++ * never authority to detach memory. Revalidate current ownership at use. */
+++enum { PS5_HISTORY = 1u << 20, PS5_CLUSTER = 32 };
+++static unsigned int ps5_history[PS5_HISTORY], ps5_head, ps5_depth;
+++static ULONG64 ps5_out, ps5_in, ps5_scanned, ps5_fault_errors;
+++static SIZE_T ps5_peak_gpu, ps5_cpu_window, ps5_next_check, ps5_goal;
+++static unsigned int ps5_cooldown, ps5_bad_passes;
+++static int ps5_walking;
+++extern int __wine_ps5_save_rw( void *addr );
+++extern int __wine_ps5_load_rw( void *addr );
+++extern SIZE_T __wine_ps5_pool_available( SIZE_T threshold, SIZE_T *capacity );
+++
+++static void ps5_queue_page( const void *page )
+++{
+++    UINT_PTR id = (UINT_PTR)page >> 14;
+++    if (id > 0xffffffffu) return;
+++    ps5_history[(ps5_head + ps5_depth) & (PS5_HISTORY - 1)] = (unsigned int)id;
+++    if (ps5_depth == PS5_HISTORY) ps5_head = (ps5_head + 1) & (PS5_HISTORY - 1);
+++    else ++ps5_depth;
+++}
+++
+++static int ps5_readback( char *page, unsigned char *entry )
+++{
+++    if (ps5_walking || __wine_ps5_load_rw( page ))
+++    {
+++        ++ps5_fault_errors;
+++        return -1;
+++    }
+++    *entry = PS5_ZERO_HOT;
+++    ps5_queue_page( page );
+++    ++ps5_in;
+++    return 0;
+++}
+++
+++/* Account once for the physical pool. Keep a recent high-water mark
+++ * for independent overlapping resources. Decay by allocation volume.
+++ * Restore traffic consumes real memory. Re-sample instead of adding
+++ * virtual sizes or treating memory heaps as independent reservoirs. */
+++static SIZE_T ps5_working_target( SIZE_T pool, SIZE_T request )
+++{
+++    SIZE_T floor = pool / 32, desired;
+++    if (request && request <= pool && request > ps5_peak_gpu) ps5_peak_gpu = request;
+++    desired = ps5_peak_gpu + ps5_peak_gpu / 4 + pool / 64;
+++    if (desired < floor) desired = floor;
+++    if (desired > pool / 4) desired = pool / 4;
+++    if (request && request <= pool - floor && request + floor > desired) desired = request + floor;
+++    return desired;
+++}
+++
+++static unsigned int ps5_age_batch( unsigned int pages, unsigned int keep, unsigned int *examined )
+++{
+++    unsigned int taken = 0;
+++    *examined = 0;
+++    if (ps5_walking) return 0;
+++    ps5_walking = 1;
+++    while (ps5_depth > keep && taken < pages && *examined < 8 * PS5_CLUSTER)
+++    {
+++        struct file_view *view;
+++        UINT_PTR id = ps5_history[ps5_head];
+++        char *page = (char *)(id << 14);
+++        unsigned char *entry = host_prot_entry( id, 0 );
+++        ps5_head = (ps5_head + 1) & (PS5_HISTORY - 1);
+++        --ps5_depth;
+++        ++*examined;
+++        if (!entry || (*entry != PS5_ZERO_READY && *entry != PS5_ZERO_HOT)) continue;
+++        if (*entry == PS5_ZERO_HOT)
+++        {
+++            *entry = PS5_ZERO_READY;
+++            ps5_queue_page( page );
+++            continue;
+++        }
+++        if (!ps5_first_touch_rw( page ) || !(view = find_view( page, host_page_size )) ||
+++            !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
+++            (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED))) continue;
+++        if (__wine_ps5_save_rw( page ))
+++        {
+++            ps5_queue_page( page );
+++            ++ps5_fault_errors;
+++            break;
+++        }
+++        *entry = PS5_ZERO_SAVED;
+++        ps5_saved_pages = TRUE;
+++        ++taken;
+++    }
+++    ps5_walking = 0;
+++    ps5_out += taken;
+++    ps5_scanned += *examined;
+++    return taken;
+++}
+++
+++/* A refault-heavy interval means the useful working set is getting
+++ * evicted. Slow the background hand but still honor a real GPU request.
+++ * Repeated calls without headway get a finite backoff. */
+++static void ps5_refault_feedback(void)
+++{
+++    static ULONG64 prev_out, prev_in;
+++    if (ps5_out - prev_out < 1024) return;
+++    if (ps5_in - prev_in > (ps5_out - prev_out) / 2)
+++        ps5_cooldown = 64u << 20;
+++    prev_out = ps5_out;
+++    prev_in = ps5_in;
+++}
+++
+++static void ps5_private_commit_pressure( SIZE_T bytes )
+++{
+++    SIZE_T pool, available;
+++    unsigned int scanned, taken;
+++    if (ps5_walking || ps5_depth < 4096 || !bytes) return;
+++    if (ps5_cooldown)
+++    {
+++        ps5_cooldown -= bytes < ps5_cooldown ? bytes : ps5_cooldown;
+++        return;
+++    }
+++    if (bytes < ps5_cpu_window)
+++    {
+++        ps5_cpu_window -= bytes;
+++        return;
+++    }
+++    ps5_cpu_window = ps5_goal ? 256u << 10 : 8u << 20;
+++    if (!ps5_goal || !ps5_next_check)
+++    {
+++        available = __wine_ps5_pool_available( ps5_peak_gpu + (1u << 30), &pool );
+++        if (!pool || available >= pool / 3) { ps5_goal = 0; return; }
+++        if (ps5_peak_gpu) ps5_peak_gpu -= ps5_peak_gpu / 128;
+++        ps5_goal = ps5_working_target( pool, 0 );
+++        ps5_goal = available < ps5_goal ? ps5_goal - available : 0;
+++        ps5_next_check = 32;
+++    }
+++    if (!ps5_goal) return;
+++    --ps5_next_check;
+++    taken = ps5_age_batch( PS5_CLUSTER, 4096, &scanned );
+++    if (!taken && ++ps5_bad_passes >= 8)
+++    {
+++        ps5_cooldown = 16u << 20;
+++        ps5_bad_passes = 0;
+++        ps5_goal = 0;
+++        return;
+++    }
+++    if (taken) ps5_bad_passes = 0;
+++    ps5_goal -= ps5_goal < taken * host_page_size ? ps5_goal : taken * host_page_size;
+++    ps5_refault_feedback();
+++}
+++
+++/* Executed before a normal (non-imported) GPU allocation, outside the
+++ * driver. Never call a driver or wait on a queue while holding VM state.
+++ * Drop the VM lock after each cluster. A deadline limits further passes,
+++ * not the latency of a native read, write or lock acquisition. */
+++DECLSPEC_EXPORT void __wine_ps5_gpu_budget( SIZE_T bytes )
+++{
+++    struct timespec begin, now;
+++    sigset_t sigset;
+++    SIZE_T pool, free_bytes, target, goal, reclaimed = 0, scanned = 0, attempts = 0;
+++    ULONG64 restored, errors;
+++    unsigned int stalled = 0, n, count;
+++    int saved = errno;
+++    if (bytes < (16u << 20) || bytes > ((SIZE_T)1 << 36)) return;
+++    if (clock_gettime( CLOCK_MONOTONIC, &begin )) return;
+++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++    free_bytes = __wine_ps5_pool_available( bytes + ((SIZE_T)2 << 30), &pool );
+++    if (!pool || bytes >= pool || ps5_walking) goto done;
+++    target = ps5_working_target( pool, bytes );
+++    if (target <= free_bytes || ps5_depth <= 4096) goto done;
+++    goal = target - free_bytes;
+++    restored = ps5_in;
+++    errors = ps5_fault_errors;
+++    while (reclaimed < goal && ps5_depth > 4096 && attempts < PS5_HISTORY)
+++    {
+++        ULONG64 elapsed;
+++        n = ps5_age_batch( PS5_CLUSTER, 4096, &count );
+++        scanned += count;
+++        attempts += count + 1;
+++        reclaimed += n * host_page_size;
+++        if (n) stalled = 0;
+++        else if (++stalled == 16) break;
+++        if (ps5_fault_errors != errors || clock_gettime( CLOCK_MONOTONIC, &now )) break;
+++        elapsed = (now.tv_sec - begin.tv_sec) * 1000000000ULL + now.tv_nsec - begin.tv_nsec;
+++        if (elapsed >= (free_bytes < bytes ? 1500000000ULL : 12000000ULL)) break;
+++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++        if (ps5_in - restored > (reclaimed / host_page_size) / 2 + PS5_CLUSTER) break;
+++    }
+++    ps5_goal = 0;
+++    ps5_refault_feedback();
+++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++    if (reclaimed || free_bytes < bytes)
+++        fprintf( stderr, "wine-ps5: UMA request_kib=%zu available_kib=%zu target_kib=%zu scanned=%zu saved_kib=%zu\n",
+++                 (size_t)(bytes >> 10), (size_t)(free_bytes >> 10), (size_t)(target >> 10),
+++                 (size_t)scanned, (size_t)(reclaimed >> 10) );
+++    errno = saved;
+++    return;
+++done:
+++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++    errno = saved;
+++}
+++
+++static inline BOOL ps5_has_backing_fault( const char *page )
+++{
+++    unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
+++    return entry && (*entry == PS5_ZERO_PENDING || *entry == PS5_ZERO_SAVED);
+++}
+++
++ static int ps5_zero_fill( char *page, SIZE_T limit )
++ {
++     SIZE_T bytes = host_page_size;
++-    if (!ps5_zero_pending( page )) return 0;
+++    unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
+++    if (!entry || (*entry != PS5_ZERO_PENDING && *entry != PS5_ZERO_SAVED)) return 0;
++     if (!ps5_first_touch_rw( page )) return -1;
+++    if (*entry == PS5_ZERO_SAVED)
+++    {
+++        UINT_PTR va = (UINT_PTR)page;
+++        UINT_PTR *slot = &ps5_retry_tags[(va >> 14) & 4095];
+++        if (ps5_readback( page, entry )) return -1;
+++        *slot = va | ((*slot + 1) & 0x3fff);
+++        return 0;
+++    }
++     if (ps5_zero_level == 2 && limit > 4 * host_page_size) limit = 4 * host_page_size;
++     while (bytes < limit && bytes < 256 * 1024 && ps5_zero_pending( page + bytes ) &&
++            ps5_first_touch_rw( page + bytes ))
++@@ -3721,6 +3934,7 @@
++             UINT_PTR va = (UINT_PTR)page + pos;
++             UINT_PTR *slot = &ps5_retry_tags[(va >> 14) & 4095];
++             *slot = va | ((*slot + 1) & 0x3fff);
+++            ps5_queue_page( (const void *)va );
++         }
++     }
++     zero_filled += bytes;
++@@ -3734,7 +3948,8 @@
++ {
++     const unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
++     UINT_PTR tag;
++-    if (!entry || (*entry != PS5_ZERO_READY && *entry != PS5_ZERO_PINNED)) return FALSE;
+++    if (!entry || (*entry != PS5_ZERO_READY && *entry != PS5_ZERO_PINNED &&
+++                   *entry != PS5_ZERO_HOT)) return FALSE;
++     tag = ps5_retry_tags[((UINT_PTR)page >> 14) & 4095];
++     if ((tag & ~(UINT_PTR)0x3fff) != (UINT_PTR)page) tag = (UINT_PTR)page;
++     if (*last_page == (const void *)tag && *last_pc == pc) return FALSE;
++@@ -3755,6 +3970,11 @@
++         SIZE_T count = host_prot_span( first, (end - 1) / host_page_size + 1 );
++         unsigned char *entry = host_prot_entry( first, 0 );
++         unsigned char *pending = entry ? memchr( entry, PS5_ZERO_PENDING, count ) : NULL;
+++        if (entry && ps5_saved_pages)
+++        {
+++            unsigned char *saved = memchr( entry, PS5_ZERO_SAVED, pending ? (SIZE_T)(pending - entry) : count );
+++            if (saved) pending = saved;
+++        }
++         if (!pending) page += count * host_page_size;
++         else
++         {
++@@ -3786,7 +4006,7 @@
++             {
++                 SIZE_T i;
++                 for (i = 0; i < count; ++i)
++-                    if (entry[i] == PS5_ZERO_READY) entry[i] = PS5_ZERO_PINNED;
+++                    if (entry[i] == PS5_ZERO_READY || entry[i] == PS5_ZERO_HOT) entry[i] = PS5_ZERO_PINNED;
++             }
++             range.first += count;
++         }
++@@ -3805,6 +4025,11 @@
++     if (!len || start >= __atomic_load_n( &ps5_private_high, __ATOMIC_ACQUIRE ) ||
++         end <= __atomic_load_n( &ps5_private_low, __ATOMIC_ACQUIRE )) return TRUE;
++     return __wine_ps5_prepare_host_access( base, len );
+++}
+++
+++int ps5_prepare_io( const void *base, SIZE_T len )
+++{
+++    return ps5_pin_io( base, len );
++ }
++ 
++ static BOOL ps5_uniform_page( char *page, BYTE expected )
++@@ -3905,7 +4130,8 @@
++         {
++             const unsigned char *entry = host_prot_entry( ((UINT_PTR)base + done) / host_page_size, 0 );
++             if (!entry || (*entry != PS5_ZERO_PENDING && *entry != PS5_ZERO_READY &&
++-                           *entry != PS5_ZERO_PINNED)) break;
+++                           *entry != PS5_ZERO_PINNED && *entry != PS5_ZERO_SAVED &&
+++                           *entry != PS5_ZERO_HOT)) break;
++         }
++         if (done == size) return STATUS_SUCCESS;
++     }
++@@ -4152,7 +4378,8 @@
++     }
++ 
++ #ifdef __PROSPERO__
++-    if (base < host_base && ps5_saved_pages && __wine_ps5_closed_range( base, 1, PS5_RESTORE ))
+++    if (base < host_base && ((ps5_saved_pages && __wine_ps5_closed_range( base, 1, PS5_RESTORE )) ||
+++                              !ps5_zero_prepare( base, 1 )))
++         return STATUS_NO_MEMORY;
++ #endif
++     status = remove_pages_from_view( view, base, size );
++@@ -6670,7 +6897,7 @@
++             rec->ExceptionCode = STATUS_SUCCESS;
++             return STATUS_SUCCESS;
++         }
++-        if (view && vprot == PS5_ZERO_RW && is_view_valloc( view ) && ps5_zero_pending( page ))
+++        if (view && vprot == PS5_ZERO_RW && is_view_valloc( view ) && ps5_has_backing_fault( page ))
++         {
++             int saved_errno = errno;
++             data->zero_retry_page = NULL;
++@@ -7548,7 +7775,10 @@
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++ #ifdef __PROSPERO__
++     if ((type & MEM_COMMIT) && !(type & MEM_RESET) && !(protect & PAGE_NOACCESS))
+++    {
++         __wine_ps5_file_commit_pressure( size );
+++        ps5_private_commit_pressure( size );
+++    }
++ #endif
++ 
++     if ((type & MEM_RESERVE) || !base)
++@@ -7598,7 +7828,7 @@
++             char *end = (char *)base + size;
++             unsigned int discard = first < end ? ps5_candidates( view, first, end - first, 1 ) : 0;
++             if (discard) ps5_discard_pages( first, discard );
++-            else if (!ps5_saved_pages || !__wine_ps5_closed_range( base, size, PS5_QUERY ))
+++            else if (!ps5_saved_pages || !__wine_ps5_closed_range( base, size, 3 ))
++                 reset_pages( base, size );
++         }
++ #endif
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -258,6 +258,7 @@
++ extern unsigned int server_call_unlocked( void *req_ptr );
++ extern unsigned int server_call_view( void *req_ptr, BOOL image );
++ extern int server_private_ready(void);
+++extern int ps5_prepare_io( const void *base, SIZE_T len );
++ extern void server_finish_bootstrap( unsigned int tid );
++ extern unsigned int server_try_fast_mutex( HANDLE handle, int release, const LARGE_INTEGER *timeout,
++                                            LONG *prev_count );
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -196,6 +196,7 @@
++ 
++ #ifdef __PROSPERO__
++ extern int __wine_ps5_prepare_host_access( const void *, SIZE_T );
+++extern void __wine_ps5_gpu_budget( SIZE_T );
++ #endif
++ 
++ static void release_external_host_memory( void *mapping )
++@@ -1033,6 +1034,13 @@
++         alloc_info->pNext = &fd_info;
++     }
++ 
+++#ifdef __PROSPERO__
+++    /* Host imports already have backing. Observe only new physical
+++     * allocations, before acquiring any RADV allocator or queue lock. */
+++    if (!mapping && !pointer_info && !import_win32 && alloc_info->allocationSize >= (16u << 20) &&
+++        alloc_info->allocationSize <= ~(SIZE_T)0)
+++        __wine_ps5_gpu_budget( alloc_info->allocationSize );
+++#endif
++     if ((res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory )))
++     {
++         /* An output handle is not valid on failure. */
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -653,7 +653,7 @@
+ {
+     /* Never page in data from a signal handler or let a lower-level
+      * protection change fill a closed page with unrelated bytes. */
+-    if (protection && pc5_store_active() && __wine_ps5_closed_range(address, bytes, 0)) {
++    if (protection && pc5_store_active() && __wine_ps5_closed_range(address, bytes, 3)) {
+         errno = ENOMEM;
+         return -1;
+     }
+@@ -1150,3 +1150,19 @@
+     errno = saved;
+     return rc;
+ }
++
++/* Kernel free intervals already reflect every Wine and GPU allocation.
++ * Stop at the requested threshold. No addition of the Vulkan heap sizes.
++ * Leave metadata for distant, non-coalescing restores and live requests. */
++size_t __wine_ps5_pool_available(size_t threshold, size_t *capacity)
++{
++    PwWineDmemStats usage;
++    *capacity = 0;
++    if (state <= 0 || pc5_store.pending) return 0;
++    pw_wine_dmem_stats(&dmem, &usage);
++    if (usage.runs >= RUNS - RUNS / 8) return 0;
++    size_t pool = sceKernelGetDirectMemorySize(), largest = 0;
++    if (!pool || largest_free_block(pool, &largest)) return 0;
++    *capacity = pool;
++    return largest >= threshold ? largest : free_bytes_until(pool, threshold);
++}
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -477,7 +477,7 @@
+         pw_wine_set_pad_at pw_wine_rumble_at pw_wine_pad_at pw_wine_set_rumble_at \
+         pw_wine_set_dualsense pw_wine_dualsense_output pw_wine_dualsense pw_wine_dualsense_report pw_wine_pad_changes \
+         pw_wine_set_audio_sink pw_wine_audio_available pw_wine_audio_output \
+-        __wine_ps5_prepare_host_access __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
++        __wine_ps5_gpu_budget __wine_ps5_prepare_host_access __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
+         __wine_ps5_set_segv_hook __wine_ps5_set_segv_unresolved_hook pw_wine_set_display_release pw_wine_release_display \
+         __wine_ps5_set_spawn __wine_ps5_set_remote_kill __wine_ps5_set_thread_registry \
+         --optional-from "$build/dlls/ntdll/ntdll.so" --nm "$sdk/bin/prospero-nm" \
