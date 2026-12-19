@@ -127,7 +127,28 @@ static void server_leave_uninterrupted_section(pthread_mutex_t *m, sigset_t *s)
     (void)s;
     assert(!pthread_mutex_unlock(m));
 }
+static unsigned batch_open, batches;
+static int batch_error;
+static ULONG64 model_clock;
+static int test_clock(clockid_t id, struct timespec *ts)
+{
+    if (!model_clock) return clock_gettime(id, ts);
+    assert(id == CLOCK_MONOTONIC);
+    ts->tv_sec = model_clock / 1000000000;
+    ts->tv_nsec = model_clock % 1000000000;
+    return 0;
+}
+void __wine_ps5_batch_begin(void) { assert(!batch_open); batch_open = 1; }
+int __wine_ps5_batch_end(void)
+{
+    assert(batch_open);
+    batch_open = 0;
+    ++batches;
+    return batch_error ? -1 : 0;
+}
+#define clock_gettime test_clock
 #include "zero.inc"
+#undef clock_gettime
 
 int __wine_ps5_zero_commit(void *p, size_t n)
 {
@@ -193,6 +214,76 @@ static void test_shared_pool_bursts(struct file_view *view)
         assert(ps5_out == ps5_in && !budget);
     }
     puts("Wine shared pool model: 892, 1024, 1280 and 1536 MiB requests, pinned spans and reverse refaults passed");
+}
+
+/* Replay the R84 quiet interval without explicit CPU commit calls.
+ * Simulate decreasing free physical bytes, then a sharp allocation
+ * burst. No wall-clock sleeps. Exercise both fallback and busy paths. */
+static void test_quiet_interval(struct file_view *view)
+{
+    const SIZE_T mib = 1u << 20, p = host_page_size;
+    model_clock = 5000000000000ULL;
+    ps5_head = ps5_depth = ps5_cooldown = ps5_peak_gpu = 0;
+    ps5_in = ps5_out = ps5_backoff_ns = ps5_fault_errors = 0;
+    ps5_check_ns = ps5_idle_debt = ps5_deadline_ns = 0;
+    model_len = view->size = (SIZE_T)MODEL_PAGES * p;
+    free_pool = 3500 * mib;
+    set_page_vprot(start, model_len, PS5_ZERO_RW);
+    host_prot_record(start, model_len, PS5_ZERO_READY);
+    for (unsigned i = 0; i < MODEL_PAGES; ++i) {
+        assert(live[i] && !was_saved[i]);
+        contents[i] = (unsigned char)(i ^ 83);
+        ps5_queue_page(start + i * p);
+    }
+    assert(ps5_prepare_io(start + p, 256 * p));
+    __wine_ps5_gpu_budget(860 * mib);
+    assert(!ps5_out);
+    free_pool = 1528 * mib;
+    assert(!pthread_mutex_lock(&virtual_mutex));
+    __wine_ps5_private_pulse();
+    assert(!ps5_out && !batch_open);
+    assert(!pthread_mutex_unlock(&virtual_mutex));
+    ps5_foreground = 1;
+    __wine_ps5_private_pulse();
+    assert(!ps5_out);
+    ps5_foreground = 0;
+    errno = EDOM;
+    __wine_ps5_private_pulse();
+    /* The first scan hits a run of pinned addresses immediately. */
+    assert(ps5_out == 1 && errno == EDOM && !batch_open);
+    __wine_ps5_private_pulse();
+    assert(ps5_out == 1);
+    for (unsigned tick = 0; tick < 77 * 60; ++tick) {
+        ULONG64 before = ps5_out;
+        model_clock += 16666667;
+        free_pool = (1528 - (SIZE_T)tick * 940 / (77 * 60)) * mib + ps5_out * p;
+        __wine_ps5_private_pulse();
+        assert(ps5_out - before <= PS5_CLUSTER && !batch_open);
+    }
+    assert(free_pool >= 892 * mib && ps5_out && !ps5_fault_errors);
+    for (unsigned i = 1; i <= 256; ++i) assert(live[i] && !was_saved[i]);
+    for (unsigned i = 0; i < MODEL_PAGES; ++i) {
+        if (was_saved[i]) assert(!ps5_zero_fill(start + i * p, p));
+        assert(contents[i] == (unsigned char)(i ^ 83));
+    }
+    assert(ps5_out == ps5_in);
+    model_clock += 3000000000ULL;
+    ps5_idle_debt = 4 * mib;
+    ps5_check_ns = model_clock + 1000000000;
+    ps5_backoff_ns = 0;
+    batch_error = 1;
+    unsigned before = batches;
+    __wine_ps5_private_pulse();
+    assert(batches == before + 1 && ps5_fault_errors && !batch_open);
+    model_clock += 20000000;
+    __wine_ps5_private_pulse();
+    assert(batches == before + 1);
+    batch_error = 0;
+    ps5_private_stop();
+    model_clock += 4000000000ULL;
+    __wine_ps5_private_pulse();
+    assert(batches == before + 1);
+    puts("Wine pressure pulse passed 77 s quiet interval, busy VM, pacing, writer error and shutdown");
 }
 
 int main(void)
@@ -368,6 +459,7 @@ int main(void)
     ps5_private_commit_pressure(page);
     assert(ps5_cooldown == cool - page);
     test_shared_pool_bursts(&view);
+    test_quiet_interval(&view);
     puts("Wine demand-zero passed cross-leaf preparation, budgets, retry, guard and 16 concurrent imports");
     return 0;
 }

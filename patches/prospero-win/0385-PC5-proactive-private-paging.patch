@@ -1,0 +1,364 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: pace pre-emptive UMA writeback outside guest allocation and queue locks
+
+Use the existing title heartbeat. Skip a busy VM, pace by monotonic time,
+retain the observed GPU high water and back off on refaults. Dispatch one
+bounded set of private pages through the transaction writer.
+---
+diff --git a/wine/patches/1201-ntdll-proactive-private-paging.patch b/wine/patches/1201-ntdll-proactive-private-paging.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1201-ntdll-proactive-private-paging.patch
+@@ -0,0 +1,303 @@
++Subject: [PATCH] Wine: pace pre-emptive UMA writeback outside guest allocation and queue locks
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3657,7 +3657,7 @@
++ {
++     struct host_prot_range pages;
++     static unsigned int reports;
++-    if (host_page_size != 16384 || size < 1024 * 1024 || (((UINT_PTR)base | size) & host_page_mask) ||
+++    if (host_page_size != 16384 || size < 256 * 1024 || (((UINT_PTR)base | size) & host_page_mask) ||
++         !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
++         (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)) ||
++         (UINT_PTR)base < 0x100000000ULL || mmap_is_in_reserved_area( base, size ) != 1)
++@@ -3730,6 +3730,8 @@
++ static SIZE_T ps5_peak_gpu, ps5_cpu_window, ps5_next_check, ps5_goal;
++ static unsigned int ps5_cooldown, ps5_bad_passes;
++ static int ps5_walking;
+++extern void __wine_ps5_batch_begin(void);
+++extern int __wine_ps5_batch_end(void);
++ extern int __wine_ps5_save_rw( void *addr );
++ extern int __wine_ps5_load_rw( void *addr );
++ extern SIZE_T __wine_ps5_pool_available( SIZE_T threshold, SIZE_T *capacity );
++@@ -3781,6 +3783,7 @@
++     *examined = 0;
++     if (ps5_walking) return 0;
++     ps5_walking = 1;
+++    __wine_ps5_batch_begin();
++     while (ps5_depth > keep && taken < pages && *examined < 8 * PS5_CLUSTER)
++     {
++         struct file_view *view;
++@@ -3810,6 +3813,9 @@
++         ps5_saved_pages = TRUE;
++         ++taken;
++     }
+++    /* The store owns a resident copy after any failed or short write.
+++     * Flush every exit, including a partial cluster and an empty scan. */
+++    if (__wine_ps5_batch_end()) ++ps5_fault_errors;
++     ps5_walking = 0;
++     ps5_out += taken;
++     ps5_scanned += *examined;
++@@ -3819,21 +3825,141 @@
++ /* A refault-heavy interval means the useful working set is getting
++  * evicted. Slow the background hand but still honor a real GPU request.
++  * Repeated calls without headway get a finite backoff. */
+++static ULONG64 ps5_backoff_ns;
+++static ULONG64 ps5_uma_now(void);
++ static void ps5_refault_feedback(void)
++ {
++     static ULONG64 prev_out, prev_in;
++     if (ps5_out - prev_out < 1024) return;
++     if (ps5_in - prev_in > (ps5_out - prev_out) / 2)
+++    {
++         ps5_cooldown = 64u << 20;
+++        ps5_backoff_ns = ps5_uma_now() + 2000000000ULL;
+++    }
++     prev_out = ps5_out;
++     prev_in = ps5_in;
++ }
++ 
+++/* The native title loop is independent of guest allocations. Register
+++ * only after the loader is ready, and never wait for a busy VM or GPU.
+++ * One batch per pulse, including when graphics requests cease entirely.
+++ * All VM state below is protected by virtual_mutex. The closing flag
+++ * also prevents new pulses after the guest stops using mutexes. */
+++static int ps5_closing, ps5_foreground;
+++static pthread_mutex_t ps5_pulse_gate = PTHREAD_MUTEX_INITIALIZER;
+++static SIZE_T ps5_idle_debt;
+++static ULONG64 ps5_deadline_ns, ps5_check_ns, ps5_peak_until;
+++static ULONG64 ps5_idle_saved, ps5_idle_calls, ps5_idle_worst, ps5_idle_report;
+++static unsigned int ps5_idle_misses;
+++static SIZE_T ps5_idle_available, ps5_idle_target;
+++
+++static ULONG64 ps5_uma_now(void)
+++{
+++    struct timespec ts;
+++    if (clock_gettime( CLOCK_MONOTONIC, &ts )) return 0;
+++    return (ULONG64)ts.tv_sec * 1000000000 + ts.tv_nsec;
+++}
+++
+++void ps5_private_stop(void)
+++{
+++    __atomic_store_n( &ps5_closing, 1, __ATOMIC_RELEASE );
+++    /* Serialize with a possibly running title callback before Wine
+++     * changes its lock policy. No requests or I/O while holding it. */
+++    pthread_mutex_lock( &ps5_pulse_gate );
+++    pthread_mutex_unlock( &ps5_pulse_gate );
+++}
+++
+++DECLSPEC_EXPORT void __wine_ps5_private_pulse(void)
+++{
+++    ULONG64 start, now, elapsed, errors, available, goal, depth;
+++    SIZE_T pool, moved;
+++    unsigned int scanned;
+++    int saved = errno, log = 0;
+++    ULONG64 saved_kib = 0, restored = 0, worst = 0, calls = 0;
+++    if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || !server_private_ready()) return;
+++    start = ps5_uma_now();
+++    if (!start || start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED ) ||
+++        pthread_mutex_trylock( &ps5_pulse_gate )) goto done;
+++    if (pthread_mutex_trylock( &virtual_mutex ))
+++    {
+++        pthread_mutex_unlock( &ps5_pulse_gate );
+++        goto done;
+++    }
+++    if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || ps5_walking || ps5_foreground ||
+++        start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED )) goto unlock;
+++    __atomic_store_n( &ps5_deadline_ns, start + 16000000, __ATOMIC_RELAXED );
+++    if (ps5_depth <= 4096 || !ps5_peak_gpu || start < ps5_backoff_ns) goto unlock;
+++    if (start >= ps5_check_ns)
+++    {
+++        SIZE_T reserve;
+++        ps5_check_ns = start + 250000000;
+++        ps5_idle_debt = 0;
+++        ps5_idle_available = __wine_ps5_pool_available( ps5_peak_gpu + ((SIZE_T)2 << 30), &pool );
+++        if (!pool) goto unlock;
+++        /* A temporary allocation replaces its predecessor after overlap.
+++         * Hold a burst margin, and keep the observed peak long enough to
+++         * bridge a quiet interval between scene changes. */
+++        if (start >= ps5_peak_until && ps5_peak_gpu)
+++        {
+++            ps5_peak_gpu -= ps5_peak_gpu / 16;
+++            ps5_peak_until = start + 1000000000;
+++        }
+++        reserve = ps5_working_target( pool, 0 );
+++        ps5_idle_target = reserve + pool / 32;
+++        if (ps5_idle_available < ps5_idle_target)
+++            ps5_idle_debt = ps5_idle_target - ps5_idle_available;
+++        now = ps5_uma_now();
+++        if (!now || now - start >= 2000000) goto unlock;
+++    }
+++    if (!ps5_idle_debt) goto unlock;
+++    errors = ps5_fault_errors;
+++    moved = ps5_age_batch( PS5_CLUSTER, 4096, &scanned ) * host_page_size;
+++    ps5_idle_debt -= moved < ps5_idle_debt ? moved : ps5_idle_debt;
+++    ps5_idle_saved += moved;
+++    ++ps5_idle_calls;
+++    if (moved) ps5_idle_misses = 0;
+++    else if (++ps5_idle_misses >= 16)
+++    {
+++        ps5_idle_misses = 0;
+++        ps5_backoff_ns = start + 250000000;
+++    }
+++    ps5_refault_feedback();
+++    now = ps5_uma_now();
+++    elapsed = now >= start ? now - start : 0;
+++    if (elapsed > ps5_idle_worst) ps5_idle_worst = elapsed;
+++    if (elapsed > 4000000)
+++        __atomic_store_n( &ps5_deadline_ns, now + 32000000, __ATOMIC_RELAXED );
+++    if (errors != ps5_fault_errors) ps5_backoff_ns = start + 1000000000;
+++    if (start >= ps5_idle_report)
+++    {
+++        ps5_idle_report = start + 5000000000ULL;
+++        log = 1;
+++        saved_kib = ps5_idle_saved >> 10;
+++        restored = ps5_in;
+++        worst = ps5_idle_worst / 1000;
+++        calls = ps5_idle_calls;
+++        ps5_idle_worst = 0;
+++        depth = ps5_depth;
+++        available = ps5_idle_available >> 10;
+++        goal = ps5_idle_target >> 10;
+++    }
+++unlock:
+++    pthread_mutex_unlock( &virtual_mutex );
+++    pthread_mutex_unlock( &ps5_pulse_gate );
+++    if (log)
+++        fprintf( stderr, "wine-ps5: UMA pulse available_kib=%llu goal_kib=%llu hints=%llu calls=%llu saved_kib=%llu restored=%llu worst_us=%llu\n",
+++                 (unsigned long long)available, (unsigned long long)goal, (unsigned long long)depth,
+++                 (unsigned long long)calls, (unsigned long long)saved_kib,
+++                 (unsigned long long)restored, (unsigned long long)worst );
+++done:
+++    errno = saved;
+++}
+++
++ static void ps5_private_commit_pressure( SIZE_T bytes )
++ {
++     SIZE_T pool, available;
++     unsigned int scanned, taken;
++-    if (ps5_walking || ps5_depth <= 4096 || !bytes) return;
+++    if (ps5_walking || ps5_foreground || ps5_depth <= 4096 || !bytes) return;
++     if (ps5_cooldown)
++     {
++         ps5_cooldown -= bytes < ps5_cooldown ? bytes : ps5_cooldown;
++@@ -3849,7 +3975,7 @@
++     {
++         available = __wine_ps5_pool_available( ps5_peak_gpu + (1u << 30), &pool );
++         if (!pool || available >= pool / 3) { ps5_goal = 0; return; }
++-        if (ps5_peak_gpu) ps5_peak_gpu -= ps5_peak_gpu / 256;
+++        if (ps5_peak_gpu && ps5_uma_now() >= ps5_peak_until) ps5_peak_gpu -= ps5_peak_gpu / 256;
++         ps5_goal = ps5_working_target( pool, 0 );
++         ps5_goal = available < ps5_goal ? ps5_goal - available : 0;
++         ps5_next_check = 32;
++@@ -3886,9 +4012,15 @@
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++     free_bytes = __wine_ps5_pool_available( bytes + ((SIZE_T)2 << 30), &pool );
++     if (!pool || bytes >= pool || ps5_walking) goto done;
+++    if (bytes >= ps5_peak_gpu)
+++        ps5_peak_until = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + 120000000000ULL;
++     target = ps5_working_target( pool, bytes );
+++    ps5_check_ns = 0;
+++    ps5_idle_debt = 0;
++     if (target <= free_bytes || ps5_depth <= 4096) goto done;
++     if (ps5_cooldown && free_bytes >= bytes + pool / 64) goto done;
+++    if (ps5_foreground) goto done;
+++    ps5_foreground = 1;
++     goal = target - free_bytes;
++     restored = ps5_in;
++     errors = ps5_fault_errors;
++@@ -3903,11 +4035,12 @@
++         else if (++stalled == 256) break;
++         if (ps5_fault_errors != errors || clock_gettime( CLOCK_MONOTONIC, &now )) break;
++         elapsed = (now.tv_sec - begin.tv_sec) * 1000000000ULL + now.tv_nsec - begin.tv_nsec;
++-        if (elapsed >= (free_bytes < bytes ? 1500000000ULL : 12000000ULL)) break;
+++        if (elapsed >= (free_bytes < bytes ? 1000000000ULL : 8000000ULL)) break;
++         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++         if (ps5_in - restored > (reclaimed / host_page_size) / 2 + PS5_CLUSTER) break;
++     }
+++    ps5_foreground = 0;
++     ps5_goal = 0;
++     ps5_refault_feedback();
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++@@ -4147,7 +4280,7 @@
++ 
++ #ifdef __PROSPERO__
++     if (count == 1 && runs[0].vprot == PS5_ZERO_RW && protect == PAGE_READWRITE &&
++-        size >= 1024 * 1024 && !(((UINT_PTR)base | size) & host_page_mask) &&
+++        size >= 256 * 1024 && !(((UINT_PTR)base | size) & host_page_mask) &&
++         is_view_valloc( view ) && !force_exec_prot && !use_kernel_writewatch &&
++         !(view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)))
++     {
++@@ -4163,7 +4296,7 @@
++         if (done == size) return STATUS_SUCCESS;
++     }
++     if (count == 1 && !(runs[0].vprot & VPROT_COMMITTED) && protect == PAGE_READWRITE &&
++-        size >= 1024 * 1024 && ps5_defer_commit( size ) &&
+++        size >= 256 * 1024 && ps5_defer_commit( size ) &&
++         ps5_zero_mark( view, base, size )) return STATUS_SUCCESS;
++ #endif
++     errno = 0;
++@@ -7821,7 +7954,7 @@
++             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
++ #ifdef __PROSPERO__
++             else if ((type & ~(MEM_TOP_DOWN | MEM_RESERVE)) == MEM_COMMIT && protect == PAGE_READWRITE &&
++-                     !attributes && !force_exec_prot && size >= 1024 * 1024 && !(size & host_page_mask) &&
+++                     !attributes && !force_exec_prot && size >= 256 * 1024 && !(size & host_page_mask) &&
++                      ps5_defer_commit( size ))
++             {
++                 status = map_view( &view, base, size, type, vprot & ~VPROT_COMMITTED, limit_low, limit_high,
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -258,6 +258,7 @@
++ extern unsigned int server_call_unlocked( void *req_ptr );
++ extern unsigned int server_call_view( void *req_ptr, BOOL image );
++ extern int server_private_ready(void);
+++extern void ps5_private_stop(void);
++ extern int ps5_prepare_io( const void *base, SIZE_T len );
++ extern void server_finish_bootstrap( unsigned int tid );
++ extern unsigned int server_try_fast_mutex( HANDLE handle, int release, const LARGE_INTEGER *timeout,
++diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
++--- a/dlls/ntdll/unix/process.c
+++++ b/dlls/ntdll/unix/process.c
++@@ -1232,7 +1232,13 @@
++     SERVER_END_REQ;
++     if (self)
++     {
++-        if (!handle) process_exiting = TRUE;
+++        if (!handle)
+++        {
+++#ifdef __PROSPERO__
+++            ps5_private_stop();
+++#endif
+++            process_exiting = TRUE;
+++        }
++         else if (process_exiting) exit_process( exit_code );
++ #ifdef __PROSPERO__
++         else
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -197,6 +197,7 @@
++ #ifdef __PROSPERO__
++ extern int __wine_ps5_prepare_host_access( const void *, SIZE_T );
++ extern void __wine_ps5_gpu_budget( SIZE_T );
+++extern void __wine_ps5_private_pulse(void);
++ #endif
++ 
++ static void release_external_host_memory( void *mapping )
++@@ -3213,6 +3214,12 @@
++     LOAD_FUNCPTR( vkGetDeviceProcAddr );
++     LOAD_FUNCPTR( vkGetInstanceProcAddr );
++ #undef LOAD_FUNCPTR
+++#ifdef __PROSPERO__
+++    {
+++        void (*set_pulse)( void (*)(void) ) = dlsym( vulkan_handle, "pw_videoout_set_private_pulse" );
+++        if (set_pulse) set_pulse( __wine_ps5_private_pulse );
+++    }
+++#endif
++ 
++     driver_funcs = &lazydrv_funcs;
++     vulkan_funcs.p_vkGetInstanceProcAddr = p_vkGetInstanceProcAddr;
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -60,8 +60,19 @@
+ 
+ /* 1 when a frame given to pw_videoout_show_tiled would show: the video
+  * output is RADV's and no swapchain is presenting. */
++/* Only the native title loop calls this hook, outside the WSI, HUD
++ * and queue locks. The target lives in ntdll for the title lifetime. */
++static void (*private_pulse)(void);
++void pw_videoout_set_private_pulse(void (*callback)(void));
++void pw_videoout_set_private_pulse(void (*callback)(void))
++{
++    __atomic_store_n(&private_pulse, callback, __ATOMIC_RELEASE);
++}
++
+ int pw_videoout_idle(void)
+ {
++    void (*callback)(void) = __atomic_load_n(&private_pulse, __ATOMIC_ACQUIRE);
++    if (callback) callback();
+     return wsi_videoout_idle();
+ }
+ 
+diff --git a/tools/link_radv_prx.sh b/tools/link_radv_prx.sh
+--- a/tools/link_radv_prx.sh
++++ b/tools/link_radv_prx.sh
+@@ -103,7 +103,7 @@
+ "$sdk/bin/prospero-clang" -fPIC -c "$work/obj/pw_mihawkgen_network.S" -o "$work/obj/pw_mihawkgen_network.o"
+ framegen_objects+=("$work/obj/pw_mihawkgen_network.o")
+ python3 "$root/tools/gen_prx_descriptor.py" "$work/obj/libvulkan_desc.c" \
+-    vkGetInstanceProcAddr vkGetDeviceProcAddr pw_videoout_idle pw_videoout_show_tiled pw_videoout_cursor pw_videoout_cursor_follow pw_videoout_quiesce \
++    vkGetInstanceProcAddr vkGetDeviceProcAddr pw_videoout_set_private_pulse pw_videoout_idle pw_videoout_show_tiled pw_videoout_cursor pw_videoout_cursor_follow pw_videoout_quiesce \
+     pw_vk_radv_profile_set_frame_hook pw_pc5_hud pw_pc5_hud_stats pw_pc5_hud_tick pw_pc5_screen_color \
+     pw_framegen_counts
+ "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$root/wine/ps5" \
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -477,7 +477,7 @@
+         pw_wine_set_pad_at pw_wine_rumble_at pw_wine_pad_at pw_wine_set_rumble_at \
+         pw_wine_set_dualsense pw_wine_dualsense_output pw_wine_dualsense pw_wine_dualsense_report pw_wine_pad_changes \
+         pw_wine_set_audio_sink pw_wine_audio_available pw_wine_audio_output \
+-        __wine_ps5_gpu_budget __wine_ps5_prepare_host_access __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
++        __wine_ps5_private_pulse __wine_ps5_gpu_budget __wine_ps5_prepare_host_access __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
+         __wine_ps5_set_segv_hook __wine_ps5_set_segv_unresolved_hook pw_wine_set_display_release pw_wine_release_display \
+         __wine_ps5_set_spawn __wine_ps5_set_remote_kill __wine_ps5_set_thread_registry \
+         --optional-from "$build/dlls/ntdll/ntdll.so" --nm "$sdk/bin/prospero-nm" \
