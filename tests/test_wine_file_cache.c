@@ -579,6 +579,74 @@ static void test_commit_pressure(unsigned char *base, int fd, const char *file)
     puts("commit pressure: reclaimed 8 MiB without a miss, preserved warm blocks and recovered after release failure");
 }
 
+static void test_hot_floor(unsigned char *base, int fd, const char *file)
+{
+    enum { SLOTS = POOL * PAGE / FILE_BLOCK, WINDOW = FILE_WINDOW * FILE_BLOCK };
+    const size_t mib = 1u << 20;
+    available = 400 * mib;
+    file_limit = FILE_MIN_SLOTS;
+    file_hot = file_near = file_quiet = file_cool = 0;
+    last_refaults = cache_refaults;
+    struct file_cache_view *v = __wine_ps5_file_begin(base, SLOTS * FILE_BLOCK, 0, fd, file);
+    assert(v);
+    /* A 40 MiB loop cannot fit the ordinary 32 MiB pressure floor.
+     * Two recent windows should let the entire set settle into RAM. */
+    for (unsigned pass = 0; pass < 6; ++pass)
+        for (unsigned i = 0; i < SLOTS; ++i) {
+            unsigned char *p = base + (size_t)i * FILE_BLOCK;
+            assert(!__wine_ps5_file_fault(v, p) && p[1] == i + 1);
+        }
+    assert(file_hot == 2 && file_limit >= SLOTS && file_used == SLOTS && count == POOL);
+    uint64_t before = cache_misses;
+    for (unsigned i = 0; i < SLOTS; ++i)
+        assert(!__wine_ps5_file_fault(v, base + i * FILE_BLOCK));
+    assert(cache_misses == before);
+    __wine_ps5_file_commit_pressure(WINDOW);
+    assert(count == POOL && file_hot == 2);
+    __wine_ps5_file_gpu_pressure(400 * mib, 464 * mib + 1);
+    assert(file_hot == 2 && !file_cool && count == POOL);
+    /* The urgent path must protect pinned, stale and recently used data. */
+    ++v->pins;
+    __wine_ps5_file_gpu_pressure(400 * mib, 464 * mib);
+    assert(!file_hot && file_cool == 4 && count == POOL);
+    --v->pins;
+    ++v->changed.tv_sec;
+    __wine_ps5_file_gpu_pressure(SIZE_MAX, 0);
+    assert(count == POOL);
+    --v->changed.tv_sec;
+    for (unsigned i = 0; i < SLOTS; ++i)
+        file_slots[file_slot_id(v, i) - 1].credit = FILE_WARM;
+    __wine_ps5_file_gpu_pressure(400 * mib, 0);
+    assert(count == POOL);
+    for (unsigned i = 0; i < SLOTS; ++i)
+        file_slots[file_slot_id(v, i) - 1].credit = 0;
+    file_slots[file_slot_id(v, 0) - 1].credit = FILE_WARM;
+    errno = EDOM;
+    __wine_ps5_file_gpu_pressure(400 * mib, 0);
+    assert(errno == EDOM && file_used < SLOTS && file_used >= FILE_MIN_SLOTS);
+    assert(file_slot_id(v, 0) && cache_misses == before && *base == 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        file_near = FILE_WINDOW;
+        assert(file_sample_floor(available, FILE_WINDOW) == FILE_MIN_SLOTS);
+    }
+    for (unsigned i = 0; i < 3; ++i)
+        assert(file_sample_floor(available, FILE_WINDOW) == FILE_MIN_SLOTS); /* long distance */
+    file_near = FILE_WINDOW;
+    assert(file_sample_floor(available, FILE_WINDOW) == FILE_MIN_SLOTS);
+    file_near = FILE_WINDOW;
+    assert(file_sample_floor(available, FILE_WINDOW) == FILE_HOT_SLOTS);
+    assert(file_floor(256 * mib) == FILE_HOT_SLOTS);
+    assert(file_sample_floor(available, 0) == FILE_HOT_SLOTS);
+    assert(file_sample_floor(available, 0) == FILE_HOT_SLOTS);
+    assert(file_sample_floor(available, 0) == FILE_MIN_SLOTS);
+    file_hot = 2;
+    assert(file_floor(256 * mib - 1) == FILE_MIN_SLOTS && !file_hot);
+    __wine_ps5_file_end(v);
+    assert(!count && !cache_bytes && !file_used);
+    check_clock();
+    puts("hot file floor: 40 MiB repeat pass without I/O, hysteresis and bounded GPU reclaim passed");
+}
+
 int main(void)
 {
     test_budget();
@@ -717,6 +785,7 @@ int main(void)
     test_parallel_faults(base, fd, file);
     test_reader_saturation(base, fd, file);
     test_commit_pressure(base, fd, file);
+    test_hot_floor(base, fd, file);
     struct timespec when[2] = {{.tv_sec = 100}, {.tv_sec = 100, .tv_nsec = 1}};
     assert(!futimens(fd, when));
     view = __wine_ps5_file_begin(base, LENGTH, 0, fd, file);

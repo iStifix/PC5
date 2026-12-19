@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 04:15:00 +0700
+Subject: [PATCH] Wine: keep short file refaults resident until urgent UMA pressure
+
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -56,6 +56,10 @@
+ static struct file_cache_view *file_handles[FILE_HANDLES];
+ static unsigned handle_hand, file_used, file_limit = FILE_NORMAL_SLOTS;
+ static unsigned file_recent;
++/* A short refault distance means this data could have survived an
++ * 80 MiB cache. A long sequential reread cannot earn the same loan. */
++enum { FILE_HOT_SLOTS = FILE_MIN_SLOTS + 6 * FILE_WINDOW };
++static unsigned file_near, file_hot, file_quiet, file_cool;
+ static unsigned file_inflight;
+ 
+ struct file_load {
+@@ -476,13 +480,41 @@
+     }
+ }
+ 
++static unsigned file_floor(size_t available)
++{
++    if (available < (256u << 20)) file_hot = file_quiet = 0;
++    return file_hot == 2 ? FILE_HOT_SLOTS : FILE_MIN_SLOTS;
++}
++
++/* Grow only after two windows in which more than half the faults
++ * reread data and at least a quarter are nearby. Require an extra
++ * 64 MiB free before admission. Revoke after three cold windows. */
++static unsigned file_sample_floor(size_t available, uint64_t repeats)
++{
++    unsigned near = file_near;
++    file_near = 0;
++    if (file_cool) {
++        --file_cool;
++        file_hot = file_quiet = 0;
++    } else if (available >= (320u << 20) && repeats > FILE_WINDOW / 2 && near >= FILE_WINDOW / 4) {
++        if (file_hot < 2) ++file_hot;
++        file_quiet = 0;
++    } else if (file_hot < 2) {
++        file_hot = 0;
++    } else if (repeats < FILE_WINDOW / 4 || near < FILE_WINDOW / 8) {
++        if (++file_quiet == 3) file_hot = file_quiet = 0;
++    } else file_quiet = 0;
++    return file_floor(available);
++}
++
+ static void file_pressure(void)
+ {
+     /* Sample only once per 8 MiB of misses. Keep the pool elastic for the
+      * graphics driver without chasing small changes on each fault. */
+     if (CACHE_GET(cache_misses) % FILE_WINDOW != 1) return;
+     uint64_t refaults = CACHE_GET(cache_refaults);
+-    int reuse = refaults - last_refaults >= 2;
++    uint64_t repeats = refaults - last_refaults;
++    int reuse = repeats >= 2;
+     last_refaults = refaults;
+     /* After views close, do not keep unused loan capacity for a later
+      * unrelated stream. Leave one sampling interval for ordinary churn. */
+@@ -507,8 +539,12 @@
+      * drains cold runs before touching live data. */
+     if (avail < (768u << 20)) file_park_limit = 0;
+     else if (avail >= (1024u << 20)) file_park_limit = FILE_PARKED;
+-    if (avail < (512u << 20) && file_limit > FILE_MIN_SLOTS) {
+-        file_limit = file_limit > FILE_MIN_SLOTS + 128 ? file_limit - 128 : FILE_MIN_SLOTS;
++    unsigned floor = file_sample_floor(avail, repeats);
++    if (floor > FILE_MIN_SLOTS && file_limit >= FILE_MIN_SLOTS && file_limit < floor) {
++        file_limit += FILE_WINDOW;
++        if (file_limit > floor) file_limit = floor;
++    } else if (avail < (512u << 20) && file_limit > floor) {
++        file_limit = file_limit > floor + 128 ? file_limit - 128 : floor;
+         /* Spread reclamation over subsequent misses to avoid a burst of
+          * 128 unmaps and kernel calls while virtual_mutex is held. */
+     } else if (file_limit > FILE_NORMAL_SLOTS && avail < (1536u << 20)) {
+@@ -522,31 +558,25 @@
+     }
+ }
+ 
+-/* Called by NtAllocateVirtualMemory[Ex] under virtual_mutex. Request
+- * length only paces the sample. Recommits can cover resident pages,
+- * so the decision uses free physical bytes from the kernel. A quiet
+- * file stream can otherwise keep its entire budget through an OOM. */
+-void __wine_ps5_file_commit_pressure(size_t bytes)
+-{
+-    enum { WINDOW_BYTES = FILE_WINDOW * FILE_BLOCK };
+-    static size_t until_sample = WINDOW_BYTES;
+-    if (!parked_head && file_used <= FILE_MIN_SLOTS) return;
+-    if (bytes < until_sample) {
+-        until_sample -= bytes;
+-        return;
+-    }
+-    until_sample = WINDOW_BYTES;
+-    int saved = errno;
+-    size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), 768u << 20);
++static int file_before_deadline(uint64_t deadline)
++{
++    struct timespec ts;
++    if (!deadline) return 1;
++    return !clock_gettime(CLOCK_MONOTONIC, &ts) &&
++           (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec < deadline;
++}
++
++static void file_reclaim_idle(size_t avail, unsigned floor, uint64_t deadline)
++{
+     if (avail < (768u << 20)) {
+         unsigned budget = FILE_WINDOW;
+         file_park_limit = 0;
+         /* Parked blocks have no users or VA. Retain ownership if the
+          * kernel rejects a release and stop this pass immediately. */
+-        while (parked_head && budget) {
++        while (parked_head && budget && file_before_deadline(deadline)) {
+             if (sceKernelReleaseDirectMemory(parked[parked_head - 1].physical, FILE_BLOCK)) {
+                 CACHE_ADD(cache_errors, 1);
+-                goto done;
++                return;
+             }
+             file_take_parked(parked_head);
+             --budget;
+@@ -561,7 +591,7 @@
+             unsigned checks = 4;
+             int valid = 0;
+             unsigned scan = file_used < 2 * FILE_WINDOW ? file_used : 2 * FILE_WINDOW;
+-            while (scan-- && budget && file_used > FILE_MIN_SLOTS) {
++            while (scan-- && budget && file_used > floor && file_before_deadline(deadline)) {
+                 struct file_cache_slot *s = &file_slots[file_hand - 1];
+                 struct file_cache_view *v = s->view;
+                 file_hand = s->next;
+@@ -591,10 +621,45 @@
+         /* Leave room for outstanding fills. Restore the budget through
+          * the ordinary high-watermark policy, only on renewed demand. */
+         unsigned occupied = file_used + file_inflight + parked_count;
+-        if (avail < (512u << 20) && occupied < file_limit && file_limit > FILE_MIN_SLOTS)
+-            file_limit = occupied < FILE_MIN_SLOTS ? FILE_MIN_SLOTS : occupied;
+-    }
+-done:
++        if (avail < (512u << 20) && occupied < file_limit && file_limit > floor)
++            file_limit = occupied < floor ? floor : occupied;
++    }
++}
++
++/* Called under virtual_mutex before a large non-imported GPU request.
++ * Cool the loan, then return at most 8 MiB from verified idle sources.
++ * The deadline limits new operations, never an in-flight kernel call. */
++void __wine_ps5_file_gpu_pressure(size_t request, size_t available)
++{
++    if (!request || (available > request && available - request > (64u << 20))) return;
++    int saved = errno;
++    struct timespec ts;
++    file_hot = file_quiet = file_near = 0;
++    file_cool = 4;
++    if ((parked_head || file_used > FILE_MIN_SLOTS) && !clock_gettime(CLOCK_MONOTONIC, &ts)) {
++        uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + 2000000;
++        file_reclaim_idle(0, FILE_MIN_SLOTS, deadline);
++    }
++    errno = saved;
++}
++
++/* Called by NtAllocateVirtualMemory[Ex] under virtual_mutex. Request
++ * length only paces the sample. Recommits can cover resident pages,
++ * so the decision uses free physical bytes from the kernel. A quiet
++ * file stream can otherwise keep its entire budget through an OOM. */
++void __wine_ps5_file_commit_pressure(size_t bytes)
++{
++    enum { WINDOW_BYTES = FILE_WINDOW * FILE_BLOCK };
++    static size_t until_sample = WINDOW_BYTES;
++    if (!parked_head && file_used <= FILE_MIN_SLOTS) return;
++    if (bytes < until_sample) {
++        until_sample -= bytes;
++        return;
++    }
++    until_sample = WINDOW_BYTES;
++    int saved = errno;
++    size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), 768u << 20);
++    file_reclaim_idle(avail, file_floor(avail), 0);
+     errno = saved;
+ }
+ 
+@@ -609,7 +674,8 @@
+     slot->credit = refault ? FILE_WARM : 0;
+     if (refault) {
+         CACHE_ADD(cache_refaults, 1);
+-        file_recent += recent;
++        file_recent += recent & 1;
++        file_near += !!(recent & 2);
+     }
+     v->slots[index] = (uint16_t)(slot - file_slots + 1);
+     CACHE_ADD(cache_bytes, bytes);
+@@ -781,7 +847,8 @@
+     int recent = 0;
+     if (stamp) {
+         uint32_t distance = ((uint32_t)CACHE_GET(cache_evictions) - stamp) & (FILE_EVICTED - 1);
+-        recent = distance < FILE_SLOTS - file_limit;
++        recent = distance < FILE_SLOTS - file_limit;
++        if (distance < FILE_HOT_SLOTS - FILE_MIN_SLOTS) recent |= 2;
+     }
+     if (wanted && fd < 0) {
+         if (file_open(v)) {
+@@ -1023,8 +1090,10 @@
+     for (unsigned i = 0; i < file_gates; ++i)
+         if (file_requests[i].view == v) file_requests[i].view = NULL;
+     file_close(v);
+-    if (!--file_views)
+-        while (parked_head) file_release_parked();
++    if (!--file_views) {
++        file_hot = file_near = file_quiet = 0;
++        while (parked_head) file_release_parked();
++    }
+     for (unsigned i = 0; (size_t)i * FILE_BLOCK < v->size; ++i) {
+         uint16_t id = file_slot_id(v, i);
+         if (!id) continue;
