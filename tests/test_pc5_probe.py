@@ -107,10 +107,12 @@ class Probe(unittest.TestCase):
 
     def test_recovery(self):
         report = summarize(
+            "wine-ps5: UMA pace commit_kib=20 closed_kib=0 service_us=1200 skipped=1",
+            "wine-ps5: UMA pace commit_kib=40 closed_kib=16 service_us=3400 skipped=3",
             "wine-ps5: private small_kib=64 issued_mib=5 filled_mib=2",
             "radv/ps5: split refused bytes=33554432 direct=20643840 blocks=988 map_failed=0 "
             "align=2097152 first=32768 rc=0x8002000c metadata=0 small=20643840 timeout=0 capacity=2048",
-            "radv/ps5: page_tail bytes=33554432 blocks=1776 page_level=1 skipped=1457 reserve_failed=0 failed=0 rc=0 us=55040",
+            "radv/ps5: page_tail bytes=33554432 blocks=1776 page_level=1 skipped=1457 reserve_failed=0 failed=0 rc=0 us=55040 first_align=16384",
             "wine-ps5: UMA recover bytes=33554432 before=20643840 clean=16777216 private=0 hot=0 "
             "after=37421056 largest=524288 scanned=0 retry=1 us=4391",
             "wine-ps5: UMA retry bytes=33554432 type=0 result=0",
@@ -118,6 +120,8 @@ class Probe(unittest.TestCase):
         self.assertEqual(report["last"]["small_commit"]["small_kib"], 64)
         self.assertEqual(report["refused"][0]["shortfall"], 12910592)
         self.assertEqual(report["skipped_queries"], 1457)
+        self.assertEqual(report["page_tails"][0]["first_align"], 16384)
+        self.assertEqual(report["deltas"]["pace"]["service_us"], 2200)
         self.assertEqual(report["max_recovery_us"], 4391)
         self.assertEqual((report["retries"], report["retry_success"]), (2, 1))
 

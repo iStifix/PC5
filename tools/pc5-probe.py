@@ -30,6 +30,7 @@ COUNTERS = {
     "alive": ("cpu_ms", "blocks_in", "blocks_out"),
     "hwq": ("submitted", "completed", "busy_ticks", "gap_ticks", "stamps", "bad", "gap1", "gap5"),
     "hwcpu": ("jobs", "words", "parts", "ready_ns", "lock_ns", "build_ns", "agc_ns"),
+    "pace": ("commit_kib", "closed_kib", "service_us", "skipped"),
     "swap_io": ("pread_calls", "pread_bytes", "pread_us", "pread_bad", "pwrite_calls", "pwrite_bytes",
                 "pwrite_us", "pwrite_bad", "window_hits", "clock_bad"),
     "cache": ("reads", "refaults", "evictions", "errors"),
@@ -48,7 +49,7 @@ GAUGES = {
     "cache": ("resident_kib", "worst_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|allocation|window32=1|timeline|page_tail|split refused)"
-                     rb"|wine-ps5: (swap_io|pool|private small_kib=|private|UMA pulse|UMA probe|UMA recover|UMA retry|pthread_failure|pthread)"
+                     rb"|wine-ps5: (swap_io|pool|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 
@@ -253,7 +254,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         if not m:
             continue
         tag = m[m.lastindex].decode("ascii")
-        tag = {"file cache": "cache", "UMA pulse": "pulse"}.get(tag, tag)
+        tag = {"file cache": "cache", "UMA pulse": "pulse", "UMA pace": "pace"}.get(tag, tag)
         data = {x[1].decode("ascii"): int(x[2], 0 if x[2].startswith(b"0x") else 10)
                 for x in NUMBER.finditer(line, m.start())}
         if tag in GAUGES:
@@ -296,6 +297,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 entry = dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys})
                 if tag == "split refused":
                     entry["shortfall"] = max(0, data["bytes"] - data["direct"])
+                if tag == "page_tail" and "first_align" in data:
+                    entry["first_align"] = data["first_align"]
                 dest.append(entry)
         if (tag == "allocation" and data.get("result") in (-2, -1)) or (
                 tag in ("descriptor", "memory kind=") and data.get("status") in (0x8007000e, -2147024882)):
