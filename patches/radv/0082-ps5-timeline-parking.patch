@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] vulkan/ps5: park timeline waiters on the state word instead of per-object pthread pairs
+
+Reuse the native Mesa mutex and wait path, preserving the absolute deadline and point lifetimes. Count live states and kernel errors.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/vulkan/runtime/vk_sync_timeline.h b/src/vulkan/runtime/vk_sync_timeline.h
+--- a/src/vulkan/runtime/vk_sync_timeline.h
++++ b/src/vulkan/runtime/vk_sync_timeline.h
+@@ -25,6 +25,9 @@
+ 
+ #include "c11/threads.h"
+ #include "util/cnd_monotonic.h"
++#ifdef __PROSPERO__
++#include "util/simple_mtx.h"
++#endif
+ #include "util/list.h"
+ #include "util/macros.h"
+ 
+@@ -63,8 +66,14 @@
+ };
+ 
+ struct vk_sync_timeline_state {
++#ifdef __PROSPERO__
++   simple_mtx_t mutex;
++   uint32_t epoch;
++   uint32_t sleepers;
++#else
+    mtx_t mutex;
+    struct u_cnd_monotonic cond;
++#endif
+ 
+    uint64_t highest_past;
+    uint64_t highest_pending;
+diff --git a/src/vulkan/runtime/vk_sync_timeline.c b/src/vulkan/runtime/vk_sync_timeline.c
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -32,6 +32,74 @@
+ #include "vk_device.h"
+ #include "vk_log.h"
+ 
++#ifdef __PROSPERO__
++#include <errno.h>
++#include <limits.h>
++#include <stdio.h>
++
++#define timeline_lock simple_mtx_lock
++#define timeline_unlock simple_mtx_unlock
++/* The kernel pthread object pool is finite. Only block if a producer
++ * has not submitted the point yet. The state is kept alive by the
++ * caller, just as for the original condition variable. */
++static uint32_t ps5_timeline_created, ps5_timeline_freed, ps5_timeline_errors;
++
++void vk_ps5_timeline_report(void);
++
++void
++vk_ps5_timeline_report(void)
++{
++   fprintf(stderr, "radv/ps5: timeline created=%u freed=%u errors=%u\n",
++           __atomic_load_n(&ps5_timeline_created, __ATOMIC_RELAXED),
++           __atomic_load_n(&ps5_timeline_freed, __ATOMIC_RELAXED),
++           __atomic_load_n(&ps5_timeline_errors, __ATOMIC_RELAXED));
++}
++
++/* PC5 timeline begin */
++static inline int
++ps5_timeline_notify(struct vk_sync_timeline_state *state)
++{
++   if (!state->sleepers)
++      return thrd_success;
++   /* The mutex serializes generation changes. A wake before the waiter
++    * enters the kernel is covered by its atomic value check. */
++   const uint32_t generation = __atomic_load_n(&state->epoch, __ATOMIC_RELAXED);
++   __atomic_store_n(&state->epoch, generation + 1, __ATOMIC_RELEASE);
++   int rc;
++   do {
++      rc = futex_wake(&state->epoch, INT_MAX);
++   } while (rc == EINTR);
++   if (!rc)
++      return thrd_success;
++   __atomic_fetch_add(&ps5_timeline_errors, 1, __ATOMIC_RELAXED);
++   return thrd_error;
++}
++
++static inline int
++ps5_timeline_park(struct vk_sync_timeline_state *state, const struct timespec *deadline)
++{
++   const uint32_t generation = __atomic_load_n(&state->epoch, __ATOMIC_RELAXED);
++   ++state->sleepers;
++   timeline_unlock(&state->mutex);
++   /* Mesa's FreeBSD implementation returns positive errno. The timeout
++    * is absolute CLOCK_MONOTONIC, so a retry cannot extend it. */
++   const int rc = futex_wait(&state->epoch, (int32_t)generation, deadline);
++   timeline_lock(&state->mutex);
++   --state->sleepers;
++   if (!rc || rc == EINTR || rc == EAGAIN || rc == EBUSY ||
++       __atomic_load_n(&state->epoch, __ATOMIC_ACQUIRE) != generation)
++      return thrd_success;
++   if (rc == ETIMEDOUT)
++      return thrd_timedout;
++   __atomic_fetch_add(&ps5_timeline_errors, 1, __ATOMIC_RELAXED);
++   return thrd_error;
++}
++/* PC5 timeline end */
++#else
++#define timeline_lock mtx_lock
++#define timeline_unlock mtx_unlock
++#endif
++
+ static struct vk_sync_timeline *
+ to_vk_sync_timeline(struct vk_sync *sync)
+ {
+@@ -87,8 +155,14 @@
+       vk_free(&device->alloc, point);
+    }
+ 
++#ifdef __PROSPERO__
++   assert(!state->sleepers);
++   simple_mtx_destroy(&state->mutex);
++   __atomic_fetch_add(&ps5_timeline_freed, 1, __ATOMIC_RELAXED);
++#else
+    u_cnd_monotonic_destroy(&state->cond);
+    mtx_destroy(&state->mutex);
++#endif
+    vk_free(&device->alloc, state);
+ }
+ 
+@@ -99,7 +173,9 @@
+ {
+    struct vk_sync_timeline *timeline = to_vk_sync_timeline(sync);
+    struct vk_sync_timeline_state *state;
++#ifndef __PROSPERO__
+    int ret;
++#endif
+ 
+    ASSERTED const struct vk_sync_timeline_type *ttype =
+       container_of(timeline->sync.type, struct vk_sync_timeline_type, sync);
+@@ -110,6 +186,10 @@
+    if (!state)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++#ifdef __PROSPERO__
++   simple_mtx_init(&state->mutex, mtx_plain);
++   __atomic_fetch_add(&ps5_timeline_created, 1, __ATOMIC_RELAXED);
++#else
+    ret = mtx_init(&state->mutex, mtx_plain);
+    if (ret != thrd_success) {
+       vk_free(&device->alloc, state);
+@@ -123,6 +203,7 @@
+       return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_init failed");
+    }
+ 
++#endif
+    state->highest_past = state->highest_pending = initial_value;
+    list_inithead(&state->pending_points);
+    list_inithead(&state->free_points);
+@@ -152,10 +233,10 @@
+     * rid of all pending time points. The only time point references left are
+     * those held by waits or vk_queue_submit().
+     */
+-   mtx_lock(&state->mutex);
++   timeline_lock(&state->mutex);
+    vk_sync_timeline_gc_locked(device, state, true);
+    assert(list_is_empty(&state->pending_points));
+-   mtx_unlock(&state->mutex);
++   timeline_unlock(&state->mutex);
+ 
+    vk_sync_timeline_state_unref(device, state);
+ }
+@@ -241,9 +322,9 @@
+ {
+    VkResult result;
+ 
+-   mtx_lock(&timeline->state->mutex);
++   timeline_lock(&timeline->state->mutex);
+    result = vk_sync_timeline_alloc_point_locked(device, timeline, value, point_out);
+-   mtx_unlock(&timeline->state->mutex);
++   timeline_unlock(&timeline->state->mutex);
+ 
+    return result;
+ }
+@@ -299,10 +380,10 @@
+ {
+    struct vk_sync_timeline_state *state = point->timeline_state;
+ 
+-   mtx_lock(&state->mutex);
++   timeline_lock(&state->mutex);
+    const bool last_ref =
+       vk_sync_timeline_unref_point_no_unref_state_locked(point);
+-   mtx_unlock(&state->mutex);
++   timeline_unlock(&state->mutex);
+ 
+    /* Drop the state reference outside the mutex so we don't free the state
+     * and then try to unlock the mutex.
+@@ -380,7 +461,7 @@
+ {
+    struct vk_sync_timeline_state *state = point->timeline_state;
+ 
+-   mtx_lock(&state->mutex);
++   timeline_lock(&state->mutex);
+ 
+    assert(point->value > state->highest_pending);
+    state->highest_pending = point->value;
+@@ -392,9 +473,13 @@
+    point->pending = true;
+    list_addtail(&point->link, &state->pending_points);
+ 
++#ifdef __PROSPERO__
++   int ret = ps5_timeline_notify(state);
++#else
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
+-
+-   mtx_unlock(&state->mutex);
++#endif
++
++   timeline_unlock(&state->mutex);
+ 
+    if (ret == thrd_error)
+       return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_broadcast failed");
+@@ -434,10 +519,10 @@
+ {
+    struct vk_sync_timeline_state *state = timeline->state;
+ 
+-   mtx_lock(&state->mutex);
++   timeline_lock(&state->mutex);
+    VkResult result = vk_sync_timeline_get_point_locked(device, state,
+                                                        wait_value, point_out);
+-   mtx_unlock(&state->mutex);
++   timeline_unlock(&state->mutex);
+ 
+    return result;
+ }
+@@ -460,7 +545,11 @@
+    assert(state->highest_pending == state->highest_past);
+    state->highest_pending = state->highest_past = value;
+ 
++#ifdef __PROSPERO__
++   int ret = ps5_timeline_notify(state);
++#else
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
++#endif
+    if (ret == thrd_error)
+       return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_broadcast failed");
+ 
+@@ -474,9 +563,9 @@
+ {
+    struct vk_sync_timeline_state *state = to_vk_sync_timeline_state(sync);
+ 
+-   mtx_lock(&state->mutex);
++   timeline_lock(&state->mutex);
+    VkResult result = vk_sync_timeline_signal_locked(device, state, value);
+-   mtx_unlock(&state->mutex);
++   timeline_unlock(&state->mutex);
+ 
+    return result;
+ }
+@@ -488,9 +577,9 @@
+ {
+    struct vk_sync_timeline_state *state = to_vk_sync_timeline_state(sync);
+ 
+-   mtx_lock(&state->mutex);
++   timeline_lock(&state->mutex);
+    VkResult result = vk_sync_timeline_gc_locked(device, state, true);
+-   mtx_unlock(&state->mutex);
++   timeline_unlock(&state->mutex);
+ 
+    if (result != VK_SUCCESS)
+       return result;
+@@ -514,8 +603,14 @@
+     * time point pending that's at least as high as wait_value.
+     */
+    while (state->highest_pending < wait_value) {
++#ifdef __PROSPERO__
++      if (abs_timeout_ns != UINT64_MAX && (!abs_timeout_ns || (uint64_t)os_time_get_nano() >= abs_timeout_ns))
++         return VK_TIMEOUT;
++      int ret = ps5_timeline_park(state, abs_timeout_ns == UINT64_MAX ? NULL : &abs_timeout_ts);
++#else
+       int ret = u_cnd_monotonic_timedwait(&state->cond, &state->mutex,
+                                           &abs_timeout_ts);
++#endif
+       if (ret == thrd_timedout)
+          return VK_TIMEOUT;
+ 
+@@ -535,14 +630,14 @@
+ 
+       /* Drop the lock while we wait. */
+       vk_sync_timeline_ref_point_locked(point);
+-      mtx_unlock(&state->mutex);
++      timeline_unlock(&state->mutex);
+ 
+       result = vk_sync_wait(device, &point->sync, 0,
+                             VK_SYNC_WAIT_COMPLETE,
+                             abs_timeout_ns);
+ 
+       /* Pick the mutex back up */
+-      mtx_lock(&state->mutex);
++      timeline_lock(&state->mutex);
+       vk_sync_timeline_unref_point_locked(device, state, point);
+ 
+       /* This covers both VK_TIMEOUT and VK_ERROR_DEVICE_LOST */
+@@ -566,11 +661,11 @@
+    if (wait_value == 0)
+       return VK_SUCCESS;
+ 
+-   mtx_lock(&state->mutex);
++   timeline_lock(&state->mutex);
+    VkResult result = vk_sync_timeline_wait_locked(device, state,
+                                                   wait_value, wait_flags,
+                                                   abs_timeout_ns);
+-   mtx_unlock(&state->mutex);
++   timeline_unlock(&state->mutex);
+ 
+    return result;
+ }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1353,6 +1353,8 @@
+    struct radv_ps5_hw_stats v;
+    if (!radv_ps5_hw_read(&v))
+       return;
++   extern void vk_ps5_timeline_report(void);
++   vk_ps5_timeline_report();
+    const unsigned long long ns = os_time_get_nano();
+    const unsigned long long completed = p_atomic_read(&queue->completed_seq);
+    const unsigned long long submitted = p_atomic_read(&queue->submitted_seq);

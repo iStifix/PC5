@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] ntdll: identify PS5 thread creation failures and reject invalid stack setup
+
+Report only changes to the thread creation count outside VM lock. Restore signal mask before reporting failed native calls.
+---
+diff --git a/wine/patches/1206-ntdll-pthread-reports.patch b/wine/patches/1206-ntdll-pthread-reports.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1206-ntdll-pthread-reports.patch
+@@ -0,0 +1,85 @@
++Subject: [PATCH] ntdll: identify PS5 thread creation failures and reject invalid stack setup
++
++diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
++--- a/dlls/ntdll/unix/thread.c
+++++ b/dlls/ntdll/unix/thread.c
++@@ -83,6 +83,21 @@
++ WINE_DECLARE_DEBUG_CHANNEL(threadname);
++ 
++ static LONG nb_threads = 1;
+++#ifdef __PROSPERO__
+++static unsigned int pc5_starts, pc5_create_errors, pc5_attr_errors;
+++void pc5_pthread_report(void);
+++void pc5_pthread_report(void)
+++{
+++    static unsigned int last;
+++    unsigned int attempts = __atomic_load_n( &pc5_starts, __ATOMIC_RELAXED );
+++    if (__atomic_load_n( &last, __ATOMIC_RELAXED ) == attempts) return;
+++    __atomic_store_n( &last, attempts, __ATOMIC_RELAXED );
+++    fprintf( stderr, "wine-ps5: pthread attempts=%u active=%d attr_bad=%u create_bad=%u\n", attempts,
+++             (int)__atomic_load_n( &nb_threads, __ATOMIC_RELAXED ),
+++             __atomic_load_n( &pc5_attr_errors, __ATOMIC_RELAXED ),
+++             __atomic_load_n( &pc5_create_errors, __ATOMIC_RELAXED ) );
+++}
+++#endif
++ 
++ static inline int get_unix_exit_code( NTSTATUS status )
++ {
++@@ -1339,12 +1354,49 @@
++     NTSTATUS status = STATUS_SUCCESS;
++ 
++     pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+++#ifdef __PROSPERO__
+++    int rc, stage = 0;
+++    __atomic_fetch_add( &pc5_starts, 1, __ATOMIC_RELAXED );
+++    if ((rc = pthread_attr_init( &attr )))
+++    {
+++        stage = 1;
+++        goto attr_failed;
+++    }
+++    if ((rc = pthread_attr_setstack( &attr, get_kernel_stack( data ), kernel_stack_size )))
+++    {
+++        stage = 2;
+++        pthread_attr_destroy( &attr );
+++        goto attr_failed;
+++    }
+++#else
++     pthread_attr_init( &attr );
++     pthread_attr_setstack( &attr, get_kernel_stack( data ), kernel_stack_size );
+++#endif
++     pthread_attr_setguardsize( &attr, 0 );
++     pthread_attr_setscope( &attr, PTHREAD_SCOPE_SYSTEM ); /* force creating a kernel thread */
++     InterlockedIncrement( &nb_threads );
++     data->ps5_spawn_us = ps5_slow_log() ? ps5_now_us() : 0;
+++#ifdef __PROSPERO__
+++    rc = pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data );
+++    if (rc)
+++    {
+++        stage = 3;
+++        __atomic_fetch_add( &pc5_create_errors, 1, __ATOMIC_RELAXED );
+++        InterlockedDecrement( &nb_threads );
+++    }
+++    pthread_attr_destroy( &attr );
+++attr_failed:
+++    if (stage && stage < 3) __atomic_fetch_add( &pc5_attr_errors, 1, __ATOMIC_RELAXED );
+++    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+++    if (stage)
+++    {
+++        static unsigned int reported;
+++        if (__atomic_fetch_add( &reported, 1, __ATOMIC_RELAXED ) < 16)
+++            fprintf( stderr, "wine-ps5: pthread_failure stage=%d rc=%d active=%d\n", stage, rc,
+++                     (int)__atomic_load_n( &nb_threads, __ATOMIC_RELAXED ) );
+++        status = STATUS_NO_MEMORY;
+++    }
+++#else
++     if (pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data ))
++     {
++         InterlockedDecrement( &nb_threads );
++@@ -1352,6 +1404,7 @@
++     }
++     pthread_attr_destroy( &attr );
++     pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+++#endif
++     return status;
++ }
++ 
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -772,6 +772,10 @@
+ static void pc5_pager_report(const PwWineDmemStats *d)
+ {
+     int saved = errno;
++#ifdef __PROSPERO__
++    extern void pc5_pthread_report(void);
++    pc5_pthread_report();
++#endif
+     unsigned seq = CACHE_GET(private_io_seq);
+     if (!(seq & 1)) {
+         __atomic_thread_fence(__ATOMIC_ACQUIRE);

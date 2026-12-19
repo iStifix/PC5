@@ -573,6 +573,7 @@ radv_cache_revision() {
                 6dd4a3145888ab6c5151605d73b444c73c39a376875fab625a515b82baddb7ef) ;; # 0079, dynamic extent backing
                 73db1995cb011b0def35965d00247a111df784664c09cab49793487d757495b8) ;; # 0080, shader window physical backing
                 6fda6fee6bd8b3dc38e8845d9baa384ec9146935578e172aa757f43b069d88c5) ;; # 0081, queue timing only
+                56c726507fc644022571325d410683872b72566942a3b4360b14f01e6835d743) ;; # 0082, runtime timeline wait
                 *) continue ;;
             esac
         fi
