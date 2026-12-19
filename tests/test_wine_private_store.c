@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { LEN = 16384, N = 48 };
+enum { LEN = 16384, N = 160 };
 static unsigned char source[N][LEN], restored[N][LEN], closed[N];
 static uintptr_t address[N];
 static unsigned opens, closes, unlinks, spills, restores;
@@ -317,7 +317,7 @@ static void batched_io(void)
     assert(write_calls == 2 && last_write == LEN && private_writes - count == 33);
     for (unsigned i = 3; i <= 35; ++i) load_rw(i);
     empty();
-    /* Slots returned in ascending order are handed back in reverse. */
+    /* An entirely released run is reusable in a single write. */
     write_calls = 0;
     __wine_ps5_batch_begin();
     for (unsigned i = 3; i < 35; ++i) save_rw(i);
@@ -367,6 +367,26 @@ static void batched_io(void)
         load_rw(35);
         empty();
     }
+}
+
+static void fragmented_slots(void)
+{
+    fresh_batch();
+    for (unsigned i = 3; i < 99; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_end() && write_calls == 3);
+    /* Interleave releases from three different 512 KiB groups. */
+    for (unsigned i = 0; i < 32; ++i) {
+        load_rw(35 + (i * 13 % 32));
+        if (!(i & 1)) load_rw(3 + i);
+        else load_rw(67 + i);
+    }
+    write_calls = 0;
+    __wine_ps5_batch_begin();
+    for (unsigned i = 99; i < 131; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_end() && write_calls == 1 && last_write == 32 * LEN);
+    assert(pc5_store.disk.high == 96);
+    for (unsigned i = 3; i < 131; ++i) if (closed[i]) load_rw(i);
+    empty();
 }
 
 static void setup_window(void)
@@ -477,6 +497,7 @@ int main(void)
     assert(private_errors && private_saves == private_restores + 1 && unlinks + 1 == closes);
     read_write();
     batched_io();
+    fragmented_slots();
     read_window();
     assert(private_read_calls && private_write_calls && private_read_bytes && private_write_bytes);
     assert(private_read_time.bad && private_write_time.bad && !(private_io_seq & 1));

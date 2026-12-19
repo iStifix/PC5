@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] ntdll: pay for the actual GPU deficit before small allocations
+
+Bound synchronous recovery by the size of the measured physical shortfall. Keep the large burst path and the refault floor.
+---
+diff --git a/wine/patches/1205-ntdll-demand-margin.patch b/wine/patches/1205-ntdll-demand-margin.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1205-ntdll-demand-margin.patch
+@@ -0,0 +1,71 @@
++Subject: [PATCH] ntdll: pay for the actual GPU deficit before small allocations
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4061,7 +4061,8 @@
++     sigset_t sigset;
++     SIZE_T pool, free_bytes, target, goal, reclaimed = 0, scanned = 0, attempts = 0;
++     ULONG64 restored, errors, hot_before = 0, sampled = 0;
++-    SIZE_T extent = 0;
+++    SIZE_T extent = 0, deficit = 0;
+++    ULONG64 budget_ns;
++     BOOL urgent, tight, report = FALSE;
++     static unsigned int probes;
++     unsigned int stalled = 0, n, count;
++@@ -4086,17 +4087,33 @@
++      * available only for a real shortage. */
++     tight = free_bytes >= bytes && extent < bytes && free_bytes - bytes < pool / 768;
++     urgent = free_bytes < bytes || tight;
++-    if (probes < 32)
+++    if (probes < 64)
++     {
++         ++probes;
++         report = TRUE;
++         sampled = ps5_uma_now();
++     }
++     __wine_ps5_file_gpu_pressure( bytes, free_bytes );
++-    if (free_bytes >= bytes) target = bytes + pool / (tight ? 768 : 192);
+++    if (bytes > free_bytes) deficit = bytes - free_bytes;
+++    if (bytes <= pool / 64)
+++    {
+++        /* A shortfall on a small buffer is not an instruction to page
+++         * out the historic working set. Limit the synchronous margin to
+++         * one eighth of this request, never over 1/768 of the pool.
+++         * Cover an elastic series of requests in the background. */
+++        SIZE_T margin = bytes / 8 < pool / 768 ? bytes / 8 : pool / 768;
+++        target = bytes + margin;
+++        budget_ns = deficit ? 16000000ULL + (deficit >> 10) * 4000ULL : 2000000ULL;
+++        if (budget_ns > 256000000ULL) budget_ns = 256000000ULL;
+++    }
+++    else
+++    {
+++        if (!deficit) target = bytes + pool / (tight ? 768 : 192);
+++        budget_ns = deficit ? 1000000000ULL : tight ? 2000000ULL : 8000000ULL;
+++    }
++     if (target <= free_bytes || (ps5_depth <= 4096 && (!urgent || ps5_recent_count <= PS5_HOT_KEEP))) goto done;
++     if (free_bytes >= bytes && (ps5_cooldown || ps5_uma_now() < ps5_backoff_ns)) goto done;
++-    if (tight && ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + 2000000) goto done;
+++    if (ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns) goto done;
++     ps5_foreground = 1;
++     goal = target - free_bytes;
++     hot_before = ps5_urgent_out;
++@@ -4107,6 +4124,9 @@
++     {
++         ULONG64 elapsed;
++         if (ps5_depth <= 4096 && reclaimed + free_bytes >= bytes + pool / 192) break;
+++        /* A single delayed write or competing VM owner must not trigger
+++         * another batch after the request's time budget expired. */
+++        if (attempts && ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns) break;
++         n = ps5_take_batch( PS5_CLUSTER, 4096, &count, urgent );
++         scanned += count;
++         attempts += count + 1;
++@@ -4115,7 +4135,7 @@
++         else if (++stalled == 256) break;
++         if (ps5_fault_errors != errors || clock_gettime( CLOCK_MONOTONIC, &now )) break;
++         elapsed = (now.tv_sec - begin.tv_sec) * 1000000000ULL + now.tv_nsec - begin.tv_nsec;
++-        if (elapsed >= (free_bytes < bytes ? 1000000000ULL : tight ? 2000000ULL : 8000000ULL)) break;
+++        if (elapsed >= budget_ns) break;
++         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++         if (ps5_in - restored > (reclaimed / host_page_size) / 2 + PS5_CLUSTER) break;

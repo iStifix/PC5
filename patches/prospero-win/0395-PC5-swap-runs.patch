@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] Wine: recycle full SSD runs before scattered slots
+
+Index both partial and complete 512 KiB ranges in place of a per-page LIFO. Keep the existing transaction and checksum rules.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -29,12 +29,103 @@
+     unsigned used;
+ };
+ 
++/* A raw 16 KiB page is one bit. Index groups of 32 slots by
++ * availability and by complete runs. Empty slots are recycled before
++ * extending the file. A fragmented set of holes is still usable when
++ * there is no space for a new run. All arrays are initially zero. */
++struct pc5_disk_index {
++    uint64_t top[2], bits[128];
++};
++struct pc5_disk_list {
++    uint32_t high, used, hint;
++    uint32_t free[PC5_STORE_DISK / 32];
++    struct pc5_disk_index any, full;
++};
++_Static_assert(PC5_STORE_DISK == 32 * 64 * 128, "disk index capacity");
++
++static inline void pc5_disk_mark(struct pc5_disk_index *map, unsigned group, int set)
++{
++    unsigned word = group >> 6;
++    uint64_t mask = UINT64_C(1) << (group & 63);
++    uint64_t top = UINT64_C(1) << (word & 63);
++    if (set) {
++        map->bits[word] |= mask;
++        map->top[word >> 6] |= top;
++    } else {
++        map->bits[word] &= ~mask;
++        if (!map->bits[word]) map->top[word >> 6] &= ~top;
++    }
++}
++
++static inline unsigned pc5_disk_pick(const struct pc5_disk_index *map)
++{
++    unsigned top = !map->top[0];
++    if (!map->top[top]) return PC5_STORE_DISK / 32;
++    unsigned word = top * 64 + __builtin_ctzll(map->top[top]);
++    return word * 64 + __builtin_ctzll(map->bits[word]);
++}
++
++static inline void pc5_disk_put(struct pc5_disk_list *list, unsigned id)
++{
++    unsigned group = (id - 1) >> 5;
++    if (!list->free[group]) pc5_disk_mark(&list->any, group, 1);
++    list->free[group] |= UINT32_C(1) << ((id - 1) & 31);
++    if (list->free[group] == UINT32_MAX) pc5_disk_mark(&list->full, group, 1);
++    list->hint = id;
++    --list->used;
++}
++
++static uint32_t pc5_disk_take(struct pc5_disk_list *list)
++{
++    const unsigned limit = PC5_STORE_DISK / 32;
++    unsigned group = limit;
++    uint32_t bit = 0;
++#ifdef PC5_BATCHED_DISK
++    if (pc5_batch.active) {
++        /* Keep an open batch together. Compression may have just
++         * returned the next slot, so reuse holes in this group first. */
++        unsigned open = pc5_batch.base >> 5;
++        if (pc5_batch.mask && list->free[open]) group = open;
++        else if (list->hint && ((list->hint - 1) >> 5) == (list->high >> 5) && (list->high & 31))
++            group = (list->hint - 1) >> 5;
++        else if ((list->high & 31) && (!pc5_batch.mask || open == list->high / 32))
++            goto extend;
++        else if ((group = pc5_disk_pick(&list->full)) == limit &&
++                 list->high < PC5_STORE_DISK && list->high - list->used >= 32)
++            goto extend;
++    }
++#endif
++    if (group == limit && list->hint) {
++        group = (list->hint - 1) >> 5;
++        bit = UINT32_C(1) << ((list->hint - 1) & 31);
++    }
++    if (group == limit) group = pc5_disk_pick(&list->any);
++    if (group != limit) {
++        uint32_t mask = list->free[group];
++        if (mask == UINT32_MAX) pc5_disk_mark(&list->full, group, 0);
++        if (!bit) bit = mask & (0u - mask);
++        list->free[group] = mask ^ bit;
++        if (!list->free[group]) pc5_disk_mark(&list->any, group, 0);
++        unsigned id = group * 32 + __builtin_ctz(bit) + 1;
++        if (id == list->hint) list->hint = 0;
++        ++list->used;
++        return id;
++    }
++#ifdef PC5_BATCHED_DISK
++extend:
++#endif
++    if (list->high == PC5_STORE_DISK) return 0;
++    ++list->used;
++    return ++list->high;
++}
++
+ static struct {
+     struct pc5_page_record records[PC5_STORE_RECORDS];
+     uint32_t bucket[PC5_STORE_BUCKETS];
+     uint32_t records_free, records_high, pending;
+-    struct pc5_store_list ram, disk;
+-    uint32_t ram_next[PC5_STORE_CELLS], disk_next[PC5_STORE_DISK];
++    struct pc5_store_list ram;
++    struct pc5_disk_list disk;
++    uint32_t ram_next[PC5_STORE_CELLS];
+     unsigned active, closed;
+     unsigned char cells[PC5_STORE_CELLS][PC5_STORE_CELL];
+     unsigned char capture[PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+@@ -81,7 +172,7 @@
+     uint32_t *link = pc5_store_find(addr);
+     if (!link || *link) return NULL;
+     /* Reserve enough room even if the page is incompressible. */
+-    uint32_t slot = pc5_store_take(&pc5_store.disk, pc5_store.disk_next, PC5_STORE_DISK);
++    uint32_t slot = pc5_disk_take(&pc5_store.disk);
+     if (!slot) return NULL;
+     uint32_t id = pc5_store.records_free;
+     if (id) pc5_store.records_free = pc5_store.records[id - 1].next;
+@@ -117,7 +208,7 @@
+     if (!link || !*link || *link != pc5_store.pending) return;
+     struct pc5_page_record *r = &pc5_store.records[*link - 1];
+     if (r->length != PC5_STORE_BUSY) return;
+-    pc5_store_put(&pc5_store.disk, pc5_store.disk_next, r->first);
++    pc5_disk_put(&pc5_store.disk, r->first);
+     pc5_store_unlink(link);
+ }
+ 
+@@ -152,7 +243,7 @@
+         if (len) {
+             /* cap guaranteed space for the complete chain before the
+              * first cell was acquired. No fragmentation or compaction. */
+-            pc5_store_put(&pc5_store.disk, pc5_store.disk_next, r->first);
++            pc5_disk_put(&pc5_store.disk, r->first);
+             uint32_t *link = &r->first;
+             for (size_t pos = 0; pos < len; pos += PC5_STORE_CELL) {
+                 uint32_t id = pc5_store_take(&pc5_store.ram, pc5_store.ram_next, PC5_STORE_CELLS);
+@@ -215,7 +306,7 @@
+     uint32_t id = r->first;
+     if (r->length == PC5_STORE_BUSY) return;
+     if (r->length == PC5_STORE_HELD || r->length == PC5_CODEC_BYTES) {
+-        pc5_store_put(&pc5_store.disk, pc5_store.disk_next, id);
++        pc5_disk_put(&pc5_store.disk, id);
+     } else {
+         for (size_t pos = 0; pos < r->length; pos += PC5_STORE_CELL) {
+             uint32_t next = pc5_store.ram_next[id - 1];
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -222,7 +222,9 @@
+     return 0;
+ }
+ 
++#define PC5_BATCHED_DISK
+ #include "pw_page_store.h"
++#undef PC5_BATCHED_DISK
+ 
+ static int pc5_save_private(void *addr, unsigned kind)
+ {
+@@ -233,18 +235,14 @@
+     unsigned slot = pc5_store.records[pc5_store.pending - 1].first - 1;
+     pc5_invalidate_read(slot);
+     if (pc5_batch.active) {
+-        /* Flush before detaching any new page. Ascending fresh slots and
+-         * descending runs returned by a LIFO free list can both coalesce. */
++        /* A group of aligned raw slots belongs to one staging buffer.
++         * Never release the next page if flushing the old run failed. */
+         if (pc5_batch.mask && slot - pc5_batch.base >= PC5_BATCH_PAGES && pc5_batch_flush()) {
+             pc5_store_cancel((uintptr_t)addr);
+             errno = saved;
+             return -1;
+         }
+-        if (!pc5_batch.mask) {
+-            unsigned next = pc5_store.disk.head;
+-            pc5_batch.base = next && next == slot && slot >= PC5_BATCH_PAGES - 1 ?
+-                             slot - (PC5_BATCH_PAGES - 1) : slot;
+-        }
++        if (!pc5_batch.mask) pc5_batch.base = slot & ~(PC5_BATCH_PAGES - 1u);
+     }
+     if (kind == PC5_KIND_RW ? __wine_ps5_spill_commit(addr, buf) : __wine_ps5_closed_spill(addr, buf)) {
+         pc5_store_cancel((uintptr_t)addr);

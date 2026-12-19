@@ -340,13 +340,22 @@ static void test_refault_isolation(void)
     __wine_ps5_gpu_budget(16 * mib + 128);
     assert(!ps5_out);
     largest_extent = 4833280;
+    __wine_ps5_gpu_budget(16 * mib + 128);
+    assert(!ps5_out); /* Plenty of headroom for a split placement. */
+    free_pool = 17 * mib;
     ps5_backoff_ns = 2000000000;
     __wine_ps5_gpu_budget(16 * mib + 128);
     assert(!ps5_out);
     ps5_backoff_ns = 0;
     __wine_ps5_gpu_budget(16 * mib + 128);
-    assert(ps5_out * p >= 3 * mib + 128 && ps5_out * p < 3 * mib + 128 + PS5_CLUSTER * p);
+    assert(ps5_out * p >= mib + 144 && ps5_out * p < mib + 144 + PS5_CLUSTER * p);
     assert(ps5_urgent_out == ps5_out && live[0]);
+    /* The observed 304 KiB shortage previously paid for a 892 MiB peak. */
+    ULONG64 prior = ps5_out;
+    free_pool = 33243136;
+    __wine_ps5_gpu_budget(32 * mib);
+    SIZE_T paid = (ps5_out - prior) * p;
+    assert(paid >= 36 * mib - free_pool && paid < 36 * mib - free_pool + PS5_CLUSTER * p);
     model_clock = 0;
     largest_extent = ~(SIZE_T)0;
     free_pool = 430 * mib;
