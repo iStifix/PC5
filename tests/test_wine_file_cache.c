@@ -611,15 +611,15 @@ static void test_hot_floor(unsigned char *base, int fd, const char *file)
     assert(cache_misses == before);
     __wine_ps5_file_commit_pressure(WINDOW);
     assert(count == POOL && file_hot == 2);
-    __wine_ps5_file_gpu_pressure(400 * mib, 464 * mib + 1);
+    assert(!__wine_ps5_file_gpu_pressure(400 * mib, 464 * mib + 1));
     assert(file_hot == 2 && !file_cool && count == POOL);
     /* The urgent path must protect pinned, stale and recently used data. */
     ++v->pins;
-    __wine_ps5_file_gpu_pressure(400 * mib, 464 * mib);
+    assert(!__wine_ps5_file_gpu_pressure(400 * mib, 464 * mib));
     assert(!file_hot && file_cool == 4 && count == POOL);
     --v->pins;
     ++v->changed.tv_sec;
-    __wine_ps5_file_gpu_pressure(SIZE_MAX, 0);
+    assert(!__wine_ps5_file_gpu_pressure(SIZE_MAX, 0));
     assert(count == POOL);
     --v->changed.tv_sec;
     for (unsigned i = 0; i < SLOTS; ++i)
@@ -700,8 +700,10 @@ static void test_scan_pressure(unsigned char *base, int fd, const char *file)
     __wine_ps5_file_gpu_pressure(16 * mib + 128, available);
     assert(file_used == FILE_MIN_SLOTS);
     --v->changed.tv_sec;
+    size_t clean = 0;
     for (unsigned i = 0; i < 8 && file_used > FILE_URGENT_SLOTS; ++i)
-        __wine_ps5_file_gpu_pressure(16 * mib + 128, available);
+        clean += __wine_ps5_file_gpu_pressure(16 * mib + 128, available);
+    assert(clean == (FILE_MIN_SLOTS - FILE_URGENT_SLOTS) * FILE_BLOCK);
     assert(file_limit == FILE_URGENT_SLOTS && file_used == FILE_URGENT_SLOTS);
     assert(cache_bytes == 24 * mib && count * PAGE == (int)cache_bytes);
     __wine_ps5_file_gpu_pressure(16 * mib + 128, 0);

@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 04:02:00 +0700
+Subject: [PATCH] ntdll: adapt first-touch clustering to native page availability
+
+Fall back to a single native page after a refusal. Reopen wider
+first-touch clusters only after sustained successful publications.
+---
+diff --git a/wine/patches/1210-ntdll-adaptive-touch.patch b/wine/patches/1210-ntdll-adaptive-touch.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1210-ntdll-adaptive-touch.patch
+@@ -0,0 +1,48 @@
++Subject: [PATCH] ntdll: adapt first-touch clustering to native page availability
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4356,9 +4356,16 @@
++     return entry && (*entry == PS5_ZERO_PENDING || *entry == PS5_ZERO_SAVED);
++ }
++ 
+++/* First-touch faults and host preparations hold virtual_mutex. A failed
+++ * cluster followed by a successful single page is a fragmentation signal.
+++ * Delay the next wider attempt until enough native pages have succeeded.
+++ * Only complete clusters train the next step. Saved pages, peer retries
+++ * and previously published ranges leave the prediction untouched. */
+++static unsigned int ps5_touch_pages = 16, ps5_touch_left;
+++
++ static int ps5_zero_fill( char *page, SIZE_T limit )
++ {
++-    SIZE_T bytes = host_page_size;
+++    SIZE_T bytes = host_page_size, span;
++     unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
++     if (!entry || (*entry != PS5_ZERO_PENDING && *entry != PS5_ZERO_SAVED)) return 0;
++     if (!ps5_first_touch_rw( page )) return -1;
++@@ -4370,14 +4377,23 @@
++         *slot = va | ((*slot + 1) & 0x3fff);
++         return 0;
++     }
+++    span = ps5_touch_pages * host_page_size;
+++    if (limit > span) limit = span;
++     if (ps5_zero_level == 2 && limit > 4 * host_page_size) limit = 4 * host_page_size;
++-    while (bytes < limit && bytes < 256 * 1024 && ps5_zero_pending( page + bytes ) &&
+++    while (bytes < limit && ps5_zero_pending( page + bytes ) &&
++            ps5_first_touch_rw( page + bytes ))
++         bytes += host_page_size;
++     if (__wine_ps5_zero_commit( page, bytes ))
++     {
+++        ps5_touch_pages = 1;
+++        ps5_touch_left = 32;
++         if (bytes == host_page_size || __wine_ps5_zero_commit( page, host_page_size )) return -1;
++         bytes = host_page_size;
+++    }
+++    else if (ps5_touch_left && bytes == span && !--ps5_touch_left)
+++    {
+++        ps5_touch_pages *= 2;
+++        if (ps5_touch_pages < 16) ps5_touch_left = 8;
++     }
++     host_prot_record( page, bytes, PS5_ZERO_READY );
++     {

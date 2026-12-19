@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 02:40:00 +0700
+Subject: [PATCH] ntdll: reserve native pages for required CPU backing
+
+Replenish outside signal context with existing pool snapshots. Draw only on
+native single-page OOM and preserve the regular alias cleanup protocol.
+---
+diff --git a/wine/patches/1212-ntdll-fault-reserve.patch b/wine/patches/1212-ntdll-fault-reserve.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1212-ntdll-fault-reserve.patch
+@@ -0,0 +1,16 @@
++Subject: [PATCH] ntdll: reserve native pages for required CPU backing
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3973,6 +3973,10 @@
++      * changes its lock policy. No requests or I/O while holding it. */
++     pthread_mutex_lock( &ps5_pulse_gate );
++     pthread_mutex_unlock( &ps5_pulse_gate );
+++    {
+++        extern void __wine_ps5_fault_drain(void);
+++        __wine_ps5_fault_drain();
+++    }
++ }
++ 
++ DECLSPEC_EXPORT void __wine_ps5_private_pulse(void)
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -537,6 +537,19 @@
+     return total;
+ }
+ 
++/* Never queue the title thread or process shutdown behind a publisher.
++ * Only the physical adapter may use this hook. No VM operations inside. */
++int pw_wine_dmem_try_service(PwWineDmem *, void (*)(PwWineDmemStats *));
++int pw_wine_dmem_try_service(PwWineDmem *d, void (*service)(PwWineDmemStats *))
++{
++    int expected = 0;
++    if (!__atomic_compare_exchange_n(&d->lock, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
++        return 0;
++    service(&d->stats);
++    unlock(d);
++    return 1;
++}
++
+ void pw_wine_dmem_stats(PwWineDmem *d, PwWineDmemStats *stats)
+ {
+     lock(d);
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -778,6 +778,75 @@
+     }
+ }
+ 
++/* A physical reserve for mandatory CPU faults. A free-byte estimate
++ * cannot protect a restore from a concurrent GPU allocation. Hold native
++ * offsets with no guest VA. Under the DMEM lock each offset has a single
++ * owner: this stack, an unpublished mapping, or a validated DMEM run. */
++enum { FAULT_PAGES = 64 };
++static struct {
++    int64_t offsets[FAULT_PAGES];
++    unsigned count, closing, used_zero, used_load, missed;
++} fault_bank;
++
++extern int pw_wine_dmem_try_service(PwWineDmem *, void (*)(PwWineDmemStats *));
++void __wine_ps5_fault_refill(void);
++void __wine_ps5_fault_drain(void);
++
++static void fault_drain_locked(PwWineDmemStats *stats);
++
++static void fault_fill_locked(PwWineDmemStats *stats)
++{
++    unsigned n = CACHE_GET(fault_bank.count);
++    for (unsigned i = 0; i < 8 && n < FAULT_PAGES && !CACHE_GET(fault_bank.closing); ++i) {
++        if (sceKernelAllocateMainDirectMemory(PAGE, PAGE, MEMORY_TYPE, &fault_bank.offsets[n])) break;
++        ++stats->allocations;
++        ++n;
++    }
++    __atomic_store_n(&fault_bank.count, n, __ATOMIC_RELAXED);
++    if (__atomic_load_n(&fault_bank.closing, __ATOMIC_ACQUIRE)) fault_drain_locked(stats);
++}
++
++static void fault_drain_locked(PwWineDmemStats *stats)
++{
++    unsigned n = CACHE_GET(fault_bank.count);
++    while (n) {
++        if (sceKernelReleaseDirectMemory(fault_bank.offsets[n - 1], PAGE)) break;
++        ++stats->releases;
++        --n;
++    }
++    __atomic_store_n(&fault_bank.count, n, __ATOMIC_RELAXED);
++}
++
++void __wine_ps5_fault_refill(void)
++{
++    int saved = errno;
++    if (state > 0 && !CACHE_GET(fault_bank.closing) && CACHE_GET(fault_bank.count) < FAULT_PAGES)
++        pw_wine_dmem_try_service(&dmem, fault_fill_locked);
++    errno = saved;
++}
++
++void __wine_ps5_fault_drain(void)
++{
++    int saved = errno;
++    __atomic_store_n(&fault_bank.closing, 1, __ATOMIC_RELEASE);
++    if (state > 0) pw_wine_dmem_try_service(&dmem, fault_drain_locked);
++    errno = saved;
++}
++
++static int fault_draw(int64_t *offset, int restore)
++{
++    unsigned n = CACHE_GET(fault_bank.count);
++    unsigned *counter = restore ? &fault_bank.used_load : &fault_bank.used_zero;
++    if (!n || CACHE_GET(fault_bank.closing)) {
++        __atomic_store_n(&fault_bank.missed, CACHE_GET(fault_bank.missed) + 1, __ATOMIC_RELAXED);
++        return 0;
++    }
++    *offset = fault_bank.offsets[n - 1];
++    __atomic_store_n(&fault_bank.count, n - 1, __ATOMIC_RELAXED);
++    __atomic_store_n(counter, CACHE_GET(*counter) + 1, __ATOMIC_RELAXED);
++    return 1;
++}
++
+ /* Called after the allocator snapshots released their locks. This
+  * title-loop probe never walks fragmented extents, enters the VM, or
+  * changes the number or units of existing memory_stats counters. */
+@@ -812,11 +881,19 @@
+ #ifdef __PROSPERO__
+     extern int sceKernelAvailableFlexibleMemorySize(size_t *);
+     size_t pool = sceKernelGetDirectMemorySize(), largest = 0, flex = 0;
++    if (CACHE_GET(fault_bank.closing) && CACHE_GET(fault_bank.count)) __wine_ps5_fault_drain();
+     if (pool && !largest_free_block(pool, &largest) && largest <= pool &&
+-        !sceKernelAvailableFlexibleMemorySize(&flex))
+-        fprintf(stderr, "wine-ps5: pool direct_kib=%zu largest_kib=%zu flex_kib=%zu dmem_kib=%llu file_kib=%llu\n",
++        !sceKernelAvailableFlexibleMemorySize(&flex)) {
++        /* A single existing title-loop sample, never the signal handler.
++         * Stop refilling long before the measured extent can run out. */
++        if (largest >= (64u << 20) && pool >= (1u << 30))
++            __wine_ps5_fault_refill();
++        fprintf(stderr, "wine-ps5: pool direct_kib=%zu largest_kib=%zu flex_kib=%zu dmem_kib=%llu file_kib=%llu"
++                " reserve_kib=%u drawn_zero=%u drawn_load=%u empty=%u\n",
+                 pool >> 10, largest >> 10, flex >> 10, (unsigned long long)(d->backed_bytes >> 10),
+-                (unsigned long long)(CACHE_GET(cache_bytes) >> 10));
++                (unsigned long long)(CACHE_GET(cache_bytes) >> 10), CACHE_GET(fault_bank.count) * (PAGE >> 10),
++                CACHE_GET(fault_bank.used_zero), CACHE_GET(fault_bank.used_load), CACHE_GET(fault_bank.missed));
++    }
+ #else
+     (void)d;
+ #endif
+@@ -944,9 +1021,9 @@
+     rc = sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset);
+     if (rc) {
+         zero_note(ZERO_ALLOC, address, bytes, protection, rc);
+-        return -1;
+-    }
+-    stats->allocations++;
++        if (closed || bytes != PAGE || ((unsigned)rc != 0x80020023u && (unsigned)rc != 0x8002000cu) ||
++            !fault_draw(offset, contents != NULL)) return -1;
++    } else stats->allocations++;
+     zero_pending.offset = *offset;
+     zero_pending.bytes = bytes;
+     zero_pending.address = address;

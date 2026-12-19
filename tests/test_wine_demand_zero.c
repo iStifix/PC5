@@ -61,11 +61,14 @@ SIZE_T __wine_ps5_pool_recount(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
     if (competing) return recount_base;
     return recount_base + reclaim_spent + (budget - recovery_budget) * (SIZE_T)host_page_size;
 }
-static unsigned pressure_callbacks;
-void __wine_ps5_file_gpu_pressure(SIZE_T bytes, SIZE_T available)
+static unsigned pressure_callbacks, drained;
+static SIZE_T clean_credit;
+void __wine_ps5_fault_drain(void) { ++drained; }
+SIZE_T __wine_ps5_file_gpu_pressure(SIZE_T bytes, SIZE_T available)
 {
     assert(available < bytes + (64u << 20));
     ++pressure_callbacks;
+    return clean_credit;
 }
 static struct file_view *owner;
 SIZE_T __wine_ps5_pool_available(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
@@ -150,10 +153,12 @@ static void server_enter_uninterrupted_section(pthread_mutex_t *m, sigset_t *s)
     (void)s;
     assert(!pthread_mutex_lock(m));
 }
+static void (*on_release)(void);
 static void server_leave_uninterrupted_section(pthread_mutex_t *m, sigset_t *s)
 {
     (void)s;
     assert(!pthread_mutex_unlock(m));
+    if (on_release) on_release();
 }
 static unsigned batch_open, batches;
 static int batch_error;
@@ -191,6 +196,66 @@ int __wine_ps5_zero_commit(void *p, size_t n)
         contents[i++] = 0;
     }
     return 0;
+}
+
+/* Reuse the same 16-page reservation, revoking every published page
+ * between trials. Every trial checks the actual bytes and retry bound. */
+static unsigned touch_trial(void)
+{
+    char *page = start + 16 * host_page_size;
+    unsigned before = attempts;
+    for (unsigned i = 0; i < 16; ++i) {
+        assert(!live[16 + i] && ps5_zero_pending(page + i * host_page_size));
+        contents[16 + i] = 0xcc;
+    }
+    unsigned left = budget;
+    int status = ps5_zero_fill(page, 16 * host_page_size);
+    unsigned written = left - budget;
+    assert((status == 0) == !!written && written <= max_pages);
+    assert(attempts > before && attempts <= before + 2);
+    for (unsigned i = 0; i < 16; ++i) {
+        assert(live[16 + i] == (i < written));
+        assert(contents[16 + i] == (i < written ? 0 : 0xcc));
+        assert(ps5_zero_pending(page + i * host_page_size) == (i >= written));
+    }
+    ps5_discard_pages(page, (1u << written) - 1);
+    assert(budget == left);
+    return written;
+}
+
+static void test_adaptive_touch(void)
+{
+    /* An actual shortage cannot publish a partial or stale page. */
+    budget = 0;
+    assert(!touch_trial() && ps5_touch_pages == 1 && ps5_touch_left == 32);
+    budget = PAGES;
+    max_pages = 16;
+    for (unsigned i = 0; i < 32; ++i) assert(touch_trial() == 1);
+    for (unsigned pages = 2; pages <= 8; pages *= 2)
+        for (unsigned i = 0; i < 8; ++i) assert(touch_trial() == pages);
+    assert(touch_trial() == 16 && !ps5_touch_left);
+
+    /* Model sustained first touches under 16 and 32 KiB extents.
+     * A 64 KiB request previously failed once for every publication. */
+    for (unsigned limit = 1; limit <= 2; ++limit) {
+        pressure = 2;
+        assert(ps5_defer_commit(LENGTH));
+        assert(touch_trial() == 4);
+        max_pages = limit;
+        unsigned before = attempts, pages = 0;
+        for (unsigned i = 0; i < 912; ++i) pages += touch_trial();
+        assert(attempts - before <= 912 + 28);
+        assert(limit == 1 ? pages == 912 : pages > 912);
+        printf("First-touch %u KiB extent, 912 calls, %u pages, %u refused clusters\n",
+               limit * 16, pages, attempts - before - 912);
+        max_pages = 16;
+        for (unsigned i = 0; i < 64; ++i) assert(touch_trial() <= 4);
+        assert(touch_trial() == 4);
+        pressure = 1;
+        assert(ps5_defer_commit(LENGTH));
+        for (unsigned i = 0; i < 8; ++i) assert(touch_trial() == 8);
+        assert(touch_trial() == 16 && !ps5_touch_left);
+    }
 }
 
 static void *prepare(void *p)
@@ -320,6 +385,7 @@ static void test_quiet_interval(struct file_view *view)
     assert(batches == before + 1);
     batch_error = 0;
     ps5_private_stop();
+    assert(drained == 1);
     model_clock += 4000000000ULL;
     __wine_ps5_private_pulse();
     assert(batches == before + 1);
@@ -464,6 +530,57 @@ static void test_verified_recovery(void)
     puts("Wine physical recovery passed two actual deficits, pinned ranges, competition and backoff");
 }
 
+static void consume_at_handoff(void)
+{
+    on_release = NULL;
+    zero_filled += 16 * host_page_size;
+    ps5_in += 5;
+}
+
+static void test_uma_accounting(void)
+{
+    const SIZE_T mib = 1u << 20, p = host_page_size, request = 32 * mib;
+    model_clock = 11000000000ULL;
+    ps5_backoff_ns = ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+    ps5_fault_errors = ps5_urgent_out = ps5_cooldown = ps5_slow_streak = 0;
+    ps5_next_feedback = ps5_out = ps5_next_restore = ps5_in = 1024;
+    for (unsigned i = 0; i < 8192; ++i) {
+        assert(live[i] && !was_saved[i]);
+        host_prot_record(start + i * p, p, PS5_ZERO_READY);
+        ps5_queue_page(start + i * p);
+    }
+    assert(ps5_prepare_io(start, p));
+    largest_extent = 2 * p;
+    free_pool = 34373632; /* 50 spare pages at the last R91 probe. */
+    clean_credit = 5 * 256 * 1024;
+    __wine_ps5_gpu_budget(request);
+    assert(ps5_out == 1024 && !ps5_urgent_out);
+    clean_credit = 0;
+    on_release = consume_at_handoff;
+    __wine_ps5_gpu_budget(request);
+    /* Three clusters would leave less than the target after 21 page-ins. */
+    assert(!on_release && ps5_out == 1024 + 4 * PS5_CLUSTER && live[0] && !ps5_urgent_out);
+    assert(ps5_zero_prepare(start, 8192 * p));
+    free_pool = request - 2 * mib;
+    clean_credit = 4 * mib;
+    ULONG64 previous = ps5_out;
+    __wine_ps5_gpu_budget(request);
+    assert(ps5_out == previous && !ps5_urgent_out);
+    clean_credit = 0;
+    force_recount = 1;
+    recount_base = request - mib;
+    reclaim_spent = clean_pool = 0;
+    recovery_budget = budget;
+    on_release = consume_at_handoff;
+    assert(__wine_ps5_gpu_recover(request));
+    assert(!on_release && (ps5_out - previous) * p == 5 * mib + 21 * p);
+    assert(ps5_zero_prepare(start, 8192 * p) && live[0] && !ps5_urgent_out);
+    force_recount = 0;
+    largest_extent = ~(SIZE_T)0;
+    model_clock = 0;
+    puts("Wine shared pool counted clean releases, 50 spare pages and concurrent CPU publications");
+}
+
 static void test_vm_service_time(void)
 {
     const SIZE_T mib = 1u << 20, pool = 12288 * mib;
@@ -569,6 +686,7 @@ int main(void)
     assert(live[4] && !live[5] && !live[6]);
     guest[5] = PS5_ZERO_RW;
     subpages(start + 5 * page)[3] = PS5_ZERO_RW;
+    test_adaptive_touch();
     pthread_t threads[16];
     before = attempts;
     for (unsigned i = 0; i < 16; ++i) assert(!pthread_create(&threads[i], NULL, prepare, start + 80 * page));
@@ -684,6 +802,7 @@ int main(void)
     test_shared_pool_bursts(&view);
     test_refault_isolation();
     test_verified_recovery();
+    test_uma_accounting();
     test_vm_service_time();
     test_quiet_interval(&view);
     puts("Wine demand-zero passed cross-leaf preparation, budgets, retry, guard and 16 concurrent imports");

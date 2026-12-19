@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 02:40:00 +0700
+Subject: [PATCH] ntdll: account clean releases and CPU consumption in shared-pool recovery
+
+Count physical file releases before writing private pages. Account newly
+published CPU backing across VM handoffs and stop on churn.
+---
+diff --git a/wine/patches/1213-ntdll-uma-net-progress.patch b/wine/patches/1213-ntdll-uma-net-progress.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1213-ntdll-uma-net-progress.patch
+@@ -0,0 +1,155 @@
++Subject: [PATCH] ntdll: account clean releases and CPU consumption in shared-pool recovery
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3755,7 +3755,7 @@
++ static unsigned int ps5_recent[PS5_RECENT], ps5_recent_head, ps5_recent_count;
++ static ULONG64 ps5_urgent_out, ps5_next_feedback, ps5_next_restore;
++ static unsigned int ps5_slow_streak;
++-extern void __wine_ps5_file_gpu_pressure( SIZE_T request, SIZE_T available );
+++extern SIZE_T __wine_ps5_file_gpu_pressure( SIZE_T request, SIZE_T available );
++ 
++ static void ps5_protect_refault( const char *page )
++ {
++@@ -4142,10 +4142,10 @@
++ {
++     struct timespec begin, now;
++     sigset_t sigset;
++-    SIZE_T pool, free_bytes, target, goal, reclaimed = 0, scanned = 0, attempts = 0;
+++    SIZE_T pool, free_bytes, target = 0, goal, reclaimed = 0, scanned = 0, attempts = 0;
++     ULONG64 restored, errors, hot_before = 0, sampled = 0;
++-    SIZE_T extent = 0, deficit = 0;
++-    ULONG64 budget_ns;
+++    SIZE_T extent = 0, deficit = 0, clean = 0, initial = 0;
+++    ULONG64 budget_ns, filled, consumed = 0;
++     BOOL urgent, tight, report = FALSE;
++     static unsigned int probes;
++     unsigned int stalled = 0, n, count, keep = 4096;
++@@ -4176,7 +4176,6 @@
++      * small physical margin for concurrent page-ins during split mapping.
++      * Honour refault backoff on this path. The emergency case remains
++      * available only for a real shortage. */
++-    tight = free_bytes >= bytes && extent < bytes && free_bytes - bytes < pool / 768;
++     urgent = free_bytes < bytes;
++     /* A fixed 4096-entry floor kept 64 MiB of READY hints out of
++      * reach while the next 32 MiB request re-evicted recent refaults.
++@@ -4193,10 +4192,22 @@
++         report = TRUE;
++         sampled = ps5_uma_now();
++     }
++-    __wine_ps5_file_gpu_pressure( bytes, free_bytes );
+++    initial = free_bytes;
+++    clean = __wine_ps5_file_gpu_pressure( bytes, free_bytes );
+++    if (free_bytes < pool && clean <= pool - free_bytes) free_bytes += clean;
+++    tight = free_bytes >= bytes && extent < bytes && free_bytes - bytes < pool / 768;
++     if (bytes > free_bytes) deficit = bytes - free_bytes;
++-    if (!deficit && ps5_in >= 512) goto done;
++-    if (bytes <= pool / 64)
+++    if (!deficit) { urgent = FALSE; keep = 4096; }
+++    if (!deficit && ps5_in >= 512)
+++    {
+++        /* A fragmented fit with almost no spare pages can starve a
+++         * concurrent CPU restore. Allow a short cold-only pass. Count
+++         * actual clean releases first and include the query in the cap. */
+++        target = bytes + 4 * PS5_CLUSTER * host_page_size;
+++        if (!tight || free_bytes >= target) goto done;
+++        budget_ns = 8000000;
+++    }
+++    else if (bytes <= pool / 64)
++     {
++         /* A shortfall on a small buffer is not an instruction to page
++          * out the historic working set. Limit the synchronous margin to
++@@ -4219,12 +4230,13 @@
++     goal = target - free_bytes;
++     hot_before = ps5_urgent_out;
++     restored = ps5_in;
+++    filled = zero_filled;
++     errors = ps5_fault_errors;
++-    while (reclaimed < goal && attempts < PS5_HISTORY &&
+++    while (reclaimed < goal + consumed && attempts < PS5_HISTORY &&
++            (ps5_depth > keep || (urgent && ps5_recent_count > PS5_HOT_KEEP)))
++     {
++         ULONG64 elapsed;
++-        if (ps5_depth <= keep && reclaimed + free_bytes >= bytes + pool / 192) break;
+++        if (ps5_depth <= keep && reclaimed + free_bytes >= bytes + pool / 192 + consumed) break;
++         /* A single delayed write or competing VM owner must not trigger
++          * another batch after the request's time budget expired. */
++         if (attempts && ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns) break;
++@@ -4239,7 +4251,11 @@
++         if (elapsed >= budget_ns) break;
++         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-        if (ps5_in - restored > (reclaimed / host_page_size) / 2 + PS5_CLUSTER) break;
+++        consumed = zero_filled - filled + (ps5_in - restored) * host_page_size;
+++        if (consumed > reclaimed / 2 + PS5_CLUSTER * host_page_size) break;
+++        /* Publications do not track simultaneous frees or reserve draws.
+++         * Cap this estimate and leave validation to the native query. */
+++        if (consumed > 4 * PS5_CLUSTER * host_page_size) consumed = 4 * PS5_CLUSTER * host_page_size;
++     }
++     hot_before = ps5_urgent_out - hot_before;
++     ps5_foreground = 0;
++@@ -4251,11 +4267,12 @@
++     if (report)
++     {
++         ULONG64 t0 = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec, t1 = ps5_uma_now();
++-        fprintf( stderr, "wine-ps5: UMA probe bytes=%zu available=%zu largest=%zu query_us=%llu total_us=%llu saved_kib=%zu hot_out=%llu\n",
++-                 (size_t)bytes, (size_t)free_bytes, (size_t)extent,
+++        fprintf( stderr, "wine-ps5: UMA probe bytes=%zu available=%zu largest=%zu query_us=%llu total_us=%llu saved_kib=%zu hot_out=%llu clean_kib=%zu cpu_kib=%llu\n",
+++                 (size_t)bytes, (size_t)initial, (size_t)extent,
++                  (unsigned long long)(sampled >= t0 ? (sampled - t0) / 1000 : 0),
++                  (unsigned long long)(t1 >= t0 ? (t1 - t0) / 1000 : 0),
++-                 (size_t)(reclaimed >> 10), (unsigned long long)hot_before );
+++                 (size_t)(reclaimed >> 10), (unsigned long long)hot_before,
+++                 (size_t)(clean >> 10), (unsigned long long)(consumed >> 10) );
++     }
++     if (reclaimed || (scanned && free_bytes < bytes))
++         fprintf( stderr, "wine-ps5: UMA request_kib=%zu available_kib=%zu target_kib=%zu scanned=%zu saved_kib=%zu hot_out=%llu\n",
++@@ -4279,7 +4296,7 @@
++     sigset_t sigset;
++     static unsigned int reports;
++     static ULONG64 retry_after;
++-    ULONG64 start, now, deadline, hot, errors, restored;
+++    ULONG64 start, now, deadline, hot, errors, restored, filled, consumed = 0;
++     SIZE_T pool, extent = 0, before, after, clean = 0, moved = 0, target, margin;
++     unsigned int scanned = 0, reports_left, empty = 0;
++     int saved = errno, retry = 0;
++@@ -4300,17 +4317,21 @@
++     hot = ps5_urgent_out;
++     errors = ps5_fault_errors;
++     restored = ps5_in;
+++    filled = zero_filled;
++     /* Even a verified byte count cannot prove that an aligned physical
++      * extent exists. After a refusal with sufficient aggregate space,
++      * make a small amount of fresh backing available in useful ranges.
++      * Avoid charging the full request or repeating unchanged placement. */
++     if (before >= bytes && extent < bytes) target = before + margin;
++     if (before < target) clean = __wine_ps5_file_emergency( target - before );
++-    while (before + clean + moved < target - margin / 2 && scanned < 16384 &&
+++    /* Releasing clean cache alone can satisfy the shortfall with a
+++     * healthy margin. Do not start an SSD batch for the last fraction. */
+++    while ((moved || before + clean < target - margin / 2) &&
+++           before + clean + moved < target + consumed && scanned < 16384 &&
++            (ps5_depth > 512 || ps5_recent_count > PS5_HOT_KEEP))
++     {
++         unsigned int count, n;
++-        SIZE_T left = target - before - clean - moved;
+++        SIZE_T left = target + consumed - before - clean - moved;
++         unsigned int pages = (left + host_page_size - 1) / host_page_size;
++         now = ps5_uma_now();
++         if (!now || now < start || now >= deadline || ps5_fault_errors != errors ||
++@@ -4320,10 +4341,12 @@
++         moved += n * host_page_size;
++         if (n) empty = 0;
++         else if (!count || ++empty >= 16) break;
++-        if (ps5_fault_errors != errors || before + clean + moved >= target) break;
+++        if (ps5_fault_errors != errors || before + clean + moved >= target + consumed) break;
++         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-        if (ps5_in - restored > moved / host_page_size / 2 + PS5_CLUSTER) break;
+++        consumed = zero_filled - filled + (ps5_in - restored) * host_page_size;
+++        if (consumed > moved / 2 + PS5_CLUSTER * host_page_size) break;
+++        if (consumed > margin) consumed = margin;
++     }
++     hot = ps5_urgent_out - hot;
++     ps5_foreground = 0;
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -699,9 +699,10 @@
+ /* Called under virtual_mutex before a large non-imported GPU request.
+  * Cool the loan, then return at most 8 MiB from verified idle sources.
+  * The deadline limits new operations, never an in-flight kernel call. */
+-void __wine_ps5_file_gpu_pressure(size_t request, size_t available)
+-{
+-    if (!request || (available > request && available - request > (64u << 20))) return;
++size_t __wine_ps5_file_gpu_pressure(size_t request, size_t available)
++{
++    size_t clean = 0;
++    if (!request || (available > request && available - request > (64u << 20))) return 0;
+     int saved = errno;
+     struct timespec ts;
+     file_hot = file_quiet = file_near = 0;
+@@ -718,9 +719,10 @@
+     unsigned target = file_urgent ? FILE_URGENT_SLOTS : FILE_MIN_SLOTS;
+     if ((parked_head || file_used > target) && !clock_gettime(CLOCK_MONOTONIC, &ts)) {
+         uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + 2000000;
+-        file_reclaim_idle(0, target, deadline, FILE_WINDOW);
++        clean = file_reclaim_idle(0, target, deadline, FILE_WINDOW);
+     }
+     errno = saved;
++    return clean;
+ }
+ 
+ /* Called by NtAllocateVirtualMemory[Ex] under virtual_mutex. Request
