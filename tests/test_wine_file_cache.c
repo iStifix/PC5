@@ -461,7 +461,7 @@ static void test_parallel_faults(unsigned char *base, int fd, const char *file)
     puts("parallel faults: independent reads, shared fill, revocation, remap, I/O retry and teardown passed");
 }
 
-static void test_reader_saturation(unsigned char *base, int fd, const char *file)
+static void test_reader_saturation(int fd, const char *file)
 {
     enum { DISTINCT = FILE_READERS + 1, JOIN = FILE_READERS, EXTRA, TOTAL };
     pthread_t workers[TOTAL];
@@ -471,6 +471,13 @@ static void test_reader_saturation(unsigned char *base, int fd, const char *file
     available = 2u << 30;
     file_limit = FILE_NORMAL_SLOTS;
     readable = 1;
+    /* Earlier views left holes in the test arena. Restore the complete
+     * reservation Wine supplies before a new view, or Linux mmap(NULL)
+     * can place a pending reader's alias in a future MAP_FIXED target. */
+    const size_t span = (DISTINCT + 1) * FILE_BLOCK + PAGE;
+    void *arena = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(arena != MAP_FAILED);
+    unsigned char *base = (void *)(((uintptr_t)arena + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
     current = __wine_ps5_file_begin(base, (DISTINCT + 1) * FILE_BLOCK, 0, fd, file);
     assert(current && file_gates == FILE_READERS);
     block_reads();
@@ -511,6 +518,7 @@ static void test_reader_saturation(unsigned char *base, int fd, const char *file
     current = NULL;
     assert(!pthread_mutex_destroy(&vm));
     assert(!count && !file_used && !cache_bytes);
+    assert(!munmap(arena, span));
     check_clock();
     alarm(0);
     puts("pager saturation: 16 pending reads and one join survived remap after synchronous overflow");
@@ -783,7 +791,7 @@ int main(void)
     /* A same-size rewrite in the same second invalidates a parked fd. */
     test_parked(base, fd, file);
     test_parallel_faults(base, fd, file);
-    test_reader_saturation(base, fd, file);
+    test_reader_saturation(fd, file);
     test_commit_pressure(base, fd, file);
     test_hot_floor(base, fd, file);
     struct timespec when[2] = {{.tv_sec = 100}, {.tv_sec = 100, .tv_nsec = 1}};
