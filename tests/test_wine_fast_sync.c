@@ -1128,6 +1128,33 @@ static void benchmark_handoff(unsigned int stride, BOOL masked)
     ps5_fast_sem_close(b);
 }
 
+#if !PC5_TRACE
+static void test_park_samples(void)
+{
+    unsigned int *slot = ps5_park_slot(4);
+    assert(slot && !*slot && !ps5_park_slot(0) && !ps5_park_slot(5));
+    assert(ps5_park_slot(1024) && !ps5_park_slot(1028));
+    unsigned int first = ps5_park_start(slot, PS5_ALERT);
+    unsigned int a = *slot;
+    assert(!first && (a & 7) == PS5_ALERT + 1);
+    ps5_report_wait_stats();
+    ps5_report_wait_stats();
+    assert(a == *slot);
+    PS5_TIME_WAIT(PS5_SINGLE, assert((*slot & 7) == PS5_SINGLE + 1));
+    assert(*slot != a && (*slot & 7) == PS5_ALERT + 1);
+    ps5_park_end(slot, first);
+    assert(!(*slot & 7));
+    *slot = ~7u;
+    PS5_TIME_WAIT(PS5_SERVER, assert(*slot == PS5_SERVER + 1));
+    assert(!*slot);
+    test_thread.tid = 1028;
+    int ran = 0;
+    PS5_TIME_WAIT(PS5_MULTI, ++ran);
+    assert(ran == 1 && !*slot);
+    test_thread.tid = 4;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--bench-handoff")) {
@@ -1212,6 +1239,8 @@ int main(int argc, char **argv)
     ps5_report_wait_stats();
     test_wait_samples();
     test_dense_wait_slice();
+#else
+    test_park_samples();
 #endif
     test_alert_blocks();
     test_alerts();

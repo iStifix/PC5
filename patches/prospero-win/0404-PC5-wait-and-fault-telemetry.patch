@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 02:40:00 +0700
+Subject: [PATCH] ntdll: distinguish terminal backing faults and sampled parks
+
+Record terminal fault data without output under the VM lock. Sample native
+parks in the title callback and log process termination requests.
+---
+diff --git a/wine/patches/1211-ntdll-wait-and-fault-telemetry.patch b/wine/patches/1211-ntdll-wait-and-fault-telemetry.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1211-ntdll-wait-and-fault-telemetry.patch
+@@ -0,0 +1,211 @@
++Subject: [PATCH] ntdll: distinguish terminal backing faults and sampled parks
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -435,6 +435,30 @@
++  * many counters exist. The last two are how far a game's start is, for the
++  * title's loading screen.
++  */
+++#ifdef __PROSPERO__
+++/* Only terminal page faults. The handler owns virtual_mutex. Publish one
+++ * immutable entry per failure, drain from the normal title callback. */
+++static struct
+++{
+++    ULONG_PTR page, pc;
+++    unsigned int tid, ready, printed, restored;
+++} ps5_page_loss[8];
+++static unsigned int ps5_lost_pages;
+++
+++static void ps5_report_page_loss(void)
+++{
+++    unsigned int i;
+++    for (i = 0; i < ARRAY_SIZE(ps5_page_loss); ++i)
+++    {
+++        if (!__atomic_load_n( &ps5_page_loss[i].ready, __ATOMIC_ACQUIRE ) ||
+++            __atomic_exchange_n( &ps5_page_loss[i].printed, 1, __ATOMIC_RELAXED )) continue;
+++        fprintf( stderr, "wine-ps5: page_failure tid=%04x page=%#llx pc=%#llx restore=%u\n", ps5_page_loss[i].tid,
+++                 (unsigned long long)ps5_page_loss[i].page, (unsigned long long)ps5_page_loss[i].pc,
+++                 ps5_page_loss[i].restored );
+++    }
+++}
+++#endif
+++
++ DECLSPEC_EXPORT unsigned int __wine_virtual_stats( ULONG64 *out, unsigned int count )
++ {
++     unsigned int i;
++@@ -444,6 +468,7 @@
++     {
++         extern void ps5_report_wait_stats(void);
++         ps5_report_wait_stats();
+++        ps5_report_page_loss();
++     }
++ #endif
++     for (i = 0; out && i < count && i < VM_STAT_COUNT; i++)
++@@ -7373,6 +7398,15 @@
++             data->zero_retry_page = NULL;
++             ret = ps5_zero_fill( page, min( (SIZE_T)0x40000, (SIZE_T)((char *)view->base + view->size - page) ) )
++                   ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
+++            if (ret && ps5_lost_pages < ARRAY_SIZE(ps5_page_loss))
+++            {
+++                unsigned int i = ps5_lost_pages++;
+++                ps5_page_loss[i].page = (ULONG_PTR)page;
+++                ps5_page_loss[i].pc = (ULONG_PTR)rec->ExceptionAddress;
+++                ps5_page_loss[i].tid = data->tid;
+++                ps5_page_loss[i].restored = !ps5_zero_pending( page );
+++                __atomic_store_n( &ps5_page_loss[i].ready, 1, __ATOMIC_RELEASE );
+++            }
++             errno = saved_errno;
++             mutex_unlock( &virtual_mutex );
++             rec->ExceptionCode = ret;
++diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
++--- a/dlls/ntdll/unix/process.c
+++++ b/dlls/ntdll/unix/process.c
++@@ -1219,6 +1219,9 @@
++ #endif
++ 
++ #ifdef __PROSPERO__
+++    if (!handle || handle == GetCurrentProcess())
+++        fprintf( stderr, "wine-ps5: terminate tid=%04x code=%#x final=%u\n",
+++                 (unsigned int)GetCurrentThreadId(), (unsigned int)exit_code, !!handle );
++     write_gather_flush();
++ #endif
++ 
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1162,12 +1162,80 @@
++     } \
++ } while (0)
++ #else
+++/* Each covered Wine TID owns its cache line. No clocks, guest pointer
+++ * reads, logging, or contended increments on the parking path. Sampling
+++ * a stable generation distinguishes one long wait from repeated waits.
+++ * This is diagnostic only. An exited TID can leave a stale observation. */
+++static struct __attribute__((aligned(64))) ps5_park_record
+++{
+++    unsigned int word;
+++} ps5_park[256];
+++
+++static inline unsigned int *ps5_park_slot( unsigned int tid )
+++{
+++    if ((tid & 3) || !tid || tid > 4 * ARRAY_SIZE(ps5_park)) return NULL;
+++    return &ps5_park[(tid >> 2) - 1].word;
+++}
+++
+++static inline unsigned int ps5_park_start( unsigned int *slot, unsigned int kind )
+++{
+++    unsigned int was;
+++    if (!slot) return 0;
+++    was = __atomic_load_n( slot, __ATOMIC_RELAXED );
+++    __atomic_store_n( slot, ((was & ~7u) + 8u) | (kind + 1), __ATOMIC_RELAXED );
+++    return was & 7;
+++}
+++
+++static inline void ps5_park_end( unsigned int *slot, unsigned int previous )
+++{
+++    if (slot) __atomic_store_n( slot, (__atomic_load_n( slot, __ATOMIC_RELAXED ) & ~7u) | previous,
+++                                __ATOMIC_RELAXED );
+++}
+++
++ void ps5_report_wait_stats(void)
++ {
++-}
++-#define PS5_TIME_WAIT_NOTE(kind, operation, signal_note) do { operation; } while (0)
++-#endif
+++    static unsigned int previous[ARRAY_SIZE(ps5_park)], reporting;
+++    unsigned int i, n = 0;
+++    char codes[ARRAY_SIZE(ps5_park) + 1];
+++    if (__atomic_exchange_n( &reporting, 1, __ATOMIC_ACQUIRE )) return;
+++    for (i = 0; i < ARRAY_SIZE(ps5_park); ++i)
+++    {
+++        unsigned int word = __atomic_load_n( &ps5_park[i].word, __ATOMIC_RELAXED );
+++        unsigned int k = word & 7;
+++        codes[i] = (previous[i] == word ? ".SMAR..." : ".smar...")[k];
+++        if (k) n = i + 1;
+++        previous[i] = word;
+++    }
+++    codes[n] = 0;
+++    if (n) fprintf( stderr, "wine-ps5: parked tid4=%s\n", codes );
+++    __atomic_store_n( &reporting, 0, __ATOMIC_RELEASE );
+++}
+++
+++unsigned int ps5_server_park( unsigned int tid )
+++{
+++    return ps5_park_start( ps5_park_slot( tid ), PS5_SERVER );
+++}
+++
+++void ps5_server_resume( unsigned int tid, unsigned int outer )
+++{
+++    ps5_park_end( ps5_park_slot( tid ), outer );
+++}
+++
+++#define PS5_TIME_WAIT_NOTE(kind, operation, signal_note) do { \
+++    unsigned int *park_slot = ps5_park_slot( park_tid ); \
+++    unsigned int outer = ps5_park_start( park_slot, kind ); \
+++    operation; \
+++    ps5_park_end( park_slot, outer ); \
+++} while (0)
+++#define PS5_TIME_WAIT(kind, operation) do { \
+++    struct thread_data *park_data = get_thread_data(); \
+++    unsigned int park_tid = park_data ? park_data->tid : 0; \
+++    PS5_TIME_WAIT_NOTE( kind, operation, NULL ); \
+++} while (0)
+++#endif
+++#ifndef PS5_TIME_WAIT
++ #define PS5_TIME_WAIT(kind, operation) PS5_TIME_WAIT_NOTE( kind, operation, NULL )
+++#endif
++ 
++ #define PS5_FSEM_SLOTS 4096
++ #define PS5_FSEM_LOCKS 64
++@@ -3264,7 +3332,7 @@
++     if (alertable) flags |= SELECT_ALERTABLE;
++     select_op.wait.op = type == WaitAll ? SELECT_WAIT_ALL : SELECT_WAIT;
++     for (i = 0; i < count; i++) select_op.wait.handles[i] = wine_server_obj_handle( handles[i] );
++-#ifdef __PROSPERO__
+++#if defined(__PROSPERO__) && PC5_TRACE
++     PS5_TIME_WAIT( PS5_SERVER, ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout ) );
++ #else
++     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout );
++@@ -3379,7 +3447,7 @@
++     if (alertable) flags |= SELECT_ALERTABLE;
++     select_op.wait.op = SELECT_WAIT;
++     select_op.wait.handles[0] = wine_server_obj_handle( handle );
++-#ifdef __PROSPERO__
+++#if defined(__PROSPERO__) && PC5_TRACE
++     PS5_TIME_WAIT( PS5_SERVER, ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout ) );
++ #else
++     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
++@@ -4790,7 +4858,8 @@
++  */
++ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout )
++ {
++-    union tid_alert_entry *entry = get_tid_alert_entry( ULongToHandle(get_thread_data()->tid) );
+++    unsigned int park_tid = get_thread_data()->tid;
+++    union tid_alert_entry *entry = get_tid_alert_entry( ULongToHandle(park_tid) );
++ 
++     TRACE( "%p %s\n", address, debugstr_timeout( timeout ) );
++ 
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -1439,7 +1439,19 @@
++         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++         if (signaled) break;
++ 
+++#if defined(__PROSPERO__) && !PC5_TRACE
+++        /* The select was not satisfied inline. The TID is already
+++         * available here and APC dispatch is outside this interval. */
+++        {
+++            extern unsigned int ps5_server_park( unsigned int tid );
+++            extern void ps5_server_resume( unsigned int tid, unsigned int outer );
+++            unsigned int outer = ps5_server_park( data->tid );
+++            ret = wait_select_reply( data->wait_fd, &cookie );
+++            ps5_server_resume( data->tid, outer );
+++        }
+++#else
++         ret = wait_select_reply( data->wait_fd, &cookie );
+++#endif
++     }
++     while (ret == STATUS_USER_APC || ret == STATUS_KERNEL_APC);
++ 

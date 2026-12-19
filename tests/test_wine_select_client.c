@@ -18,6 +18,7 @@ enum { FALSE, TRUE, REQ_select = 7, STATUS_TIMEOUT = 11, STATUS_USER_APC, STATUS
        STATUS_PENDING, SELECT_INTERRUPTIBLE = 1, SELECT_ALERTABLE = 2, SERVER_CTX_EXEC_SPACE = 4,
        SIG_BLOCK = 5, SIG_SETMASK, MAXIMUM_WAIT_OBJECTS = 64, DIRECT_REQUEST_MAX = 4096 };
 #define WINE_INPROCESS_SERVER
+#define __PROSPERO__ 1
 enum select_opcode { SELECT_NONE, SELECT_WAIT, SELECT_WAIT_ALL, SELECT_SIGNAL_AND_WAIT, SELECT_KEYED_EVENT_WAIT };
 struct request_header { unsigned int req, request_size, reply_size; };
 struct reply_header { unsigned int error, reply_size; };
@@ -59,15 +60,28 @@ static int pthread_sigmask(int how, const sigset_t *input, sigset_t *old)
     }
     return 0;
 }
+static unsigned int parked, parks;
+unsigned int ps5_server_park(unsigned int tid)
+{
+    assert(!parked && tid == (unsigned)thread.tid && mask == 2);
+    ++parks;
+    parked = 1;
+    return 42;
+}
+void ps5_server_resume(unsigned int tid, unsigned int outer)
+{
+    assert(parked && tid == (unsigned)thread.tid && mask == 2 && outer == 42);
+    parked = 0;
+}
 static int wait_select_reply(int fd, int *key)
 {
-    assert(fd == thread.wait_fd && cookie == key && mask == 2);
+    assert(parked && fd == thread.wait_fd && cookie == key && mask == 2);
     ++waits;
     return stage == 3 && waits == 1 ? STATUS_USER_APC : STATUS_TIMEOUT;
 }
 static void invoke_system_apc(const union apc_call *call, union apc_result *out, int flag)
 {
-    assert(mask == 6 && !flag && call->user.func == 137);
+    assert(!parked && mask == 6 && !flag && call->user.func == 137);
     memset(out, 0, sizeof(*out));
     out->words[0] = ++invocations;
 }
@@ -145,12 +159,12 @@ static void run_case(const union select_op *op, data_size_t size, unsigned scena
 {
     struct user_apc apc = {0};
     stage = scenario;
-    calls = invocations = waits = attempts = 0;
+    calls = invocations = waits = attempts = parks = 0;
     submitted = op;
     submitted_size = size;
     contexts = ctx;
     unsigned status = server_select(op, size, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, -700000, ctx, &apc);
-    assert(mask == 2 && !attempts);
+    assert(mask == 2 && !attempts && !parked && parks == waits);
     assert(status == (scenario == 5 ? STATUS_USER_APC : STATUS_TIMEOUT));
     assert(calls == (scenario == 1 || scenario == 4 ? 3u : scenario == 3 ? 2u : 1u));
     assert(invocations == (scenario == 1 || scenario == 4 ? 2u : 0u));
@@ -190,7 +204,7 @@ int main(int argc, char **argv)
     run_case(&op, sizeof(op.signal_and_wait), 1, NULL);
     fast = 1;
     assert(server_select(NULL, 0, 3, 0, NULL, &apc) == STATUS_TIMEOUT);
-    assert(attempts == 1 && mask == 2 && calls == 3);
+    assert(attempts == 1 && mask == 2 && calls == 3 && !parks && !parked);
     puts("Wine select: ordered APCs, pending alerts, signal mask, timeout, context and single signal passed");
     return 0;
 }
