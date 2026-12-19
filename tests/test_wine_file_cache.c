@@ -17,7 +17,8 @@
 enum { PAGE = 16384, KERNEL_FIXED = 16, KERNEL_NO_OVERWRITE = 128, MEMORY_TYPE = 12, POOL = 2560 };
 static int phys, dmem, state = 1, map_protection = PROT_READ | PROT_WRITE;
 static int occupied[POOL], count, fail_publication, refuse_reservation;
-static int fail_maps, fail_fixed, fail_release;
+static int fail_maps, fail_fixed, fail_release, fail_unmap;
+static unsigned unmap_attempts;
 static unsigned map_attempts;
 static unsigned allocation_calls, released;
 static size_t available;
@@ -90,7 +91,11 @@ static int sceKernelReserveVirtualRange(void **at, size_t n, int flags, size_t a
     if (refuse_reservation) return -1;
     return mmap(*at, n, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0) != *at;
 }
-static int sceKernelMunmap(void *base, size_t size) { return munmap(base, size); }
+static int sceKernelMunmap(void *base, size_t size)
+{
+    ++unmap_attempts;
+    return fail_unmap ? -1 : munmap(base, size);
+}
 
 /* Stop only the requested preads. The main thread can then change the VM
  * while a reader owns a private alias, before the first byte arrives. */
@@ -459,6 +464,79 @@ static void test_parallel_faults(unsigned char *base, int fd, const char *file)
     check_clock();
     alarm(0);
     puts("parallel faults: independent reads, shared fill, revocation, remap, I/O retry and teardown passed");
+}
+
+static void test_retired_fills(int fd, const char *file)
+{
+    enum { BLOCKS = FILE_READERS + 2, SPAN = BLOCKS * FILE_BLOCK };
+    unsigned char *raw = mmap(NULL, SPAN + PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(raw != MAP_FAILED);
+    unsigned char *base = (void *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
+    unsigned char *next = base + FILE_BLOCK;
+    available = 2u << 30;
+    file_limit = FILE_NORMAL_SLOTS;
+    readable = 1;
+    assert(!file_retired_count && !count && !cache_bytes);
+    assert(!pthread_mutex_init(&vm, NULL));
+    assert(!pthread_mutex_lock(&vm));
+
+    /* No view survives this first failed read. The alias still owns
+     * the offset, and a second failure must not retire it twice. */
+    unsigned freed = released;
+    fail_unmap = 1;
+    assert(!__wine_ps5_file_begin(base, SPAN, 0, fd, file));
+    assert(!file_views && file_retired_count == 1 && released == freed);
+    assert(cache_bytes == FILE_BLOCK && count == FILE_BLOCK / PAGE);
+    struct file_retired *old = &file_retired[file_retired_head];
+    assert(old->alias && old->bytes == FILE_BLOCK && occupied[old->phys / PAGE]);
+    assert(*(unsigned char *)old->alias == 1);
+    fail_unmap = 0;
+    fail_release = 1;
+    current = __wine_ps5_file_begin(base, SPAN, 0, fd, file);
+    assert(current && file_retired_count == 1 && !file_retired[file_retired_head].alias);
+    assert(cache_bytes == 2 * FILE_BLOCK && count * PAGE == (int)cache_bytes);
+    unsigned calls = unmap_attempts;
+    fail_release = 0;
+    assert(!__wine_ps5_file_fault(current, next) && *next == 2);
+    assert(!file_retired_count && released == freed + 1 && unmap_attempts == calls + 1);
+
+    /* Failed publication after a successful pread owns physical storage
+     * only. Neither that block nor the guest VA may appear resident. */
+    fail_publication = fail_release = 1;
+    unsigned char *p = base + 2 * FILE_BLOCK;
+    assert(__wine_ps5_file_fault_parallel(current, p, &vm, valid_view) == -EIO);
+    assert(!file_slot_id(current, 2) && !current->pins && !file_inflight);
+    assert(file_retired_count == 1 && !file_retired[file_retired_head].alias);
+    assert(file_used == 2 && cache_bytes == 3 * FILE_BLOCK && count * PAGE == (int)cache_bytes);
+    fail_publication = fail_release = 0;
+    assert(!__wine_ps5_file_fault(current, p) && *p == 3 && !file_retired_count);
+
+    /* At saturation, a new miss cannot overwrite storage held by
+     * earlier faults. A hit never needs to retry unrelated cleanup. */
+    fail_unmap = 1;
+    p = base + 4 * FILE_BLOCK;
+    freed = released;
+    for (unsigned i = 0; i < FILE_RETIRED; ++i) {
+        assert(__wine_ps5_file_fault_parallel(current, p, &vm, valid_view) == -EIO);
+        assert(!file_slot_id(current, 4) && !current->pins && !file_inflight);
+        assert(file_retired_count == i + 1 && released == freed);
+        assert(cache_bytes == (file_used + file_retired_count) * FILE_BLOCK && count * PAGE == (int)cache_bytes);
+    }
+    calls = unmap_attempts;
+    unsigned allocs = allocation_calls;
+    assert(!__wine_ps5_file_fault(current, base) && unmap_attempts == calls);
+    assert(__wine_ps5_file_fault(current, p) == -ENOMEM);
+    assert(allocation_calls == allocs && unmap_attempts == calls + 1 && file_retired_count == FILE_RETIRED);
+    fail_unmap = 0;
+    assert(!__wine_ps5_file_fault(current, p) && *p == 5);
+    assert(file_retired_count == FILE_RETIRED - 1 && released == freed + 1);
+    __wine_ps5_file_end(current);
+    current = NULL;
+    assert(!pthread_mutex_unlock(&vm) && !pthread_mutex_destroy(&vm));
+    assert(!file_used && !count && !cache_bytes && !file_retired_count);
+    assert(!munmap(raw, SPAN + PAGE));
+    check_clock();
+    puts("pager cleanup: alias and physical ownership survived failed publication, saturation and retry");
 }
 
 static void test_reader_saturation(int fd, const char *file)
@@ -962,6 +1040,7 @@ int main(void)
     check_clock();
 
     test_map_pressure(base, fd, file);
+    test_retired_fills(fd, file);
     /* A same-size rewrite in the same second invalidates a parked fd. */
     test_parked(base, fd, file);
     test_parallel_faults(base, fd, file);

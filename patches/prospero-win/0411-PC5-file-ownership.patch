@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 05:00:00 +0700
+Subject: [PATCH] ntdll: retain failed file fills until alias and direct cleanup complete
+
+Keep unpublished physical backing charged to the cache while the native
+unmap or release is pending. Retry one entry per miss and reserve space
+for every parallel owner before allowing another physical allocation.
+---
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -804,6 +804,52 @@
+     return 0;
+ }
+ 
++/* Only an unpublished fill can enter this queue. Keep the temporary
++ * mapping and its direct block together until unmap completes. Never
++ * retain the view, the caller's descriptor or a guest target address.
++ * virtual_mutex serializes the sole synchronous fill and all completions.
++ * Each unlocked reader reserves one place via file_inflight. */
++enum { FILE_RETIRED = FILE_READERS + 1 };
++static struct file_retired {
++    void *alias;
++    size_t bytes;
++    int64_t phys;
++} file_retired[FILE_RETIRED];
++static unsigned file_retired_head, file_retired_count;
++
++static void file_retain_fill(void *alias, size_t bytes, int64_t phys)
++{
++    unsigned tail = (file_retired_head + file_retired_count) % FILE_RETIRED;
++    file_retired[tail] = (struct file_retired){alias, bytes, phys};
++    ++file_retired_count;
++    CACHE_ADD(cache_bytes, bytes);
++}
++
++static void file_release_fill(size_t bytes, int64_t phys)
++{
++    if (sceKernelReleaseDirectMemory(phys, bytes)) file_retain_fill(NULL, bytes, phys);
++}
++
++/* One retry on a new miss. Rotate a failed entry behind its peers so
++ * one permanently busy alias cannot block unrelated releases. At teardown
++ * visit the original queue once. Never unmap an already retired alias. */
++static void file_retry_fills(unsigned budget)
++{
++    if (budget > file_retired_count) budget = file_retired_count;
++    while (budget--) {
++        struct file_retired old = file_retired[file_retired_head];
++        file_retired_head = (file_retired_head + 1) % FILE_RETIRED;
++        if (old.alias && !sceKernelMunmap(old.alias, old.bytes)) old.alias = NULL;
++        if (old.alias || sceKernelReleaseDirectMemory(old.phys, old.bytes)) {
++            unsigned tail = (file_retired_head + file_retired_count - 1) % FILE_RETIRED;
++            file_retired[tail] = old;
++            continue;
++        }
++        --file_retired_count;
++        CACHE_ADD(cache_bytes, -old.bytes);
++    }
++}
++
+ /* virtual_mutex held. The I/O gate is already open. The first thread
+  * back (including an uninterrupted Wine reader) publishes exactly once. */
+ static int file_finish(struct file_request *r, int valid)
+@@ -826,7 +872,10 @@
+         if (!left) __real_close(load->fd);
+     }
+     if (!valid) rc = -EAGAIN;
+-    if (sceKernelMunmap(load->alias, load->bytes)) return -EIO;
++    if (sceKernelMunmap(load->alias, load->bytes)) {
++        file_retain_fill(load->alias, load->bytes, load->phys);
++        return -EIO;
++    }
+     if (!rc) {
+         void *dst = (void *)file_address(v, r->index), *at = dst;
+         int status = file_map(&at, load->bytes, PROT_READ, KERNEL_FIXED, load->phys);
+@@ -834,10 +883,13 @@
+             file_install(v, r->index, load->bytes, load->phys, r->recent);
+             return 0;
+         }
+-        if (!status && sceKernelMunmap(at, load->bytes)) return -EIO;
++        if (!status && at && at != MAP_FAILED && sceKernelMunmap(at, load->bytes)) {
++            file_retain_fill(at, load->bytes, load->phys);
++            return -EIO;
++        }
+         rc = (uint32_t)status == FILE_MAP_NOMEM ? -ENOMEM : -EIO;
+     }
+-    if (sceKernelReleaseDirectMemory(load->phys, load->bytes)) CACHE_ADD(cache_errors, 1);
++    file_release_fill(load->bytes, load->phys);
+     return rc;
+ }
+ 
+@@ -923,6 +975,12 @@
+     uint64_t tick = pager_clock();
+     if (supplied_fd >= 0) CACHE_ADD(pager_first, 1);
+ #endif
++    /* Existing readers and joins already have a place. Only a new
++     * owner needs capacity for its eventual cleanup, even on remap. */
++    if (file_retired_count) {
++        file_retry_fills(1);
++        if (file_retired_count + file_inflight >= FILE_RETIRED) return -ENOMEM;
++    }
+     /* Count intervening evictions, excluding the victim of this fault.
+      * Wrap can influence a hint but cannot turn a timestamp into a slot. */
+     uint32_t stamp = v->slots[index];
+@@ -977,7 +1035,7 @@
+         if (tries == FILE_BLOCK / PAGE || !file_victim(bytes, &phys)) return -ENOMEM;
+     }
+     map_status = file_map(&alias, bytes, map_protection, 0, phys);
+-    if (map_status || !alias) goto release_block;
++    if (map_status || !alias || alias == MAP_FAILED) goto release_block;
+ #if PC5_TRACE
+     pager_elapsed(&pager_prepare_ns, &tick);
+ #endif
+@@ -999,13 +1057,19 @@
+ #if PC5_TRACE
+     tick = pager_clock();
+ #endif
+-    if (result) goto release_alias;
+-    if (sceKernelMunmap(alias, bytes)) return -EIO;
++    if (sceKernelMunmap(alias, bytes)) {
++        file_retain_fill(alias, bytes, phys);
++        return -EIO;
++    }
++    if (result) goto release_block;
+     map_status = file_map(&at, bytes, PROT_READ, KERNEL_FIXED, phys);
+     if (map_status) goto release_block;
+ published:
+     if (at != dst) {
+-        if (sceKernelMunmap(at, bytes)) return -1;
++        if (at && at != MAP_FAILED && sceKernelMunmap(at, bytes)) {
++            file_retain_fill(at, bytes, phys);
++            return -EIO;
++        }
+         goto release_block;
+     }
+     file_install(v, index, bytes, phys, recent);
+@@ -1015,10 +1079,8 @@
+ #endif
+     return 0;
+ 
+-release_alias:
+-    if (sceKernelMunmap(alias, bytes)) return -1;
+ release_block:
+-    sceKernelReleaseDirectMemory(phys, bytes);
++    file_release_fill(bytes, phys);
+     return (uint32_t)map_status == FILE_MAP_NOMEM ? -ENOMEM : -EIO;
+ }
+ 
+@@ -1167,6 +1229,7 @@
+ void __wine_ps5_file_end(void *opaque)
+ {
+     struct file_cache_view *v = opaque;
++    if (file_retired_count) file_retry_fills(FILE_RETIRED);
+     /* Invalidate before the address or the metadata can be recycled.
+      * Requests are not reused until every joined fault has left. */
+     for (unsigned i = 0; i < file_gates; ++i)

@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 05:00:00 +0700
+Subject: [PATCH] Wine: stage fragmented commitments directly in the DMEM run table
+
+Use timed extent batches, one table shift on the ordinary split path and no
+additional free-space traversal for diagnostic output.
+---
+diff --git a/wine/ps5/pw_wine_dmem.h b/wine/ps5/pw_wine_dmem.h
+--- a/wine/ps5/pw_wine_dmem.h
++++ b/wine/ps5/pw_wine_dmem.h
+@@ -85,6 +85,8 @@
+     /* Optional fallback for an unbacked gap only. Called under the run lock,
+      * after the allocator has checked table capacity and unwound direct pages. */
+     int (*map_gap)(uintptr_t address, size_t bytes, unsigned protection);
++    /* Optional monotonic clock for extended physical splits. */
++    uint64_t (*split_clock)(void);
+     PwWineDmemStats stats;
+ } PwWineDmem;
+ 
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -145,12 +145,13 @@
+     add_run_at(d, run, first_after(d, run.address));
+ }
+ 
+-/* At most this many blocks back one range. */
+-enum { MAX_BLOCKS = 32 };
++/* Batch size for native deadlines. Keep the bounded legacy walk on
++ * adapters with no monotonic clock or no way to sample fragmentation. */
++enum { SPLIT_BATCH = 32 };
+ 
+ /* Pop the lowest staged slot first. If unmap fails, add_run may
+  * consume this slot but cannot overwrite a pending neighbour. Split
+- * blocks on the stack also have one free slot reserved per mapping.
++ * blocks occupy the same table tail even for a single gap.
+  * A retained mapping precludes a MAP_FIXED fallback over this gap. */
+ static int drop_blocks(PwWineDmem *d, const PwWineDmemRun *blocks, unsigned count, int uninitialized)
+ {
+@@ -180,28 +181,29 @@
+     return retained;
+ }
+ 
+-/* A reserved range one block of direct memory refused to back, backed with
+- * several, each mapped where the one before ends: the kernel hands out each
+- * block in one piece, and a pool split into pieces can hold the whole range
+- * in no one block. The largest free block, when ops tell it, sizes each; a
+- * block refused anyway is halved, down to a page. blocks gets them, mapped:
+- * their count, 0 on a clean failure, -1 when unmap failed. */
+-static int back_blocks(PwWineDmem *d, uintptr_t address, size_t bytes, PwWineDmemRun *blocks,
+-                       PwWineDmemMap map, uint32_t slots)
++/* The unused end of the table is a transaction log. Map in ascending VA
++ * order and push records backwards. A failed block never owns a slot.
++ * On failure, drop only this gap, before the outer operation aborts any
++ * earlier gaps. No large stack array and no allocation under the lock. */
++static int back_blocks(PwWineDmem *d, uintptr_t address, size_t bytes, uint32_t end, PwWineDmemMap map)
+ {
+     const PwWineDmemOps *ops = &d->ops;
+     const size_t page = ops->page;
+-    size_t done = 0, limit = bytes, size;
+-    unsigned count = 0;
+-
+-    while (done < bytes && count < MAX_BLOCKS && count < slots) {
+-        size_t largest = 0;
++    uint64_t start = d->split_clock && ops->largest ? d->split_clock() : 0;
++    uint32_t pos = end;
++    size_t done = 0, limit = bytes;
++
++    while (done < bytes && pos > d->run_count) {
++        size_t size = bytes - done < limit ? bytes - done : limit, largest = 0;
+         int64_t offset;
+-
+-        /* Preserve a large first extent. Halving it unconditionally can
+-         * exhaust MAX_BLOCKS even when the free extents fit exactly. */
+-        size = bytes - done < limit ? bytes - done : limit;
+-        if (ops->largest && !ops->largest(ops->context, &largest) && largest < size)
++        if (size < page) break;
++        if (end != pos && !((end - pos) % SPLIT_BATCH)) {
++            uint64_t now = start ? d->split_clock() : 0;
++            if (!now || now < start || now - start >= 32000000) break;
++        }
++        /* A single native page cannot shrink. Try it directly. An OOM
++         * at this granularity ends the walk instead of spinning. */
++        if (size > page && ops->largest && !ops->largest(ops->context, &largest) && largest < size)
+             size = largest & ~(page - 1);
+         if (size == bytes) size = (bytes / 2) & ~(page - 1);
+         if (size < page) break;
+@@ -212,28 +214,76 @@
+         limit = size;
+         d->stats.allocations++;
+         if (map(ops->context, address + done, size, offset)) {
+-            (void)ops->release(ops->context, offset, size);
++            if (ops->release(ops->context, offset, size)) d->stats.failures++;
++            else d->stats.releases++;
+             break;
+         }
+         d->stats.maps++;
+-        blocks[count++] = (PwWineDmemRun){ address + done, size, offset };
++        d->runs[--pos] = (PwWineDmemRun){address + done, size, offset};
+         done += size;
+     }
+-    if (done == bytes) return (int)count;
+-    if (count == slots) d->stats.table_full++;
+-    return drop_blocks(d, blocks, count, 1) ? -1 : 0;
+-}
+-
+-/* Back a reserved range that no run touches, with one table entry free. */
++    if (done == bytes) return (int)(end - pos);
++    if (pos == d->run_count) d->stats.table_full++;
++    return drop_blocks(d, d->runs + pos, end - pos, 1) ? -1 : 0;
++}
++
++/* Commit one contiguous gap. Adjacent native offsets form one run.
++ * Keep individual entries until all maps and protections have succeeded,
++ * since rollback must still address the original mappings. */
++static void publish_gap(PwWineDmem *d, uint32_t pos, uint32_t end)
++{
++    PwWineDmemRun *table = d->runs;
++    const uint32_t index = first_after(d, table[end - 1].address);
++    uint32_t n = 0;
++    for (uint32_t i = pos; i < end; ++i) {
++        PwWineDmemRun run = table[i];
++        if (n && run.offset + (int64_t)run.bytes == table[pos + n - 1].offset) {
++            run.bytes += table[pos + n - 1].bytes;
++            --n;
++        }
++        table[pos + n++] = run;
++    }
++    if (n == 1) {
++        add_run_at(d, table[pos], index);
++        return;
++    }
++    /* At either boundary use add_run_at's coalescing rules. The input
++     * is in reverse address order and cannot overlap the live prefix. */
++    if (index && end_of(&table[index - 1]) == table[pos + n - 1].address &&
++        table[index - 1].offset != PW_WINE_DMEM_CALLER &&
++        table[index - 1].offset + (int64_t)table[index - 1].bytes == table[pos + n - 1].offset) {
++        table[index - 1].bytes += table[pos + n - 1].bytes;
++        --n;
++    }
++    if (index < d->run_count && end_of(&table[pos]) == table[index].address &&
++        table[pos].offset + (int64_t)table[pos].bytes == table[index].offset) {
++        table[index].address = table[pos].address;
++        table[index].offset = table[pos].offset;
++        table[index].bytes += table[pos++].bytes;
++        --n;
++    }
++    if (!n) return;
++    if (pos - d->run_count >= n) {
++        /* Shift the live tail only once, even for thousands of fragments. */
++        memmove(table + index + n, table + index, (d->run_count - index) * sizeof(*table));
++        for (uint32_t i = 0; i < n; ++i) table[index + i] = table[pos + n - 1 - i];
++        d->run_count += n;
++        if (d->run_count > d->stats.peak_runs) d->stats.peak_runs = d->run_count;
++    } else {
++        /* At capacity a shifted tail could overwrite pending records.
++         * Each pop frees exactly the slot needed by the insertion. */
++        for (uint32_t i = 0; i < n; ++i) insert_at(d, index, table[pos + i]);
++    }
++}
++
+ static int back_gap(PwWineDmem *d, uintptr_t address, size_t bytes, unsigned protection,
+                     PwWineDmemMap map, uint32_t *pending)
+ {
+     const PwWineDmemOps *ops = &d->ops;
+-    PwWineDmemRun blocks[MAX_BLOCKS];
+-    unsigned count = 0;
++    const uint32_t end = pending ? *pending : d->run_capacity;
++    uint32_t pos = end;
+     int64_t offset;
+ 
+-    const uint32_t end = pending ? *pending : d->run_capacity;
+     if (d->run_count == end) {
+         d->stats.table_full++;
+         d->stats.failures++;
+@@ -242,34 +292,36 @@
+     if (!ops->allocate(ops->context, bytes, &offset)) {
+         d->stats.allocations++;
+         if (map(ops->context, address, bytes, offset)) {
+-            (void)ops->release(ops->context, offset, bytes);
++            if (ops->release(ops->context, offset, bytes)) d->stats.failures++;
++            else d->stats.releases++;
+             goto failed;
+         }
+         d->stats.maps++;
+-        blocks[count++] = (PwWineDmemRun){ address, bytes, offset };
++        d->runs[--pos] = (PwWineDmemRun){address, bytes, offset};
+     } else {
+-        int split = back_blocks(d, address, bytes, blocks, map, end - d->run_count);
++        int split = back_blocks(d, address, bytes, end, map);
+         if (split < 0) return -1;
+         if (!split) goto failed;
+-        count = (unsigned)split;
+-        if (ops->split) ops->split(ops->context, bytes, count);
++        pos -= (uint32_t)split;
++        if (ops->split) ops->split(ops->context, bytes, (unsigned)split);
+     }
+     if (d->zero_fill) memset((void *)address, 0, bytes);
+     if (protection != READ_WRITE) {
+-        for (unsigned i = 0; i < count; i++)
+-            if (ops->protect(ops->context, blocks[i].address, blocks[i].bytes, protection)) {
+-                if (drop_blocks(d, blocks, count, 0)) return -1;
++        for (uint32_t i = end; i > pos; ) {
++            PwWineDmemRun *r = &d->runs[--i];
++            if (ops->protect(ops->context, r->address, r->bytes, protection)) {
++                if (drop_blocks(d, d->runs + pos, end - pos, 0)) return -1;
+                 goto failed;
+             }
++        }
+         d->stats.protects++;
+     }
+-    if (pending) {
+-        for (unsigned i = 0; i < count; i++) d->runs[--*pending] = blocks[i];
+-        return 0;
+-    }
+-    note_backed(d, address, bytes, 1);
+-    /* Direct memory handed out in order often continues the run before. */
+-    for (unsigned i = 0; i < count; i++) add_run(d, blocks[i]);
++    if (pending) *pending = pos;
++    else {
++        note_backed(d, address, bytes, 1);
++        if (end - pos == 1) add_run(d, d->runs[pos]);
++        else publish_gap(d, pos, end);
++    }
+     return 0;
+ failed:
+     /* A change of protection may cover several still-live mappings as
+@@ -648,7 +700,7 @@
+         /* Allow for an isolated first fault per page and leave another
+          * fragmented allocation room to progress. This is an admission
+          * check, not a reservation for future faults in other regions. */
+-        ok = available > MAX_BLOCKS && bytes / d->ops.page <= available - MAX_BLOCKS &&
++        ok = available > SPLIT_BATCH && bytes / d->ops.page <= available - SPLIT_BATCH &&
+              (i == d->run_count || d->runs[i].address >= address + bytes);
+     }
+     unlock(d);
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -123,8 +123,8 @@
+ }
+ 
+ /* A refused direct-memory call, for the title's log: the step, the kernel's
+- * status, the largest free block of the pool then and all its free memory,
+- * which tell a full pool, a fragmented one and a refused protection apart.
++ * status and largest free block. Do not walk 512 ranges under the lock
++ * before attempting a split. The title records pool totals separately.
+  * The first 32, then every 1000th: a game whose heap spills keeps failing
+  * allocations on purpose. Written with write(): the heap calls allocate()
+  * with its lock held, and stdio may allocate. */
+@@ -134,17 +134,15 @@
+     const uint32_t count = __atomic_add_fetch(&refusals, 1, __ATOMIC_RELAXED);
+     const int saved_errno = errno;
+     const size_t pool = sceKernelGetDirectMemorySize();
+-    size_t free_bytes = 0, all_free;
++    size_t free_bytes = 0;
+     char line[224];
+     int length;
+ 
+     if (count > 32 && count % 1000) return;
+     if (largest_free_block(pool, &free_bytes)) free_bytes = 0;
+-    all_free = free_bytes_until(pool, SIZE_MAX);
+     length = snprintf(line, sizeof(line), "wine-ps5: direct memory %s refused: address %#llx, %zu bytes, "
+-                      "protection %#x, status %#x, largest free block %zu MiB, free in all %zu MiB (refusal %u)\n",
+-                      step, (unsigned long long)address, bytes, protection, (unsigned)status, free_bytes >> 20,
+-                      all_free >> 20, count);
++                      "protection %#x, status %#x, largest_kib=%zu (refusal %u)\n",
++                      step, (unsigned long long)address, bytes, protection, (unsigned)status, free_bytes >> 10, count);
+     if (length > 0) (void)!write(2, line, (size_t)length < sizeof(line) ? (size_t)length : sizeof(line) - 1);
+     errno = saved_errno;
+ }
+@@ -415,11 +413,25 @@
+ 
+ /* Flexible memory can supply an anonymous commitment, but cannot replace
+  * unrelated live pages or serve as recovery for an invalid protection. */
++static uint64_t native_split_clock(void)
++{
++    struct timespec ts;
++    return clock_gettime(CLOCK_MONOTONIC, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++}
++
++static uint64_t flexible_gaps, flexible_bytes, failed_gaps;
+ static int map_flexible_gap(uintptr_t address, size_t bytes, unsigned protection)
+ {
+     void *at = mmap((void *)address, bytes, (int)protection, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+-    if (at == MAP_FAILED) return -1;
+-    if ((uintptr_t)at == address) return 0;
++    if (at == MAP_FAILED) {
++        __atomic_fetch_add(&failed_gaps, 1, __ATOMIC_RELAXED);
++        return -1;
++    }
++    if ((uintptr_t)at == address) {
++        __atomic_fetch_add(&flexible_gaps, 1, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&flexible_bytes, bytes, __ATOMIC_RELAXED);
++        return 0;
++    }
+     munmap(at, bytes);
+     return -1;
+ }
+@@ -439,7 +451,10 @@
+     }
+     if (!state) {
+         state = self_check((uintptr_t)base) ? 1 : -1;
+-        if (state > 0) dmem.map_gap = map_flexible_gap;
++        if (state > 0) {
++            dmem.map_gap = map_flexible_gap;
++            dmem.split_clock = native_split_clock;
++        }
+         fprintf(stderr, "wine-ps5: direct memory %s for anonymous memory (region %p, %zu MiB)\n",
+                 state > 0 ? "in use" : "refused", base, size >> 20);
+         if (state > 0 && !getenv("WINE_PS5_HEAP_FLEXIBLE")) heap_use_direct_memory();
+@@ -853,6 +868,14 @@
+ static void pc5_pager_report(const PwWineDmemStats *d)
+ {
+     int saved = errno;
++    static uint64_t last_gap;
++    uint64_t calls = CACHE_GET(flexible_gaps), failed = CACHE_GET(failed_gaps);
++    if (calls + failed != CACHE_GET(last_gap)) {
++        __atomic_store_n(&last_gap, calls + failed, __ATOMIC_RELAXED);
++        fprintf(stderr, "wine-ps5: flexible_gap mapped=%llu total_kib=%llu failed=%llu\n",
++                (unsigned long long)calls, (unsigned long long)(CACHE_GET(flexible_bytes) >> 10),
++                (unsigned long long)failed);
++    }
+ #ifdef __PROSPERO__
+     extern void pc5_pthread_report(void);
+     pc5_pthread_report();

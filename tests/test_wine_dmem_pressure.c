@@ -6,9 +6,11 @@
 #include "test_pw_wine_dmem.c"
 #undef main
 
+static unsigned queries;
 static int largest_extent(void *context, size_t *bytes)
 {
     unsigned best = 0, n = 0;
+    queries++;
     (void)context;
     for (unsigned p = 0; p < PHYS_PAGES; p++) {
         n = allocated[p] ? 0 : n + 1;
@@ -135,6 +137,69 @@ static void fragmented(void)
     dmem.run_capacity = RUNS;
 }
 
+static uint64_t now, step;
+static uint64_t split_clock(void)
+{
+    now += step;
+    return now;
+}
+
+static void native_fragments(void)
+{
+    /* Real R92 commitment, 4 MiB. No adjacent pages. A forced failure
+     * at the old boundary and a timed-out walk must return every byte. */
+    const unsigned first = 20, n = 256;
+    const size_t size = n * PAGE;
+    dmem.ops.largest = largest_extent;
+    dmem.ops.split = model_split;
+    assert(!pw_wine_dmem_protect(&dmem, at(330), PAGE, 3));
+    *(unsigned char *)at(330) = 97;
+    for (unsigned i = 1; i < PHYS_PAGES; ++i) allocated[i] = i & 1;
+    unsigned original = allocated_pages();
+    assert(pw_wine_dmem_protect(&dmem, at(first), size, 3) == -1);
+    assert(allocated_pages() == original && dmem.run_count == 1);
+    dmem.split_clock = split_clock;
+    step = 32000000;
+    assert(pw_wine_dmem_protect(&dmem, at(first), size, 3) == -1);
+    assert(allocated_pages() == original && dmem.run_count == 1);
+    step = 1000;
+    fail_map = 217;
+    assert(pw_wine_dmem_protect(&dmem, at(first), size, 3) == -1);
+    assert(allocated_pages() == original && dmem.run_count == 1);
+    fail_protect = 245;
+    assert(pw_wine_dmem_protect(&dmem, at(first), size, 1) == -1);
+    assert(allocated_pages() == original && dmem.run_count == 1);
+    for (unsigned trial = 0; trial < 3; ++trial) {
+        dmem.run_capacity = trial ? n + 1 : RUNS;
+        queries = 0;
+        assert(!pw_wine_dmem_protect(&dmem, at(first), size, 1));
+        assert(split_blocks == n && dmem.run_count == n + 1 && queries == 1);
+        assert(allocated_pages() == original + n && dmem.stats.backed_bytes == (n + 1) * PAGE);
+        assert(*(unsigned char *)at(330) == 97 && runs[n].address == at(330));
+        for (unsigned j = first; j < first + n; ++j) {
+            assert(runs[j - first].address == at(j) && prot_of[j] == 1);
+            assert(phys_of[j] == runs[j - first].offset && !*(unsigned char *)at(j));
+        }
+        assert(!pw_wine_dmem_replace(&dmem, at(first), size, 0));
+        assert(allocated_pages() == original && dmem.run_count == 1);
+    }
+    dmem.run_capacity = RUNS;
+    /* Two staged gaps around an existing live page. */
+    assert(!pw_wine_dmem_protect(&dmem, at(100), PAGE, 3));
+    *(unsigned char *)at(100) = 23;
+    fail_map = 245;
+    assert(pw_wine_dmem_protect(&dmem, at(first), size, 3) == -1);
+    assert(allocated_pages() == original + 1 && dmem.run_count == 2);
+    assert(!pw_wine_dmem_protect(&dmem, at(first), size, 3));
+    assert(*(unsigned char *)at(100) == 23 && *(unsigned char *)at(330) == 97);
+    assert(!pw_wine_dmem_replace(&dmem, at(first), size, 0));
+    assert(!pw_wine_dmem_replace(&dmem, at(330), PAGE, 0));
+    for (unsigned i = 1; i < PHYS_PAGES; i += 2) allocated[i] = 0;
+    assert(!allocated_pages() && !dmem.run_count && !dmem.stats.backed_bytes);
+    dmem.split_clock = NULL;
+    puts("Wine DMEM 4 MiB over 256 isolated pages, 1 extent query, rollback, timeout and live islands passed");
+}
+
 int main(int argc, char **argv)
 {
     const size_t bytes = (PAGES + 1) * PAGE;
@@ -149,6 +214,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "mixed")) mixed();
     if (argc == 1 || !strcmp(argv[1], "fragmented")) fragmented();
     if (argc == 1 || !strcmp(argv[1], "rollback")) failed_rollback();
+    if (argc == 1 || !strcmp(argv[1], "native")) native_fragments();
     assert(!close(phys_fd) && !munmap(raw, bytes));
     puts("Wine DMEM pressure passed");
     return 0;
