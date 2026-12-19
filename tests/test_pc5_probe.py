@@ -105,6 +105,22 @@ class Probe(unittest.TestCase):
         self.assertEqual(report["last"]["pthread"]["active"], 12)
         self.assertEqual(report["pthread_warnings"], [dict(seq=4, t=4.125)])
 
+    def test_recovery(self):
+        report = summarize(
+            "wine-ps5: private small_kib=64 issued_mib=5 filled_mib=2",
+            "radv/ps5: split refused bytes=33554432 direct=20643840 blocks=988 map_failed=0 "
+            "align=2097152 first=32768 rc=0x8002000c metadata=0 small=20643840 timeout=0 capacity=2048",
+            "radv/ps5: page_tail bytes=33554432 blocks=1776 page_level=1 skipped=1457 reserve_failed=0 failed=0 rc=0 us=55040",
+            "wine-ps5: UMA recover bytes=33554432 before=20643840 clean=16777216 private=0 hot=0 "
+            "after=37421056 largest=524288 scanned=0 retry=1 us=4391",
+            "wine-ps5: UMA retry bytes=33554432 type=0 result=0",
+            "wine-ps5: UMA retry bytes=33554432 type=2 result=-2")
+        self.assertEqual(report["last"]["small_commit"]["small_kib"], 64)
+        self.assertEqual(report["refused"][0]["shortfall"], 12910592)
+        self.assertEqual(report["skipped_queries"], 1457)
+        self.assertEqual(report["max_recovery_us"], 4391)
+        self.assertEqual((report["retries"], report["retry_success"]), (2, 1))
+
     def test_window(self):
         line = "radv/ps5: window32=1 stage={} bytes=16793600 direct={} blocks=5 align=2097152 " \
                "phys_align=16384 pool=12884901888 first=4833280 last=16384 rc=0 unmap=0 us=302"

@@ -47,7 +47,8 @@ GAUGES = {
     "swap_io": ("pread_max_us", "pwrite_max_us"),
     "cache": ("resident_kib", "worst_us"),
 }
-MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|allocation|window32=1|timeline)|wine-ps5: (swap_io|pool|private|UMA pulse|UMA probe|pthread_failure|pthread)"
+MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|allocation|window32=1|timeline|page_tail|split refused)"
+                     rb"|wine-ps5: (swap_io|pool|private small_kib=|private|UMA pulse|UMA probe|UMA recover|UMA retry|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 
@@ -177,6 +178,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     base = baseline or {}
     counters = {k: [base[k]] if k in base else [] for k in COUNTERS}
     last, failed, descriptors, windows, probes = {}, [], [], [], []
+    recovery, retries, tails, refused = [], [], [], []
     hw = base.get("pending_hw", {})
     elapsed = frames = zero = longest = samples = 0
     streak = base.get("streak", 0)
@@ -281,6 +283,20 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             keys = ("bytes", "available", "largest", "query_us", "total_us", "saved_kib", "hot_out")
             if all(data.get(k, -1) >= 0 for k in keys):
                 probes.append(dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys}))
+        if tag == "private small_kib=" and "small_kib" in data:
+            last["small_commit"] = {k: data[k] for k in ("small_kib", "filled_mib", "issued_mib") if k in data}
+        if tag in ("UMA recover", "UMA retry", "page_tail", "split refused"):
+            dest, keys = {
+                "UMA recover": (recovery, ("bytes", "before", "clean", "private", "hot", "after", "largest", "scanned", "retry", "us")),
+                "UMA retry": (retries, ("bytes", "type", "result")),
+                "page_tail": (tails, ("bytes", "blocks", "page_level", "skipped", "reserve_failed", "failed", "rc", "us")),
+                "split refused": (refused, ("bytes", "direct", "blocks", "map_failed", "align", "first", "rc", "metadata", "small", "timeout", "capacity")),
+            }[tag]
+            if all(k in data for k in keys):
+                entry = dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys})
+                if tag == "split refused":
+                    entry["shortfall"] = max(0, data["bytes"] - data["direct"])
+                dest.append(entry)
         if (tag == "allocation" and data.get("result") in (-2, -1)) or (
                 tag in ("descriptor", "memory kind=") and data.get("status") in (0x8007000e, -2147024882)):
             failed.append(dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in (
@@ -311,6 +327,17 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     if probes:
         report.update(probe_reports=len(probes), max_query_us=max(p["query_us"] for p in probes),
                       max_probe_us=max(p["total_us"] for p in probes), probes=probes[-4:])
+    if recovery:
+        report.update(recovery_count=len(recovery), recovery=recovery[-4:],
+                      max_recovery_us=max(r["us"] for r in recovery))
+    if retries:
+        report.update(retries=len(retries), retry_success=sum(r["result"] == 0 for r in retries),
+                      retry_results=retries[-4:])
+    if tails:
+        report.update(page_tail_count=len(tails), page_tails=tails[-4:],
+                      skipped_queries=sum(t["skipped"] for t in tails))
+    if refused:
+        report.update(split_refusals=len(refused), refused=refused[-4:])
     if elapsed:
         report.update(hud=samples, missing_hud=hud_gaps, presented=frames, elapsed_s=round(elapsed / NS, 6),
                       fps=round(frames * NS / elapsed, 3), zero_reports=zero,
