@@ -39,6 +39,8 @@ COUNTERS = {
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
 GAUGES = {
+    "flexible_gap": ("mapped", "total_kib", "failed"),
+    "iocp exhausted": ("count",),
     "timeline": ("created", "freed", "errors"),
     "pthread": ("attempts", "active", "attr_bad", "create_bad"),
     "pthread_failure": ("stage", "rc", "active"),
@@ -52,13 +54,54 @@ GAUGES = {
     "cache": ("resident_kib", "worst_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|allocation|window32=1|timeline|page_tail|split refused)"
-                     rb"|wine-ps5: (swap_io|pool|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|pthread_failure|pthread)"
+                     rb"|wine-ps5: (swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
 BLOCKED = re.compile(rb"wait timed out in thread ([0-9a-fA-F]{4,8}), blocked by ([0-9a-fA-F]{4,8})\b")
 PAGE_EVENT = re.compile(rb"wine-ps5: (page_failure|terminate) tid=([0-9a-fA-F]{4,8})\b")
 PARK_KINDS = {"s": "single", "m": "multi", "a": "alert", "r": "server"}
+OBJECT_KINDS = dict(zip("QWIEMSTPDKFOZX", ("message", "message_set", "completion", "event", "mutex",
+                                           "semaphore", "thread", "process", "timer", "keyed", "file",
+                                           "other", "no_objects", "mixed")))
+OBJECTS = re.compile(rb"wine-ps5: objects tid4=([.qwiemstpdkfozx]{1,256})(?=\s|$)", re.I)
+DIALOG = re.compile(rb"wine-ps5: dialog tid=([\da-fA-F]{4,8}) width=(\d{1,5}) height=(\d{1,5}) desktop=(\d{1,5})x(\d{1,5})\b")
+
+
+def kernel_summary(data, pid):
+    """Only keep counters. The kernel feed can include past events and unrelated titles."""
+    pid_tag = re.compile(rb"\bpid\s*[=: ]\s*" + str(int(pid)).encode() + rb"\b", re.I)
+    result = {"bytes": len(data), "title_lines": 0, "pid_lines": 0, "pid_exit": 0,
+              "pid_memory": 0, "pid_fault": 0, "pid_gpu": 0}
+    for line in data[:data.rfind(b"\n") + 1].splitlines():
+        if b"PPSA11018" in line:
+            result["title_lines"] += 1
+        if not pid_tag.search(line):
+            continue
+        result["pid_lines"] += 1
+        for key, pattern in (("pid_exit", rb"terminating|processterm|sessionkilled"),
+                             ("pid_memory", rb"memory|allocat|ENOMEM|0x800200(?:23|0c)"),
+                             ("pid_fault", rb"fault|exception|signal 11|coredump"),
+                             ("pid_gpu", rb"gpu|videoout|sceagc")):
+            if re.search(pattern, line, re.I):
+                result[key] += 1
+    return result
+
+
+def read_kernel_sample(host, pid):
+    """Read the ps5debug-NG kernel-log stream without attaching to any process."""
+    try:
+        result = subprocess.run(["curl", "-q", "--noproxy", "*", "--no-buffer", "--silent",
+                                 "--connect-timeout", "5", "--max-time", "5", "--max-filesize", "1048576",
+                                 f"telnet://{host}:3232"], stdin=subprocess.DEVNULL, capture_output=True, timeout=6)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "unavailable"}
+    sample = kernel_summary(result.stdout[:1048576], pid)
+    sample["curl"] = result.returncode
+    sample["status"] = ("truncated" if result.returncode == 63 or len(result.stdout) > 1048576
+                        else "sample" if result.stdout and result.returncode in (0, 28)
+                        else "empty" if result.returncode in (0, 28) else "unavailable")
+    return sample
 
 
 def read_file(args, name):
@@ -213,6 +256,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     first_failure = base.get("first_failure")
     exhaustion = []
     park = base.get("park")
+    objects = base.get("objects")
+    dialogs = []
     blocked, faults, terminating = [], [], []
     post_frames = post_ns = 0
     last_hud = base.get("last_hud", -1)
@@ -233,6 +278,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             streak = 0
             pacing.header = None
             park = None
+            objects = None
         prev = n
         if b"pw_pc5_hud:" in line or b"direct memory free=" in line:
             for _, _, tag, data in PERF["records"](io.BytesIO(line + b"\n")):
@@ -285,7 +331,22 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                     event["sample_age_ms"] = round((tick - park[0]) / 1e6, 3)
                     event["owner_park"] = PARK_KINDS.get(code.lower(), "unobserved")
                     event["same_generation"] = code.isupper()
+                if objects and 0 <= tick - objects[0] <= 6 * NS and 0 < owner <= 1024 and owner % 4 == 0:
+                    code = objects[1][owner // 4 - 1:owner // 4]
+                    if code.upper() in OBJECT_KINDS:
+                        event["owner_object"] = OBJECT_KINDS[code.upper()]
+                        event["timed"] = code.islower()
+                        event["object_age_ms"] = round((tick - objects[0]) / 1e6, 3)
                 blocked.append(event)
+        if b"wine-ps5: objects" in line:
+            sample = OBJECTS.search(line)
+            objects = (tick, sample[1].decode()) if sample else None
+            continue
+        if dialog := DIALOG.search(line):
+            dialogs.append(dict(seq=n, t=round(tick / NS, 6), tid=dialog[1].decode().lower(),
+                                width=int(dialog[2]), height=int(dialog[3]),
+                                desktop_width=int(dialog[4]), desktop_height=int(dialog[5])))
+            continue
         if b"wine-ps5: parked" in line:
             sample = PARK.search(line)
             park = (tick, sample[1].decode()) if sample else None
@@ -295,7 +356,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                     for x in NUMBER.finditer(line, event_match.end())}
             event = dict(seq=n, t=round(tick / NS, 6), tid=event_match[2].decode().lower())
             if event_match[1] == b"page_failure" and data.get(b"restore") in (0, 1):
-                faults.append(dict(event, restore=data[b"restore"]))
+                faults.append(dict(event, restore=data[b"restore"], file=data.get(b"file", 0),
+                                   cause=data.get(b"cause")))
             if event_match[1] == b"terminate" and data.get(b"final") in (0, 1) and b"code" in data:
                 terminating.append(dict(event, code=data[b"code"], final=data[b"final"]))
             continue
@@ -376,6 +438,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         report.update(pthread_warnings=exhaustion[-6:])
     if blocked:
         report.update(blocked=blocked[-6:])
+    if dialogs:
+        report.update(dialogs=dialogs[-6:])
     if faults:
         report.update(page_failures=faults[-8:])
     if terminating:
@@ -427,7 +491,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     report["deltas"] = {k: delta(k, v) for k, v in counters.items() if len(v) >= 2}
     state = {k: v[-1] for k, v in counters.items() if v}
     state.update(last_tick=last_tick, last_hud=last_hud, first_failure=first_failure,
-                 pending_hw=pending_hw, pacing=pacing, streak=streak, park=park)
+                 pending_hw=pending_hw, pacing=pacing, streak=streak, park=park, objects=objects)
     return report, state
 
 
@@ -438,10 +502,14 @@ def main(argv=None):
     parser.add_argument("--local", type=Path)
     parser.add_argument("--archive", help="Имя ZIP-отчёта PC5 в logs на консоли или в каталоге --local")
     parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--klog", action="store_true",
+                        help="Дополнительно читать 5 секунд журнала ps5debug-NG. Только сводные счётчики")
     parser.add_argument("--interval", type=float, default=5.0)
     parser.add_argument("--since-t", type=float, help="Начало по времени t, с. Включать только полные интервалы HUD")
     parser.add_argument("--until-t", type=float, help="Конец по времени t, с")
     args = parser.parse_args(argv)
+    if args.klog and (args.archive or args.local):
+        parser.error("Системный журнал можно сопоставить только с текущим сеансом на консоли")
     if args.archive and (not ARCHIVE.fullmatch(args.archive) or args.samples != 1
                          or (args.local and not args.local.is_dir())):
         parser.error("Для архива укажите одно имя отчёта PC5 и один снимок")
@@ -465,6 +533,8 @@ def main(argv=None):
             raise ValueError("Уменьшение seq внутри одного поколения")
         summary, baseline = summarize(slot, identity, records, after, baseline, since, until)
         summary["scope"] = "session" if changed else "new"
+        if args.klog:
+            summary["kernel"] = read_kernel_sample(args.host, summary["pid"])
         print(json.dumps(summary, ensure_ascii=False, sort_keys=True), flush=True)
         after = max(records, default=after)
 

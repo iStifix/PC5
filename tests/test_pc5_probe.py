@@ -31,6 +31,31 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_server_objects_and_klog(self):
+        lock = "wait timed out in thread 00c0, blocked by 00d4, retrying"
+        sample = "wine-ps5: objects tid4=" + "." * 52
+        report = summarize("wine-ps5: flexible_gap mapped=2 total_kib=4096 failed=1",
+                           "wine-ps5: dialog tid=00d4 width=308 height=191 desktop=2560x1440",
+                           sample + "Q", lock, sample + "i", lock, sample + "?", lock)
+        self.assertEqual(report["dialogs"][0]["tid"], "00d4")
+        self.assertEqual(report["last"]["flexible_gap"]["failed"], 1)
+        q, io, unknown = report["blocked"]
+        self.assertEqual((q["owner_object"], q["timed"]), ("message", False))
+        self.assertEqual((io["owner_object"], io["timed"]), ("completion", True))
+        self.assertNotIn("owner_object", unknown)
+        raw = (b"pid=4610 other fault\nPPSA11018\npid=461 allocation failed PrivateMarker\n"
+               b"terminating pid=461\npid=461 GPU fault\npid=461 exception")
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 28, stdout=raw)) as run:
+            k = PROBE["read_kernel_sample"]("127.0.0.1", 461)
+            self.assertEqual(run.call_args.kwargs["timeout"], 6)
+            self.assertEqual(run.call_args.args[0][-1], "telnet://127.0.0.1:3232")
+        self.assertEqual([k[key] for key in ("pid_lines", "pid_exit", "pid_gpu", "pid_memory", "pid_fault")],
+                         [3, 1, 1, 1, 1])
+        self.assertEqual(k["status"], "sample")
+        self.assertNotIn("PrivateMarker", json.dumps(k))
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("curl", 6)):
+            self.assertEqual(PROBE["read_kernel_sample"]("127.0.0.1", 461)["status"], "unavailable")
+
     def test_native_faults_and_owner_samples(self):
         lock = "WINE 0134:err:sync: wait timed out in thread 0134, blocked by 0028, retrying"
         parked = "wine-ps5: parked tid4=.........R"
