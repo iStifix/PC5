@@ -101,7 +101,7 @@ if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     bash tests/test_wine_large_heap.sh "$PW/.deps/wine-ps5/source"
 fi
 if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
-    for check in chunk lifetime scratch descriptor_init; do
+    for check in chunk lifetime scratch descriptor_init submission; do
         python3 "tests/test_vkd3d_$check.py" "$B/vkd3d-proton-source"
     done
 fi

@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 04:55:00 +0700
+Subject: [PATCH] vkd3d: separate drain tickets from the submission worker
+
+Only the submission worker waits on an empty queue. Wake it on the
+empty-to-nonempty transition. Notify every drain client after the flush
+and let each check its own ticket under the queue lock.
+
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3694,6 +3694,7 @@
+ 
+     pthread_mutex_t queue_lock;
+     pthread_cond_t queue_cond;
++    pthread_cond_t drain_cond;
+     pthread_t submission_thread;
+ 
+     struct d3d12_command_queue_submission *submissions;
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -21467,8 +21467,9 @@
+         d3d12_command_queue_submit_stop(command_queue);
+ 
+         pthread_join(command_queue->submission_thread, NULL);
++        pthread_cond_destroy(&command_queue->drain_cond);
++        pthread_cond_destroy(&command_queue->queue_cond);
+         pthread_mutex_destroy(&command_queue->queue_lock);
+-        pthread_cond_destroy(&command_queue->queue_cond);
+ 
+         d3d12_device_unmap_vkd3d_queue(command_queue->vkd3d_queue, command_queue);
+ 
+@@ -24303,7 +24304,10 @@
+     vkd3d_array_reserve((void**)&queue->submissions, &queue->submissions_size,
+                         queue->submissions_count + 1, sizeof(*queue->submissions));
+     queue->submissions[queue->submissions_count++] = *sub;
+-    pthread_cond_signal(&queue->queue_cond);
++    /* Only the submission thread sleeps on queue_cond. Once nonempty
++     * it cannot park again before consuming the protected backlog. */
++    if (queue->submissions_count == 1)
++        pthread_cond_signal(&queue->queue_cond);
+ }
+ 
+ static void d3d12_command_queue_add_submission(struct d3d12_command_queue *queue,
+@@ -24334,11 +24338,22 @@
+     d3d12_command_queue_add_submission_locked(queue, &sub);
+ 
+     while (current_drain > queue->queue_drain_count)
+-        pthread_cond_wait(&queue->queue_cond, &queue->queue_lock);
++        pthread_cond_wait(&queue->drain_cond, &queue->queue_lock);
+ }
+ 
+ static void d3d12_command_queue_release_serialized(struct d3d12_command_queue *queue)
+ {
++    pthread_mutex_unlock(&queue->queue_lock);
++}
++
++/* Clients can have different tickets. A single wake can select a later
++ * client which must sleep again, stranding an already satisfied ticket.
++ * Keep the worker and clients on separate conditions under one mutex. */
++static inline void d3d12_command_queue_complete_drain(struct d3d12_command_queue *queue)
++{
++    pthread_mutex_lock(&queue->queue_lock);
++    queue->queue_drain_count++;
++    pthread_cond_broadcast(&queue->drain_cond);
+     pthread_mutex_unlock(&queue->queue_lock);
+ }
+ 
+@@ -24502,10 +24517,7 @@
+             /* Full flush needed to synchronize interop */
+             d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_EXTERNAL | VKD3D_WAIT_SEMAPHORES_SERIALIZING);
+ 
+-            pthread_mutex_lock(&queue->queue_lock);
+-            queue->queue_drain_count++;
+-            pthread_cond_signal(&queue->queue_cond);
+-            pthread_mutex_unlock(&queue->queue_lock);
++            d3d12_command_queue_complete_drain(queue);
+             break;
+ 
+         case VKD3D_SUBMISSION_QUEUE_USING_CALLBACK:
+@@ -24570,10 +24582,16 @@
+         goto fail;
+     }
+ 
+-    if ((rc = pthread_cond_init(&queue->queue_cond, NULL)) < 0)
++    if ((rc = pthread_cond_init(&queue->queue_cond, NULL)))
+     {
+         hr = hresult_from_errno(rc);
+         goto fail_pthread_cond;
++    }
++
++    if ((rc = pthread_cond_init(&queue->drain_cond, NULL)))
++    {
++        hr = hresult_from_errno(rc);
++        goto fail_drain_cond;
+     }
+ 
+     if (desc->Priority == D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME)
+@@ -24616,9 +24634,11 @@
+ fail_swapchain_factory:
+     vkd3d_private_store_destroy(&queue->private_store);
+ fail_private_store:
++    VK_CALL(vkDestroySemaphore(device->vk_device, queue->serializing_semaphore, NULL));
++fail_create_semaphore:
++    pthread_cond_destroy(&queue->drain_cond);
++fail_drain_cond:
+     pthread_cond_destroy(&queue->queue_cond);
+-fail_create_semaphore:
+-    VK_CALL(vkDestroySemaphore(device->vk_device, queue->serializing_semaphore, NULL));
+ fail_pthread_cond:
+     pthread_mutex_destroy(&queue->queue_lock);
+ fail:
