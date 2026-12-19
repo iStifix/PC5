@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 03:25:00 +0700
+Subject: [PATCH] Wine: keep captured pages in bounded compressed cells or verified raw slots
+
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_page_store.h
+@@ -0,0 +1,228 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Per-process private-page store. Include after pc5_disk_{read,write}().
++ * virtual_mutex serializes all operations, including synchronous I/O.
++ * Storage and I/O callbacks must never fault back into the guest pager.
++ * Disk slots hold raw pages. Packed pages live entirely in the cell pool. */
++#ifndef PW_PAGE_STORE_H
++#define PW_PAGE_STORE_H
++#include "pw_page_codec.h"
++
++enum {
++    PC5_STORE_CELL = 256, PC5_STORE_CELLS = (4 << 20) / PC5_STORE_CELL,
++    PC5_STORE_DISK = 16384, PC5_STORE_RECORDS = PC5_STORE_CELLS + PC5_STORE_DISK,
++    PC5_STORE_BUCKETS = 8192, PC5_STORE_DEPTH = 32,
++    PC5_STORE_BUSY = 65534, PC5_STORE_HELD = 65535
++};
++
++struct pc5_page_record {
++    uintptr_t addr;
++    uint32_t crc;
++    uint16_t length, first;
++};
++
++/* All indices inside the store are one-based. Unused indices above
++ * high have never been handed out. No first-fault initialization walk. */
++struct pc5_store_list {
++    uint16_t head, high;
++    unsigned used;
++};
++
++static struct {
++    struct pc5_page_record records[PC5_STORE_RECORDS];
++    uint16_t bucket[PC5_STORE_BUCKETS], links[PC5_STORE_RECORDS];
++    uint16_t records_free, records_high, pending;
++    struct pc5_store_list ram, disk;
++    uint16_t ram_next[PC5_STORE_CELLS], disk_next[PC5_STORE_DISK];
++    unsigned active;
++    unsigned char cells[PC5_STORE_CELLS][PC5_STORE_CELL];
++    unsigned char capture[PC5_CODEC_BYTES] __attribute__((aligned(16384)));
++    unsigned char encoded[PC5_CODEC_BYTES] __attribute__((aligned(16384)));
++    unsigned char decoded[PC5_CODEC_BYTES] __attribute__((aligned(16384)));
++} pc5_store;
++
++static uint16_t pc5_store_take(struct pc5_store_list *list, uint16_t *next, unsigned capacity)
++{
++    uint16_t id = list->head;
++    if (id) list->head = next[id - 1];
++    else if (list->high < capacity) id = ++list->high;
++    else return 0;
++    ++list->used;
++    return id;
++}
++
++static void pc5_store_put(struct pc5_store_list *list, uint16_t *next, uint16_t id)
++{
++    next[id - 1] = list->head;
++    list->head = id;
++    --list->used;
++}
++
++/* Return a link to the matching record or a free insertion point.
++ * A full collision chain declines new captures without touching the VA. */
++static uint16_t *pc5_store_find(uintptr_t addr)
++{
++    uint64_t key = addr / PC5_CODEC_BYTES;
++    key ^= key >> 17;
++    key *= UINT64_C(0x9e3779b97f4a7c15);
++    uint16_t *link = &pc5_store.bucket[key >> 51];
++    for (unsigned i = 0; i < PC5_STORE_DEPTH; ++i) {
++        if (!*link || pc5_store.records[*link - 1].addr == addr) return link;
++        link = &pc5_store.links[*link - 1];
++    }
++    return NULL;
++}
++
++static unsigned char *pc5_store_begin(uintptr_t addr)
++{
++    if (!addr || (addr & (PC5_CODEC_BYTES - 1)) || addr > UINTPTR_MAX - PC5_CODEC_BYTES ||
++        pc5_store.pending || pc5_store.active == PC5_STORE_RECORDS) return NULL;
++    uint16_t *link = pc5_store_find(addr);
++    if (!link || *link) return NULL;
++    /* Reserve enough room even if the page is incompressible. */
++    uint16_t slot = pc5_store_take(&pc5_store.disk, pc5_store.disk_next, PC5_STORE_DISK);
++    if (!slot) return NULL;
++    uint16_t id = pc5_store.records_free;
++    if (id) pc5_store.records_free = pc5_store.links[id - 1];
++    else id = ++pc5_store.records_high;
++    struct pc5_page_record *r = &pc5_store.records[id - 1];
++    r->addr = addr;
++    r->first = slot;
++    r->length = PC5_STORE_BUSY;
++    pc5_store.links[id - 1] = 0;
++    *link = pc5_store.pending = id;
++    ++pc5_store.active;
++    return pc5_store.capture;
++}
++
++static void pc5_store_unlink(uint16_t *link)
++{
++    uint16_t id = *link;
++    *link = pc5_store.links[id - 1];
++    pc5_store.links[id - 1] = pc5_store.records_free;
++    pc5_store.records_free = id;
++    if (pc5_store.pending == id) pc5_store.pending = 0;
++    --pc5_store.active;
++}
++
++/* Only the failed capture itself can be cancelled. Once captured, an
++ * unsuccessful disk write leaves the sole good copy in capture[]. */
++static void pc5_store_cancel(uintptr_t addr)
++{
++    uint16_t *link = pc5_store_find(addr);
++    if (!link || !*link || *link != pc5_store.pending) return;
++    struct pc5_page_record *r = &pc5_store.records[*link - 1];
++    if (r->length != PC5_STORE_BUSY) return;
++    pc5_store_put(&pc5_store.disk, pc5_store.disk_next, r->first);
++    pc5_store_unlink(link);
++}
++
++/* Packed streams have even lengths. Copy only initialized bytes and
++ * never rely on a compiler-generated vector copy in a fault handler. */
++static void pc5_store_copy(unsigned char *dst, const unsigned char *src, size_t size)
++{
++    while (size >= 8) {
++        pc5_codec_store(dst, pc5_codec_load(src));
++        src += 8;
++        dst += 8;
++        size -= 8;
++    }
++    while (size--) *(volatile unsigned char *)dst++ = *src++;
++}
++
++static uint32_t pc5_store_tag(const unsigned char *encoded)
++{
++    return (uint32_t)encoded[0] | ((uint32_t)encoded[1] << 8) |
++           ((uint32_t)encoded[2] << 16) | ((uint32_t)encoded[3] << 24);
++}
++
++static void pc5_store_finish(uintptr_t addr)
++{
++    if (!pc5_store.pending) return;
++    struct pc5_page_record *r = &pc5_store.records[pc5_store.pending - 1];
++    if (r->addr != addr) return;
++    if (r->length == PC5_STORE_BUSY) {
++        size_t cap = (PC5_STORE_CELLS - pc5_store.ram.used) * PC5_STORE_CELL;
++        if (cap > PC5_CODEC_BYTES - PC5_STORE_CELL) cap = PC5_CODEC_BYTES - PC5_STORE_CELL;
++        size_t len = cap ? pc5_pack_page(pc5_store.capture, pc5_store.encoded, cap) : 0;
++        if (len) {
++            /* cap guaranteed space for the complete chain before the
++             * first cell was acquired. No fragmentation or compaction. */
++            pc5_store_put(&pc5_store.disk, pc5_store.disk_next, r->first);
++            uint16_t *link = &r->first;
++            for (size_t pos = 0; pos < len; pos += PC5_STORE_CELL) {
++                uint16_t id = pc5_store_take(&pc5_store.ram, pc5_store.ram_next, PC5_STORE_CELLS);
++                size_t bytes = len - pos < PC5_STORE_CELL ? len - pos : PC5_STORE_CELL;
++                pc5_store_copy(pc5_store.cells[id - 1], pc5_store.encoded + pos, bytes);
++                *link = id;
++                link = &pc5_store.ram_next[id - 1];
++            }
++            *link = 0;
++            r->crc = pc5_store_tag(pc5_store.encoded);
++            r->length = (uint16_t)len;
++            pc5_store.pending = 0;
++            return;
++        }
++        r->crc = pc5_page_checksum(pc5_store.capture);
++        r->length = PC5_STORE_HELD;
++    } else if (r->length != PC5_STORE_HELD || pc5_page_checksum(pc5_store.capture) != r->crc)
++        return;
++    if (!pc5_disk_write(r->first - 1, pc5_store.capture)) {
++        r->length = PC5_CODEC_BYTES;
++        pc5_store.pending = 0;
++    }
++}
++
++/* Borrowed through the next load. Never expose a partially reconstructed
++ * destination or trust bytes returned by an unsuccessful I/O operation. */
++static const unsigned char *pc5_store_load(uintptr_t addr)
++{
++    uint16_t *link = pc5_store_find(addr);
++    if (!link || !*link) return NULL;
++    const struct pc5_page_record *r = &pc5_store.records[*link - 1];
++    uint16_t id = r->first;
++    if (r->length == PC5_STORE_HELD) {
++        if (pc5_store.pending != *link || pc5_page_checksum(pc5_store.capture) != r->crc) return NULL;
++        return pc5_store.capture;
++    }
++    if (r->length == PC5_CODEC_BYTES) {
++        if (!id || id > PC5_STORE_DISK || pc5_disk_read(id - 1, pc5_store.decoded)) return NULL;
++        return pc5_page_checksum(pc5_store.decoded) == r->crc ? pc5_store.decoded : NULL;
++    }
++    if (r->length < 6 || r->length > PC5_CODEC_BYTES - PC5_STORE_CELL) return NULL;
++    for (size_t pos = 0; pos < r->length; pos += PC5_STORE_CELL) {
++        if (!id || id > PC5_STORE_CELLS) return NULL;
++        size_t bytes = r->length - pos < PC5_STORE_CELL ? r->length - pos : PC5_STORE_CELL;
++        pc5_store_copy(pc5_store.encoded + pos, pc5_store.cells[id - 1], bytes);
++        id = pc5_store.ram_next[id - 1];
++    }
++    if (id || pc5_store_tag(pc5_store.encoded) != r->crc ||
++        pc5_unpack_page(pc5_store.encoded, r->length, pc5_store.decoded)) return NULL;
++    return pc5_store.decoded;
++}
++
++/* Restore must have succeeded, or the VM owner must have discarded the
++ * corresponding range, before returning these slots to the store. */
++static void pc5_store_drop(uintptr_t addr)
++{
++    uint16_t *link = pc5_store_find(addr);
++    if (!link || !*link) return;
++    struct pc5_page_record *r = &pc5_store.records[*link - 1];
++    uint16_t id = r->first;
++    if (r->length == PC5_STORE_BUSY) return;
++    if (r->length == PC5_STORE_HELD || r->length == PC5_CODEC_BYTES) {
++        pc5_store_put(&pc5_store.disk, pc5_store.disk_next, id);
++    } else {
++        for (size_t pos = 0; pos < r->length; pos += PC5_STORE_CELL) {
++            uint16_t next = pc5_store.ram_next[id - 1];
++            pc5_store_put(&pc5_store.ram, pc5_store.ram_next, id);
++            id = next;
++        }
++    }
++    pc5_store_unlink(link);
++}
++
++static int pc5_store_active(void)
++{
++    return (int)pc5_store.active;
++}
++#endif

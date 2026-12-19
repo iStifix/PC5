@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 03:10:00 +0700
+Subject: [PATCH] Wine: pack private pages using scalar runs and verify CRC32C
+
+diff --git a/wine/ps5/pw_page_codec.h b/wine/ps5/pw_page_codec.h
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_page_codec.h
+@@ -0,0 +1,126 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Private 16 KiB page records. No allocations, shared state or library
++ * calls. Data and record buffers must not overlap. The owner must keep
++ * the source stable and never publish an unsuccessful decode. */
++#ifndef PW_PAGE_CODEC_H
++#define PW_PAGE_CODEC_H
++#include <stddef.h>
++#include <stdint.h>
++
++enum { PC5_CODEC_BYTES = 16384, PC5_CODEC_WORDS = PC5_CODEC_BYTES / 8 };
++
++/* Data starts at arbitrary byte offsets after a tag. Volatile scalar
++ * transfers prevent loop vectorization and implicit memcpy/memset in the
++ * fault handler. The record format is local to little-endian PC5. */
++struct __attribute__((packed, may_alias)) pc5_codec_word { uint64_t value; };
++
++static inline uint64_t pc5_codec_load(const unsigned char *p)
++{
++    return ((const volatile struct pc5_codec_word *)p)->value;
++}
++
++static inline void pc5_codec_store(unsigned char *p, uint64_t value)
++{
++    ((volatile struct pc5_codec_word *)p)->value = value;
++}
++
++/* CRC32C of the uncompressed bytes, also usable for raw swap records.
++ * Zen 2 crc32q uses only general purpose registers. */
++static uint32_t pc5_page_checksum(const unsigned char *src)
++{
++#if defined(__x86_64__) && (defined(__PROSPERO__) || defined(__SSE4_2__))
++    uint64_t crc = UINT32_MAX;
++    for (size_t i = 0; i < PC5_CODEC_BYTES; i += 8) {
++        uint64_t word = pc5_codec_load(src + i);
++        __asm__("crc32q %1,%0" : "+r"(crc) : "r"(word));
++    }
++    return ~(uint32_t)crc;
++#else
++    uint32_t crc = UINT32_MAX;
++    for (size_t i = 0; i < PC5_CODEC_BYTES; ++i) {
++        crc ^= src[i];
++        for (unsigned j = 0; j < 8; ++j)
++            crc = (crc >> 1) ^ ((0u - (crc & 1)) & UINT32_C(0x82f63b78));
++    }
++    return ~crc;
++#endif
++}
++
++/* CRC32C then little-endian tags. High two bits select literal, zero
++ * or repeated word. The remaining fourteen encode a nonzero word count.
++ * Reject expansions instead of charging the pager for extra storage. */
++enum { PC5_CODEC_LITERAL = 0, PC5_CODEC_ZERO = 1, PC5_CODEC_REPEAT = 2 };
++
++static size_t pc5_pack_page(const unsigned char *src, unsigned char *dst, size_t cap)
++{
++    size_t pos = 4;
++    if (cap >= PC5_CODEC_BYTES) cap = PC5_CODEC_BYTES - 1;
++    for (size_t i = 0; i < PC5_CODEC_WORDS;) {
++        if (pos + 2 > cap) return 0;
++        size_t start = i++, tag = pos;
++        pos += 2;
++        uint64_t value = pc5_codec_load(src + start * 8);
++        unsigned kind = PC5_CODEC_LITERAL;
++        if (!value || (i < PC5_CODEC_WORDS && pc5_codec_load(src + i * 8) == value)) {
++            kind = value ? PC5_CODEC_REPEAT : PC5_CODEC_ZERO;
++            while (i < PC5_CODEC_WORDS && pc5_codec_load(src + i * 8) == value) ++i;
++            if (value) {
++                if (pos + 8 > cap) return 0;
++                pc5_codec_store(dst + pos, value);
++                pos += 8;
++            }
++        } else {
++            for (;;) {
++                if (pos + 8 > cap) return 0;
++                pc5_codec_store(dst + pos, value);
++                pos += 8;
++                if (i == PC5_CODEC_WORDS) break;
++                value = pc5_codec_load(src + i * 8);
++                if (!value || (i + 1 < PC5_CODEC_WORDS && pc5_codec_load(src + (i + 1) * 8) == value))
++                    break;
++                ++i;
++            }
++        }
++        unsigned header = (kind << 14) | (unsigned)(i - start);
++        dst[tag] = (unsigned char)header;
++        dst[tag + 1] = (unsigned char)(header >> 8);
++    }
++    uint32_t crc = pc5_page_checksum(src);
++    for (unsigned i = 0; i < 4; ++i) dst[i] = (unsigned char)(crc >> (8 * i));
++    return pos;
++}
++
++static int pc5_unpack_page(const unsigned char *src, size_t len, unsigned char *dst)
++{
++    if (len < 6 || len >= PC5_CODEC_BYTES) return -1;
++    uint32_t expected = 0;
++    for (unsigned i = 0; i < 4; ++i) expected |= (uint32_t)src[i] << (8 * i);
++    size_t pos = 4, out = 0;
++    while (pos < len) {
++        if (len - pos < 2) return -1;
++        unsigned header = src[pos] | ((unsigned)src[pos + 1] << 8);
++        unsigned kind = header >> 14, count = header & 0x3fff;
++        pos += 2;
++        if (!count || count > PC5_CODEC_WORDS - out) return -1;
++        if (kind == PC5_CODEC_LITERAL) {
++            if (count > (len - pos) / 8) return -1;
++            for (unsigned i = 0; i < count; ++i) {
++                pc5_codec_store(dst + out++ * 8, pc5_codec_load(src + pos));
++                pos += 8;
++            }
++        } else {
++            uint64_t value = 0;
++            if (kind == PC5_CODEC_REPEAT) {
++                if (count < 2 || len - pos < 8) return -1;
++                value = pc5_codec_load(src + pos);
++                if (!value) return -1;
++                pos += 8;
++            } else if (kind != PC5_CODEC_ZERO) return -1;
++            for (unsigned i = 0; i < count; ++i) pc5_codec_store(dst + out++ * 8, value);
++        }
++    }
++    if (out != PC5_CODEC_WORDS) return -1;
++    return pc5_page_checksum(dst) == expected ? 0 : -1;
++}
++
++#endif
