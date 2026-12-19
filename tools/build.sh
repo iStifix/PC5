@@ -576,6 +576,7 @@ radv_cache_revision() {
                 56c726507fc644022571325d410683872b72566942a3b4360b14f01e6835d743) ;; # 0082, runtime timeline wait
                 004198b4ae37241764b868d1e73d32064d54f452e36e3e91ff52d9bfa01eb379) ;; # 0083, physical page placement
                 2d5b0267baa7842f8851554da9c76d9fb09f96ecb42f4a24a415d60f412d5a37) ;; # 0084, alignment of private backing
+                1082a16fbb27302baa049e2cc8b0d069d1bdfb808b92acf3f69eadf81baf5201) ;; # 0085, shared physical extent selection
                 *) continue ;;
             esac
         fi
