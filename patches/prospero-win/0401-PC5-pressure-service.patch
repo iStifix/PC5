@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 02:40:00 +0700
+Subject: [PATCH] ntdll: share paging time and recover from fragmented fits
+
+Throttle speculative CPU and idle reclaim together. Recheck truncated low-water estimates before writing and recover after an alignment refusal even if aggregate free memory appeared sufficient.
+---
+diff --git a/wine/patches/1209-ntdll-pressure-service.patch b/wine/patches/1209-ntdll-pressure-service.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1209-ntdll-pressure-service.patch
+@@ -0,0 +1,235 @@
++Subject: [PATCH] ntdll: share paging time and recover from fragmented fits
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3918,6 +3918,46 @@
++ static ULONG64 ps5_idle_saved, ps5_idle_calls, ps5_idle_worst, ps5_idle_report;
++ static unsigned int ps5_idle_misses;
++ static SIZE_T ps5_idle_available, ps5_idle_target;
+++static ULONG64 ps5_pressure_next, ps5_gpu_seen, ps5_pressure_ns, ps5_pressure_skips;
+++static ULONG64 ps5_commit_saved, ps5_closed_saved;
+++static SIZE_T ps5_commit_available;
+++extern SIZE_T __wine_ps5_pool_recount( SIZE_T threshold, SIZE_T *pool, SIZE_T *extent );
+++
+++/* CPU commits and the idle callback run under the same VM lock. A
+++ * service delay paid by either producer must pace the other as well.
+++ * Never sleep in the VM. Real allocation failures bypass this policy. */
+++static BOOL ps5_pressure_due( ULONG64 now )
+++{
+++    if (now && now >= ps5_pressure_next) return TRUE;
+++    ++ps5_pressure_skips;
+++    return FALSE;
+++}
+++
+++static void ps5_pressure_charge( ULONG64 begin, ULONG64 end, SIZE_T available )
+++{
+++    ULONG64 cost, pause;
+++    if (!begin || end < begin) return;
+++    cost = end - begin;
+++    ps5_pressure_ns += cost;
+++    if (cost > 16000000) cost = 16000000;
+++    pause = cost * (available < (32u << 20) ? 6 : 11);
+++    ps5_pressure_next = end + pause;
+++}
+++
+++/* Once a stressed process has refaulted a substantial working set, a
+++ * historical large buffer is a poor estimate of sustained headroom.
+++ * Retain the initial burst preparation for quiet scenes. In the low
+++ * range use recent demand, then coast down when GPU allocations stop. */
+++static SIZE_T ps5_pressure_target( SIZE_T pool, SIZE_T available, SIZE_T target, ULONG64 now )
+++{
+++    SIZE_T ceiling;
+++    if (ps5_in < 512 || available >= pool / 32) return target;
+++    if (!ps5_gpu_seen || now < ps5_gpu_seen || now - ps5_gpu_seen >= 3000000000ULL)
+++        ceiling = pool / 768;
+++    else
+++        ceiling = pool / (ps5_slow_streak ? 256 : 128);
+++    return target < ceiling ? target : ceiling;
+++}
++ 
++ static ULONG64 ps5_uma_now(void)
++ {
++@@ -3942,6 +3982,7 @@
++     unsigned int scanned;
++     int saved = errno, log = 0;
++     ULONG64 saved_kib = 0, restored = 0, worst = 0, calls = 0, protected_depth = 0, urgent = 0;
+++    ULONG64 commit_kib = 0, closed_kib = 0, service_us = 0, skipped = 0;
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || !server_private_ready()) return;
++     start = ps5_uma_now();
++     if (!start || start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED ) ||
++@@ -3954,7 +3995,7 @@
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || ps5_walking || ps5_foreground ||
++         start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED )) goto unlock;
++     __atomic_store_n( &ps5_deadline_ns, start + 16000000, __ATOMIC_RELAXED );
++-    if (ps5_depth <= 4096 || !ps5_peak_gpu || start < ps5_backoff_ns) goto unlock;
+++    if (ps5_depth <= 4096 || !ps5_peak_gpu || start < ps5_backoff_ns || !ps5_pressure_due( start )) goto unlock;
++     ps5_refault_feedback();
++     if (start < ps5_backoff_ns) goto unlock;
++     if (start >= ps5_check_ns)
++@@ -3977,6 +4018,7 @@
++          * keeps faulting back. Actual GPU deficits use the urgent path. */
++         ps5_idle_target = ps5_slow_streak ? ps5_peak_gpu + pool / 64 : reserve + pool / 64;
++         if (ps5_idle_target > pool / 4) ps5_idle_target = pool / 4;
+++        ps5_idle_target = ps5_pressure_target( pool, ps5_idle_available, ps5_idle_target, start );
++         if (ps5_idle_available < ps5_idle_target)
++             ps5_idle_debt = ps5_idle_target - ps5_idle_available;
++         now = ps5_uma_now();
++@@ -3986,7 +4028,9 @@
++     errors = ps5_fault_errors;
++     /* Keep a slow I/O batch off the next heartbeat. A scan can skip
++      * stale or pinned hints without counting them as physical progress. */
++-    moved = ps5_age_batch( ps5_slow_streak ? 4 : 8, 4096, &scanned ) * host_page_size;
+++    moved = ps5_age_batch( ps5_slow_streak ? 4 :
+++                           (ps5_idle_available < (96u << 20) && ps5_idle_debt >= 16 * host_page_size ? 16 : 8),
+++                           4096, &scanned ) * host_page_size;
++     ps5_idle_debt -= moved < ps5_idle_debt ? moved : ps5_idle_debt;
++     ps5_idle_saved += moved;
++     ++ps5_idle_calls;
++@@ -3999,6 +4043,7 @@
++     ps5_refault_feedback();
++     now = ps5_uma_now();
++     elapsed = now >= start ? now - start : 0;
+++    ps5_pressure_charge( start, now, ps5_idle_available );
++     if (elapsed > ps5_idle_worst) ps5_idle_worst = elapsed;
++     if (elapsed > 4000000)
++         __atomic_store_n( &ps5_deadline_ns, now + (elapsed > 12000000 ? 64000000 : 32000000),
++@@ -4018,23 +4063,33 @@
++         urgent = ps5_urgent_out;
++         available = ps5_idle_available >> 10;
++         goal = ps5_idle_target >> 10;
+++        commit_kib = ps5_commit_saved >> 10;
+++        closed_kib = ps5_closed_saved >> 10;
+++        service_us = ps5_pressure_ns / 1000;
+++        skipped = ps5_pressure_skips;
++     }
++ unlock:
++     pthread_mutex_unlock( &virtual_mutex );
++     pthread_mutex_unlock( &ps5_pulse_gate );
++     if (log)
+++    {
+++        fprintf( stderr, "wine-ps5: UMA pace commit_kib=%llu closed_kib=%llu service_us=%llu skipped=%llu\n",
+++                 (unsigned long long)commit_kib, (unsigned long long)closed_kib,
+++                 (unsigned long long)service_us, (unsigned long long)skipped );
++         fprintf( stderr, "wine-ps5: UMA pulse available_kib=%llu goal_kib=%llu hints=%llu calls=%llu saved_kib=%llu restored=%llu worst_us=%llu hot_hints=%llu hot_out=%llu\n",
++                  (unsigned long long)available, (unsigned long long)goal, (unsigned long long)depth,
++                  (unsigned long long)calls, (unsigned long long)saved_kib,
++                  (unsigned long long)restored, (unsigned long long)worst,
++                  (unsigned long long)protected_depth, (unsigned long long)urgent );
+++    }
++ done:
++     errno = saved;
++ }
++ 
++ static void ps5_private_commit_pressure( SIZE_T bytes )
++ {
++-    SIZE_T pool, available;
+++    SIZE_T pool, available, target;
+++    ULONG64 start;
++     unsigned int scanned, taken;
++     if (ps5_walking || ps5_foreground || ps5_depth <= 4096 || !bytes) return;
++     if (ps5_cooldown)
++@@ -4048,19 +4103,25 @@
++         return;
++     }
++     ps5_cpu_window = ps5_goal ? 1u << 20 : 8u << 20;
++-    if (ps5_uma_now() < ps5_backoff_ns) return;
+++    start = ps5_uma_now();
+++    if (start < ps5_backoff_ns || !ps5_pressure_due( start )) return;
++     if (!ps5_goal || !ps5_next_check)
++     {
++         /* A CPU commit is not a request for the largest previous GPU
++          * buffer. Charge only a modest reserve under physical pressure. */
++         available = __wine_ps5_pool_available( (SIZE_T)512 << 20, &pool, NULL );
++-        if (!pool || available >= pool / 64) { ps5_goal = 0; return; }
++-        ps5_goal = pool / 64 - available;
++-        ps5_next_check = 8;
+++        target = ps5_pressure_target( pool, available, pool / 64, start );
+++        if (!pool || available >= target) { ps5_goal = 0; return; }
+++        ps5_commit_available = available;
+++        ps5_goal = target - available;
+++        ps5_next_check = 4;
++     }
++     if (!ps5_goal) return;
++     --ps5_next_check;
++     taken = ps5_age_batch( 8, 4096, &scanned );
+++    ps5_commit_saved += taken * host_page_size;
+++    ps5_pressure_charge( start, ps5_uma_now(), ps5_commit_available );
+++    ps5_idle_debt -= ps5_idle_debt < taken * host_page_size ? ps5_idle_debt : taken * host_page_size;
++     if (!taken && ++ps5_bad_passes >= 8)
++     {
++         ps5_cooldown = 16u << 20;
++@@ -4094,8 +4155,16 @@
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++     free_bytes = __wine_ps5_pool_available( bytes, &pool, &extent );
++     if (!pool || bytes >= pool || ps5_walking) goto done;
++-    if (bytes >= ps5_peak_gpu)
++-        ps5_peak_until = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + 120000000000ULL;
+++    ps5_gpu_seen = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec;
+++    if (bytes >= ps5_peak_gpu) ps5_peak_until = ps5_gpu_seen + 120000000000ULL;
+++    /* Fragmented pools truncate the cheap 512-query lower bound.
+++     * Refine it only on apparent shortfalls, before any SSD writes. */
+++    if (free_bytes < bytes && extent && extent < bytes && !ps5_foreground)
+++    {
+++        SIZE_T cap, largest;
+++        SIZE_T actual = __wine_ps5_pool_recount( bytes + pool / 192, &cap, &largest );
+++        if (cap == pool && actual > free_bytes) { free_bytes = actual; extent = largest; }
+++    }
++     target = ps5_working_target( pool, bytes );
++     ps5_check_ns = 0;
++     ps5_idle_debt = 0;
++@@ -4126,6 +4195,7 @@
++     }
++     __wine_ps5_file_gpu_pressure( bytes, free_bytes );
++     if (bytes > free_bytes) deficit = bytes - free_bytes;
+++    if (!deficit && ps5_in >= 512) goto done;
++     if (bytes <= pool / 64)
++     {
++         /* A shortfall on a small buffer is not an instruction to page
++@@ -4175,6 +4245,7 @@
++     ps5_foreground = 0;
++     ps5_goal = 0;
++     ps5_refault_feedback();
+++    if (reclaimed) ps5_pressure_next = ps5_uma_now() + 32000000;
++ done:
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (report)
++@@ -4194,7 +4265,6 @@
++ }
++ 
++ extern SIZE_T __wine_ps5_file_emergency( SIZE_T requested );
++-extern SIZE_T __wine_ps5_pool_recount( SIZE_T threshold, SIZE_T *pool, SIZE_T *extent );
++ 
++ /* A driver refusal happens outside virtual_mutex and after RADV has
++  * relinquished its partial allocation. Recount the physical pool there.
++@@ -4230,8 +4300,13 @@
++     hot = ps5_urgent_out;
++     errors = ps5_fault_errors;
++     restored = ps5_in;
+++    /* Even a verified byte count cannot prove that an aligned physical
+++     * extent exists. After a refusal with sufficient aggregate space,
+++     * make a small amount of fresh backing available in useful ranges.
+++     * Avoid charging the full request or repeating unchanged placement. */
+++    if (before >= bytes && extent < bytes) target = before + margin;
++     if (before < target) clean = __wine_ps5_file_emergency( target - before );
++-    while (before + clean + moved < bytes + margin / 2 && scanned < 16384 &&
+++    while (before + clean + moved < target - margin / 2 && scanned < 16384 &&
++            (ps5_depth > 512 || ps5_recent_count > PS5_HOT_KEEP))
++     {
++         unsigned int count, n;
++@@ -4258,6 +4333,7 @@
++     now = ps5_uma_now();
++     retry = pool && after >= bytes && (clean || moved || before < bytes) &&
++             ps5_fault_errors == errors && !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE );
+++    if (now && (clean || moved)) ps5_pressure_next = now + 32000000;
++     if (!retry && now) retry_after = now + 50000000;
++     reports_left = reports < 64;
++     if (reports_left) ++reports;
++@@ -4451,6 +4527,7 @@
++         if (!ps5_uniform_page( page, VPROT_COMMITTED ) ||
++             !host_prot_matches( host_prot_pages( page, host_page_size ), PROT_NONE )) continue;
++         if (__wine_ps5_save_closed( page )) break;
+++        ps5_closed_saved += host_page_size;
++         ps5_saved_pages = TRUE;
++     }
++ }

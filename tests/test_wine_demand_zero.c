@@ -43,7 +43,7 @@ static SIZE_T free_pool = 10ull << 30;
 static SIZE_T largest_extent = ~(SIZE_T)0;
 static SIZE_T clean_pool, recount_base, reclaim_spent;
 static unsigned int recount_calls, recovery_budget;
-static int competing;
+static int competing, force_recount;
 SIZE_T __wine_ps5_file_emergency(SIZE_T n)
 {
     SIZE_T amount = n < clean_pool ? n : clean_pool;
@@ -57,6 +57,7 @@ SIZE_T __wine_ps5_pool_recount(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
     *extent = 65536;
     ++recount_calls;
     assert(n > 0);
+    if (!force_recount) return free_pool;
     if (competing) return recount_base;
     return recount_base + reclaim_spent + (budget - recovery_budget) * (SIZE_T)host_page_size;
 }
@@ -254,6 +255,7 @@ static void test_quiet_interval(struct file_view *view)
     ps5_in = ps5_out = ps5_backoff_ns = ps5_fault_errors = 0;
     ps5_slow_streak = ps5_next_feedback = ps5_next_restore = 0;
     ps5_check_ns = ps5_idle_debt = ps5_deadline_ns = 0;
+    ps5_pressure_next = 0;
     model_len = view->size = (SIZE_T)MODEL_PAGES * p;
     free_pool = 3500 * mib;
     set_page_vprot(start, model_len, PS5_ZERO_RW);
@@ -413,6 +415,15 @@ static void test_verified_recovery(void)
     __wine_ps5_gpu_budget(request);
     assert(ps5_out && ps5_depth < 4096 && live[0] && !ps5_urgent_out);
     assert(ps5_zero_prepare(start, 8192 * page) && ps5_in == ps5_out);
+    /* An initially truncated 8 MiB free sample must not force a write
+     * if walking the remaining native extents finds a full 32 MiB. */
+    force_recount = 1;
+    recount_calls = 0;
+    free_pool = 8 * mib;
+    recount_base = request + 2 * mib;
+    recovery_budget = budget;
+    __wine_ps5_gpu_budget(request);
+    assert(recount_calls == 1 && budget == recovery_budget && ps5_out == ps5_in);
     /* Refusal with both observed direct prefixes. Clean memory alone
      * can cover either shortfall. No private write is needed here. */
     recovery_budget = budget;
@@ -424,6 +435,14 @@ static void test_verified_recovery(void)
         assert(__wine_ps5_gpu_recover(request) && errno == EDOM);
         assert(recount_calls == 2 && reclaim_spent <= 16 * mib && recovery_budget == budget);
     }
+    /* R89 had 10 MiB free in aggregate for a failed 8 MiB allocation.
+     * The count alone could not make a 2 MiB physical boundary usable. */
+    recount_base = 10 * mib;
+    clean_pool = 16 * mib;
+    reclaim_spent = 0;
+    assert(__wine_ps5_gpu_recover(8 * mib));
+    assert(reclaim_spent == 2 * mib && budget == recovery_budget);
+    recount_base = 20643840;
     /* A concurrent allocator can consume a verified release. Do not
      * count a nominal eviction as a successful physical recovery. */
     ps5_recent_count = ps5_depth = 0;
@@ -439,9 +458,34 @@ static void test_verified_recovery(void)
     assert(!__wine_ps5_gpu_recover(request) && !recount_calls);
     ps5_foreground = 0;
     assert(!__wine_ps5_gpu_recover(0) && !recount_calls);
+    force_recount = 0;
     largest_extent = ~(SIZE_T)0;
     model_clock = 0;
     puts("Wine physical recovery passed two actual deficits, pinned ranges, competition and backoff");
+}
+
+static void test_vm_service_time(void)
+{
+    const SIZE_T mib = 1u << 20, pool = 12288 * mib;
+    const ULONG64 now = 10000000000ULL;
+    ps5_in = 0;
+    ps5_gpu_seen = now;
+    assert(ps5_pressure_target(pool, 32 * mib, 1499 * mib, now) == 1499 * mib);
+    ps5_in = 512;
+    ps5_slow_streak = 0;
+    assert(ps5_pressure_target(pool, 32 * mib, 1499 * mib, now) == 96 * mib);
+    ps5_slow_streak = 2;
+    assert(ps5_pressure_target(pool, 32 * mib, 1499 * mib, now) == 48 * mib);
+    assert(ps5_pressure_target(pool, 32 * mib, 1499 * mib, now + 3000000000ULL) == 16 * mib);
+    ps5_pressure_charge(now, now + 2000000, 48 * mib);
+    assert(!ps5_pressure_due(now + 23999999));
+    assert(ps5_pressure_due(now + 24000000));
+    ps5_pressure_charge(now, now + 2000000, 16 * mib);
+    assert(!ps5_pressure_due(now + 13999999));
+    assert(ps5_pressure_due(now + 14000000));
+    ps5_pressure_next = ps5_gpu_seen = ps5_pressure_ns = ps5_pressure_skips = 0;
+    ps5_slow_streak = ps5_in = 0;
+    puts("Wine pressure: shared service budget, active and idle ceilings passed");
 }
 
 int main(void)
@@ -640,6 +684,7 @@ int main(void)
     test_shared_pool_bursts(&view);
     test_refault_isolation();
     test_verified_recovery();
+    test_vm_service_time();
     test_quiet_interval(&view);
     puts("Wine demand-zero passed cross-leaf preparation, budgets, retry, guard and 16 concurrent imports");
     return 0;
