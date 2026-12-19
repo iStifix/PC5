@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 05:00:00 +0700
+Subject: [PATCH] Wine: route mandatory fresh page faults through budgeted anonymous backing
+
+Preserve the direct reserve for restores. Publish only a validated fresh gap,
+keep it pinned and account each physical mapping once.
+---
+diff --git a/wine/patches/1219-pc5-cpu-flexible-touch.patch b/wine/patches/1219-pc5-cpu-flexible-touch.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1219-pc5-cpu-flexible-touch.patch
+@@ -0,0 +1,47 @@
++Subject: [PATCH] Wine: route mandatory fresh page faults through budgeted anonymous backing
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4420,6 +4420,7 @@
++ static int ps5_zero_fill( char *page, SIZE_T limit )
++ {
++     SIZE_T bytes = host_page_size, span;
+++    int backing;
++     unsigned char *entry = host_prot_entry( (UINT_PTR)page / host_page_size, 0 );
++     if (!entry || (*entry != PS5_ZERO_PENDING && *entry != PS5_ZERO_SAVED)) return 0;
++     if (!ps5_first_touch_rw( page )) return -1;
++@@ -4437,14 +4438,29 @@
++     while (bytes < limit && ps5_zero_pending( page + bytes ) &&
++            ps5_first_touch_rw( page + bytes ))
++         bytes += host_page_size;
++-    if (__wine_ps5_zero_commit( page, bytes ))
+++    backing = __wine_ps5_zero_commit( page, bytes );
+++    if (backing < 0)
++     {
++         ps5_touch_pages = 1;
++         ps5_touch_left = 32;
++-        if (bytes == host_page_size || __wine_ps5_zero_commit( page, host_page_size )) return -1;
+++        if (bytes == host_page_size) return -1;
++         bytes = host_page_size;
++-    }
++-    else if (ps5_touch_left && bytes == span && !--ps5_touch_left)
+++        if ((backing = __wine_ps5_zero_commit( page, bytes )) < 0) return -1;
+++    }
+++    if (backing > 0)
+++    {
+++        UINT_PTR va = (UINT_PTR)page;
+++        UINT_PTR *slot = &ps5_retry_tags[(va >> 14) & 4095];
+++        /* Exclude non-direct backing from the eviction queues and
+++         * direct-consumption estimator. Retain the normal peer cookie. */
+++        *entry = PS5_ZERO_PINNED;
+++        *slot = va | ((*slot + 1) & 0x3fff);
+++        ps5_touch_pages = 1;
+++        ps5_touch_left = 32;
+++        ps5_check_ns = 0;
+++        return 0;
+++    }
+++    if (ps5_touch_left && bytes == span && !--ps5_touch_left)
++     {
++         ps5_touch_pages *= 2;
++         if (ps5_touch_pages < 16) ps5_touch_left = 8;
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -635,10 +635,13 @@
+     if (publish(address, bytes, contents, &offset, &d->stats)) goto done;
+     /* publish maps the validated gap and updates statistics only. */
+     add_run_at(d, (PwWineDmemRun){address, bytes, offset}, i);
+-    note_backed(d, address, bytes, 1);
+-    status = 0;
++    /* The kernel zeroes a flexible anonymous page at publication.
++     * It has no direct offset, cannot be spilled as DMEM and must not
++     * charge direct usage. Report this distinction to the VM owner. */
++    if (offset != PW_WINE_DMEM_CALLER) note_backed(d, address, bytes, 1);
++    status = offset == PW_WINE_DMEM_CALLER;
+ done:
+-    if (status) d->stats.failures++;
++    if (status < 0) d->stats.failures++;
+     unlock(d);
+     return status;
+ }
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -800,7 +800,7 @@
+ enum { FAULT_PAGES = 64 };
+ static struct {
+     int64_t offsets[FAULT_PAGES];
+-    unsigned count, closing, used_zero, used_load, missed;
++    unsigned count, closing, used_zero, used_load, missed, flexible;
+ } fault_bank;
+ 
+ extern int pw_wine_dmem_try_service(PwWineDmem *, void (*)(PwWineDmemStats *));
+@@ -909,13 +909,18 @@
+         !sceKernelAvailableFlexibleMemorySize(&flex)) {
+         /* A single existing title-loop sample, never the signal handler.
+          * Stop refilling long before the measured extent can run out. */
+-        if (largest >= (64u << 20) && pool >= (1u << 30))
++        /* A fragmented pool may never coalesce to 64 MiB. Once the
++         * bank has actually been used, a verified 2 MiB extent covers
++         * the 128 KiB refill batch without requiring defragmentation. */
++        if (pool >= (1u << 30) && (largest >= (64u << 20) ||
++            (largest >= (2u << 20) && (CACHE_GET(fault_bank.used_zero) || CACHE_GET(fault_bank.used_load)))))
+             __wine_ps5_fault_refill();
+         fprintf(stderr, "wine-ps5: pool direct_kib=%zu largest_kib=%zu flex_kib=%zu dmem_kib=%llu file_kib=%llu"
+-                " reserve_kib=%u drawn_zero=%u drawn_load=%u empty=%u\n",
++                " reserve_kib=%u drawn_zero=%u drawn_load=%u empty=%u flex_zero=%u\n",
+                 pool >> 10, largest >> 10, flex >> 10, (unsigned long long)(d->backed_bytes >> 10),
+                 (unsigned long long)(CACHE_GET(cache_bytes) >> 10), CACHE_GET(fault_bank.count) * (PAGE >> 10),
+-                CACHE_GET(fault_bank.used_zero), CACHE_GET(fault_bank.used_load), CACHE_GET(fault_bank.missed));
++                CACHE_GET(fault_bank.used_zero), CACHE_GET(fault_bank.used_load), CACHE_GET(fault_bank.missed),
++                CACHE_GET(fault_bank.flexible));
+     }
+ #else
+     (void)d;
+@@ -1044,8 +1049,26 @@
+     rc = sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset);
+     if (rc) {
+         zero_note(ZERO_ALLOC, address, bytes, protection, rc);
+-        if (closed || bytes != PAGE || ((unsigned)rc != 0x80020023u && (unsigned)rc != 0x8002000cu) ||
+-            !fault_draw(offset, contents != NULL)) return -1;
++        if (closed || bytes != PAGE || ((unsigned)rc != 0x80020023u && (unsigned)rc != 0x8002000cu))
++            return -1;
++#if defined(__PROSPERO__) || defined(PC5_TEST_FLEX)
++        /* Only fresh demand-zero backing can become visible immediately.
++         * Restores still need an inaccessible alias until the entire
++         * verified snapshot has been copied. Keep the direct reserve for
++         * those first and for a last resort when flex is also scarce. */
++        if (!contents && dmem.map_gap && !CACHE_GET(fault_bank.closing)) {
++            extern int sceKernelAvailableFlexibleMemorySize(size_t *);
++            size_t available = 0;
++            if (!sceKernelAvailableFlexibleMemorySize(&available) && available >= (96u << 20) + PAGE &&
++                !dmem.map_gap(address, PAGE, CPU_READ_WRITE)) {
++                *offset = PW_WINE_DMEM_CALLER;
++                stats->maps++;
++                __atomic_store_n(&fault_bank.flexible, CACHE_GET(fault_bank.flexible) + 1, __ATOMIC_RELAXED);
++                return 0;
++            }
++        }
++#endif
++        if (!fault_draw(offset, contents != NULL)) return -1;
+     } else stats->allocations++;
+     zero_pending.offset = *offset;
+     zero_pending.bytes = bytes;
+@@ -1124,7 +1147,7 @@
+     if (result <= -2 && result >= -5)
+         zero_note((enum zero_stage)(-result - 1), va, bytes, 0, result);
+     errno = saved;
+-    return result ? -1 : 0;
++    return result < 0 ? -1 : result;
+ }
+ 
+ int __wine_ps5_zero_commit(void *addr, size_t bytes)

@@ -7,6 +7,7 @@
 #define __real_open open
 #define __real_close close
 #define __real_unlink unlink
+#define PC5_TEST_FLEX 1
 #include "pw_wine_dmem_ps5.c"
 
 enum { BANK_PAGES = 64, PAGES = BANK_PAGES + 8, RAW_BYTES = (PAGES + 1) * PAGE };
@@ -14,6 +15,15 @@ enum { OK = 0, ALIAS_FAIL, RESERVE_FAIL, UNMAP_FAIL, RELEASE_FAIL, TARGET_FAIL }
 static unsigned char occupied[PAGES], snapshot[PAGE], *base, *alias;
 static int physical, fault, pages, late_store, discard, allocation_error;
 static unsigned closed_maps, probes;
+static size_t flex_available;
+static int flex_query_error;
+
+int sceKernelAvailableFlexibleMemorySize(size_t *bytes)
+{
+    assert(dmem.lock);
+    *bytes = flex_available;
+    return flex_query_error;
+}
 
 int sceKernelReserveVirtualRange(void **p, size_t bytes, int flags, size_t alignment)
 {
@@ -116,6 +126,89 @@ static void cycle(unsigned index, int cleanup_error)
     assert(dmem.run_count == 1 && dmem.stats.backed_bytes == 5 * PAGE);
 }
 
+static int reject_gap(uintptr_t address, size_t bytes, unsigned protection)
+{
+    assert(dmem.lock && address == (uintptr_t)base && bytes == PAGE && protection == CPU_READ_WRITE);
+    return -1;
+}
+
+static void test_flex_gates(void)
+{
+    const size_t minimum = (96u << 20) + PAGE;
+    assert(!fault_bank.count && !pages && !dmem.run_count);
+    allocation_error = (int)0x8002000c;
+    flex_available = minimum;
+    assert(!dmem.map_gap && __wine_ps5_zero_commit(base, PAGE) == -1);
+    dmem.map_gap = reject_gap;
+    assert(__wine_ps5_zero_commit(base, PAGE) == -1);
+    dmem.map_gap = map_flexible_gap;
+    flex_query_error = -1;
+    assert(__wine_ps5_zero_commit(base, PAGE) == -1);
+    flex_query_error = 0;
+    flex_available = minimum - 1;
+    assert(__wine_ps5_zero_commit(base, PAGE) == -1);
+    flex_available = minimum;
+    assert(__wine_ps5_zero_commit(base, 2 * PAGE) == -1);
+    assert(__wine_ps5_closed_restore(base, snapshot) == -1);
+    assert(__wine_ps5_restore_commit(base, snapshot, PAGE) == -1);
+    allocation_error = (int)0x8002000d;
+    assert(__wine_ps5_zero_commit(base, PAGE) == -1);
+    assert(!dmem.run_count && !dmem.stats.backed_bytes && !pages && !alias && !zero_pending.bytes);
+    allocation_error = 0;
+    flex_available = 0;
+}
+
+static void test_flex_burst(void)
+{
+    enum { COUNT = BANK_PAGES + 3, MID = COUNT / 2 };
+    unsigned char *first = base + PAGE, *last = first + COUNT * PAGE;
+    assert(fault_bank.count == BANK_PAGES && pages == BANK_PAGES && !dmem.run_count);
+    dmem.map_gap = map_flexible_gap;
+    /* Consecutive zero pages between two independent direct allocations. */
+    assert(!__wine_ps5_zero_commit(base, PAGE) && !__wine_ps5_zero_commit(last, PAGE));
+    memset(base, 0xca, PAGE);
+    memset(last, 0xfe, PAGE);
+    flex_available = (96u << 20) + COUNT * PAGE;
+    PwWineDmemStats before = dmem.stats;
+    for (unsigned i = 0; i < COUNT; ++i) {
+        unsigned char *p = first + i * PAGE;
+        allocation_error = (int)((i & 1) ? 0x8002000cu : 0x80020023u);
+        errno = EDOM;
+        assert(__wine_ps5_zero_commit(p, PAGE) == 1 && errno == EDOM);
+        for (unsigned j = 0; j < PAGE; ++j) assert(!p[j]);
+        memset(p, i + 1, PAGE);
+        flex_available -= PAGE;
+    }
+    assert(fault_bank.count == BANK_PAGES && pages == BANK_PAGES + 2);
+    assert(dmem.stats.allocations == before.allocations && dmem.stats.releases == before.releases);
+    assert(dmem.stats.failures == before.failures && dmem.stats.maps == before.maps + COUNT);
+    assert(dmem.stats.backed_bytes == 2 * PAGE && dmem.run_count == 3);
+    assert(dmem.runs[1].offset == PW_WINE_DMEM_CALLER && dmem.runs[1].bytes == COUNT * PAGE);
+    assert(!pw_wine_dmem_backed(&dmem, (uintptr_t)first, COUNT * PAGE));
+    assert(!__wine_ps5_can_defer(first, COUNT * PAGE));
+    flex_available += PAGE;
+    assert(__wine_ps5_zero_commit(first, PAGE) == -1);
+    assert(__wine_ps5_spill_commit(first, snapshot) == -1);
+    assert(__wine_ps5_discard_private(first) == -1);
+    assert(!pw_wine_dmem_protect(&dmem, (uintptr_t)first, COUNT * PAGE, PROT_READ));
+    assert(!pw_wine_dmem_protect(&dmem, (uintptr_t)first, COUNT * PAGE, CPU_READ_WRITE));
+    unsigned char *mid = first + MID * PAGE;
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)mid, PAGE, 0) && dmem.run_count == 4);
+    assert(__wine_ps5_zero_commit(mid, PAGE) == 1 && dmem.run_count == 3);
+    for (unsigned i = 0; i < COUNT; ++i)
+        for (unsigned j = 0; j < PAGE; ++j)
+            assert(first[i * PAGE + j] == (i == MID ? 0 : i + 1));
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)first, COUNT * PAGE, 0));
+    assert(dmem.stats.releases == before.releases && dmem.run_count == 2);
+    for (unsigned j = 0; j < PAGE; ++j) assert(base[j] == 0xca && last[j] == 0xfe);
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, PAGES * PAGE, 0));
+    assert(!dmem.run_count && !dmem.stats.backed_bytes && pages == BANK_PAGES);
+    assert(fault_bank.count == BANK_PAGES && !alias && !zero_pending.bytes);
+    allocation_error = 0;
+    flex_available = 0;
+    puts("Wine first touch: 67 flexible pages, direct boundaries, partial release and intact reserve passed");
+}
+
 static void test_fault_bank(void)
 {
     const int again = (int)0x80020023, no_memory = (int)0x8002000c;
@@ -129,6 +222,7 @@ static void test_fault_bank(void)
         assert((int)fault_bank.count == i && pages == i && !dmem.stats.backed_bytes);
     }
     __wine_ps5_fault_refill();
+    test_flex_burst();
     assert(!__wine_ps5_zero_commit(last, PAGE));
     assert(fault_bank.count == BANK_PAGES && pages == BANK_PAGES + 1);
     assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)last, PAGE, 0));
@@ -293,6 +387,7 @@ int main(int argc, char **argv)
         assert(!base[2 * PAGE + i] && base[5 * PAGE + i] == 0xc9);
     assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, 8 * PAGE, 0));
     assert(!pages && !alias && !dmem.run_count && !dmem.stats.backed_bytes);
+    test_flex_gates();
     test_fault_bank();
     assert(!munmap(raw, RAW_BYTES) && !close(physical));
     puts("Wine private spill passed final store, split, delayed cleanup, 100 cycles and fault bank recovery");

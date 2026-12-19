@@ -59,10 +59,11 @@ class Probe(unittest.TestCase):
     def test_native_faults_and_owner_samples(self):
         lock = "WINE 0134:err:sync: wait timed out in thread 0134, blocked by 0028, retrying"
         parked = "wine-ps5: parked tid4=.........R"
-        result = summarize("wine-ps5: pool reserve_kib=1008 drawn_zero=0 drawn_load=1 empty=0",
+        result = summarize("wine-ps5: pool reserve_kib=1008 drawn_zero=0 drawn_load=1 empty=0 flex_zero=67",
                            "wine-ps5: page_failure tid=00af page=0x123456 pc=0xabcdef restore=1",
                            "wine-ps5: terminate tid=0028 code=0xc0000006 final=0", parked, lock)
         self.assertEqual(result["last"]["pool"]["drawn_load"], 1)
+        self.assertEqual(result["last"]["pool"]["flex_zero"], 67)
         self.assertEqual(result["page_failures"][0]["tid"], "00af")
         self.assertEqual(result["terminating"][0]["code"], 0xc0000006)
         self.assertNotIn("page", result["page_failures"][0])

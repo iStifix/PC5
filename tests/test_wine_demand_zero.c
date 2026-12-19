@@ -26,7 +26,7 @@ static char *const start = (char *)((UINT_PTR)0x240000000ULL - LENGTH / 2);
 static const UINT_PTR user_space_limit = 1ull << 46;
 static unsigned char guest[MODEL_PAGES], contents[MODEL_PAGES], live[MODEL_PAGES];
 static SIZE_T model_len = LENGTH;
-static unsigned attempts, budget = PAGES, max_pages = 16;
+static unsigned attempts, budget = PAGES, max_pages = 16, flex_pages;
 static int force_exec_prot, use_kernel_writewatch, reserved = 1, loader, pressure, can_defer = 1;
 static int server_private_ready(void) { return loader; }
 static BOOL ps5_saved_pages;
@@ -188,6 +188,13 @@ int __wine_ps5_zero_commit(void *p, size_t n)
     unsigned i = index_for(p), pages = n / host_page_size;
     assert(pages && pages <= 16 && i + pages <= PAGES && !(n & host_page_mask));
     ++attempts;
+    if (!budget && pages == 1 && flex_pages) {
+        --flex_pages;
+        assert(!live[i] && guest[i] == PS5_ZERO_RW);
+        live[i] = 1;
+        contents[i] = 0;
+        return 1;
+    }
     if (pages > budget || pages > max_pages) return -1;
     budget -= pages;
     while (pages--) {
@@ -581,6 +588,42 @@ static void test_uma_accounting(void)
     puts("Wine shared pool counted clean releases, 50 spare pages and concurrent CPU publications");
 }
 
+static void test_recovery_after_stale_hints(void)
+{
+    const SIZE_T mib = 1u << 20, p = host_page_size;
+    const SIZE_T request = 32 * mib;
+    model_clock = 20000000000ULL;
+    ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+    ps5_fault_errors = ps5_urgent_out = ps5_cooldown = 0;
+    ps5_out = ps5_next_feedback = ps5_in = ps5_next_restore = 0;
+    force_recount = 1;
+    recovery_budget = budget;
+    recount_base = 11911168;
+    clean_pool = 10747904;
+    reclaim_spent = 0;
+    host_prot_record(start, p, PS5_ZERO_PINNED);
+    for (unsigned i = 0; i < 40000; ++i) ps5_queue_page(start);
+    for (unsigned i = 1; i <= 2048; ++i) {
+        assert(live[i] && !was_saved[i]);
+        host_prot_record(start + i * p, p, PS5_ZERO_READY);
+        ps5_queue_page(start + i * p);
+    }
+    unsigned before = batches;
+    assert(__wine_ps5_gpu_recover(request));
+    assert(ps5_out && live[0] && !ps5_urgent_out && ps5_depth >= 512);
+    assert(reclaim_spent == 10747904 && recount_base + reclaim_spent + ps5_out * p >= 36 * mib);
+    assert(batches - before <= 32 && !batch_open);
+    assert(ps5_zero_prepare(start, 2049 * p) && ps5_in == ps5_out);
+    ps5_depth = ps5_recent_count = 0;
+    reclaim_spent = 0;
+    assert(!__wine_ps5_gpu_recover(request));
+    clean_pool = 16 * mib;
+    assert(__wine_ps5_gpu_recover(16 * mib));
+    force_recount = 0;
+    model_clock = 0;
+    puts("Wine R93 post-refusal budget recovered beyond 40000 stale hints and admitted a different request");
+}
+
 static void test_vm_service_time(void)
 {
     const SIZE_T mib = 1u << 20, pool = 12288 * mib;
@@ -687,6 +730,26 @@ int main(void)
     guest[5] = PS5_ZERO_RW;
     subpages(start + 5 * page)[3] = PS5_ZERO_RW;
     test_adaptive_touch();
+    {
+        const void *last = NULL, *pc = NULL;
+        unsigned depth = ps5_depth, old_budget = budget;
+        ULONG64 filled = zero_filled;
+        char *at = start + 16 * page;
+        budget = 0;
+        flex_pages = 2;
+        assert(!ps5_zero_fill(at, 4 * page));
+        assert(ps5_zero_peer(at, start, &last, &pc));
+        assert(!ps5_zero_peer(at, start, &last, &pc));
+        assert(!ps5_zero_fill(at + page, page));
+        assert(!flex_pages && ps5_depth == depth && zero_filled == filled);
+        assert(*host_prot_entry((UINT_PTR)at >> 14, 0) == PS5_ZERO_PINNED);
+        assert(!ps5_candidates(&view, at, 2 * page, 1));
+        live[16] = live[17] = 0;
+        host_prot_record(at, 2 * page, PS5_ZERO_PENDING);
+        ps5_touch_left = 0;
+        ps5_touch_pages = 16;
+        budget = old_budget;
+    }
     pthread_t threads[16];
     before = attempts;
     for (unsigned i = 0; i < 16; ++i) assert(!pthread_create(&threads[i], NULL, prepare, start + 80 * page));
@@ -803,6 +866,7 @@ int main(void)
     test_refault_isolation();
     test_verified_recovery();
     test_uma_accounting();
+    test_recovery_after_stale_hints();
     test_vm_service_time();
     test_quiet_interval(&view);
     puts("Wine demand-zero passed cross-leaf preparation, budgets, retry, guard and 16 concurrent imports");

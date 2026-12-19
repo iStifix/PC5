@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 05:00:00 +0700
+Subject: [PATCH] ntdll: bound post-refusal scans by queue population and elapsed time
+
+Do not mistake stale addresses for failed eviction. A different request or
+new physical progress can proceed during the short retry backoff.
+---
+diff --git a/wine/patches/1220-pc5-gpu-recovery-scan.patch b/wine/patches/1220-pc5-gpu-recovery-scan.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1220-pc5-gpu-recovery-scan.patch
+@@ -0,0 +1,106 @@
++Subject: [PATCH] ntdll: bound post-refusal scans by queue population and elapsed time
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3847,10 +3847,10 @@
++                                     BOOL urgent )
++ {
++     unsigned int taken = 0;
+++    BOOL opened = FALSE;
++     *examined = 0;
++     if (ps5_walking) return 0;
++     ps5_walking = 1;
++-    __wine_ps5_batch_begin();
++     while (taken < pages && *examined < 8 * PS5_CLUSTER &&
++            (ps5_depth > keep || (urgent && ps5_recent_count > PS5_HOT_KEEP)))
++     {
++@@ -3878,6 +3878,12 @@
++         if (!ps5_first_touch_rw( page ) || !(view = find_view( page, host_page_size )) ||
++             !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
++             (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED))) continue;
+++        /* A scan of stale publication hints must not touch SSD state. */
+++        if (!opened)
+++        {
+++            __wine_ps5_batch_begin();
+++            opened = TRUE;
+++        }
++         if (__wine_ps5_save_rw( page ))
++         {
++             if (hot) ps5_protect_refault( page );
++@@ -3891,8 +3897,8 @@
++         ++taken;
++     }
++     /* The store owns a resident copy after any failed or short write.
++-     * Flush every exit, including a partial cluster and an empty scan. */
++-    if (__wine_ps5_batch_end()) ++ps5_fault_errors;
+++     * Finish any started batch, including one whose first save failed. */
+++    if (opened && __wine_ps5_batch_end()) ++ps5_fault_errors;
++     ps5_walking = 0;
++     ps5_out += taken;
++     ps5_scanned += *examined;
++@@ -4326,17 +4332,19 @@
++ {
++     sigset_t sigset;
++     static unsigned int reports;
++-    static ULONG64 retry_after;
+++    static ULONG64 retry_after, retry_out;
+++    static SIZE_T retry_bytes;
++     ULONG64 start, now, deadline, hot, errors, restored, filled, consumed = 0;
++     SIZE_T pool, extent = 0, before, after, clean = 0, moved = 0, target, margin;
++-    unsigned int scanned = 0, reports_left, empty = 0;
+++    unsigned int scanned = 0, reports_left, scan_limit;
++     int saved = errno, retry = 0;
++     if (!bytes || bytes > ((ULONG64)1 << 36) || !server_private_ready() ||
++         __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return 0;
++     start = ps5_uma_now();
++     if (!start) goto done;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-    if (ps5_walking || ps5_foreground || start < retry_after) goto unlock;
+++    if (ps5_walking || ps5_foreground ||
+++        (start < retry_after && retry_bytes == bytes && retry_out == ps5_out)) goto unlock;
++     margin = bytes / 8;
++     if (margin < (2u << 20)) margin = 2u << 20;
++     if (margin > (16u << 20)) margin = 16u << 20;
++@@ -4355,10 +4363,16 @@
++      * Avoid charging the full request or repeating unchanged placement. */
++     if (before >= bytes && extent < bytes) target = before + margin;
++     if (before < target) clean = __wine_ps5_file_emergency( target - before );
+++    /* These FIFOs contain hints, not a count of eligible pages. A single
+++     * abandoned range can occupy tens of thousands of consecutive slots.
+++     * Limit the search to the initial population and the real deadline.
+++     * Never chase newly produced hints or loop on a failed save. */
+++    scan_limit = (ps5_depth > 512 ? ps5_depth - 512 : 0) +
+++                 (ps5_recent_count > PS5_HOT_KEEP ? ps5_recent_count - PS5_HOT_KEEP : 0);
++     /* Releasing clean cache alone can satisfy the shortfall with a
++      * healthy margin. Do not start an SSD batch for the last fraction. */
++     while ((moved || before + clean < target - margin / 2) &&
++-           before + clean + moved < target + consumed && scanned < 16384 &&
+++           before + clean + moved < target + consumed && scanned < scan_limit &&
++            (ps5_depth > 512 || ps5_recent_count > PS5_HOT_KEEP))
++     {
++         unsigned int count, n;
++@@ -4370,8 +4384,7 @@
++         n = ps5_take_batch( pages < PS5_CLUSTER ? pages : PS5_CLUSTER, 512, &count, TRUE );
++         scanned += count;
++         moved += n * host_page_size;
++-        if (n) empty = 0;
++-        else if (!count || ++empty >= 16) break;
+++        if (!count) break;
++         if (ps5_fault_errors != errors || before + clean + moved >= target + consumed) break;
++         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++@@ -4388,7 +4401,12 @@
++     retry = pool && after >= bytes && (clean || moved || before < bytes) &&
++             ps5_fault_errors == errors && !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE );
++     if (now && (clean || moved)) ps5_pressure_next = now + 32000000;
++-    if (!retry && now) retry_after = now + 50000000;
+++    if (!retry && now)
+++    {
+++        retry_after = now + 50000000;
+++        retry_bytes = bytes;
+++        retry_out = ps5_out;
+++    }
++     reports_left = reports < 64;
++     if (reports_left) ++reports;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );

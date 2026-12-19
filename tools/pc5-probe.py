@@ -45,7 +45,7 @@ GAUGES = {
     "pthread": ("attempts", "active", "attr_bad", "create_bad"),
     "pthread_failure": ("stage", "rc", "active"),
     "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib",
-             "reserve_kib", "drawn_zero", "drawn_load", "empty"),
+             "reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
     "memory": ("flexible_free", "dmem", "dmem_peak", "runs", "runs_peak", "runs_max",
                "runs_full", "dmem_failures", "heap", "heap_dmem", "heap_spill"),
     "pulse": ("available_kib", "goal_kib", "hints", "hot_hints", "hot_out", "saved_kib", "worst_us"),
