@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Write consecutive private pages as one bounded batch
+
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -9,6 +9,7 @@
+ #include <stdint.h>
+ #include <unistd.h>
+ #include <stdio.h>
++#include <string.h>
+
+ extern int __real_open(const char *, int, ...);
+ extern int __real_close(int);
+@@ -23,7 +24,19 @@
+ /* Only the VM owner writes. Telemetry reads without taking that lock. */
+ #define PRIVATE_TICK(counter) __atomic_store_n(&(counter), __atomic_load_n(&(counter), __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED)
+
+-static int pc5_disk_write(unsigned slot, const void *page)
++#include "pw_page_codec.h"
++
++enum { PC5_BATCH_PAGES = 32 };
++/* The VM owner serializes capture, readback and slot reuse. An outstanding
++ * bit means this copy, not the file, is authoritative. A short pwrite
++ * retains the entire affected run including any successfully written prefix. */
++static struct {
++    unsigned active, failed, base;
++    uint32_t mask;
++    unsigned char pages[PC5_BATCH_PAGES][PC5_CODEC_BYTES] __attribute__((aligned(16384)));
++} pc5_batch;
++
++static int pc5_write_run(unsigned slot, const void *page, unsigned count)
+ {
+     if (pc5_swap_fd < 0) {
+         /* One private descriptor for the process. Never overwrite a file
+@@ -36,13 +49,64 @@
+         }
+         pc5_swap_fd = fd;
+     }
+-    if (pwrite(pc5_swap_fd, page, 16384, (off_t)slot * 16384) != 16384) return -1;
+-    PRIVATE_TICK(private_writes);
++    size_t bytes = (size_t)count * PC5_CODEC_BYTES;
++    if (pwrite(pc5_swap_fd, page, bytes, (off_t)slot * PC5_CODEC_BYTES) != (ssize_t)bytes) return -1;
++    /* Preserve the existing telemetry unit of physical pages written. */
++    __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
++                     __ATOMIC_RELAXED);
++    return 0;
++}
++
++static int pc5_batch_flush(void)
++{
++    if (pc5_batch.failed) return -1;
++    while (pc5_batch.mask) {
++        unsigned first = __builtin_ctz(pc5_batch.mask), count = 1;
++        uint32_t mask = UINT32_C(1) << first;
++        while (first + count < PC5_BATCH_PAGES &&
++               (pc5_batch.mask & (UINT32_C(1) << (first + count))))
++            mask |= UINT32_C(1) << (first + count++);
++        if (pc5_write_run(pc5_batch.base + first, pc5_batch.pages[first], count)) {
++            pc5_batch.failed = 1;
++            PRIVATE_TICK(private_errors);
++            return -1;
++        }
++        pc5_batch.mask &= ~mask;
++    }
++    return 0;
++}
++
++void __wine_ps5_batch_begin(void)
++{
++    pc5_batch.active = 1;
++}
++
++int __wine_ps5_batch_end(void)
++{
++    int saved = errno;
++    pc5_batch.active = 0;
++    int status = pc5_batch_flush();
++    errno = saved;
++    return status;
++}
++
++static int pc5_disk_write(unsigned slot, const void *page)
++{
++    if (!pc5_batch.active) return pc5_write_run(slot, page, 1);
++    unsigned i = slot - pc5_batch.base;
++    if (i >= PC5_BATCH_PAGES || (pc5_batch.mask & (UINT32_C(1) << i))) return -1;
++    memcpy(pc5_batch.pages[i], page, PC5_CODEC_BYTES);
++    pc5_batch.mask |= UINT32_C(1) << i;
+     return 0;
+ }
+
+ static int pc5_disk_read(unsigned slot, void *page)
+ {
++    unsigned i = slot - pc5_batch.base;
++    if (i < PC5_BATCH_PAGES && (pc5_batch.mask & (UINT32_C(1) << i))) {
++        memcpy(page, pc5_batch.pages[i], PC5_CODEC_BYTES);
++        return 0;
++    }
+     if (pc5_swap_fd < 0 || pread(pc5_swap_fd, page, 16384, (off_t)slot * 16384) != 16384) return -1;
+     PRIVATE_TICK(private_reads);
+     return 0;
+@@ -53,8 +117,24 @@
+ static int pc5_save_private(void *addr, unsigned kind)
+ {
+     int saved = errno;
++    if (pc5_batch.failed || (pc5_batch.active && kind != PC5_KIND_RW)) return -1;
+     unsigned char *buf = pc5_store_begin((uintptr_t)addr, kind);
+     if (!buf) return -1;
++    if (pc5_batch.active) {
++        unsigned slot = pc5_store.records[pc5_store.pending - 1].first - 1;
++        /* Flush before detaching any new page. Ascending fresh slots and
++         * descending runs returned by a LIFO free list can both coalesce. */
++        if (pc5_batch.mask && slot - pc5_batch.base >= PC5_BATCH_PAGES && pc5_batch_flush()) {
++            pc5_store_cancel((uintptr_t)addr);
++            errno = saved;
++            return -1;
++        }
++        if (!pc5_batch.mask) {
++            unsigned next = pc5_store.disk.head;
++            pc5_batch.base = next && next == slot && slot >= PC5_BATCH_PAGES - 1 ?
++                             slot - (PC5_BATCH_PAGES - 1) : slot;
++        }
++    }
+     if (kind == PC5_KIND_RW ? __wine_ps5_spill_commit(addr, buf) : __wine_ps5_closed_spill(addr, buf)) {
+         pc5_store_cancel((uintptr_t)addr);
+         errno = saved;
+@@ -88,6 +168,24 @@
+     }
+ }
+
++/* Remove a buffered copy only after restoration, or an explicit VM
++ * discard. Never let a slot reused by another page see stale bytes. */
++static void pc5_drop_private(uintptr_t addr)
++{
++    if (pc5_batch.mask) {
++        uint32_t *link = pc5_store_find(addr);
++        if (link && *link) {
++            const struct pc5_page_record *r = &pc5_store.records[*link - 1];
++            unsigned i = r->first - 1 - pc5_batch.base;
++            if (r->length == PC5_CODEC_BYTES && i < PC5_BATCH_PAGES) {
++                pc5_batch.mask &= ~(UINT32_C(1) << i);
++                if (!pc5_batch.mask) pc5_batch.failed = 0;
++            }
++        }
++    }
++    pc5_store_drop(addr);
++}
++
+ static int pc5_restore_private(uintptr_t addr, unsigned kind)
+ {
+     const unsigned char *buf = pc5_store_load(addr);
+@@ -97,7 +195,7 @@
+         return -1;
+     }
+     PRIVATE_TICK(private_restores);
+-    pc5_store_drop(addr);
++    pc5_drop_private(addr);
+     return 0;
+ }
+
+@@ -109,7 +207,7 @@
+     if (r->kind != PC5_KIND_RW || r->length == PC5_STORE_BUSY) return -1;
+     int saved = errno, status = 0;
+     if (restore) status = pc5_restore_private(addr, PC5_KIND_RW);
+-    else pc5_store_drop(addr);
++    else pc5_drop_private(addr);
+     pc5_close_if_idle();
+     errno = saved;
+     return status;
+@@ -131,7 +229,7 @@
+     if (op == 3) return 1;
+     if (op == 4) return r->kind == PC5_KIND_RW;
+     if (op == 2) {
+-        pc5_store_drop(r->addr);
++        pc5_drop_private(r->addr);
+         return 0;
+     }
+     if (r->kind != PC5_KIND_CLOSED) return 0;

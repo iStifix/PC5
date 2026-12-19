@@ -11,10 +11,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { LEN = 16384, N = 8 };
+enum { LEN = 16384, N = 48 };
 static unsigned char source[N][LEN], restored[N][LEN], closed[N];
 static uintptr_t address[N];
 static unsigned opens, closes, unlinks, spills, restores;
+static size_t last_write;
+static unsigned write_calls;
+static int fail_write;
 static int deny_open, deny_unlink, short_write, fail_spill = -1, fail_restore = -1;
 static char name[128];
 
@@ -49,8 +52,12 @@ static ssize_t write_record(int fd, const void *p, size_t size, off_t offset)
 {
     struct stat st;
     assert(!fstat(fd, &st) && !st.st_nlink && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
-    assert(size == LEN && offset >= 0 && offset < (off_t)LEN * 262144 && !(offset % LEN));
-    return pwrite(fd, p, short_write ? 97 : size, offset);
+    assert(size && size <= 32 * LEN && !(size % LEN));
+    assert(offset >= 0 && offset + (off_t)size <= (off_t)LEN * 262144 && !(offset % LEN));
+    ++write_calls;
+    last_write = size;
+    if (fail_write) { errno = ENOSPC; return -1; }
+    return pwrite(fd, p, short_write ? (size > LEN ? LEN + 97 : 97) : size, offset);
 }
 static unsigned index_of(const void *addr)
 {
@@ -256,6 +263,94 @@ static void read_write(void)
     empty();
 }
 
+static void fresh_batch(void)
+{
+    empty();
+    assert(!pc5_batch.active && !pc5_batch.mask && !pc5_batch.failed);
+    memset(&pc5_store.disk, 0, sizeof(pc5_store.disk));
+    write_calls = 0;
+    last_write = 0;
+    errno = EDOM;
+    __wine_ps5_batch_begin();
+}
+static void save_rw(unsigned i)
+{
+    errno = EDOM;
+    assert(!__wine_ps5_save_rw((void *)address[i]) && errno == EDOM);
+    assert(closed[i] && visit(address[i], LEN, 4));
+}
+static void load_rw(unsigned i)
+{
+    errno = EDOM;
+    assert(!__wine_ps5_load_rw((void *)address[i]) && errno == EDOM);
+    assert(!closed[i] && !memcmp(source[i], restored[i], LEN));
+}
+static void batched_io(void)
+{
+    fresh_batch();
+    assert(!__wine_ps5_batch_end() && !write_calls);
+    fresh_batch();
+    uint64_t count = private_writes;
+    for (unsigned i = 3; i < 35; ++i) save_rw(i);
+    assert(!write_calls);
+    save_rw(35);
+    assert(write_calls == 1 && last_write == 32 * LEN);
+    assert(!__wine_ps5_batch_end() && errno == EDOM);
+    assert(write_calls == 2 && last_write == LEN && private_writes - count == 33);
+    for (unsigned i = 3; i <= 35; ++i) load_rw(i);
+    empty();
+    /* Slots returned in ascending order are handed back in reverse. */
+    write_calls = 0;
+    __wine_ps5_batch_begin();
+    for (unsigned i = 3; i < 35; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_end() && write_calls == 1 && last_write == 32 * LEN);
+    for (unsigned i = 3; i < 35; ++i) load_rw(i);
+
+    /* Remove two interior records without flushing or reading stale
+     * bytes, reuse one slot, then flush the two remaining runs. */
+    fresh_batch();
+    for (unsigned i = 3; i < 10; ++i) save_rw(i);
+    load_rw(5);
+    assert(!visit(address[7], LEN, 2));
+    closed[7] = 0;
+    save_rw(12);
+    assert(!write_calls && !__wine_ps5_batch_end() && write_calls == 2);
+    for (unsigned i = 3; i < 10; ++i) if (closed[i]) load_rw(i);
+    load_rw(12);
+    empty();
+    for (int partial = 0; partial < 2; ++partial) {
+        fresh_batch();
+        count = private_reads;
+        for (unsigned i = 3; i < 35; ++i) save_rw(i);
+        short_write = partial;
+        fail_write = !partial;
+        if (partial) {
+            /* Failure on a full batch must not capture the next page. */
+            assert(__wine_ps5_save_rw((void *)address[35]) == -1 && !closed[35]);
+        }
+        assert(__wine_ps5_batch_end() == -1 && write_calls == 1);
+        assert(pc5_batch.failed && pc5_batch.mask == UINT32_MAX);
+        short_write = fail_write = 0;
+        assert(__wine_ps5_save_rw((void *)address[35]) == -1);
+        assert(__wine_ps5_save_closed((void *)address[1]) == -1);
+        fail_restore = 3;
+        assert(__wine_ps5_load_rw((void *)address[3]) == -1);
+        fail_restore = -1;
+        pc5_batch.pages[0][LEN - 1] ^= 0x80;
+        assert(__wine_ps5_load_rw((void *)address[3]) == -1);
+        pc5_batch.pages[0][LEN - 1] ^= 0x80;
+        for (unsigned i = 35; i-- > 4;) load_rw(i);
+        assert(pc5_batch.failed && !pc5_store.pending && private_reads == count);
+        assert(__wine_ps5_save_rw((void *)address[35]) == -1);
+        load_rw(3);
+        assert(!pc5_batch.failed && !pc5_batch.mask && private_reads == count);
+        save_rw(35);
+        assert(write_calls == 2 && last_write == LEN);
+        load_rw(35);
+        empty();
+    }
+}
+
 int main(void)
 {
     char directory[] = "/tmp/pc5-store-XXXXXX";
@@ -272,6 +367,7 @@ int main(void)
     large_range();
     assert(private_errors && private_saves == private_restores + 1 && unlinks + 1 == closes);
     read_write();
+    batched_io();
     assert(!rmdir(directory));
     puts("Wine private store: real unlinked I/O, CRC, short reads/writes, range retry and reuse passed");
 }
