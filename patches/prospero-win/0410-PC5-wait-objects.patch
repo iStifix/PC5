@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 05:00:00 +0700
+Subject: [PATCH] Wine: sample live wait classes and retain file mapping failures
+
+Use the existing slow stats path without guest memory access, request changes or logging inside the server lock.
+---
+diff --git a/wine/patches/1217-pc5-wait-objects.patch b/wine/patches/1217-pc5-wait-objects.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1217-pc5-wait-objects.patch
+@@ -0,0 +1,183 @@
++Subject: [PATCH] Wine: sample live wait classes and retain file mapping failures
++
++diff --git a/server/thread.c b/server/thread.c
++--- a/server/thread.c
+++++ b/server/thread.c
++@@ -1145,6 +1145,57 @@
++ }
++ 
++ /* build the thread wait structure */
+++#ifdef WINE_INPROCESS_SERVER
+++/* Diagnostic snapshot for the title. One nonblocking attempt outside
+++ * guest request dispatch. Copy only type codes, never object pointers.
+++ * All object references belong to this live wait under the server lock. */
+++static char pc5_wait_class( const struct thread *thread, const struct object *obj )
+++{
+++    const struct type_descr *type = obj->ops->type;
+++    if (obj == (const struct object *)thread->queue) return 'Q';
+++    if (obj == (const struct object *)thread->completion_wait || type == &completion_type) return 'I';
+++    if (type == &event_type) return 'E';
+++    if (type == &mutex_type) return 'M';
+++    if (type == &semaphore_type) return 'S';
+++    if (type == &thread_type) return 'T';
+++    if (type == &process_type) return 'P';
+++    if (type == &timer_type) return 'D';
+++    if (type == &keyed_event_type) return 'K';
+++    if (type == &file_type) return 'F';
+++    return 'O';
+++}
+++
+++DECLSPEC_EXPORT int pw_wineserver_wait_snapshot( char *out, unsigned int capacity )
+++{
+++    const struct thread *thread;
+++    unsigned int i, high = 0;
+++    if (!capacity || !out || !__atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ) ||
+++        pthread_mutex_trylock( &inprocess_server_mutex )) return 0;
+++    if (!current && __atomic_load_n( &inprocess_direct_ok, __ATOMIC_ACQUIRE ))
+++    {
+++        LIST_FOR_EACH_ENTRY( thread, &thread_list, struct thread, entry )
+++        {
+++            const struct thread_wait *w = thread->wait;
+++            unsigned int idx = (thread->id >> 2) - 1;
+++            char kind = 'Z';
+++            if (!w || idx >= capacity || (thread->id & 3)) continue;
+++            for (i = 0; i < (unsigned int)w->count; ++i)
+++            {
+++                char c = pc5_wait_class( thread, w->queues[i].obj );
+++                if (c == 'Q') { kind = i || w->count > 1 ? 'W' : 'Q'; break; }
+++                if (!i) kind = c;
+++                else if (c != kind) kind = 'X';
+++            }
+++            if (w->when != TIMEOUT_INFINITE) kind += 'a' - 'A';
+++            out[idx] = kind;
+++            if (high < idx + 1) high = idx + 1;
+++        }
+++    }
+++    pthread_mutex_unlock( &inprocess_server_mutex );
+++    return high;
+++}
+++#endif
+++
++ /* WINE_PS5_WAIT_WATCHDOG: every two seconds, report what each thread waits
++  * on in the server and its message queue's state. A few lines every two
++  * seconds, so it barely changes the timing it is there to explain. */
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -310,6 +310,22 @@
++ /* the in-process server runs some requests on the calling thread */
++ static int (*call_server_direct)( unsigned int tid, client_ptr_t teb, struct __server_request_info *req );
++ static int (*try_empty_alert)( unsigned int tid, client_ptr_t teb );
+++#ifdef __PROSPERO__
+++static int (*ps5_wait_snapshot)( char *, unsigned int );
+++
+++void ps5_report_server_objects(void)
+++{
+++    int (*query)( char *, unsigned int ) = __atomic_load_n( &ps5_wait_snapshot, __ATOMIC_ACQUIRE );
+++    char codes[257];
+++    int count;
+++    if (!query) return;
+++    memset( codes, '.', sizeof(codes) );
+++    count = query( codes, sizeof(codes) - 1 );
+++    if (count <= 0 || (unsigned int)count >= sizeof(codes)) return;
+++    codes[count] = 0;
+++    fprintf( stderr, "wine-ps5: objects tid4=%s\n", codes );
+++}
+++#endif
++ /* server_init_process_done precedes PE process_attach. Keep the original
++  * file transport until the initial thread returns from LdrInitializeThunk.
++  * Worker thread starts and unrelated exception continuations cannot arm it. */
++@@ -2301,6 +2317,11 @@
++     p = getenv( "WINE_PS5_SERVER_DIRECT" );
++     if (!p || strcmp( p, "0" )) call_server_direct = dlsym( module, "pw_wineserver_call_direct" );
++     if (call_server_direct) try_empty_alert = dlsym( module, "pw_wineserver_try_empty_alert" );
+++#ifdef __PROSPERO__
+++    if (call_server_direct)
+++        __atomic_store_n( &ps5_wait_snapshot, (int (*)(char *, unsigned int))dlsym( module, "pw_wineserver_wait_snapshot" ),
+++                          __ATOMIC_RELEASE );
+++#endif
++     if (call_server_direct) alloc_local_handle = dlsym( module, "pw_wineserver_alloc_file_handle_v1" );
++     if (call_server_direct) get_local_fd = dlsym( module, "pw_wineserver_get_handle_fd_v1" );
++     if (call_server_direct && server_mutex_switch_enabled( "WINE_PS5_MUTEX_FAST", "pw_mutex_fast", 0 ))
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -441,7 +441,7 @@
++ static struct
++ {
++     ULONG_PTR page, pc;
++-    unsigned int tid, ready, printed, restored;
+++    unsigned int tid, ready, printed, restored, file, cause;
++ } ps5_page_loss[8];
++ static unsigned int ps5_lost_pages;
++ 
++@@ -452,9 +452,9 @@
++     {
++         if (!__atomic_load_n( &ps5_page_loss[i].ready, __ATOMIC_ACQUIRE ) ||
++             __atomic_exchange_n( &ps5_page_loss[i].printed, 1, __ATOMIC_RELAXED )) continue;
++-        fprintf( stderr, "wine-ps5: page_failure tid=%04x page=%#llx pc=%#llx restore=%u\n", ps5_page_loss[i].tid,
+++        fprintf( stderr, "wine-ps5: page_failure tid=%04x page=%#llx pc=%#llx restore=%u file=%u cause=%#x\n", ps5_page_loss[i].tid,
++                  (unsigned long long)ps5_page_loss[i].page, (unsigned long long)ps5_page_loss[i].pc,
++-                 ps5_page_loss[i].restored );
+++                 ps5_page_loss[i].restored, ps5_page_loss[i].file, ps5_page_loss[i].cause );
++     }
++ }
++ #endif
++@@ -467,7 +467,9 @@
++     if (out && count == 16)
++     {
++         extern void ps5_report_wait_stats(void);
+++        extern void ps5_report_server_objects(void);
++         ps5_report_wait_stats();
+++        ps5_report_server_objects();
++         ps5_report_page_loss();
++     }
++ #endif
++@@ -6017,7 +6019,14 @@
++ #endif
++     {
++         res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
+++#ifdef __PROSPERO__
+++        /* A failed final protection must not publish a writable fallback
+++         * as a read-only file view. delete_view releases the mapping. */
+++        if (res == STATUS_SUCCESS && mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 ))
+++            res = STATUS_NO_MEMORY;
+++#else
++         if (res == STATUS_SUCCESS) mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
+++#endif
++     }
++     if (res == STATUS_SUCCESS)
++     {
++@@ -7448,6 +7457,7 @@
++                 ps5_page_loss[i].pc = (ULONG_PTR)rec->ExceptionAddress;
++                 ps5_page_loss[i].tid = data->tid;
++                 ps5_page_loss[i].restored = !ps5_zero_pending( page );
+++                ps5_page_loss[i].cause = STATUS_NO_MEMORY;
++                 __atomic_store_n( &ps5_page_loss[i].ready, 1, __ATOMIC_RELEASE );
++             }
++             errno = saved_errno;
++@@ -7463,6 +7473,7 @@
++         if (view && (view->file_cache || view->growing_file))
++         {
++             NTSTATUS cause = STATUS_IO_DEVICE_ERROR;
+++            unsigned int kind = view->growing_file ? 2 : 1;
++             /* Only immutable private reads can leave virtual_mutex.
++              * Never dereference the saved view after a possible handoff. */
++             if (view->growing_file)
++@@ -7489,6 +7500,16 @@
++                 }
++                 if (fault == -ENOMEM) cause = STATUS_NO_MEMORY;
++                 ret = fault ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
+++            }
+++            if (ret == STATUS_IN_PAGE_ERROR && ps5_lost_pages < ARRAY_SIZE(ps5_page_loss))
+++            {
+++                unsigned int i = ps5_lost_pages++;
+++                ps5_page_loss[i].page = (ULONG_PTR)page;
+++                ps5_page_loss[i].pc = (ULONG_PTR)rec->ExceptionAddress;
+++                ps5_page_loss[i].tid = data->tid;
+++                ps5_page_loss[i].file = kind;
+++                ps5_page_loss[i].cause = cause;
+++                __atomic_store_n( &ps5_page_loss[i].ready, 1, __ATOMIC_RELEASE );
++             }
++             mutex_unlock( &virtual_mutex );
++             rec->ExceptionCode = ret;
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -485,7 +485,7 @@
+     python3 "$root/tools/gen_prx_descriptor.py" "$prx/obj/win32u_desc.c" __wine_unix_lib_init
+     python3 "$root/tools/gen_prx_descriptor.py" "$prx/obj/wineserver_desc.c" \
+         pw_wineserver_connect pw_wine_thread_register pw_wine_thread_unregister pw_wineserver_call_direct pw_wineserver_try_fast_mutex \
+-        pw_wineserver_try_empty_alert \
++        pw_wineserver_try_empty_alert pw_wineserver_wait_snapshot \
+         pw_wine_set_remote_kill \
+         pw_wineserver_mutex_backend \
+         pw_wineserver_sync_backend \

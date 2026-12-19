@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 04:55:00 +0700
+Subject: [PATCH] server: recycle IOCP packets under the server lock
+
+Keep 1024 reusable messages ready without a heap call, preserve overflow
+semantics and report actual exhaustion in the server.
+---
+diff --git a/wine/patches/1216-server-completion-pool.patch b/wine/patches/1216-server-completion-pool.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1216-server-completion-pool.patch
+@@ -0,0 +1,139 @@
++Subject: [PATCH] server: recycle IOCP packets under the server lock
++
++diff --git a/server/completion.c b/server/completion.c
++--- a/server/completion.c
+++++ b/server/completion.c
++@@ -33,7 +33,12 @@
++ #include "object.h"
++ #include "file.h"
++ #include "handle.h"
++-#include "request.h"
+++#include "request.h"
+++#ifdef WINE_INPROCESS_SERVER
+++#include <errno.h>
+++#include <stdint.h>
+++#include <unistd.h>
+++#endif
++ 
++ 
++ static const WCHAR completion_name[] = {'I','o','C','o','m','p','l','e','t','i','o','n'};
++@@ -79,7 +84,64 @@
++     unsigned int        concurrent;
++ };
++ 
++-static void completion_wait_dump( struct object*, int );
+++/* The server lock serializes all direct and ordinary entry points,
+++ * including port and waiter destruction. A dequeued message remains
+++ * owned by its waiter until get_thread_completion or cleanup. Reuse
+++ * the intrusive next pointer only after the message has left its queue.
+++ * A burst beyond the slab still has the ordinary allocator available. */
+++#ifdef WINE_INPROCESS_SERVER
+++enum { PC5_COMPLETION_COUNT = 1024 };
+++static struct comp_msg pc5_completion_pool[PC5_COMPLETION_COUNT] __attribute__((aligned(64)));
+++static struct list *pc5_completion_free;
+++static unsigned int pc5_completion_used, pc5_completion_failures;
+++#endif
+++
+++static inline struct comp_msg *alloc_comp_msg( void )
+++{
+++#ifdef WINE_INPROCESS_SERVER
+++    struct list *entry = pc5_completion_free;
+++    struct comp_msg *msg;
+++
+++    if (entry)
+++    {
+++        pc5_completion_free = entry->next;
+++        return LIST_ENTRY( entry, struct comp_msg, queue_entry );
+++    }
+++    if (pc5_completion_used < PC5_COMPLETION_COUNT) return &pc5_completion_pool[pc5_completion_used++];
+++
+++    if (!(msg = mem_alloc( sizeof(*msg) )))
+++    {
+++        unsigned int count = ++pc5_completion_failures;
+++        if (!(count & (count - 1)))
+++        {
+++            int saved = errno;
+++            char line[96];
+++            int len = snprintf( line, sizeof(line), "wine-ps5: iocp exhausted count=%u\n", count );
+++            if (len > 0 && (size_t)len < sizeof(line)) (void)!write( 2, line, len );
+++            errno = saved;
+++        }
+++    }
+++    return msg;
+++#else
+++    return mem_alloc( sizeof(struct comp_msg) );
+++#endif
+++}
+++
+++static inline void release_comp_msg( struct comp_msg *msg )
+++{
+++#ifdef WINE_INPROCESS_SERVER
+++    if (!msg) return;
+++    if ((uintptr_t)msg - (uintptr_t)pc5_completion_pool < sizeof(pc5_completion_pool))
+++    {
+++        msg->queue_entry.next = pc5_completion_free;
+++        pc5_completion_free = &msg->queue_entry;
+++        return;
+++    }
+++#endif
+++    free( msg );
+++}
+++
+++static void completion_wait_dump( struct object*, int );
++ static int completion_wait_signaled( struct object *obj, struct wait_queue_entry *entry );
++ static void completion_wait_satisfied( struct object *obj, struct wait_queue_entry *entry );
++ static void completion_wait_destroy( struct object * );
++@@ -100,7 +162,7 @@
++ {
++     struct completion_wait *wait = (struct completion_wait *)obj;
++ 
++-    free( wait->msg );
+++    release_comp_msg( wait->msg );
++ }
++ 
++ static void completion_wait_dump( struct object *obj, int verbose )
++@@ -137,7 +199,7 @@
++     msg = LIST_ENTRY( msg_entry, struct comp_msg, queue_entry );
++     --wait->completion->depth;
++     list_remove( &msg->queue_entry );
++-    if (wait->msg) free( wait->msg );
+++    if (wait->msg) release_comp_msg( wait->msg );
++     wait->msg = msg;
++ }
++ 
++@@ -171,7 +233,7 @@
++ 
++     LIST_FOR_EACH_ENTRY_SAFE( tmp, next, &completion->queue, struct comp_msg, queue_entry )
++     {
++-        free( tmp );
+++        release_comp_msg( tmp );
++     }
++ 
++     if (completion->sync) release_object( completion->sync );
++@@ -264,7 +326,7 @@
++ void add_completion( struct completion *completion, apc_param_t ckey, apc_param_t cvalue,
++                      unsigned int status, apc_param_t information )
++ {
++-    struct comp_msg *msg = mem_alloc( sizeof( *msg ) );
+++    struct comp_msg *msg = alloc_comp_msg();
++     struct completion_wait *wait;
++ 
++     if (!msg)
++@@ -366,7 +428,7 @@
++         reply->cvalue = msg->cvalue;
++         reply->status = msg->status;
++         reply->information = msg->information;
++-        free( msg );
+++        release_comp_msg( msg );
++         reply->wait_handle = 0;
++         if (list_empty( &completion->queue )) reset_sync( completion->sync );
++     }
++@@ -389,7 +451,7 @@
++     reply->cvalue = msg->cvalue;
++     reply->status = msg->status;
++     reply->information = msg->information;
++-    free( msg );
+++    release_comp_msg( msg );
++     current->completion_wait->msg = NULL;
++     if (!current->completion_wait->completion) cleanup_thread_completion( current );
++ }

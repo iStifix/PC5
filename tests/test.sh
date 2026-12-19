@@ -97,6 +97,7 @@ if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
         python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
     done
     bash tests/test_wine_dialog_view.sh "$PW/.deps/wine-ps5/source"
+    python3 tests/test_wine_completion_pool.py "$PW/.deps/wine-ps5/source"
     bash tests/test_wine_large_heap.sh "$PW/.deps/wine-ps5/source"
 fi
 if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
