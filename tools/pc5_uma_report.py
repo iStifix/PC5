@@ -35,6 +35,9 @@ def report(stream):
     out = []
     failures = []
     hud = []
+    waits = {}
+    recovery = {}
+    last_pulse = None
     gaps = 0
     previous = 0
     for no, (t, line) in sorted(records.items()):
@@ -68,11 +71,36 @@ def report(stream):
                            f"возвращено {int(row['restored']) / 64:g} МиБ, "
                            f"SSD запись {int(row['disk_out']) / 64:g} МиБ, "
                            f"чтение {int(row['disk_in']) / 64:g} МиБ, ошибки {int(row['errors'])}")
-            elif any(x in line for x in ("UMA request_kib=", "split refused bytes=", "private stage=",
+            elif "UMA pulse " in line:
+                row = fields(line)
+                saved = int(row["saved_kib"])
+                if last_pulse and saved >= last_pulse[1] and t > last_pulse[0]:
+                    rate = (saved - last_pulse[1]) / 1024 / (t - last_pulse[0])
+                    out.append(f"{t:.3f} опережающая выгрузка {rate:.2f} МиБ/с, "
+                               f"максимум {int(row['worst_us']) / 1000:g} мс за проход")
+                else:
+                    out.append(f"{t:.3f} {line}")
+                last_pulse = t, saved
+            elif "UMA request_kib=" in line:
+                row = fields(line)
+                request = int(row["request_kib"])
+                count, saved = recovery.get(request, (0, 0))
+                recovery[request] = count + 1, saved + int(row["saved_kib"])
+                out.append(f"{t:.3f} {line}")
+            elif "wait timed out in thread " in line and "blocked by " in line:
+                target = line.split("blocked by ", 1)[1].split(",")[0].split()[0]
+                waiter = line.split("wait timed out in thread ", 1)[1].split(",")[0]
+                section = line.split(" section ", 1)[-1].split()[0]
+                waits.setdefault((target, section), set()).add(waiter)
+            elif any(x in line for x in ("split refused bytes=", "private stage=",
                                          "direct memory free=", "loading done by=", "session_end ")):
                 out.append(f"{t:.3f} {line}")
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, IndexError):
             out.append(f"Неполная запись seq={no}")
+    for req, (count, saved) in recovery.items():
+        out.append(f"Запросы {req / 1024:g} МиБ, проходов {count}, суммарно выгружено {saved / 1024:g} МиБ")
+    for (target, section), waiters in waits.items():
+        out.append(f"Секция {section}, владелец {target}, тайм-ауты у {len(waiters)} разных потоков")
     for t in failures:
         following = [(sec, n, ns) for sec, n, ns in hud if sec - ns / 1e9 >= t]
         zero = sum(not n for _, n, _ in following)
