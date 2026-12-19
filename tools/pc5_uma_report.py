@@ -38,6 +38,9 @@ def report(stream):
     waits = {}
     recovery = {}
     last_pulse = None
+    last_private = None
+    last_files = None
+    slow = []
     gaps = 0
     previous = 0
     for no, (t, line) in sorted(records.items()):
@@ -65,12 +68,35 @@ def report(stream):
                 n, ns = int(row["presented"]), int(row["elapsed_ns"])
                 if ns > 0 and n >= 0:
                     hud.append((t, n, ns))
+                    if n * 1000000000 < 12 * ns:
+                        slow.append((t, n, ns, int(row.get("gpu", "-1"))))
             elif "wine-ps5: private saved=" in line:
                 row = fields(line)
+                saved, restored = int(row["saved"]), int(row["restored"])
+                if last_private and saved >= last_private[0] and restored >= last_private[1]:
+                    writes, reads = saved - last_private[0], restored - last_private[1]
+                    if writes >= 256 and reads * 4 >= writes * 3:
+                        out.append(f"{t:.3f} за {t-last_private[2]:.2f} с выгружено {writes} страниц, "
+                                   f"восстановлено {reads} (накопленные события разных страниц)")
+                last_private = saved, restored, t
                 out.append(f"{t:.3f} выгружено {int(row['saved']) / 64:g} МиБ, "
                            f"возвращено {int(row['restored']) / 64:g} МиБ, "
                            f"SSD запись {int(row['disk_out']) / 64:g} МиБ, "
                            f"чтение {int(row['disk_in']) / 64:g} МиБ, ошибки {int(row['errors'])}")
+                if "pread_calls" in row:
+                    out.append(f"{t:.3f} фактических pread {int(row['pread_calls'])}, "
+                               f"прочитано {int(row['pread_kib']) / 1024:g} МиБ, "
+                               f"попаданий в окно чтения {int(row['window_hits'])}")
+            elif "PC5 file cache views=" in line:
+                row = fields(line)
+                reads, repeats = int(row["reads"]), int(row["refaults"])
+                if last_files:
+                    delta = reads - last_files[0]
+                    again = repeats - last_files[1]
+                    if delta >= 32 and 2 * again > delta:
+                        out.append(f"{t:.3f} файловый кэш {int(row['resident_kib']) / 1024:g} МиБ, "
+                                   f"повторных чтений {again} из {delta}")
+                last_files = reads, repeats
             elif "UMA pulse " in line:
                 row = fields(line)
                 saved = int(row["saved_kib"])
@@ -81,6 +107,9 @@ def report(stream):
                 else:
                     out.append(f"{t:.3f} {line}")
                 last_pulse = t, saved
+                if "hot_hints" in row:
+                    out.append(f"{t:.3f} записей очереди восстановления {int(row['hot_hints'])}, "
+                               f"срочных повторных выгрузок {int(row['hot_out'])}")
             elif "UMA request_kib=" in line:
                 row = fields(line)
                 request = int(row["request_kib"])
@@ -107,6 +136,13 @@ def report(stream):
         frames = sum(n for _, n, _ in following)
         out.append(f"После отказа t={t:.3f} в полных интервалах HUD получено {frames} кадров, "
                    f"нулевых отчётов {zero} из {len(following)}")
+    if slow:
+        ns = sum(d for _, _, d, _ in slow)
+        frames = sum(n for _, n, _, _ in slow)
+        busy = [(d, gpu) for _, _, d, gpu in slow if 0 <= gpu <= 100]
+        gpu = (f"{sum(d * g for d, g in busy) / sum(d for d, _ in busy):.1f}%" if busy else "нет данных")
+        out.append(f"Ниже 12 FPS в {len(slow)} интервалах HUD, {frames} кадров за "
+                   f"{ns / 1e9:.3f} с, загрузка GPU {gpu}")
     out.append(f"Записей {len(records)}, пропущено номеров {gaps}, отчётов HUD {len(hud)}")
     return out
 
