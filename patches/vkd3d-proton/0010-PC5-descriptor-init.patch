@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 16:00:00 +0700
+Subject: [PATCH] vkd3d: specialize descriptor heap initialization and sample large heaps
+
+Use fixed-size template copies for common strides without changing map
+properties, padding or alias handling. Report only geometry, status and
+the elapsed time spent initializing a bounded sample of large heaps.
+
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -8214,6 +8214,74 @@
+     d3d12_descriptor_heap_GetGPUDescriptorHandleForHeapStart,
+ };
+ 
++/* The immutable device template never aliases the new heap. Repeat its
++ * exact bytes, including any nonzero NULL representation. Do not read
++ * the destination, which may be mapped write-combined. */
++static void vkd3d_pc5_fill_descriptors(uint8_t * restrict dst, const uint8_t * restrict src,
++        size_t stride, uint64_t count)
++{
++    uint64_t i;
++
++#define PC5_FILL_CASE(bytes) \
++    case bytes: \
++    { \
++        typedef uint8_t pc5_word __attribute__((vector_size(16))); \
++        pc5_word value[(bytes) / 16]; \
++        unsigned int j; \
++        if (!count) break; \
++        for (j = 0; j < (bytes) / 16; ++j) \
++            memcpy(&value[j], src + 16 * j, 16); \
++        for (i = 0; i < count; ++i, dst += bytes) \
++            for (j = 0; j < (bytes) / 16; ++j) \
++                memcpy(dst + 16 * j, &value[j], 16); \
++        break; \
++    }
++    switch (stride)
++    {
++        PC5_FILL_CASE(16);
++        PC5_FILL_CASE(32);
++        PC5_FILL_CASE(64);
++        PC5_FILL_CASE(128);
++        default:
++            for (i = 0; i < count; ++i, dst += stride)
++                memcpy(dst, src, stride);
++            break;
++    }
++#undef PC5_FILL_CASE
++}
++
++/* Report the first set's geometry and the entire allocation once per heap.
++ * Keep failures observable after the success sample is exhausted. */
++static uint32_t vkd3d_pc5_descriptor_reports[2];
++
++static uint64_t vkd3d_pc5_descriptor_begin(uint64_t bytes)
++{
++    if (bytes < (16ull << 20) ||
++            vkd3d_atomic_uint32_load_explicit(&vkd3d_pc5_descriptor_reports[0], vkd3d_memory_order_relaxed) >= 32)
++        return 0;
++    return vkd3d_get_current_time_ns();
++}
++
++static void vkd3d_pc5_descriptor_report(const D3D12_DESCRIPTOR_HEAP_DESC *desc,
++        uint64_t count, uint64_t bytes, unsigned int sets, size_t stride, size_t offset,
++        HRESULT status, const char *stage, uint64_t start)
++{
++    unsigned int failed = FAILED(status);
++    uint32_t *reports = &vkd3d_pc5_descriptor_reports[failed];
++    uint64_t end;
++
++    if ((!failed && !start) ||
++            vkd3d_atomic_uint32_load_explicit(reports, vkd3d_memory_order_relaxed) >= 32 ||
++            vkd3d_atomic_uint32_increment(reports, vkd3d_memory_order_relaxed) > 32)
++        return;
++    end = start ? vkd3d_get_current_time_ns() : 0;
++    INFO("PC5 descriptor class=%u flags=%#x count=%u padded=%"PRIu64" sets=%u stride=%"PRIu64
++            " offset=%"PRIu64" bytes=%"PRIu64" stage=%s status=%#x init_us=%"PRIu64"\n",
++            (unsigned int)desc->Type, (unsigned int)desc->Flags, (unsigned int)desc->NumDescriptors,
++            count, sets, (uint64_t)stride, (uint64_t)offset, bytes, stage,
++            (unsigned int)status, end > start ? (end - start) / 1000 : 0);
++}
++
+ static HRESULT d3d12_descriptor_heap_create_descriptor_buffer(struct d3d12_descriptor_heap *descriptor_heap)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &descriptor_heap->device->vk_procs;
+@@ -8224,7 +8292,9 @@
+     VkMemoryPropertyFlags property_flags;
+     VkDeviceSize total_alloc_size = 0;
+     VkDeviceSize descriptor_count;
+-    unsigned int i, j, set_count;
++    unsigned int i, set_count;
++    uint64_t start = 0;
++    const char *stage;
+     VkBufferUsageFlags2KHR usage;
+     VkDeviceSize alloc_size;
+     VkResult vr;
+@@ -8334,10 +8404,12 @@
+         else
+             usage |= VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++        stage = "create";
+         if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device, usage, total_alloc_size,
+                 "descriptor-buffer", &descriptor_heap->descriptor_buffer.vk_buffer)))
+-            return hr;
++            goto report;
+ 
++        stage = "allocate";
+         property_flags = device->memory_info.descriptor_heap_memory_properties;
+ 
+         if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, descriptor_heap->descriptor_buffer.vk_buffer,
+@@ -8346,12 +8418,13 @@
+         {
+             VK_CALL(vkDestroyBuffer(device->vk_device, descriptor_heap->descriptor_buffer.vk_buffer, NULL));
+             descriptor_heap->descriptor_buffer.vk_buffer = VK_NULL_HANDLE;
+-            return hr;
++            goto report;
+         }
+ 
+         descriptor_heap->descriptor_buffer.va =
+                 vkd3d_get_buffer_device_address(device, descriptor_heap->descriptor_buffer.vk_buffer);
+ 
++        stage = "map";
+         if ((vr = VK_CALL(vkMapMemory(device->vk_device,
+                 descriptor_heap->descriptor_buffer.device_allocation.vk_memory,
+                 0, VK_WHOLE_SIZE, 0, (void**)&descriptor_heap->descriptor_buffer.host_allocation))))
+@@ -8359,7 +8432,8 @@
+             ERR("Failed to map descriptor set memory.\n");
+             vkd3d_free_device_memory(device, &descriptor_heap->descriptor_buffer.device_allocation);
+             VK_CALL(vkDestroyBuffer(device->vk_device, descriptor_heap->descriptor_buffer.vk_buffer, NULL));
+-            return hresult_from_vk_result(vr);
++            hr = hresult_from_vk_result(vr);
++            goto report;
+         }
+     }
+     else
+@@ -8370,10 +8444,13 @@
+         if (!descriptor_heap->descriptor_buffer.host_allocation)
+         {
+             ERR("Failed to allocate host descriptor buffer.\n");
+-            return E_OUTOFMEMORY;
++            stage = "host";
++            hr = E_OUTOFMEMORY;
++            goto report;
+         }
+     }
+ 
++    start = vkd3d_pc5_descriptor_begin(total_alloc_size);
+     /* Clear all descriptors with NULL descriptors. Ideally we'd just use memset(),
+      * but NULL descriptors might not be all zero in memory sadly. */
+     for (i = 0; i < set_count; i++)
+@@ -8389,14 +8466,17 @@
+         dst = descriptor_heap->descriptor_buffer.host_allocation + src_null_payload_offsets[i];
+         size = src_null_payload_sizes[i];
+ 
+-        for (j = 0; j < descriptor_count; j++)
+-        {
+-            memcpy(dst, src, size);
+-            dst += size;
+-        }
++        vkd3d_pc5_fill_descriptors(dst, src, size, descriptor_count);
+     }
+ 
+-    return S_OK;
++    stage = "fill";
++    hr = S_OK;
++report:
++    if (start || FAILED(hr))
++        vkd3d_pc5_descriptor_report(&descriptor_heap->desc, descriptor_count, total_alloc_size, set_count,
++                set_count ? src_null_payload_sizes[0] : 0, set_count ? src_null_payload_offsets[0] : 0,
++                hr, stage, start);
++    return hr;
+ }
+ 
+ static HRESULT d3d12_descriptor_heap_create_descriptor_pool(struct d3d12_descriptor_heap *descriptor_heap,

@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 00:45:00 +0700
+Subject: [PATCH] win32u: avoid the keyed-mutex scratch pool on plain submissions
+
+Keep handle translation, synchronization and error propagation on both Submit2 entry points.
+---
+diff --git a/wine/patches/1203-win32u-direct-submit.patch b/wine/patches/1203-win32u-direct-submit.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1203-win32u-direct-submit.patch
+@@ -0,0 +1,120 @@
++Subject: [PATCH] win32u: avoid the keyed-mutex scratch pool on plain submissions
++
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -2441,9 +2441,40 @@
++     return res;
++ }
++ 
++-static VkResult queue_submit( struct vulkan_queue *queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence client_fence, PFN_vkQueueSubmit2 p_vkQueueSubmit2 )
++-{
++-    struct vulkan_fence *fence = client_fence ? vulkan_fence_from_handle( client_fence ) : NULL;
+++/* Only the thunks' writable copies are converted. Nested extensions
+++ * retain the previous diagnostics, checked per element. */
+++static inline void pc5_convert_submit( VkSubmitInfo2 *submit )
+++{
+++    for (uint32_t j = 0; j < submit->commandBufferInfoCount; j++)
+++    {
+++        VkCommandBufferSubmitInfo *command_buffer_infos = (VkCommandBufferSubmitInfo *)submit->pCommandBufferInfos; /* cast away const, chain has been copied in the thunks */
+++        struct vulkan_command_buffer *command_buffer = vulkan_command_buffer_from_handle( command_buffer_infos[j].commandBuffer );
+++        command_buffer_infos[j].commandBuffer = command_buffer->host.command_buffer;
+++        if (command_buffer_infos[j].pNext) FIXME( "Unhandled struct chain\n" );
+++    }
+++
+++    for (uint32_t j = 0; j < submit->waitSemaphoreInfoCount; j++)
+++    {
+++        VkSemaphoreSubmitInfo *semaphore_infos = (VkSemaphoreSubmitInfo *)submit->pWaitSemaphoreInfos; /* cast away const, it has been copied in the thunks */
+++        struct vulkan_semaphore *semaphore = vulkan_semaphore_from_handle( semaphore_infos[j].semaphore );
+++        semaphore_infos[j].semaphore = semaphore->host.semaphore;
+++        if (semaphore_infos[j].pNext) FIXME( "Unhandled struct chain\n" );
+++    }
+++
+++    for (uint32_t j = 0; j < submit->signalSemaphoreInfoCount; j++)
+++    {
+++        VkSemaphoreSubmitInfo *semaphore_infos = (VkSemaphoreSubmitInfo *)submit->pSignalSemaphoreInfos; /* cast away const, it has been copied in the thunks */
+++        struct vulkan_semaphore *semaphore = vulkan_semaphore_from_handle( semaphore_infos[j].semaphore );
+++        semaphore_infos[j].semaphore = semaphore->host.semaphore;
+++        if (semaphore_infos[j].pNext) FIXME( "Unhandled struct chain\n" );
+++    }
+++}
+++
+++#ifdef __PROSPERO__
+++__attribute__((noinline))
+++#endif
+++static VkResult queue_submit_chain( struct vulkan_queue *queue, uint32_t count, const VkSubmitInfo2 *submits, struct vulkan_fence *fence, PFN_vkQueueSubmit2 p_vkQueueSubmit2 )
+++{
++     struct mempool pool = {0};
++     VkResult res;
++ 
++@@ -2452,29 +2483,7 @@
++         VkSubmitInfo2 *submit = (VkSubmitInfo2 *)submits + i; /* cast away const, chain has been copied in the thunks */
++         VkBaseOutStructure **next, *prev = (VkBaseOutStructure *)submit;
++ 
++-        for (uint32_t j = 0; j < submit->commandBufferInfoCount; j++)
++-        {
++-            VkCommandBufferSubmitInfo *command_buffer_infos = (VkCommandBufferSubmitInfo *)submit->pCommandBufferInfos; /* cast away const, chain has been copied in the thunks */
++-            struct vulkan_command_buffer *command_buffer = vulkan_command_buffer_from_handle( command_buffer_infos[j].commandBuffer );
++-            command_buffer_infos[j].commandBuffer = command_buffer->host.command_buffer;
++-            if (command_buffer_infos->pNext) FIXME( "Unhandled struct chain\n" );
++-        }
++-
++-        for (uint32_t j = 0; j < submit->waitSemaphoreInfoCount; j++)
++-        {
++-            VkSemaphoreSubmitInfo *semaphore_infos = (VkSemaphoreSubmitInfo *)submit->pWaitSemaphoreInfos; /* cast away const, it has been copied in the thunks */
++-            struct vulkan_semaphore *semaphore = vulkan_semaphore_from_handle( semaphore_infos[j].semaphore );
++-            semaphore_infos[j].semaphore = semaphore->host.semaphore;
++-            if (semaphore_infos->pNext) FIXME( "Unhandled struct chain\n" );
++-        }
++-
++-        for (uint32_t j = 0; j < submit->signalSemaphoreInfoCount; j++)
++-        {
++-            VkSemaphoreSubmitInfo *semaphore_infos = (VkSemaphoreSubmitInfo *)submit->pSignalSemaphoreInfos; /* cast away const, it has been copied in the thunks */
++-            struct vulkan_semaphore *semaphore = vulkan_semaphore_from_handle( semaphore_infos[j].semaphore );
++-            semaphore_infos[j].semaphore = semaphore->host.semaphore;
++-            if (semaphore_infos->pNext) FIXME( "Unhandled struct chain\n" );
++-        }
+++        pc5_convert_submit( submit );
++ 
++         for (next = &prev->pNext; *next; prev = *next, next = &(*next)->pNext)
++         {
++@@ -2504,6 +2513,21 @@
++     return res;
++ }
++ 
+++static VkResult queue_submit( struct vulkan_queue *queue, uint32_t count, const VkSubmitInfo2 *submits, struct vulkan_fence *fence, PFN_vkQueueSubmit2 p_vkQueueSubmit2 )
+++{
+++#ifdef __PROSPERO__
+++    /* Inspect all chains before mutating any client handle. The usual path
+++     * needs no temporary semaphore storage or keyed-mutex cleanup. */
+++    for (uint32_t i = 0; i < count; ++i)
+++        if (submits[i].pNext) goto chain;
+++    for (uint32_t i = 0; i < count; ++i)
+++        pc5_convert_submit( (VkSubmitInfo2 *)submits + i );
+++    return p_vkQueueSubmit2( queue->host.queue, count, submits, fence ? fence->host.fence : 0 );
+++chain:
+++#endif
+++    return queue_submit_chain( queue, count, submits, fence, p_vkQueueSubmit2 );
+++}
+++
++ static VkResult win32u_vkQueueSubmit2( VkQueue client_queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence client_fence )
++ {
++     struct vulkan_fence *fence = client_fence ? vulkan_fence_from_handle( client_fence ) : NULL;
++@@ -2512,7 +2536,7 @@
++ 
++     TRACE( "queue %p, count %u, submits %p, fence %p\n", queue, count, submits, fence );
++ 
++-    return queue_submit( queue, count, submits, client_fence, device->p_vkQueueSubmit2 );
+++    return queue_submit( queue, count, submits, fence, device->p_vkQueueSubmit2 );
++ }
++ 
++ static VkResult win32u_vkQueueSubmit2KHR( VkQueue client_queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence client_fence )
++@@ -2523,7 +2547,7 @@
++ 
++     TRACE( "queue %p, count %u, submits %p, fence %p\n", queue, count, submits, fence );
++ 
++-    return queue_submit( queue, count, submits, client_fence, device->p_vkQueueSubmit2KHR );
+++    return queue_submit( queue, count, submits, fence, device->p_vkQueueSubmit2KHR );
++ }
++ 
++ static HANDLE create_shared_semaphore_handle( D3DKMT_HANDLE local, const VkExportSemaphoreWin32HandleInfoKHR *info )

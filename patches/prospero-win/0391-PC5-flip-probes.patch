@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 04:15:00 +0700
+Subject: [PATCH] Wine: Report ordered successful flip intervals with production HUD deltas
+
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -291,6 +291,25 @@
+
+ enum { PC5_BUFFERS = 64, PC5_SAMPLES = 1024, PC5_HUD_IMAGE = 2 };
+
++#if PC5_TRACE
++typedef PwPc5Pacing Pc5FlipSample;
++#else
++enum { PC5_FLIP_LIMIT = 144 };
++typedef struct {
++    unsigned count, lost;
++    uint64_t flip_us[PC5_FLIP_LIMIT];
++} Pc5FlipSample;
++#endif
++
++static void pc5_reset_flips(Pc5FlipSample *sample)
++{
++#if PC5_TRACE
++    memset(sample, 0, sizeof(*sample));
++#else
++    sample->count = sample->lost = 0;
++#endif
++}
++
+ static struct {
+     int lock;
+     uint32_t width, height;                 /* the attribute being registered */
+@@ -304,7 +323,10 @@
+     int hud_magnified, hud_magnify_refused;
+     PwPc5HudStats hud_stats;                /* PC5's numbers: the CPU, the temperatures, the memory */
+     uint64_t flips, second_flips, second_at, last_flip;
+-    PwPc5Pacing pacing;
++    /* Only the title loop drains a sample. A flip or a HUD reset can
++     * update the active bank while the other bank is being printed. */
++    unsigned writing;
++    Pc5FlipSample pacing[2];
+ } pc5 = { .shown = -1, .hud_magnified = -1,
+            .hud_stats = { .cpu_percent = -1, .cpu_top_percent = -1, .gpu_percent = -1, .cpu_celsius = -1, .soc_celsius = -1 } };
+
+@@ -328,7 +350,7 @@
+ static uint64_t pc5_now_ns(void)
+ {
+     struct timespec now;
+-    clock_gettime(CLOCK_MONOTONIC, &now);
++    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+     return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+ }
+
+@@ -432,12 +454,31 @@
+
+     if (result == 0) {
+         pc5_lock();
+-#if PC5_TRACE
+-        const uint64_t now = pc5_now_ns();
+-        if (pc5.last_flip && now > pc5.last_flip)
+-            pw_pc5_pacing_note(&pc5.pacing, now - pc5.last_flip);
+-        pc5.last_flip = now;
+-#endif
++#if !PC5_TRACE
++        if (pc5.hud_lines)
++#endif
++        {
++            const uint64_t now = pc5_now_ns();
++            Pc5FlipSample *sample = &pc5.pacing[pc5.writing];
++            if (pc5.last_flip && now > pc5.last_flip) {
++#if PC5_TRACE
++                pw_pc5_pacing_note(sample, now - pc5.last_flip);
++#else
++                if (sample->count < PC5_FLIP_LIMIT)
++                    sample->flip_us[sample->count] = (now - pc5.last_flip) / 1000;
++                else if (sample->count < UINT32_MAX) ++sample->lost;
++                if (sample->count < UINT32_MAX) ++sample->count;
++#endif
++            } else if (!now || pc5.last_flip) {
++                /* A bad clock sample breaks continuity. Reject this
++                 * report in FlipReports without inventing a zero gap. */
++                if (sample->count < UINT32_MAX) {
++                    ++sample->count;
++                    ++sample->lost;
++                }
++            }
++            pc5.last_flip = now;
++        }
+         pc5.shown = buffer_index;
+         pc5.flips++;
+         pc5_unlock();
+@@ -455,7 +496,7 @@
+     pc5_lock();
+     pc5.hud_corner = corner;
+     pc5.second_at = pc5.last_flip = 0;
+-    memset(&pc5.pacing, 0, sizeof(pc5.pacing));
++    pc5_reset_flips(&pc5.pacing[pc5.writing]);
+     pc5.hud_lines = (unsigned)lines & PW_PC5_HUD_FLAGS;
+     pc5_unlock();
+     if (!(lines & PW_PC5_HUD_ALL) && handle >= 0) {
+@@ -502,9 +543,8 @@
+     return percent;
+ }
+
+-#if PC5_TRACE
+-/* One write per line. The zero-based offset lets readers reject partial reports. */
+-static void pc5_log_flips(unsigned hud, const PwPc5Pacing *sample)
++/* One write per line. The zero-based offset lets readers reject partial reports. */
++static void pc5_log_flips(unsigned hud, const Pc5FlipSample *sample)
+ {
+     const unsigned kept = sample->count - sample->lost;
+     enum { per_line = 10 };
+@@ -520,7 +560,6 @@
+         fprintf(stderr, "pw_pc5_hud: flips hud=%u first=%u us=%s\n", hud, first, values);
+     }
+ }
+-#endif
+
+ /* From the title's loop: the overlay, once a second, with the frames shown
+  * since and their average time, the GPU's share of the second, and a line
+@@ -530,9 +569,8 @@
+ {
+     int handle = __atomic_load_n(&videoout_handle, __ATOMIC_ACQUIRE), show = 0, second = 0;
+     PwPc5HudStats stats;
+-#if PC5_TRACE
+-    PwPc5Pacing sample;
+-#else
++    const Pc5FlipSample *sample = NULL;
++#if !PC5_TRACE
+     uint64_t shown = 0, interval = 0;
+ #endif
+     uint64_t now = pc5_now_ns();
+@@ -544,13 +582,12 @@
+     stats.fps = 0;
+     stats.frame_us = 0;
+     {
+-        if (!pc5.second_at) {
+-            pc5.second_at = now;
+-            pc5.second_flips = pc5.flips;
+-#if PC5_TRACE
+-            /* Exclude intervals that ended before the first HUD baseline. */
+-            memset(&pc5.pacing, 0, sizeof(pc5.pacing));
+-#endif
++        if (!pc5.second_at || !now || now < pc5.second_at) {
++            if (!now || now < pc5.second_at) pc5.last_flip = 0;
++            pc5.second_at = now;
++            pc5.second_flips = pc5.flips;
++            /* Exclude intervals that ended before the first HUD baseline. */
++            pc5_reset_flips(&pc5.pacing[pc5.writing]);
+             show = pc5.hud_lines && !pc5.hud_enabled;
+             second = 2;   /* the GPU's time starts being counted */
+         } else if (now - pc5.second_at >= 1000000000u) {
+@@ -562,10 +599,10 @@
+             stats.seconds = ++pc5.hud_seconds;
+             show = pc5.hud_lines != 0;
+             second = 1;
+-#if PC5_TRACE
+-            sample = pc5.pacing;
+-            memset(&pc5.pacing, 0, sizeof(pc5.pacing));
+-#else
++            sample = &pc5.pacing[pc5.writing];
++            pc5.writing ^= 1;
++            pc5_reset_flips(&pc5.pacing[pc5.writing]);
++#if !PC5_TRACE
+             shown = frames;
+             interval = elapsed;
+ #endif
+@@ -591,20 +628,22 @@
+                         "p50_ms=%u p95_ms=%u p99_ms=%u max_us=%u over25=%u over50=%u "
+                         "hud=%u over33=%u flip_count=%u flip_lost=%u%s\n",
+                 stats.fps, (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent, stats.cpu_top_percent,
+-                pw_pc5_pacing_percentile(&sample, 50), pw_pc5_pacing_percentile(&sample, 95),
+-                pw_pc5_pacing_percentile(&sample, 99), sample.max_us, sample.over25, sample.over50,
+-                stats.seconds, sample.over33, sample.count, sample.lost, counters);
+-        pc5_log_flips(stats.seconds, &sample);
++                pw_pc5_pacing_percentile(sample, 50), pw_pc5_pacing_percentile(sample, 95),
++                pw_pc5_pacing_percentile(sample, 99), sample->max_us, sample->over25, sample->over50,
++                stats.seconds, sample->over33, sample->count, sample->lost, counters);
++        pc5_log_flips(stats.seconds, sample);
+     }
+ #else
+     /* Report the existing successful-flip delta outside both display locks.
+      * The exact interval keeps rounding out of multi-second rates. */
+-    if (second == 1 && show)
+-        fprintf(stderr, "pw_pc5_hud: second fps=%u frame_us=%u gpu=%d cpu=%d busiest_cpu=%d "
+-                        "hud=%u presented=%llu elapsed_ns=%llu\n",
+-                stats.fps, (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent,
+-                stats.cpu_top_percent, stats.seconds, (unsigned long long)shown,
+-                (unsigned long long)interval);
++    if (second == 1 && show) {
++        fprintf(stderr, "pw_pc5_hud: second fps=%u frame_us=%u gpu=%d cpu=%d busiest_cpu=%d "
++                        "hud=%u presented=%llu elapsed_ns=%llu flip_count=%u flip_lost=%u\n",
++                stats.fps, (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent,
++                stats.cpu_top_percent, stats.seconds, (unsigned long long)shown,
++                (unsigned long long)interval, sample->count, sample->lost);
++        if (!sample->lost) pc5_log_flips(stats.seconds, sample);
++    }
+ #endif
+     if (show) {
+         cursor_lock();
