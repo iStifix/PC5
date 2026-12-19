@@ -36,6 +36,9 @@ COUNTERS = {
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
 GAUGES = {
+    "timeline": ("created", "freed", "errors"),
+    "pthread": ("attempts", "active", "attr_bad", "create_bad"),
+    "pthread_failure": ("stage", "rc", "active"),
     "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib"),
     "memory": ("flexible_free", "dmem", "dmem_peak", "runs", "runs_peak", "runs_max",
                "runs_full", "dmem_failures", "heap", "heap_dmem", "heap_spill"),
@@ -44,7 +47,7 @@ GAUGES = {
     "swap_io": ("pread_max_us", "pwrite_max_us"),
     "cache": ("resident_kib", "worst_us"),
 }
-MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|allocation|window32=1)|wine-ps5: (swap_io|pool|private|UMA pulse|UMA probe)"
+MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|allocation|window32=1|timeline)|wine-ps5: (swap_io|pool|private|UMA pulse|UMA probe|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 
@@ -149,6 +152,12 @@ def delta(name, rows):
         for key in ("busy", "gap"):
             result[key + "_ms"] = result.pop(key + "_ticks") / 100000
         result["inflight_end"] = rows[-1][1]["submitted"] - rows[-1][1]["completed"]
+    elif name == "swap_io":
+        for op in ("pread", "pwrite"):
+            calls = result[op + "_calls"]
+            if calls:
+                result[op + "_mean_us"] = round(result[op + "_us"] / calls, 2)
+                result[op + "_mean_kib"] = round(result[op + "_bytes"] / (1024 * calls), 2)
     return result
 
 
@@ -176,6 +185,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     pacing = base.get("pacing") or PERF["FlipReports"]()
     prev = after if base and after else new[0] - 1
     first_failure = base.get("first_failure")
+    exhaustion = []
     post_frames = post_ns = 0
     last_hud = base.get("last_hud", -1)
     first_tick = None
@@ -233,6 +243,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             continue
         if PERF["OOM"].search(line):
             oom += 1
+        if b"[ScePthread/System] Internal Memory is running out" in line:
+            exhaustion.append(dict(seq=n, t=round(tick / NS, 6)))
         if b"wait timed out in thread " in line:
             waits += 1
         m = MESSAGE.search(line)
@@ -287,6 +299,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                   oom_text=oom, failed_reports=len(failed), wait_timeouts=waits)
     if failed:
         report.update(failures=failed[-6:])
+    if exhaustion:
+        report.update(pthread_warnings=exhaustion[-6:])
     if first_failure is not None:
         report.update(post_failure_frames=post_frames, post_failure_s=round(post_ns / NS, 3))
     if descriptors:

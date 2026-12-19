@@ -95,6 +95,16 @@ class Probe(unittest.TestCase):
         self.assertNotIn("hwq", summarize(first, second)["deltas"])
         self.assertTrue(summarize(io.format(3), io.format(2))["deltas"]["swap_io"]["reset"])
 
+    def test_system_pool(self):
+        report = summarize("radv/ps5: timeline created=2467 freed=27 errors=0",
+                           "wine-ps5: pthread attempts=14 active=12 attr_bad=0 create_bad=1",
+                           "wine-ps5: pthread_failure stage=3 rc=11 active=12",
+                           "STDOUT [ScePthread/System] Internal Memory is running out.")
+        self.assertEqual(report["last"]["pthread_failure"]["rc"], 11)
+        self.assertEqual(report["last"]["timeline"]["created"], 2467)
+        self.assertEqual(report["last"]["pthread"]["active"], 12)
+        self.assertEqual(report["pthread_warnings"], [dict(seq=4, t=4.125)])
+
     def test_window(self):
         line = "radv/ps5: window32=1 stage={} bytes=16793600 direct={} blocks=5 align=2097152 " \
                "phys_align=16384 pool=12884901888 first=4833280 last=16384 rc=0 unmap=0 us=302"
