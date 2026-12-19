@@ -20,12 +20,14 @@ import runpy
 import subprocess
 import sys
 import time
+import zipfile
 
 PERF = runpy.run_path(str(Path(__file__).with_name("pc5-perf.py")))
 NS = 1_000_000_000
 MAX_BYTES = 16 << 20
 IDENTITY = re.compile(rb"PW_REPORT/1 build=\S+ profile=.+ cycle=(\d+) pid=(\d+) time=(\d+)")
 NAME = re.compile(r"session-([0-7])(?:\.(?:start|previous))?\.log")
+ARCHIVE = re.compile(r"(?:log|issue)-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}_[a-zA-Z0-9_-]{1,160}\.zip")
 COUNTERS = {
     "alive": ("cpu_ms", "blocks_in", "blocks_out"),
     "hwq": ("submitted", "completed", "busy_ticks", "gap_ticks", "stamps", "bad", "gap1", "gap5"),
@@ -55,7 +57,7 @@ NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K
 
 
 def read_file(args, name):
-    if not (NAME.fullmatch(name) or name == "next.txt"):
+    if not (NAME.fullmatch(name) or name == "next.txt" or ARCHIVE.fullmatch(name)):
         raise ValueError("Недопустимое имя")
     maximum = 32 if name == "next.txt" else MAX_BYTES
     if args.local:
@@ -119,6 +121,22 @@ def merge(parts):
 
 
 def snapshot(args):
+    if getattr(args, "archive", None):
+        blob = read_file(args, args.archive)
+        if not blob:
+            raise ValueError("Архив PC5 не найден")
+        try:
+            with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+                parts = [i for i in archive.infolist() if i.filename.endswith(".log")
+                         and "/" not in i.filename and "\\" not in i.filename]
+                if not 1 <= len(parts) <= 3 or sum(i.file_size for i in parts) > MAX_BYTES * 3:
+                    raise ValueError("Некорректный набор частей журнала PC5")
+                identity, records = merge([archive.read(i) for i in parts])
+        except (zipfile.BadZipFile, EOFError, RuntimeError) as exc:
+            raise ValueError("Не удалось прочитать архив PC5") from exc
+        if not identity:
+            raise ValueError("В архиве нет заголовка сеанса")
+        return None, identity, records
     for attempt in range(2):
         slot = select_slot(args)
         stem = f"session-{slot}"
@@ -275,11 +293,15 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 row["stage"] = stage[1].decode("ascii")
             descriptors.append(row)
         if tag == "window32=1":
-            stage = re.search(rb"\bstage=(metadata|reserve|window|deadline|limit|available|allocate|map|misplaced|success)\b", line)
+            stage = re.search(rb"\bstage=(metadata|reserve|window|deadline|limit|available|allocate|map|misplaced|headroom|success)\b", line)
             keys = ("bytes", "direct", "blocks", "align", "phys_align", "pool", "first", "last", "rc", "unmap", "us")
             if stage and all(k in data for k in keys) and 0 <= data["direct"] <= data["bytes"]:
-                windows.append(dict(seq=n, t=round(tick / NS, 6), stage=stage[1].decode("ascii"),
-                                    **{k: data[k] for k in keys}))
+                entry = dict(seq=n, t=round(tick / NS, 6), stage=stage[1].decode("ascii"),
+                             **{k: data[k] for k in keys})
+                for k in ("page_level", "skipped"):
+                    if k in data:
+                        entry[k] = data[k]
+                windows.append(entry)
         if tag == "UMA probe":
             keys = ("bytes", "available", "largest", "query_us", "total_us", "saved_kib", "hot_out")
             if all(data.get(k, -1) >= 0 for k in keys):
@@ -327,6 +349,10 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     if windows:
         report.update(window_reports=len(windows), window_success=sum(w["stage"] == "success" for w in windows),
                       windows=windows[-6:])
+        if any("page_level" in w for w in windows):
+            report.update(window_native_success=sum(w["stage"] == "success" and w.get("page_level") == 1
+                                                    for w in windows),
+                          window_skipped_queries=sum(w.get("skipped", 0) for w in windows))
     if probes:
         report.update(probe_reports=len(probes), max_query_us=max(p["query_us"] for p in probes),
                       max_probe_us=max(p["total_us"] for p in probes), probes=probes[-4:])
@@ -372,11 +398,15 @@ def main(argv=None):
     parser.add_argument("--host", type=ipaddress.IPv4Address, default="10.0.1.93")
     parser.add_argument("--port", type=int, default=2121)
     parser.add_argument("--local", type=Path)
+    parser.add_argument("--archive", help="Имя ZIP-отчёта PC5 в logs на консоли или в каталоге --local")
     parser.add_argument("--samples", type=int, default=1)
     parser.add_argument("--interval", type=float, default=5.0)
     parser.add_argument("--since-t", type=float, help="Начало по времени t, с. Включать только полные интервалы HUD")
     parser.add_argument("--until-t", type=float, help="Конец по времени t, с")
     args = parser.parse_args(argv)
+    if args.archive and (not ARCHIVE.fullmatch(args.archive) or args.samples != 1
+                         or (args.local and not args.local.is_dir())):
+        parser.error("Для архива укажите одно имя отчёта PC5 и один снимок")
     if any(v is not None and not (0 <= v < 1e12) for v in (args.since_t, args.until_t)):
         parser.error("Недопустимая граница времени")
     since = None if args.since_t is None else round(args.since_t * NS)

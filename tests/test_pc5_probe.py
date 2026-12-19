@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "pc5-probe.py"
@@ -30,6 +31,24 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_rotated_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            name = "log-2026-12-20_03-20_sample.zip"
+            args = argparse.Namespace(local=folder, archive=name)
+            with zipfile.ZipFile(folder / name, "w") as archive:
+                archive.writestr("sample.log", ID + rec(2, "last"))
+                archive.writestr("sample.start.log", ID + rec(1, "first") + rec(2, "last"))
+                archive.writestr("about.txt", "private")
+                archive.writestr("attachments/other.log", "unrelated")
+            slot, identity, records = PROBE["snapshot"](args)
+            self.assertIsNone(slot)
+            self.assertEqual(identity, ID.strip())
+            self.assertEqual(sorted(records), [1, 2])
+            args.archive = "../" + name
+            with self.assertRaises(ValueError):
+                PROBE["snapshot"](args)
+
     def test_order_and_generation(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -136,6 +155,11 @@ class Probe(unittest.TestCase):
         self.assertEqual((result["max_query_us"], result["max_probe_us"]), (231, 350))
         self.assertEqual(result["windows"][1]["first"], 4833280)
         self.assertNotIn("PrivateMarker", json.dumps(result))
+        result = summarize(line.format("success", 16793600) + " page_level=1 skipped=608",
+                           line.format("headroom", 16793600) + " page_level=1 skipped=992")
+        self.assertEqual(result["window_reports"], 2)
+        self.assertEqual(result["window_native_success"], 1)
+        self.assertEqual(result["window_skipped_queries"], 1600)
 
     def test_remote_scope(self):
         calls = []
