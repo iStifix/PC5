@@ -1,0 +1,186 @@
+Subject: [PATCH] radv/ps5: preserve flexible headroom and pack emergency page tails
+PC5-Cache-Compatible: yes
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -364,6 +364,46 @@
+    return clean;
+ }
+ 
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++/* An emergency tail may reach the same 16 KiB holes used by a Wine
++ * page-in. Check for a small amount of remaining physical capacity
++ * before publishing it. Only count disjoint ranges. A bounded scan
++ * that cannot prove enough headroom conservatively declines the tail.
++ * This snapshot does not reserve pages against concurrent allocators. */
++static bool
++radv_ps5_page_headroom(int64_t pool, uint64_t start_ns)
++{
++   struct interval { int64_t lo, hi; } stack[32], range = {0, pool};
++   unsigned depth = 0;
++   const uint64_t page = RADV_PS5_PAGE_BYTES;
++   uint64_t left = 32 * page;
++   for (unsigned i = 0; i < 96; ++i) {
++      if (!(i & 15) && radv_ps5_now_ns() - start_ns >= UINT64_C(250000000))
++         return false;
++      int64_t pos = -1;
++      size_t length = 0;
++      if (!sceKernelAvailableDirectMemorySize(range.lo, range.hi, page, &pos, &length) &&
++          pos >= range.lo && pos < range.hi && length >= page && length <= (uint64_t)(range.hi - pos) &&
++          !((pos | length) & (page - 1))) {
++         if (length >= left)
++            return true;
++         left -= length;
++         const int64_t end = pos + (int64_t)length;
++         if (range.hi - end >= (int64_t)page)
++            stack[depth++] = (struct interval){end, range.hi};
++         if (pos - range.lo >= (int64_t)page) {
++            range.hi = pos;
++            continue;
++         }
++      }
++      if (!depth)
++         break;
++      range = stack[--depth];
++   }
++   return false;
++}
++#endif
++
+ /* A buffer of the device-memory region that no one block of direct memory
+  * could hold. The kernel hands out each block in one piece, and when the pool
+  * is split into pieces, enough can be free while no block is that large (a
+@@ -449,7 +489,20 @@
+    const uint64_t prefix = done;
+    const uint64_t step = PS5_KERNEL_DIRECT_ALIGNMENT;
+    uint64_t tail = bytes - done;
+-   bool flexible = !map_failed && tail && radv_ps5_flex_tail(base + done, tail);
++   bool flexible = false;
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++   /* Preserve flexible headroom for later bursts. Try up to 32
++    * direct fragments before considering an all-flexible suffix. */
++   bool page_level = false, flex_checked = false, headroom_failed = false;
++   uint32_t skip_queries = 0, skipped = 0;
++   const uint64_t recovery_ns = radv_ps5_now_ns();
++   if (!map_failed && tail && (alignment != RADV_PS5_LARGE_BYTES || tail <= RADV_PS5_LARGE_BYTES)) {
++      flex_checked = true;
++      flexible = radv_ps5_flex_tail(base + done, tail);
++   }
++#else
++   flexible = !map_failed && tail && radv_ps5_flex_tail(base + done, tail);
++#endif
+    if (!map_failed && !flexible && tail && alignment == RADV_PS5_LARGE_BYTES) {
+ #if defined(__PROSPERO__) || defined(PC5_TEST_ALLOC_CLOCK)
+       const uint64_t start_ns = radv_ps5_now_ns();
+@@ -457,7 +510,11 @@
+       while (tail >= RADV_PS5_PAGE_BYTES && count < RADV_PS5_MAX_BLOCKS) {
+          int64_t start = -1, physical = -1;
+          size_t largest = 0;
+-         const uint64_t physical_align = done ? step : alignment;
++         uint64_t physical_align = done ? step : alignment;
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++         if (page_level)
++            physical_align = RADV_PS5_PAGE_BYTES;
++#endif
+ #if defined(__PROSPERO__) || defined(PC5_TEST_ALLOC_CLOCK)
+          /* Limit extended searches. The time check cannot bound a single
+           * kernel call or the mandatory rollback of acquired extents. */
+@@ -466,12 +523,37 @@
+             break;
+          }
+ #endif
+-         last_rc = sceKernelAvailableDirectMemorySize(0, pool, physical_align, &start, &largest);
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++         /* With one page as the largest extent there is no smaller
++          * candidate. Let the kernel's allocation be the probe. */
++         const bool probed = !skip_queries;
++         if (!probed) {
++            --skip_queries;
++            ++skipped;
++            largest = RADV_PS5_PAGE_BYTES;
++            last_rc = 0;
++         } else
++#endif
++            last_rc = sceKernelAvailableDirectMemorySize(0, pool, physical_align, &start, &largest);
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++         if (!page_level && !flex_checked && (count >= 32 || last_rc || largest < RADV_PS5_PAGE_BYTES)) {
++            flex_checked = true;
++            if (radv_ps5_flex_tail(base + done, tail)) {
++               flexible = true;
++               break;
++            }
++         }
++         if (done && !page_level && ((!last_rc && largest < RADV_PS5_PAGE_BYTES) || (uint32_t)last_rc == 0x8002000cu)) {
++            page_level = true;
++            continue;
++         }
++         if (probed && done && !last_rc && largest == RADV_PS5_PAGE_BYTES)
++            skip_queries = 31;
++#endif
+          if (last_rc || largest < RADV_PS5_PAGE_BYTES || (!done && largest >= bytes))
+             break;
+-         /* Keep each physical start at least 64 KiB aligned. A remaining
+-          * fragment may occupy fewer than four native pages. Map at the
+-          * native page alignment only when needed, as for a sparse bind. */
++         /* The leading VA and physical extent preserve the original
++          * alignment. Use native page alignment only for the suffix. */
+          size = (largest < tail ? largest : tail) / RADV_PS5_PAGE_BYTES * RADV_PS5_PAGE_BYTES;
+          if (count == capacity) {
+             const uint32_t next = capacity < RADV_PS5_MAX_BLOCKS / 4 ? capacity * 4 : RADV_PS5_MAX_BLOCKS;
+@@ -487,8 +569,16 @@
+             capacity = next;
+          }
+          last_rc = sceKernelAllocateDirectMemory(0, pool, size, physical_align, RADV_PS5_DIRECT_TYPE, &physical);
+-         if (last_rc)
++         if (last_rc) {
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++            if (done && !page_level && size == RADV_PS5_PAGE_BYTES && (uint32_t)last_rc == 0x8002000cu) {
++               skip_queries = 0;
++               page_level = true;
++               continue;
++            }
++#endif
+             break;
++         }
+          void *address = base + done;
+          const uint64_t map_align = (done & (step - 1)) ? RADV_PS5_PAGE_BYTES : physical_align;
+          last_rc = sceKernelMapDirectMemory(&address, size, RADV_PS5_PROTECTION, 0, physical, map_align);
+@@ -504,8 +594,15 @@
+          done += size;
+          tail -= size;
+       }
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++      if (!map_failed && !flexible && tail && (done > prefix || !flex_checked))
++         flexible = radv_ps5_flex_tail(base + done, tail);
++      if (page_level && (!tail || flexible))
++         headroom_failed = !radv_ps5_page_headroom(pool, recovery_ns);
++#else
+       if (!map_failed && done > prefix && tail)
+          flexible = radv_ps5_flex_tail(base + done, tail);
++#endif
+    }
+    const uint64_t small = done - prefix;
+    if (flexible) {
+@@ -521,7 +618,21 @@
+          metadata_failed = true;
+       }
+    }
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++   if (page_level || skipped) {
++      static unsigned reports[2];
++      const unsigned failed = done != bytes || blocks == prefix_blocks || headroom_failed;
++      if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) < 32 &&
++          __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) < 32)
++         fprintf(stderr, "radv/ps5: page_tail bytes=%" PRIu64 " blocks=%u page_level=%u skipped=%u"
++                         " reserve_failed=%u failed=%u rc=%#x us=%" PRIu64 "\n",
++                 bytes, count, (unsigned)page_level, skipped, (unsigned)headroom_failed, failed, (unsigned)last_rc,
++                 (radv_ps5_now_ns() - recovery_ns) / 1000);
++   }
++   if (headroom_failed || done != bytes || blocks == prefix_blocks) {
++#else
+    if (done != bytes || blocks == prefix_blocks) {
++#endif
+       if (bytes >= (UINT64_C(1) << 20))
+          fprintf(stderr, "radv/ps5: split refused bytes=%" PRIu64 " direct=%" PRIu64
+                          " blocks=%u map_failed=%d align=%" PRIu64 " first=%zu rc=%#x metadata=%d small=%" PRIu64
