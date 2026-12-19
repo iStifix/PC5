@@ -18,6 +18,9 @@ static unsigned opens, closes, unlinks, spills, restores;
 static size_t last_write;
 static unsigned write_calls;
 static int fail_write;
+static unsigned read_calls, read_ranges;
+static int partial_prefetch, deny_read;
+static uint64_t read_bytes;
 static int deny_open, deny_unlink, short_write, fail_spill = -1, fail_restore = -1;
 static char name[128];
 
@@ -100,9 +103,24 @@ int __wine_ps5_restore_commit(void *addr, const void *contents, size_t bytes)
     return __wine_ps5_closed_restore(addr, contents);
 }
 
+static ssize_t read_record(int fd, void *p, size_t size, off_t offset)
+{
+    assert(size && size <= 8 * LEN && !(size % LEN));
+    assert(offset >= 0 && offset + (off_t)size <= (off_t)LEN * 262144 && !(offset % LEN));
+    ++read_calls;
+    if (size > LEN) ++read_ranges;
+    if (deny_read) { errno = EIO; return -1; }
+    if (partial_prefetch && size > LEN) size = LEN + 71;
+    ssize_t got = pread(fd, p, size, offset);
+    if (got > 0) read_bytes += (size_t)got;
+    return got;
+}
+
 #define pwrite write_record
+#define pread read_record
 #include "pw_wine_private_store.h"
 #undef pwrite
+#undef pread
 
 static int visit(uintptr_t at, size_t size, int op)
 {
@@ -351,6 +369,97 @@ static void batched_io(void)
     }
 }
 
+static void setup_window(void)
+{
+    fresh_batch();
+    for (unsigned i = 3; i < 35; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_end());
+    assert(!pc5_window.valid && !pc5_window.streak);
+}
+static void check_reads(void)
+{
+    assert(private_read_calls == read_calls && private_read_bytes == read_bytes);
+}
+static void read_window(void)
+{
+    for (int direction = -1; direction <= 1; direction += 2) {
+        setup_window();
+        unsigned calls = read_calls;
+        uint64_t bytes = read_bytes, hits = private_read_hits;
+        for (unsigned i = 0; i < 32; ++i) load_rw(direction < 0 ? 34-i : 3+i);
+        assert(read_calls - calls == 6 && private_read_hits - hits == 26);
+        assert(read_bytes - bytes == 32 * LEN);
+        check_reads();
+        empty();
+    }
+
+    setup_window();
+    unsigned ranges = read_ranges;
+    uint64_t before = read_bytes;
+    for (unsigned i = 0; i < 32; ++i) load_rw(3 + 13*i % 32);
+    assert(read_ranges == ranges && read_bytes - before == 32 * LEN);
+    empty();
+
+    /* A shortened read discards the whole window and fetches only the
+     * required page. A failed retry keeps the original store record. */
+    setup_window();
+    load_rw(3);
+    load_rw(4);
+    unsigned calls = read_calls;
+    partial_prefetch = 1;
+    load_rw(5);
+    assert(read_calls == calls + 2 && !pc5_window.valid);
+    partial_prefetch = 0;
+    load_rw(6);
+    load_rw(7);
+    calls = read_calls;
+    deny_read = 1;
+    assert(__wine_ps5_load_rw((void *)address[8]) == -1 && closed[8]);
+    assert(read_calls == calls + 2 && !pc5_window.valid);
+    deny_read = 0;
+    for (unsigned i = 8; i < 35; ++i) load_rw(i);
+    check_reads();
+    empty();
+
+    /* Discard a prefetched record and reuse the exact same physical
+     * slot with new contents, both through a batch and a direct write. */
+    for (unsigned batch = 0; batch <= 1; ++batch) {
+        setup_window();
+        load_rw(3);
+        load_rw(4);
+        load_rw(5);
+        assert(pc5_window.valid & 2);
+        assert(!__wine_ps5_drop_rw((void *)address[6]));
+        closed[6] = 0;
+        assert(!(pc5_window.valid & 2));
+        if (batch) __wine_ps5_batch_begin();
+        save_rw(36);
+        if (batch) assert(!__wine_ps5_batch_end());
+        uint32_t *link = pc5_store_find(address[36]);
+        assert(link && *link && pc5_store.records[*link-1].first == 4);
+        load_rw(36);
+        for (unsigned i = 7; i < 35; ++i) load_rw(i);
+        empty();
+    }
+
+    /* Even a corrupted speculative page cannot escape checksum validation.
+     * Subsequent access rereads the slot, never the corrupted copy. */
+    setup_window();
+    load_rw(3);
+    load_rw(4);
+    load_rw(5);
+    pc5_read_pages[1][LEN-1] ^= 0xa5;
+    calls = read_calls;
+    assert(__wine_ps5_load_rw((void *)address[6]) == -1 && closed[6]);
+    assert(read_calls == calls);
+    load_rw(6);
+    assert(read_calls == calls + 1);
+    for (unsigned i = 7; i < 35; ++i) load_rw(i);
+    check_reads();
+    empty();
+    puts("Private read window: 32 pages in 6 preads in both directions, 32 random reads without extra bytes");
+}
+
 int main(void)
 {
     char directory[] = "/tmp/pc5-store-XXXXXX";
@@ -368,6 +477,7 @@ int main(void)
     assert(private_errors && private_saves == private_restores + 1 && unlinks + 1 == closes);
     read_write();
     batched_io();
+    read_window();
     assert(!rmdir(directory));
     puts("Wine private store: real unlinked I/O, CRC, short reads/writes, range retry and reuse passed");
 }

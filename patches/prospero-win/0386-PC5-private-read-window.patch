@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 19 Dec 2026 02:00:00 +0700
+Subject: [PATCH] Wine: Read contiguous private slots into a short bidirectional window
+
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -21,6 +21,7 @@
+ _Static_assert(sizeof(off_t) >= 8, "private page store requires 64-bit file offsets");
+ static int pc5_swap_fd = -1;
+ static uint64_t private_saves, private_reads, private_writes, private_restores, private_errors;
++static uint64_t private_read_calls, private_read_bytes, private_read_hits;
+ /* Only the VM owner writes. Telemetry reads without taking that lock. */
+ #define PRIVATE_TICK(counter) __atomic_store_n(&(counter), __atomic_load_n(&(counter), __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED)
+
+@@ -36,6 +37,22 @@
+     unsigned char pages[PC5_BATCH_PAGES][PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+ } pc5_batch;
+
++/* A short run of three consecutive disk requests establishes direction.
++ * Window slots are borrowed once. A failed checksum must always fetch
++ * fresh bytes on retry. Do not change any guest VA until its own fault. */
++enum { PC5_READ_PAGES = 8 };
++static unsigned char pc5_read_pages[PC5_READ_PAGES][PC5_CODEC_BYTES] __attribute__((aligned(16384)));
++static struct {
++    unsigned high, base, valid, last, streak;
++    int direction;
++} pc5_window;
++
++static void pc5_invalidate_read(unsigned slot)
++{
++    unsigned i = slot - pc5_window.base;
++    if (i < PC5_READ_PAGES) pc5_window.valid &= ~(1u << i);
++}
++
+ static int pc5_write_run(unsigned slot, const void *page, unsigned count)
+ {
+     if (pc5_swap_fd < 0) {
+@@ -50,7 +67,11 @@
+         pc5_swap_fd = fd;
+     }
+     size_t bytes = (size_t)count * PC5_CODEC_BYTES;
++    /* A failed batch may still have rewritten a prefix. */
++    if (pc5_window.valid)
++        for (unsigned i = 0; i < count; ++i) pc5_invalidate_read(slot + i);
+     if (pwrite(pc5_swap_fd, page, bytes, (off_t)slot * PC5_CODEC_BYTES) != (ssize_t)bytes) return -1;
++    if (slot + count > pc5_window.high) pc5_window.high = slot + count;
+     /* Preserve the existing telemetry unit of physical pages written. */
+     __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
+                      __ATOMIC_RELAXED);
+@@ -92,6 +113,7 @@
+
+ static int pc5_disk_write(unsigned slot, const void *page)
+ {
++    pc5_invalidate_read(slot);
+     if (!pc5_batch.active) return pc5_write_run(slot, page, 1);
+     unsigned i = slot - pc5_batch.base;
+     if (i >= PC5_BATCH_PAGES || (pc5_batch.mask & (UINT32_C(1) << i))) return -1;
+@@ -100,6 +122,17 @@
+     return 0;
+ }
+
++static int pc5_read_run(unsigned first, void *dst, unsigned count)
++{
++    size_t bytes = (size_t)count * PC5_CODEC_BYTES;
++    ssize_t got = pread(pc5_swap_fd, dst, bytes, (off_t)first * PC5_CODEC_BYTES);
++    PRIVATE_TICK(private_read_calls);
++    if (got > 0) __atomic_store_n(&private_read_bytes,
++                                  __atomic_load_n(&private_read_bytes, __ATOMIC_RELAXED) + (uint64_t)got,
++                                  __ATOMIC_RELAXED);
++    return got == (ssize_t)bytes ? 0 : -1;
++}
++
+ static int pc5_disk_read(unsigned slot, void *page)
+ {
+     unsigned i = slot - pc5_batch.base;
+@@ -107,7 +140,43 @@
+         memcpy(page, pc5_batch.pages[i], PC5_CODEC_BYTES);
+         return 0;
+     }
+-    if (pc5_swap_fd < 0 || pread(pc5_swap_fd, page, 16384, (off_t)slot * 16384) != 16384) return -1;
++    if (pc5_swap_fd < 0) return -1;
++    int step = slot == pc5_window.last + 1 ? 1 : slot + 1 == pc5_window.last ? -1 : 0;
++    if (!pc5_window.streak || !step) pc5_window.streak = 1;
++    else if (step != pc5_window.direction) pc5_window.streak = 2;
++    else if (pc5_window.streak < 3) ++pc5_window.streak;
++    pc5_window.direction = step;
++    pc5_window.last = slot;
++
++    i = slot - pc5_window.base;
++    if (i < PC5_READ_PAGES && (pc5_window.valid & (1u << i))) {
++        pc5_invalidate_read(slot);
++        memcpy(page, pc5_read_pages[i], PC5_CODEC_BYTES);
++        PRIVATE_TICK(private_read_hits);
++    } else {
++        unsigned count = 1;
++        if (pc5_window.streak >= 3 && slot < pc5_window.high) {
++            count = step < 0 ? slot + 1 : pc5_window.high - slot;
++            if (count > PC5_READ_PAGES) count = PC5_READ_PAGES;
++        }
++        if (count > 1) {
++            pc5_window.valid = 0;
++            pc5_window.base = step < 0 ? slot + 1 - count : slot;
++            if (!pc5_read_run(pc5_window.base, pc5_read_pages, count)) {
++                i = slot - pc5_window.base;
++                pc5_window.valid = ((1u << count) - 1) & ~(1u << i);
++                memcpy(page, pc5_read_pages[i], PC5_CODEC_BYTES);
++            } else {
++                /* A failed speculative read must not prevent a demand read. */
++                pc5_window.streak = 0;
++                count = 1;
++            }
++        }
++        if (count == 1 && pc5_read_run(slot, page, 1)) {
++            pc5_window.streak = 0;
++            return -1;
++        }
++    }
+     PRIVATE_TICK(private_reads);
+     return 0;
+ }
+@@ -120,8 +189,9 @@
+     if (pc5_batch.failed || (pc5_batch.active && kind != PC5_KIND_RW)) return -1;
+     unsigned char *buf = pc5_store_begin((uintptr_t)addr, kind);
+     if (!buf) return -1;
++    unsigned slot = pc5_store.records[pc5_store.pending - 1].first - 1;
++    pc5_invalidate_read(slot);
+     if (pc5_batch.active) {
+-        unsigned slot = pc5_store.records[pc5_store.pending - 1].first - 1;
+         /* Flush before detaching any new page. Ascending fresh slots and
+          * descending runs returned by a LIFO free list can both coalesce. */
+         if (pc5_batch.mask && slot - pc5_batch.base >= PC5_BATCH_PAGES && pc5_batch_flush()) {
+@@ -165,6 +235,7 @@
+     if (!pc5_store.disk.used && pc5_swap_fd >= 0) {
+         __real_close(pc5_swap_fd);
+         pc5_swap_fd = -1;
++        pc5_window.high = pc5_window.valid = pc5_window.streak = 0;
+     }
+ }
+
+@@ -172,10 +243,11 @@
+  * discard. Never let a slot reused by another page see stale bytes. */
+ static void pc5_drop_private(uintptr_t addr)
+ {
+-    if (pc5_batch.mask) {
++    if (pc5_batch.mask || pc5_window.valid) {
+         uint32_t *link = pc5_store_find(addr);
+         if (link && *link) {
+             const struct pc5_page_record *r = &pc5_store.records[*link - 1];
++            if (r->length == PC5_CODEC_BYTES) pc5_invalidate_read(r->first - 1);
+             unsigned i = r->first - 1 - pc5_batch.base;
+             if (r->length == PC5_CODEC_BYTES && i < PC5_BATCH_PAGES) {
+                 pc5_batch.mask &= ~(UINT32_C(1) << i);
