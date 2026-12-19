@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check PC5 session selection, incremental samples and raw-free output."""
+import argparse
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+TOOL = Path(__file__).resolve().parents[1] / "tools" / "pc5-probe.py"
+PROBE = runpy.run_path(str(TOOL))
+ID = b"PW_REPORT/1 build=abc profile=PrivateMarker cycle=1 pid=8 time=100\n"
+HUD = "WINESERVER pw_pc5_hud: second hud={} presented={} elapsed_ns={} flip_count={} flip_lost={}"
+FLIP = "WINESERVER pw_pc5_hud: flips hud=1 first=0 us=10000,20000,40000"
+QUEUE = "radv/ps5: hwq ns={} submitted={} completed={} busy_ticks={} gap_ticks={} stamps={} bad=0 gap1=2 gap5=1"
+CPU = "radv/ps5: hwcpu ns={} jobs={} words={} parts={} ready_ns={} lock_ns=0 build_ns=100 agc_ns=100"
+
+
+def rec(n, text):
+    return f"REC seq={n} t={n}.125 {text}\n".encode()
+
+
+def summarize(*messages):
+    ident, records = PROBE["merge"]([ID + b"".join(rec(i, m) for i, m in enumerate(messages, 1))])
+    return PROBE["summarize"](6, ident, records)[0]
+
+
+class Probe(unittest.TestCase):
+    def test_order_and_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "next.txt").write_bytes(b"0\n")
+            (folder / "session-7.start.log").write_bytes(ID + rec(1, "PrivateMarker"))
+            (folder / "session-7.previous.log").write_bytes(ID + rec(1, "PrivateMarker") + rec(3, "gap"))
+            (folder / "session-7.log").write_bytes(ID + rec(4, HUD.format(1, 0, 1000000000, 0, 0)) +
+                                                   rec(5, "unfinished")[:-1])
+            output = subprocess.check_output([sys.executable, "-B", TOOL, "--local", folder,
+                                              "--samples", "2", "--interval", "0"], timeout=10)
+            self.assertNotIn(b"PrivateMarker", output)
+            first, second = map(json.loads, output.splitlines())
+            self.assertEqual((first["slot"], first["records"], first["missing"]), (7, 3, 1))
+            self.assertEqual(second["records"], 0)
+            for field in (b"pid=8", b"cycle=1", b"time=100", b"profile=PrivateMarker", b"build=abc"):
+                with self.assertRaises(ValueError):
+                    PROBE["merge"]([ID, ID.replace(field, field + b"9")])
+            with self.assertRaises(ValueError):
+                PROBE["merge"]([ID + rec(1, "one"), ID + rec(1, "different")])
+
+    def test_pacing_and_errors(self):
+        hud = HUD.format(1, 3, 1000000000, 3, 0)
+        error = "radv/ps5: allocation bytes=16777344 type=6 flags=0x342 result=-2"
+        desc = "PC5 descriptor class=0 flags=0x1 count=262144 padded=262145 sets=2 stride=64 " \
+               "offset=64 bytes=16777344 stage=allocate status=0x8007000e init_us=0"
+        result = summarize(hud, FLIP, error, desc, HUD.format(2, 0, 2000000000, 0, 0),
+                           HUD.format(3, 0, 1000000000, 0, 0))
+        self.assertEqual((result["fps"], result["presented"], result["trailing_zero_s"]), (.75, 3, 3))
+        self.assertEqual((result["flip_samples"], result["flip_p50_us"], result["flip_low1_fps"]), (3, 20000, 25))
+        self.assertEqual((result["failed_reports"], result["post_failure_frames"]), (2, 0))
+        self.assertEqual(result["descriptors"][0]["stage"], "allocate")
+        for bad in ([hud], [hud, FLIP, FLIP], [hud, FLIP.replace("first=0", "first=2")],
+                    [hud.replace("flip_lost=0", "flip_lost=1"), FLIP], [hud.replace("presented=3", "presented=4"), FLIP]):
+            self.assertNotIn("flip_samples", summarize(*bad))
+        prior, state = PROBE["summarize"](6, ID.strip(), {1: rec(1, hud)})
+        self.assertNotIn("flip_samples", prior)
+        current, _ = PROBE["summarize"](6, ID.strip(), {2: rec(2, FLIP)}, 1, state)
+        self.assertEqual(current["flip_samples"], 3)
+
+    def test_interval_and_live_stall(self):
+        logs = {i: rec(i, HUD.format(i, 0, 1000000000, 0, 0)) for i in range(1, 6)}
+        report, _ = PROBE["summarize"](6, ID.strip(), logs, since=1500000000, until=4200000000)
+        self.assertEqual((report["hud"], report["longest_zero_s"]), (2, 2))
+        _, state = PROBE["summarize"](6, ID.strip(), {1: logs[1]})
+        report, state = PROBE["summarize"](6, ID.strip(), {2: logs[2]}, 1, state)
+        self.assertEqual(report["trailing_zero_s"], 2)
+        report, _ = PROBE["summarize"](6, ID.strip(), {4: logs[4]}, 2, state)
+        self.assertEqual((report["trailing_zero_s"], report["missing"]), (1, 1))
+
+    def test_hardware_and_pager(self):
+        first = QUEUE.format(10, 12, 11, 10000, 1500, 7)
+        second = QUEUE.format(1000000010, 20, 18, 4010000, 101500, 14)
+        io = "wine-ps5: swap_io pread_calls={} pread_bytes=100 pread_us=10 pread_max_us=5 pread_bad=0 " \
+             "pwrite_calls=4 pwrite_bytes=500 pwrite_us=50 pwrite_max_us=24 pwrite_bad=0 window_hits=1 clock_bad=0"
+        result = summarize(first, CPU.format(10, 4, 100, 7, 125), io.format(2), second,
+                           CPU.format(1000000010, 8, 500, 9, 525), io.format(5),
+                           "wine-ps5: pool direct_kib=12000 largest_kib=444 flex_kib=12 dmem_kib=100 file_kib=200")
+        self.assertEqual(result["deltas"]["hwq"]["busy_ms"], 40)
+        self.assertEqual(result["deltas"]["hwq"]["gap_ms"], 1)
+        self.assertEqual(result["deltas"]["hwcpu"]["ready_ns"], 400)
+        self.assertEqual(result["deltas"]["swap_io"]["pread_calls"], 3)
+        self.assertEqual(result["last"]["pool"]["largest_kib"], 444)
+        self.assertNotIn("hwq", summarize(first, second)["deltas"])
+        self.assertTrue(summarize(io.format(3), io.format(2))["deltas"]["swap_io"]["reset"])
+
+    def test_window(self):
+        line = "radv/ps5: window32=1 stage={} bytes=16793600 direct={} blocks=5 align=2097152 " \
+               "phys_align=16384 pool=12884901888 first=4833280 last=16384 rc=0 unmap=0 us=302"
+        probe = "wine-ps5: UMA probe bytes=16777344 available=31234567 largest=4833280 " \
+                "query_us=231 total_us=350 saved_kib=1024 hot_out=0"
+        result = summarize(probe, line.format("allocate", 4096), line.format("success", 16793600),
+                           line.format("PrivateMarker", 16793600), line.format("success", 16793601))
+        self.assertEqual((result["window_reports"], result["window_success"]), (2, 1))
+        self.assertEqual((result["max_query_us"], result["max_probe_us"]), (231, 350))
+        self.assertEqual(result["windows"][1]["first"], 4833280)
+        self.assertNotIn("PrivateMarker", json.dumps(result))
+
+    def test_remote_scope(self):
+        calls = []
+
+        def fake(cmd, **kwargs):
+            calls.append(cmd)
+            self.assertEqual(kwargs["timeout"], 6)
+            self.assertIn("--noproxy", cmd)
+            self.assertEqual(cmd[cmd.index("--connect-timeout") + 1], "5")
+            self.assertEqual(cmd[cmd.index("--max-time") + 1], "6")
+            self.assertTrue(cmd[-1].startswith("ftp://10.0.1.93:2121/data/prospero-win/logs/"))
+            if cmd[-1].endswith("next.txt"):
+                return subprocess.CompletedProcess(cmd, 0, b"7\n")
+            if cmd[-1].endswith("session-6.log"):
+                return subprocess.CompletedProcess(cmd, 0, ID + rec(1, "raw"))
+            return subprocess.CompletedProcess(cmd, 78)
+
+        args = argparse.Namespace(host="10.0.1.93", port=2121, local=None)
+        with patch.object(subprocess, "run", side_effect=fake):
+            self.assertEqual(PROBE["snapshot"](args)[0], 6)
+            with self.assertRaises(ValueError):
+                PROBE["read_file"](args, "../other")
+        self.assertEqual(len(calls), 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

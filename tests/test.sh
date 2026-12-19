@@ -34,6 +34,7 @@ python3 tools/update-po.py --check
 # The issue Actions' scripts (.github/scripts).
 python3 tests/test_github_scripts.py >/dev/null
 python3 tests/test_pc5_perf.py
+python3 tests/test_pc5_probe.py
 python3 -B tests/test_build_pair.py
 cjk=()
 [[ -f $B/downloads/DroidSansFallbackFull.ttf ]] && cjk+=(--cjk "$B/downloads/DroidSansFallbackFull.ttf")
@@ -91,19 +92,24 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined
     -fno-sanitize-recover=all -I"$PW/wine/ps5" tests/test_wine_heap_classes.c -o "$out/test_wine_heap_classes"
 "$out/test_wine_heap_classes"
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
-    for check in direct_fd fd_cache demand_zero vulkan_import server_io; do
+    python3 tests/test_wine_flip_probes.py "$PW"
+    for check in direct_fd fd_cache demand_zero vulkan_import server_io direct_submit; do
         python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
     done
     bash tests/test_wine_dialog_view.sh "$PW/.deps/wine-ps5/source"
     bash tests/test_wine_large_heap.sh "$PW/.deps/wine-ps5/source"
 fi
 if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
-    for check in chunk lifetime scratch; do
+    for check in chunk lifetime scratch descriptor_init; do
         python3 "tests/test_vkd3d_$check.py" "$B/vkd3d-proton-source"
     done
 fi
 if [[ -f $B/PS5_Vulkan/.deps/work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c ]]; then
     python3 tests/test_radv_ps5_tail.py "$B/PS5_Vulkan/.deps/work/radv-src"
+    for check in window hw; do
+        CFLAGS="-O2 -fsanitize=address,undefined -fno-sanitize-recover=all" \
+            python3 "tests/test_radv_ps5_$check.py" "$B/PS5_Vulkan/.deps/work/radv-src"
+    done
 fi
 if [[ -f $B/dxvk-source/src/dxvk/dxvk_memory.cpp ]]; then
     python3 tests/test_dxvk_pressure.py "$B/dxvk-source"

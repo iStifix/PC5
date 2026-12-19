@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read PC5 telemetry into memory. Emit one numeric JSON summary per snapshot.
+
+    python tools/pc5-probe.py --samples 3 --interval 5
+    python tools/pc5-probe.py --local /path/to/logs
+
+The first sample covers the retained session, later samples only new records.
+A generation change resets the baseline. A local session-N.log selects a slot
+directly. Use a directory with next.txt for the same selection as on FTP.
+"""
+import argparse
+import io
+import ipaddress
+import json
+import math
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import time
+
+PERF = runpy.run_path(str(Path(__file__).with_name("pc5-perf.py")))
+NS = 1_000_000_000
+MAX_BYTES = 16 << 20
+IDENTITY = re.compile(rb"PW_REPORT/1 build=\S+ profile=.+ cycle=(\d+) pid=(\d+) time=(\d+)")
+NAME = re.compile(r"session-([0-7])(?:\.(?:start|previous))?\.log")
+COUNTERS = {
+    "alive": ("cpu_ms", "blocks_in", "blocks_out"),
+    "hwq": ("submitted", "completed", "busy_ticks", "gap_ticks", "stamps", "bad", "gap1", "gap5"),
+    "hwcpu": ("jobs", "words", "parts", "ready_ns", "lock_ns", "build_ns", "agc_ns"),
+    "swap_io": ("pread_calls", "pread_bytes", "pread_us", "pread_bad", "pwrite_calls", "pwrite_bytes",
+                "pwrite_us", "pwrite_bad", "window_hits", "clock_bad"),
+    "cache": ("reads", "refaults", "evictions", "errors"),
+    "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
+}
+GAUGES = {
+    "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib"),
+    "memory": ("flexible_free", "dmem", "dmem_peak", "runs", "runs_peak", "runs_max",
+               "runs_full", "dmem_failures", "heap", "heap_dmem", "heap_spill"),
+    "pulse": ("available_kib", "goal_kib", "hints", "hot_hints", "hot_out", "saved_kib", "worst_us"),
+    "direct": ("direct_free_mib", "largest_free_mib"),
+    "swap_io": ("pread_max_us", "pwrite_max_us"),
+    "cache": ("resident_kib", "worst_us"),
+}
+MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|allocation|window32=1)|wine-ps5: (swap_io|pool|private|UMA pulse|UMA probe)"
+                     rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=))")
+NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
+
+
+def read_file(args, name):
+    if not (NAME.fullmatch(name) or name == "next.txt"):
+        raise ValueError("Недопустимое имя")
+    maximum = 32 if name == "next.txt" else MAX_BYTES
+    if args.local:
+        root = args.local if args.local.is_dir() else args.local.parent
+        try:
+            with (root / name).open("rb") as stream:
+                data = stream.read(maximum + 1)
+        except FileNotFoundError:
+            return None
+    else:
+        url = f"ftp://{args.host}:{args.port}/data/prospero-win/logs/{name}"
+        result = subprocess.run(["curl", "-q", "--silent", "--show-error", "--noproxy", "*",
+                                 "--connect-timeout", "5", "--max-time", "6", "--max-filesize",
+                                 str(maximum), url], capture_output=True, timeout=6)
+        if result.returncode == 78:
+            return None
+        if result.returncode:
+            raise ValueError(f"FTP {name}, curl {result.returncode}")
+        data = result.stdout
+    if len(data) > maximum:
+        raise ValueError(f"Превышен предел {name}")
+    return data
+
+
+def select_slot(args):
+    if args.local and not args.local.is_dir():
+        match = NAME.fullmatch(args.local.name)
+        if not match or not args.local.is_file():
+            raise ValueError("Нужен каталог с next.txt либо session-N.log")
+        return int(match[1])
+    raw = (read_file(args, "next.txt") or b"").strip()
+    if not re.fullmatch(rb"[0-7]", raw):
+        raise ValueError("Недоступен или повреждён next.txt")
+    return (int(raw) - 1) % 8
+
+
+def merge(parts):
+    records = {}
+    identity = None
+    for data in parts:
+        if data is None:
+            continue
+        # Ignore the still-growing fragment at the tail, never a partial record.
+        lines = data[:data.rfind(b"\n") + 1].splitlines()
+        if not lines or not IDENTITY.fullmatch(lines[0]):
+            raise ValueError("Нет заголовка поколения")
+        if identity is not None and identity != lines[0]:
+            raise ValueError("Несовместимые поколения")
+        identity = lines[0]
+        for line in lines[1:]:
+            if line.startswith(b"PW_REPORT/"):
+                raise ValueError("Смена поколения внутри файла")
+            match = PERF["RECORD"].match(line)
+            if not match:
+                continue
+            seq = int(match[1])
+            if seq in records and records[seq] != line:
+                raise ValueError(f"Конфликт seq={seq}")
+            records[seq] = line
+    return identity, records
+
+
+def snapshot(args):
+    for attempt in range(2):
+        slot = select_slot(args)
+        stem = f"session-{slot}"
+        parts = [read_file(args, stem + suffix) for suffix in (".start.log", ".previous.log", ".log")]
+        if select_slot(args) != slot or parts[-1] is None:
+            continue
+        try:
+            identity, records = merge(parts)
+        except ValueError:
+            if attempt:
+                raise
+            continue
+        if identity:
+            return slot, identity, records
+    raise ValueError("Поколение изменилось во время опроса или нет активного журнала")
+
+
+def delta(name, rows):
+    if len(rows) < 2:
+        return {}
+    keys = COUNTERS[name]
+    prev_time, first = rows[0]
+    for tick, curr in rows[1:]:
+        if tick <= prev_time or any(curr[k] < first[k] for k in keys):
+            return {"reset": True}
+        prev_time, first = tick, curr
+    elapsed = rows[-1][0] - rows[0][0]
+    result = {k: rows[-1][1][k] - rows[0][1][k] for k in keys}
+    result["elapsed_s"] = round(elapsed / NS, 6)
+    if name == "alive":
+        result["cpu_ms_per_s"] = round(result["cpu_ms"] * NS / elapsed, 2)
+    elif name == "hwq":
+        for key in ("busy", "gap"):
+            result[key + "_ms"] = result.pop(key + "_ticks") / 100000
+        result["inflight_end"] = rows[-1][1]["submitted"] - rows[-1][1]["completed"]
+    return result
+
+
+def record_time(line):
+    header = PERF["RECORD"].match(line)
+    return int(header[2]) * NS + int((header[3] or b"").ljust(9, b"0"))
+
+
+def summarize(slot, identity, records, after=0, baseline=None, since=None, until=None):
+    cycle, pid, epoch = map(int, IDENTITY.fullmatch(identity).groups())
+    seqs = sorted(records)
+    new = [n for n in seqs if n > after and (since is None or record_time(records[n]) >= since)
+           and (until is None or record_time(records[n]) <= until)]
+    report = dict(slot=slot, cycle=cycle, pid=pid, time=epoch, records=len(new))
+    if not new:
+        return report, baseline or {}
+    base = baseline or {}
+    counters = {k: [base[k]] if k in base else [] for k in COUNTERS}
+    last, failed, descriptors, windows, probes = {}, [], [], [], []
+    hw = base.get("pending_hw", {})
+    elapsed = frames = zero = longest = samples = 0
+    streak = base.get("streak", 0)
+    gpu = gpu_ns = cpu = cpu_ns = 0
+    gaps = misses = oom = waits = 0
+    pacing = base.get("pacing") or PERF["FlipReports"]()
+    prev = after if base and after else new[0] - 1
+    first_failure = base.get("first_failure")
+    post_frames = post_ns = 0
+    last_hud = base.get("last_hud", -1)
+    first_tick = None
+    last_tick = base.get("last_tick", 0)
+    hud_gaps = 0
+    for n in new:
+        line = records[n]
+        tick = record_time(line)
+        if tick < last_tick:
+            raise ValueError(f"Убывание времени seq={n}")
+        if first_tick is None:
+            first_tick = tick
+        last_tick = tick
+        if n != prev + 1:
+            gaps += 1
+            misses += n - prev - 1
+            streak = 0
+            pacing.header = None
+        prev = n
+        if b"pw_pc5_hud:" in line or b"direct memory free=" in line:
+            for _, _, tag, data in PERF["records"](io.BytesIO(line + b"\n")):
+                if tag == b"direct":
+                    last["direct"] = data
+                if tag == b"pw_pc5_hud: flips":
+                    pacing.chunk(tick, n, data)
+                if tag != b"pw_pc5_hud: second":
+                    continue
+                count, ns, hud = data.get("presented", -1), data.get("elapsed_ns", 0), data.get("hud", -1)
+                if (not (0 <= count < 1 << 32 and 0 < ns < 1 << 64 and hud > last_hud)
+                        or (since is not None and tick - ns < since)):
+                    pacing.header = None
+                    continue
+                if last_hud >= 0 and last_hud != hud - 1:
+                    streak = 0
+                    hud_gaps += hud - last_hud - 1
+                last_hud = hud
+                pacing.start(tick, n, data)
+                if data.get("flip_count") != count:
+                    pacing.header = None
+                frames += count
+                elapsed += ns
+                samples += 1
+                zero += not count
+                streak = 0 if count else streak + ns
+                longest = max(longest, streak)
+                if first_failure and tick - ns >= first_failure:
+                    post_frames += count
+                    post_ns += ns
+                if 0 <= data.get("gpu", -1) <= 100:
+                    gpu += data["gpu"] * ns
+                    gpu_ns += ns
+                if 0 <= data.get("cpu", -1) <= 100:
+                    cpu += data["cpu"] * ns
+                    cpu_ns += ns
+            continue
+        if PERF["OOM"].search(line):
+            oom += 1
+        if b"wait timed out in thread " in line:
+            waits += 1
+        m = MESSAGE.search(line)
+        if not m:
+            continue
+        tag = m[m.lastindex].decode("ascii")
+        tag = {"file cache": "cache", "UMA pulse": "pulse"}.get(tag, tag)
+        data = {x[1].decode("ascii"): int(x[2], 0 if x[2].startswith(b"0x") else 10)
+                for x in NUMBER.finditer(line, m.start())}
+        if tag in GAUGES:
+            row = {k: data[k] for k in GAUGES[tag] if k in data}
+            if row:
+                last["memory_kib" if tag == "memory" else tag] = row
+        if tag in COUNTERS and all(data.get(k, -1) >= 0 for k in COUNTERS[tag]):
+            if tag in ("hwq", "hwcpu"):
+                if data.get("ns", 0) > 0:
+                    hw.setdefault(data["ns"], {})[tag] = data
+            else:
+                counters[tag].append((tick, data))
+        if tag == "descriptor":
+            row = {k: data[k] for k in ("class", "flags", "count", "padded", "sets", "stride", "offset",
+                                        "bytes", "status", "init_us") if k in data}
+            stage = re.search(rb"\bstage=(allocate|create|fill|host|map)\b", line)
+            if stage:
+                row["stage"] = stage[1].decode("ascii")
+            descriptors.append(row)
+        if tag == "window32=1":
+            stage = re.search(rb"\bstage=(metadata|reserve|window|deadline|limit|available|allocate|map|misplaced|success)\b", line)
+            keys = ("bytes", "direct", "blocks", "align", "phys_align", "pool", "first", "last", "rc", "unmap", "us")
+            if stage and all(k in data for k in keys) and 0 <= data["direct"] <= data["bytes"]:
+                windows.append(dict(seq=n, t=round(tick / NS, 6), stage=stage[1].decode("ascii"),
+                                    **{k: data[k] for k in keys}))
+        if tag == "UMA probe":
+            keys = ("bytes", "available", "largest", "query_us", "total_us", "saved_kib", "hot_out")
+            if all(data.get(k, -1) >= 0 for k in keys):
+                probes.append(dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys}))
+        if (tag == "allocation" and data.get("result") in (-2, -1)) or (
+                tag in ("descriptor", "memory kind=") and data.get("status") in (0x8007000e, -2147024882)):
+            failed.append(dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in (
+                "bytes", "type", "heap", "flags", "internal", "driver", "extent", "result", "status") if k in data}))
+            first_failure = first_failure or tick
+    pending_hw = {}
+    latest_hw = max(hw, default=0)
+    for stamp, pair in hw.items():
+        if len(pair) == 2 and pair["hwq"]["completed"] <= pair["hwq"]["submitted"]:
+            for tag, row in pair.items():
+                counters[tag].append((stamp, row))
+        elif stamp == latest_hw and len(pair) == 1:
+            pending_hw[stamp] = pair
+    report.update(first_seq=new[0], last_seq=new[-1], gaps=gaps, missing=misses,
+                  first_t=round(first_tick / NS, 6), last_t=round(last_tick / NS, 6),
+                  oom_text=oom, failed_reports=len(failed), wait_timeouts=waits)
+    if failed:
+        report.update(failures=failed[-6:])
+    if first_failure is not None:
+        report.update(post_failure_frames=post_frames, post_failure_s=round(post_ns / NS, 3))
+    if descriptors:
+        report.update(descriptor_reports=len(descriptors), descriptors=descriptors[-4:])
+    if windows:
+        report.update(window_reports=len(windows), window_success=sum(w["stage"] == "success" for w in windows),
+                      windows=windows[-6:])
+    if probes:
+        report.update(probe_reports=len(probes), max_query_us=max(p["query_us"] for p in probes),
+                      max_probe_us=max(p["total_us"] for p in probes), probes=probes[-4:])
+    if elapsed:
+        report.update(hud=samples, missing_hud=hud_gaps, presented=frames, elapsed_s=round(elapsed / NS, 6),
+                      fps=round(frames * NS / elapsed, 3), zero_reports=zero,
+                      longest_zero_s=round(longest / NS, 3), trailing_zero_s=round(streak / NS, 3))
+        if frames:
+            report["frame_ms"] = round(elapsed / frames / 1e6, 3)
+        if gpu_ns:
+            report["gpu_percent"] = round(gpu / gpu_ns, 2)
+        if cpu_ns:
+            report["hud_cpu_percent"] = round(cpu / cpu_ns, 2)
+    # A read may stop between the header and its final chunk. Retain only
+    # the numeric parser state, and never accept an incomplete interval.
+    if pacing.header is not None and len(pacing.samples) == pacing.header["flip_count"]:
+        pacing.finish()
+    flips = [x for group in pacing.by_second.values() for x in group]
+    pacing.by_second.clear()
+    if flips:
+        report.update(PERF["flip_stats"](flips))
+    report["last"] = last
+    report["deltas"] = {k: delta(k, v) for k, v in counters.items() if len(v) >= 2}
+    state = {k: v[-1] for k, v in counters.items() if v}
+    state.update(last_tick=last_tick, last_hud=last_hud, first_failure=first_failure,
+                 pending_hw=pending_hw, pacing=pacing, streak=streak)
+    return report, state
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", type=ipaddress.IPv4Address, default="10.0.1.93")
+    parser.add_argument("--port", type=int, default=2121)
+    parser.add_argument("--local", type=Path)
+    parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--interval", type=float, default=5.0)
+    parser.add_argument("--since-t", type=float, help="Начало по времени t, с. Включать только полные интервалы HUD")
+    parser.add_argument("--until-t", type=float, help="Конец по времени t, с")
+    args = parser.parse_args(argv)
+    if any(v is not None and not (0 <= v < 1e12) for v in (args.since_t, args.until_t)):
+        parser.error("Недопустимая граница времени")
+    since = None if args.since_t is None else round(args.since_t * NS)
+    until = None if args.until_t is None else round(args.until_t * NS)
+    if since is not None and until is not None and since >= until:
+        parser.error("Начало интервала должно предшествовать концу")
+    if not 0 < args.port < 65536 or not 1 <= args.samples <= 3600 or not math.isfinite(args.interval) or not 0 <= args.interval <= 3600:
+        parser.error("Некорректные параметры опроса")
+    generation, after, baseline = None, 0, {}
+    for i in range(args.samples):
+        if i:
+            time.sleep(args.interval)
+        slot, identity, records = snapshot(args)
+        changed = (slot, identity) != generation
+        if changed:
+            generation, after, baseline = (slot, identity), 0, {}
+        if records and max(records) < after:
+            raise ValueError("Уменьшение seq внутри одного поколения")
+        summary, baseline = summarize(slot, identity, records, after, baseline, since, until)
+        summary["scope"] = "session" if changed else "new"
+        print(json.dumps(summary, ensure_ascii=False, sort_keys=True), flush=True)
+        after = max(records, default=after)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit(str(exc) if isinstance(exc, ValueError) else "Сбой чтения или тайм-аут")
