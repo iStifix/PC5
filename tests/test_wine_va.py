@@ -26,7 +26,7 @@ def main():
         section("static int get_host_page_unix_prot(", "\n}") + "\n}",
         section("static int mprotect_range(", "\n}") + "\n}",
         section("static BOOL set_vprot(", "\n}") + "\n}",
-        section("#define PS5_HIGH_BASE", "static BOOL ps5_cache_files;"),
+        section("#define PS5_HIGH_BASE", "static BOOL ps5_cache_files"),
         section("static void* try_map_free_area(", "/***********************************************************************"),
         section("static void *map_reserved_area(", "\n}") + "\n}",
         section("static BOOL ps5_grow_large_area(", "\n#endif"),

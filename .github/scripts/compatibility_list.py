@@ -9,11 +9,14 @@ places.
   issues. Each one gets one comment once the page with it is published.
 - A game that doesn't run: an issue in this repository, with the game's log. It lists by its
   state: being looked at while it is open (a fix out, needing testing, while it is labelled "fix
-  ready"); working perfectly once it is closed as completed
+  ready", closed as fixed by itself once a console plays the game after that label was put on, unless
+  the reporter has said something since: labelled "fixed (automatic)", and no_reply.py opens it
+  again on the reporter's reply); working perfectly once it is closed as completed
   (unless a player's report lists the game already); needs testing once it is closed for no
   reply (labelled "needs testing" by no_reply.py: it didn't run for its reporter, but another
-  copy or version may); unresolved (it doesn't run) once it is closed as not planned
-  otherwise; playable with issues once it is closed labelled "playable with issues" (it runs, with
+  copy or version may); unresolved (it doesn't run) once it is closed labelled "doesn't run"
+  (or the old "wontfix"); an issue closed as not planned without such a label isn't listed (a
+  request, a question, a mistake: not about a game PC5 can't run); playable with issues once it is closed labelled "playable with issues" (it runs, with
   a setting or with something still wrong, which the issue says). An issue labelled "needs store app" (its copy of the game needs Steam, the Xbox app or another
   store's client running, which PC5 can't do) shows as such, not as a game that doesn't run:
   another copy may. Labelled while open, it gets one comment saying so and is closed as not
@@ -30,7 +33,7 @@ Roman numerals; editions stay apart): the best of everything said about it, repo
 alike, in SHOWN's order (works perfectly first), the newest of equals. A game that runs for
 someone can run, given the right copy or version, so a report that it works stands over an
 issue that it doesn't, and the row names the game's other reports and issues beside it. A game
-that an earlier issue was closed about as unable to run (not planned, or anti-cheat: CANT_RUN)
+that an earlier issue was closed about as unable to run ("doesn't run", or anti-cheat: CANT_RUN)
 keeps that row while a new issue about it is open, with the new one named beside it: reporting
 it again doesn't make it being looked at, until the new issue is closed or labelled "fix ready".
 That new issue is labelled "known not to run" (KNOWN_LABEL), with no comment. An open
@@ -48,6 +51,14 @@ it), names its game's issue: without one it gets one comment saying so and is cl
 category's "Game compatibility list" discussion (made the first time, for pinning) points to
 the page and to the report form: an Action can make a discussion but not edit one afterwards.
 
+PC5's own results (title/pc5_play.h: consoles whose players share them, through PC5's results
+server, server/results) go beside that: a game's row says how many consoles got it to start, to its
+menu and played it ("Auto: ..."), and a game nobody reported by hand but consoles played gets a
+row of its own from them alone, as working, reaching its menu or starting (AUTO_*), after what
+players say. With the server unreachable the page is made without them. An issue
+labelled "verified" or "verified in <version>" (only the repository's own people can label) marks
+its game as tested by them (VERIFIED).
+
 Run by .github/workflows/compatibility.yml with GITHUB_TOKEN and GITHUB_REPOSITORY.
 """
 import json
@@ -57,8 +68,10 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import time
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 CATEGORY = "Game compatibility"
@@ -75,7 +88,12 @@ FIX_READY = "🔧 Fix out, needs testing"   # an open issue labelled FIX_LABEL: 
 FIX_LABEL = "fix ready"
 FIX_ABOUT = "A PC5 that's out now should fix this: waiting for the reporter to test it"
 FIXED = "Works perfectly"           # an issue closed as completed
-UNRESOLVED = "❌ Unresolved: doesn't run"   # an issue closed as not planned
+UNRESOLVED = "❌ Unresolved: doesn't run"   # a closed issue labelled UNRESOLVED_LABEL (or the old "wontfix")
+UNRESOLVED_LABEL = "doesn't run"
+UNRESOLVED_ABOUT = "PC5 can't run this game: shown as Unresolved in the compatibility list"   # 100 at most
+AUTO_FIXED = "fixed (automatic)"   # a fix-ready issue this Action closed: consoles played the game since the fix
+AUTO_FIXED_ABOUT = "Closed as fixed by PC5's automatic results: a reporter's reply opens it again"   # 100 at most
+AUTO_FIXED_MARK = "<!-- pc5-compatibility: fixed by automatic results -->"
 NEEDS_TESTING = "🧪 Needs testing"    # an issue closed for no reply (no_reply.py's label)
 NO_REPLY = "needs testing"
 PLAYABLE = "playable with issues"   # an issue closed with this label: it runs, with a setting or a problem
@@ -87,7 +105,16 @@ CHEAT_LABEL = "anti-cheat"
 CHEAT_ABOUT = "Runs anti-cheat (Easy Anti-Cheat, BattlEye...), which needs Windows' kernel: no copy runs"   # 100 at most
 CHEATED = "<!-- pc5-compatibility: anti-cheat -->"   # its comment when it closes such an issue
 STORED = "<!-- pc5-compatibility: needs steam -->"   # its comment when it closes such an issue (unchanged: it marks the old ones too)
-SHOWN = ["Works perfectly", "Playable with issues", FIX_READY, LOOKED_AT, NEEDS_TESTING, NEEDS_STORE, ANTI_CHEAT, UNRESOLVED]
+AUTO = "🤖"   # PC5's results alone, no player's report: played (Works perfectly) or only started (Needs testing)
+VERIFIED = "🏅 Verified"                   # the "verified" label on the game's issue: tested by hand
+VERIFIED_LABEL = re.compile(r"^verified(?: (?:in|on) v?(\S+))?$", re.I)
+RESULTS_URL = os.environ.get("PC5_RESULTS_URL", "https://pc5-results.pc5-results.workers.dev/v1/games")
+SHOWN = ["Works perfectly", "Playable with issues", FIX_READY, LOOKED_AT, NEEDS_TESTING, NEEDS_STORE, ANTI_CHEAT,
+         UNRESOLVED]
+PLAYED_OVER = (FIX_READY, LOOKED_AT, NEEDS_TESTING, NEEDS_STORE, ANTI_CHEAT, UNRESOLVED)   # what a played result replaces
+GROUPS = (("Runs", ("Works perfectly", "Playable with issues")),   # the summary's lines; a count of 0 isn't shown
+          ("Being worked on", (FIX_READY, LOOKED_AT, NEEDS_TESTING)),
+          ("Doesn't run", (NEEDS_STORE, ANTI_CHEAT, UNRESOLVED)))
 CANT_RUN = (UNRESOLVED, ANTI_CHEAT)   # an issue closed so about the game itself: a new issue doesn't undo it
 KNOWN_LABEL = "known not to run"   # an open issue about a game CANT_RUN lists: labelled, no comment
 KNOWN_ABOUT = "An earlier issue about this game was closed as one PC5 can't run: that issue says why"   # 100 at most
@@ -114,6 +141,20 @@ def game_key(name: str) -> str:
     if len(words) > 1 and words[0] == "the":
         words = words[1:]
     return "".join(NUMERALS.get(w, w) for w in words) or name.casefold()
+
+
+def name_and_version(name: str, edition: str = "") -> tuple:
+    """A game's name without a version number after it ("ScummVM 2026.4.0", "Mina the Hollower
+    v1.06"), and its "Store and version" with that version added: the list shows the name alone,
+    the version in its own column."""
+    found = re.search(r"(?:\s+|\s*[\u2013-]\s*|[._])((?:ver\.?\s*|v)?\d+(?:\.\d+)+[a-z]?|v\d{3,}(?:\s\d{1,2}){0,2})\s*$",
+                      name, re.I)
+    if not found or not name[:found.start()].strip():
+        return name, edition
+    version = found.group(1)
+    if version.casefold() in edition.casefold():
+        return name[:found.start()].strip(), edition
+    return name[:found.start()].strip(), ", ".join(part for part in (edition.strip(), version) if part)
 
 
 def graphql(query: str, fatal: bool = True, **variables):
@@ -146,7 +187,7 @@ def answers(body: str) -> dict:
         heading = re.match(r"^ {0,3}###\s+(.+?)\s*$", line)   # Markdown allows 3 spaces before it
         if heading:
             if label is not None:
-                fields[label] = "\n".join(lines).strip()
+                keep(fields, label, lines)
             label, lines = heading.group(1), []
             for known in LABELS:
                 rest = label[len(known):]
@@ -156,8 +197,15 @@ def answers(body: str) -> dict:
         elif label is not None:
             lines.append(line)
     if label is not None:
-        fields[label] = "\n".join(lines).strip()
+        keep(fields, label, lines)
     return {key: "" if value == "_No response_" else value for key, value in fields.items()}
+
+
+def keep(fields: dict, label: str, lines: list) -> None:
+    """An answer, unless the label already has one: a heading further down that starts with a
+    label's word ("### Game & System Info", "### Game build", in a report's own text) isn't it."""
+    if fields.get(label, "_No response_") in ("", "_No response_"):
+        fields[label] = "\n".join(lines).strip()
 
 
 def pc5_version(text: str) -> str:
@@ -222,10 +270,11 @@ def main() -> int:
                 continue
             shown, issue = result, None
             told = any(LISTED in (c["body"] or "") for c in discussion["comments"]["nodes"])
+            game, edition = tidy_title(game, fields.get("Store and version", ""))
             reports.append({
                 "id": discussion["id"], "told": told, "locked": discussion["locked"],
                 "game": game, "result": result, "shown": shown, "issue": issue, "pc5": pc5_version(fields.get("PC5 version", "")),
-                "edition": fields.get("Store and version", ""), "controller": fields.get("Controller mode", ""),
+                "edition": edition, "controller": fields.get("Controller mode", ""),
                 "settings": fields.get("Settings that helped", ""), "notes": fields.get("Notes", ""),
                 "url": discussion["url"], "number": discussion["number"],
                 "author": (discussion["author"] or {}).get("login", "someone"),
@@ -242,7 +291,16 @@ def main() -> int:
     # running is told once what they say. One about a game an earlier issue was closed about as
     # unable to run is labelled KNOWN_LABEL, and doesn't change the game's row (best_row).
     store_label(owner, name)
+    make_label(owner, name, UNRESOLVED_LABEL, "b60205", UNRESOLVED_ABOUT)
     issues = issue_reports(owner, name, named)
+    results = auto_results()
+    for row in issues:   # a fix-ready issue whose game a console played since: closed as fixed
+        found = results.get(game_key(row["game"]))
+        if (row["open"] and row["shown"] == FIX_READY and found and
+                fixed_by_results(row["fix_labelled"], int(found.get("playable_last") or 0), row["comments"], owner)
+                and close_fixed(row, found, owner, name)):
+            row["shown"], row["open"] = FIXED, False
+            row["pc5"] = found.get("playable_on") or row["pc5"]
     listed = {}
     for r in reports:
         listed.setdefault(game_key(r["game"]), []).append(r)
@@ -261,6 +319,7 @@ def main() -> int:
     reports = []
     for group in games.values():
         best = best_row(group)
+        best["verified"] = next((r["verified"] for r in group if r.get("verified")), "")
         for other in by_shown(group):
             if other is not best:
                 best.setdefault("earlier" if "votes" in other else "issues", []).append(other)
@@ -268,23 +327,35 @@ def main() -> int:
     if told_issues:
         print(f"::notice::compatibility list: told {told_issues} issue{'s' * (told_issues != 1)} what reports say")
 
+    reports += auto_rows(reports, results)
     reports.sort(key=lambda r: (game_key(r["game"]), SHOWN.index(r["shown"]), r["date"]))
     counts = {shown: sum(1 for r in reports if r["shown"] == shown) for shown in SHOWN}
+    autos = {shown: sum(1 for r in reports if r["shown"] == shown and (r.get("auto_only") or r.get("was")))
+             for shown in SHOWN}
+
+    def summary(shown: str) -> str:
+        return f"{label(shown)} {counts[shown]}" + (f" ({autos[shown]} automatic)" if autos[shown] else "")
     add = f"https://github.com/{owner}/{name}/discussions/new?category=game-compatibility"
     lines = [
         f"**[➕ Add a game]({add})**: the report form, which asks what this list needs.",
         "",
-        ", ".join(f"{label(shown)} {counts[shown]}" for shown in SHOWN) + ".",
+    ] + ["  \n".join(f"**{group}:** " + " · ".join(summary(shown) for shown in shown_ if counts[shown])
+                     for group, shown_ in GROUPS if any(counts[shown] for shown in shown_))] + [
         "",
         "| Game | How it runs | PC5 | Store and version | Controller | Settings that helped | Notes | Report or issue |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in reports:
         how = label(r["shown"])
+        if r.get("verified"):
+            how += f"<br>{VERIFIED}" + (f" {cell(r['verified'], 20)}" if r["verified"] != "yes" else "")
+        if r.get("auto"):
+            how += f"<br><sub>{AUTO} {auto_text(r['auto'])}" + (f"; was {label(r['was'])}" if r.get("was") else "") + "</sub>"
+        source = (f"{AUTO} PC5's automatic results, newest {r['date']}" if r.get("number") is None else
+                  f"[#{r['number']}]({r['url']}) by {cell(r['author'], 40)}, {r['date']}")
         lines.append(f"| {cell(r['game'], 60)} | {how} | {cell(r['pc5'], 12)} | {cell(r['edition'], 40)} | "
                      f"{cell(r['controller'], 20)} | {cell(r['settings'], 1500)} | {cell(r['notes'], 1500)} | "
-                     f"[#{r['number']}]({r['url']}) by "
-                     f"{cell(r['author'], 40)}, {r['date']}"
+                     f"{source}"
                      + "".join(f"; also [#{e['number']}]({e['url']}) {label(e['shown'])}"
                                for e in sorted(r.get("earlier", []), key=lambda e: e["date"]))
                      + "".join(f"; issue [#{i['number']}]({i['url']}) {ISSUE_STATE.get(i['shown'], '')}"
@@ -294,16 +365,26 @@ def main() -> int:
     lines += ["", "A game that crashes, doesn't start or isn't playable: open an "
               f"[issue](https://github.com/{owner}/{name}/issues/new/choose) with its log (PC5's **Report on GitHub** "
               "writes one for you). The game shows as being looked at while the issue is open (or as a fix out, needing testing, "
-              "once a PC5 that should fix it is out), then as working "
+              "once a PC5 that should fix it is out: once a console plays the game on it, the issue is closed as "
+              "fixed by itself), then as working "
               "perfectly once the issue is closed as completed, or as unresolved (it doesn't run) once it is closed "
-              "as not planned. A copy of a game that needs its store's app running (Steam, the Xbox app or another), which PC5 can't "
+              "labelled *doesn't run*. A copy of a game that needs its store's app running (Steam, the Xbox app or another), which PC5 can't "
               "do, shows as such: another copy of it may run. A game that runs anti-cheat (Easy Anti-Cheat, BattlEye or its "
               "own) shows as **anti-cheat: can't run**: anti-cheat needs Windows' own kernel, which the PS5 doesn't have, "
               "so no copy of it runs. An issue whose reporter doesn't answer for two days is closed, and the game shows as "
               "needing testing: it didn't run for them, but another copy or version of it may. Tested it? Reply on "
               "the issue, or open a new one with your log. A game has one row: the best result anyone has had with it "
               "(a game that runs for one player can run, given the right copy or version), with its other reports and "
-              "issues named beside it."]
+              "issues named beside it.",
+              "",
+              "**Automatic results.** PC5 can share how each game ran on a console (Settings › Network › Share game "
+              "results: no names, accounts or serials). A row's *Auto* line counts the consoles that got the game to start, "
+              "to its menu, and played it (about 10 minutes of play). A game no player has reported yet is listed from "
+              "those results alone, marked 🤖: as working once a console played it, as needing testing while it has only "
+              "started or reached its menu. A player's report takes its place. A game a console played "
+              "shows as working even when its issue or report said otherwise (needing testing, its store's app, "
+              "unresolved): the row says what it was. A game that fails on several consoles gets an issue opened by itself. "
+              f"{VERIFIED} means PC5's developers tested the game themselves."]
 
     page = "\n".join([
         "Which games run in PC5: the games players report running, from the [Game compatibility]"
@@ -387,6 +468,89 @@ def published_releases(owner: str, name: str) -> list:
                   if not r.get("draft") and not r.get("prerelease") and r.get("published_at"))
 
 
+def issue_shown(state: str, reason: str, labels: list):
+    """How an issue's game shows: by its labels first, then its state; None for one not listed
+    (a duplicate, or one closed as not planned without a label saying why: not about a game PC5 can't run)."""
+    if reason == "DUPLICATE":
+        return None
+    if CHEAT_LABEL in labels:
+        return ANTI_CHEAT
+    if STORE in labels:
+        return NEEDS_STORE
+    if state == "OPEN":
+        return FIX_READY if FIX_LABEL in labels else LOOKED_AT
+    if NO_REPLY in labels:
+        return NEEDS_TESTING
+    if PLAYABLE in labels:
+        return "Playable with issues"
+    if UNRESOLVED_LABEL in labels or "wontfix" in labels:
+        return UNRESOLVED
+    if reason == "NOT_PLANNED":
+        return None
+    return FIXED
+
+
+def fixed_by_results(labelled_at: str, played_at: int, comments: list, owner: str) -> bool:
+    """A fix-ready issue to close as fixed: a console played its game after the label was put on
+    (played_at: the newest playable result, seconds since 1970; 0 when unknown), and nobody but the
+    maintainer (or a bot) said anything since, who might be saying it still fails. comments: [{body,
+    createdAt, author}]; one with AUTO_FIXED_MARK means it was closed so once: not again."""
+    if not labelled_at or not played_at:
+        return False
+    since = datetime.fromisoformat(labelled_at.replace("Z", "+00:00")).timestamp()
+    if played_at <= since:
+        return False
+    for comment in comments:
+        if AUTO_FIXED_MARK in (comment.get("body") or ""):
+            return False
+        login = ((comment.get("author") or {}).get("login") or "").casefold()
+        if comment.get("createdAt", "") > labelled_at and login != owner.casefold() and not login.endswith("[bot]") \
+                and login != "github-actions":
+            return False
+    return True
+
+
+def close_fixed(row: dict, found: dict, owner: str, name: str) -> bool:
+    """A fix-ready issue closed as fixed, with one comment and AUTO_FIXED_LABEL: True when it was."""
+    version = found.get("playable_on") or "the newest"
+    body = "\n".join([
+        AUTO_FIXED_MARK,
+        f"PC5's automatic results show consoles playing this game since the fix was released (PC5 {version}), "
+        "so this is closed as fixed. If it still fails for you, reply here with a new log and it will be reopened.",
+    ])
+    if graphql("""mutation($id: ID!, $body: String!) { addComment(input: {subjectId: $id, body: $body}) {
+            commentEdge { node { id } } } }""", fatal=False, id=row["id"], body=body) is None:
+        return False
+    make_label(owner, name, AUTO_FIXED, "0e8a16", AUTO_FIXED_ABOUT)
+    gh_rest("POST", f"repos/{owner}/{name}/issues/{row['number']}/labels", {"labels": [AUTO_FIXED]})
+    if graphql("""mutation($id: ID!) { closeIssue(input: {issueId: $id, stateReason: COMPLETED}) { issue { id } } }""",
+               fatal=False, id=row["id"]) is None:
+        return False
+    print(f"compatibility list: #{row['number']} played on a console since its fix: closed as fixed")
+    return True
+
+
+def gh_rest(method: str, path: str, body=None):
+    """GitHub's REST API with the Action's token: the answer's JSON, None on an error (a warning)."""
+    request = urllib.request.Request(f"https://api.github.com/{path}", method=method,
+                                     data=None if body is None else json.dumps(body).encode(), headers={
+        "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json",
+        "User-Agent": "pc5-compatibility-list"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            text = response.read()
+            return json.loads(text) if text else {}
+    except Exception as error:   # noqa: BLE001
+        print(f"::warning::compatibility list: {method} {path}: {error}")
+        return None
+
+
+def make_label(owner: str, name: str, label_: str, color: str, about: str) -> None:
+    """The label made in the repository when it isn't there yet."""
+    if gh_rest("GET", f"repos/{owner}/{name}/labels/{urllib.parse.quote(label_)}") is None:
+        gh_rest("POST", f"repos/{owner}/{name}/labels", {"name": label_, "color": color, "description": about})
+
+
 def issue_reports(owner: str, name: str, named: dict) -> list:
     """A row for each issue and game it is about, by the issue's state (main() keeps a game's best
     row). A fixed one shows the PC5 that was out when it was closed."""
@@ -398,29 +562,19 @@ def issue_reports(owner: str, name: str, named: dict) -> list:
               issues(first: 100, after: $after, states: [OPEN, CLOSED], orderBy: {field: CREATED_AT, direction: ASC}) {
                 pageInfo { hasNextPage endCursor }
                 nodes { id number title url body state stateReason createdAt closedAt author { login }
-                        labels(first: 20) { nodes { name } } comments(last: 100) { nodes { body author { login } } } }
+                        labels(first: 20) { nodes { name } } comments(last: 100) { nodes { body createdAt author { login } } }
+                        timelineItems(itemTypes: [LABELED_EVENT], last: 30) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
               } } }""", owner=owner, name=name, after=after)["repository"]["issues"]
         for node in page["nodes"]:
             body = node["body"] or ""
             issue = {"number": node["number"], "title": node["title"], "body": body,
                      "labels": [label["name"].casefold() for label in node["labels"]["nodes"]]}
             fields = answers(body)
-            if node["stateReason"] == "DUPLICATE":
+            shown = issue_shown(node["state"], node["stateReason"], issue["labels"])
+            if shown is None:
                 continue
-            if CHEAT_LABEL in issue["labels"]:
-                shown = ANTI_CHEAT
-            elif STORE in issue["labels"]:
-                shown = NEEDS_STORE
-            elif node["state"] == "OPEN":
-                shown = FIX_READY if FIX_LABEL in issue["labels"] else LOOKED_AT
-            elif NO_REPLY in issue["labels"]:
-                shown = NEEDS_TESTING
-            elif PLAYABLE in issue["labels"]:
-                shown = "Playable with issues"
-            elif node["stateReason"] == "NOT_PLANNED" or "wontfix" in issue["labels"]:
-                shown = UNRESOLVED
-            else:
-                shown = FIXED
+            labelled = [e["createdAt"] for e in (node.get("timelineItems") or {}).get("nodes", [])
+                        if e and (e.get("label") or {}).get("name", "").casefold() == FIX_LABEL]
             pc5 = re.match(r"\s*v?([0-9][0-9.]*)", fields.get("PC5 version", "")) or PC5_LINE.search(body)
             saw = first_line(fields.get("What PC5 saw", "")) or first_line(fields.get("What goes wrong", ""))
             if not saw and SAW_LINE.search(body):
@@ -433,9 +587,10 @@ def issue_reports(owner: str, name: str, named: dict) -> list:
                 for kind, text in OWNER_LINE.findall(comment["body"] or ""):
                     extra[kind.casefold()] = text
             for game in issue_games(issue, fields, named, by_number):
+                game, edition = tidy_title(game)
                 row = {
                     "told": True, "locked": True, "game": game, "shown": shown,
-                    "pc5": pc5.group(1).rstrip(".") if pc5 else "", "edition": "", "controller": "",
+                    "pc5": pc5.group(1).rstrip(".") if pc5 else "", "edition": edition, "controller": "",
                     "settings": extra.get("settings", ""),
                     "notes": ("No reply: another copy or version may run. " + saw).strip() if shown == NEEDS_TESTING
                              else "This copy needs its store's app running (Steam, the Xbox app or another), which PC5 "
@@ -451,10 +606,15 @@ def issue_reports(owner: str, name: str, named: dict) -> list:
                     "id": node["id"], "open": node["state"] == "OPEN",
                     "told_listed": any(LISTED_ALREADY in (c["body"] or "") for c in node["comments"]["nodes"]),
                     "labels": issue["labels"],
+                    "fix_labelled": max(labelled) if labelled else "", "comments": node["comments"]["nodes"],
                 }
                 rows.append(row)
                 if extra.get("notes"):
                     row["notes"] = extra["notes"]
+                for name_ in issue["labels"]:
+                    found = VERIFIED_LABEL.match(name_)
+                    if found:
+                        row["verified"] = found.group(1) or "yes"
                 if extra.get("version"):
                     row["pc5"] = extra["version"].lstrip("vV")
                 elif shown in (FIXED, "Playable with issues") and node["closedAt"]:
@@ -529,6 +689,142 @@ def store_label(owner: str, name: str) -> None:
             print(f"compatibility list: the '{label_name}' label made")
         except urllib.error.HTTPError as error:
             print(f"::warning::compatibility list: the '{label_name}' label couldn't be made ({error.code})")
+
+
+def tidy_title(title: str, edition: str = "") -> tuple:
+    """An automatic result's title as a game's name, and the build or version it names: PC5 sends the
+    game folder's name when the program has no product name, and a folder named with dots or
+    underscores for spaces reads "Aliens.Fireteam.Elite.2" or "BioGun.Build.16983839". Those become
+    "Aliens Fireteam Elite 2" and ("BioGun", "Build 16983839"); a name with spaces stays as it is, and
+    so does one dot before a lowercase word ("BeamNG.drive"). ".exe" and a tag after the name go."""
+    name = re.sub(r"\.exe$", "", title.strip(), flags=re.I)
+    name = untagged(re.sub(r"^xPC\d*[ _]+", "", name))   # a pack's "xPC4_Game_v1.2"
+    seps = re.findall(r"[._](.)", name)
+    dotted = " " not in name and re.search(r"[A-Za-z0-9][._][A-Za-z0-9]", name) and not (len(seps) == 1 and seps[0].islower())
+    if dotted:   # a release's tag after the name ("Game.v1.2-GROUP"): not the game's
+        name = re.sub(r"(?<=[A-Za-z0-9])-[A-Za-z0-9]+$", "", name)
+    if dotted:
+        name = re.sub(r"(?<=[A-Za-z])\.(?=\d+\.\d)", " ", name)   # "Game.1.2.3": the version keeps its dots
+        name = re.sub(r"[._](?!\d+(?:\.\d+)*$)|(?<=[A-Za-z])[._](?=\d+$)", " ", name)
+        name = untagged(re.sub(r"\s+", " ", name).strip())   # "over.the.hill.v2026.11.24.ALL.DLC"
+    found = (re.search(r"\s*\((build[\s._-]*\d+)[^()]*\)\s*$", name, re.I)   # "(Build 3670, Release)"
+             or re.search(r"\s+(build[\s._-]*\d+|\d{6,})\s*$", name, re.I))
+    if found and name[:found.start()].strip():
+        build = "Build " + re.sub(r"\D", "", found.group(1))
+        name = name[:found.start()].strip()
+        if build.casefold() not in edition.casefold():
+            edition = ", ".join(part for part in (edition.strip(), build) if part)
+    name, edition = name_and_version(name, edition)
+    name = re.sub(r"\s+", " ", name).strip() or title.strip()
+    name = " ".join(capitalised(word, first=not i) for i, word in enumerate(name.split(" ")))
+    return game_names().get(game_key(name)) or game_names().get(game_key(title)) or name, edition
+
+
+def untagged(name: str) -> str:
+    """A name without a copy's tags after it: "[FitGirl Repack]", "on Steam", "ALL DLC", "-win-x64"."""
+    before = None
+    while before != name:
+        before = name
+        name = re.sub(r"\s*\[[^\]]*\]$|\s+on Steam$|\s+ALL DLCs?$|\s+(?:\w+\s+)?Repack$|-win(?:32|64)?(?:-x(?:64|86))?$",
+                      "", name, flags=re.I).strip()
+    return name
+
+
+SMALL_WORDS = {"a", "an", "and", "as", "at", "by", "for", "from", "in", "into", "of", "on", "or", "the", "to",
+               "vs", "with", "x"}
+
+
+def capitalised(word: str, first: bool = False) -> str:
+    """A word written all in lowercase with a capital: "clone hero" reads "Clone Hero", "Mina the
+    hollower" "Mina the Hollower"; a small word ("of", "the") stays as it is unless first, and a
+    word with a capital already ("BeamNG.drive", "DiRT") is the name's own way of writing it."""
+    letters = re.sub(r"[^A-Za-z]", "", word)
+    if not letters or not letters.islower() or (not first and word in SMALL_WORDS) or "." in word:
+        return word
+    at = next(i for i, c in enumerate(word) if c.isalnum())
+    if not word[at].isalpha():
+        return word   # "4am", "90s", "3d": the way it is written
+    if letters in NUMERALS:
+        return word.upper()   # "iv" is IV
+    return word[:at] + word[at].upper() + word[at + 1:]
+
+
+GAME_NAMES = Path(__file__).with_name("game-names.txt")
+_game_names = None
+
+
+def game_names() -> dict:
+    """game-names.txt: the name to show for a game named otherwise, by game_key of that name."""
+    global _game_names
+    if _game_names is None:
+        _game_names = {}
+        for line in GAME_NAMES.read_text(encoding="utf-8").splitlines() if GAME_NAMES.exists() else []:
+            if line.lstrip().startswith("#") or " = " not in line:
+                continue
+            wrong, right = (part.strip() for part in line.split(" = ", 1))
+            if wrong and right:
+                _game_names[game_key(wrong)] = right
+    return _game_names
+
+
+def auto_results() -> dict:
+    """PC5's results server's counts, by game_key of the game's title: {} when it can't be reached."""
+    try:
+        request = urllib.request.Request(RESULTS_URL, headers={"User-Agent": "pc5-compatibility-list"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            games = json.load(response).get("games", [])
+    except Exception as error:   # noqa: BLE001: the list is made without them
+        print(f"::warning::compatibility list: no automatic results ({error})")
+        return {}
+    found = {}
+    for game in games:
+        title, version = tidy_title(game.get("title") or "")
+        if not title or not int(game.get("boots") or 0):
+            continue
+        known = found.get(game_key(title))
+        if known:   # the same game under two of PC5's ids: counted together
+            for key in ("playable", "menu", "boots", "failing", "builds"):
+                known[key] = int(known.get(key) or 0) + int(game.get(key) or 0)
+            known["last"] = max(int(known.get("last") or 0), int(game.get("last") or 0))
+        else:
+            found[game_key(title)] = dict(game, title=title, version=version)
+    return found
+
+
+def auto_text(game: dict) -> str:
+    """ "Auto: played on 5 consoles, menu on 7, starts on 9" (each count includes the ones before)."""
+    parts = []
+    for key, words in (("playable", "played on"), ("menu", "menu on"), ("boots", "starts on")):
+        n = int(game.get(key) or 0)
+        if n and not (parts and n == int(game.get("playable" if key == "menu" else "menu") or 0)):
+            parts.append(f"{words} {n} console{'s' * (n != 1)}")
+    builds = int(game.get("builds") or 0)
+    if parts and builds > 1:   # copies or versions of it, by the program's first 4 MiB and the folder's size
+        parts.append(f"{builds} builds")
+    return "Auto: " + ", ".join(parts) if parts else "Auto"
+
+
+def auto_rows(rows: list, results: dict) -> list:
+    """The automatic results put on the rows of the games they name (row["auto"]), and a row for each
+    game only they name."""
+    for row in rows:
+        found = results.pop(game_key(row["game"]), None)
+        if found:
+            row["auto"] = found
+            # played on a console (about 10 minutes of play): it runs, whatever its issue or report said
+            if int(found.get("playable") or 0) and row["shown"] in PLAYED_OVER:
+                row["was"], row["shown"] = row["shown"], "Works perfectly"
+                row["pc5"] = found.get("playable_on") or row["pc5"]
+    made = []
+    for game in results.values():
+        # played on a console: it works; only started or reached its menu: nobody has played it yet
+        shown = "Works perfectly" if int(game.get("playable") or 0) else NEEDS_TESTING
+        made.append({
+            "told": True, "locked": True, "auto_only": True, "game": game["title"], "shown": shown, "pc5": game.get("playable_on") or "",
+            "edition": game.get("version") or "", "controller": "", "settings": "", "notes": "", "url": "",
+            "number": None, "author": "", "date": time.strftime("%Y-%m-%d", time.gmtime(int(game.get("last") or 0))), "auto": game,
+        })
+    return made
 
 
 def label(shown: str) -> str:

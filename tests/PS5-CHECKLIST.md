@@ -739,5 +739,55 @@ controller's speaker.
 
 | # | Do | Expect | In the log |
 |---|----|--------|------------|
-| 468 | Path of Exile 2 (Steam, over 60,000 files): start it and wait | it gets past its loading screens to the login screen; no "missing file" box | `wine-ps5: read-only views of files are read, not mapped` |
+| 468 | Start Path of Exile 2 (Steam, over 60,000 files) with △ › Manage › Read data files On | It reaches the login screen without a missing-file error | Look for the launch setting `PC5 this game's data files are read into memory, not mapped` and check for read errors. Views up to 128 MiB can be read directly without incrementing the pager counters. |
 | 469 | The same with △ › Manage › Steam Online On and PC5 signed in to Steam: log in with Steam on the login screen | the login goes through | the game folder's `steam_settings/pc5_online.log`: `RequestEncryptedAppTicket: SUCCESS real Valve ticket` |
+| 470 | Start another game that ran on 2.6.3-test1 with Read data files Off, the default | It starts and runs as on 2.6.3-test1 | The launch setting `PC5 this game's data files are read into memory, not mapped` is absent. Eligible read-only views can still use the automatic file cache. |
+| 471 | Start the same game twice, first with △ › Manage › Read data files On and then Off | The row reflects each choice and the game starts both times | Only the first launch reports `PC5 this game's data files are read into memory, not mapped` |
+
+## DiRT 3 Complete Edition
+
+| # | Do | Expect | In the log |
+|---|----|--------|------------|
+| 472 | DiRT 3 Complete Edition (Steam), Environment variables empty: start it until it crashes | the crash as on 2.6.3-test2 | `wine-ps5: memory check: page … is in …`, then `also mapped at …` lines and `wine-ps5: memory check: N other mappings of that memory` |
+| 473 | Another game that ran on 2.6.3-test2: start it and play a while | it runs as on 2.6.3-test2 | no `wine-ps5: memory check` line |
+| 474 | DiRT 3 Complete Edition on 2.6.3-test4: start it until it crashes | the crash as before | after the memory check, `wine-ps5: pointer check: jump target …`, `ecx …` and `esi …` lines, each at the low address and at 0x10_… and 0x20_… |
+| 475 | DiRT 3 Complete Edition on 2.6.3-test5 with `WINE_PS5_LOW_FIRST=1` in its Environment variables | it gets past the crash at start | the log has `wine-ps5: a 32-bit program's allocations try below 4 GiB first` |
+| 476 | DiRT 3 Complete Edition on 2.6.3-test6: start it until it crashes | the crash as before | `wine-ps5: heap watch` lines with frames, one of them freeing the address the crash jumps to |
+| 477 | DiRT 3 Complete Edition on 2.6.3-test7: start it until it crashes | the crash as before | `wine-ps5: heap N created at` lines, one of them at the start of the region the crash jumps into |
+| 478 | DiRT 3 Complete Edition on 2.6.3-test8, no environment variables | it starts past the crash at start, to its menus | no `Unhandled page fault on execute access` |  (passed 2026-12-14)
+| 479 | 2.6.3-test10: play a game 12 minutes or more with the controller, close it from its menu, open PC5 again | **Share game results?** is asked once; Share | the game's log has a `PW_WINE64 play s=… input_min=… frame_min=…` line every 30 s; PC5's log `PC5 results kept game=…` then `PC5 results sending=1`; `/data/prospero-win/pc5/results/` keeps it until the results server is up |
+| 480 | 2.6.3-test10: Settings › Game maintenance › Compatibility tab: Hidden, then L1/R1 across the tabs; Shown again | the tab is gone and skipped; Game compatibility list in Game maintenance still opens it; it comes back | `compatibility_tab = off` in `pc5/settings.txt` |
+| 481 | 2.6.3-test10: Settings › Network › GitHub account; enter the code at github.com/login/device; then press the row again | a code and a QR code, then "Linked as @…"; pressed again, unlinked | `PC5 github link start`; `pc5/github-account.txt` holds the name, then is gone |
+| 482 | 2.6.3-test11: Red Dead Redemption 2 (copy with the Rockstar launcher): start it | the game starts after the launcher, with no loop back to it | `wine-ps5: process … opened as its launcher …` |
+| 483 | 2.6.3-test11: Sam & Max Season 1 (GOG) with Launcher.exe as its program: pick Episode 1 | the episode starts | `PC5 GOG install key written 2`; `CreateProcess` names `C:\Games\…\Episode 1\SamMax101.exe` |
+| 484 | 2.6.3-test11: a game with `WINE_HEAP_DELAY_FREE=1` in its Environment variables | it starts as before | `WINE_HEAP_DELAY_FREE: freed memory is kept back before it is used again` |
+| 485 | 2.6.3-test11: a game with Direct system calls on, with a kstuff without SUD loaded | its problem message says the kstuff can't handle direct system calls | `kstuff SUD enable rc=` not 0 |
+| 486 | 2.6.3-test11: ASTLIBRA (its own Steam stand-in) on Auto: start it; then △ › Manage › Steam emulator: PC5's, start it; then Auto | on Auto it closes and its message says to try PC5's; on PC5's it starts; back on Auto, `steam_api64.dll` is the game's own again | `Steam library crashed: steam_api64.dll`; then `PC5 steam emulator on changed=2`, `steam_api64.dll.pc5-other` beside it; then `changed=` and no `.pc5-other` |
+| 487 | 2.6.3-test12: BioGun: open its game menu | the menu's text shows (Oxanium) | `PC5 dwrite: glyph … failed hinted` once, then nothing more for it |
+| 488 | 2.6.3-test12: a DirectX 11 game that loads a lot (Ogu and the Secret Forest, New Game) on Auto | as before; the log tells the textures alive | `PC5 textures passed another 512 MiB: … alive, … MiB; most: …` |
+| 489 | test13: Spelunky 2 (#995) and Death Stranding: start them | they reach their menus instead of looping or "System Memory OverRun!" | `wine-ps5: a reservation at … is above the console's address space …, placed at …` once |
+| 490 | test13: a game that saves often with many threads (a Unity or .NET game with its garbage collector) | no hang on a save or a load | none: no thread stuck in a small write, read or close |
+| 491 | test13: a game that closes before showing anything (#1000, #998) | as before | `wine: first-chance access violation 1: read of … at … (module+offset), thread …` lines, at most 16 |
+| 492 | test13: METAL GEAR SOLID V: THE PHANTOM PAIN (Steam copy) | it starts, no "Failed to load SteamAPI" | none from wintrust: no `CERT_E_UNTRUSTEDROOT` |
+| 493 | test13: Wolfenstein: Youngblood (Vulkan); any other Vulkan game | Youngblood reaches its loading screen, no "getSwapchainImagesKHR failed"; others as before | `PC5 process name=Youngblood_x64vk.exe` |
+| 494 | test13: DirectX 12 games that ran on test12 (an Unreal Engine 5 game; Attack on Titan 3, #887) | they still start and draw as before | none new; a shader that asks for residency: `requires sparse tier 2 and shaderResourceResidency` |
+| 495 | test13: an OpenGL game that draws many pieces from client arrays (a modded block-building game) | it keeps running, its memory steady | none: no `out of memory` from Zink |
+| 496 | test13: a local multiplayer game with **Controller** set to **DualSense**, two to four DualSenses, each player signed in (#1013) | every player's controller has player 1's layout and DualSense prompts; each one's rumble, light bar and adaptive triggers are their own; a player who signs in or turns their controller on mid-game joins within a second or two, and one who turns it off leaves | `PW_WINE64 players 2 to 4 as DualSenses motion=PW_OK`; `xinput: player 2's controller is a DualSense too`, and `xinput: player 2's DualSense went` as they leave |
+| 497 | test13: DiRT 3 (32-bit): race for a few minutes | no white flashes or flickering on foliage, sky, car, shadows or the racing line | `PW_WINE64 mmap=… faults=` in the tens, not thousands |
+| 498 | test13: Red Dead Redemption 2 (copy with the Rockstar launcher), started from PC5's library | the game starts after the launcher, with no loop back to it | `wine-ps5: process 0400 opened as its launcher Launcher.exe` |
+| 499 | test13: a game's folder zipped (Store, and normal compression; one over 4 GB) sent to INSTALL over FTP; one more on a USB drive | listed marked Zip; "Unpack …?"; unpacks with progress, the game installs and plays, then the zip is deleted; Stop part way, or a failed install, leaves the zip | `PC5 zip` lines with the file count and every checksum passed; `PC5 zip deleted (its game is installed)` |
+| 500 | test13: any game start | the game's log has Wine's own error lines as before | no `fd2_capture=failed`; if it is there, no game file has Wine's messages in it |
+| 501 | test13: Settings › Network › GitHub account; enter the code at github.com/login/device; press the row again | a code and a QR code, then "Linked as @…"; pressed again, unlinked | `PC5 github link start`, `PC5 github link result=3`; `pc5/github-token.txt` there, then gone |
+| 502 | test13: unlinked, a game that crashes: △ on the message | "Reporting a problem needs a GitHub account", Link now opens the link screen | `PC5 screen=reporting` |
+| 503 | test13: linked, a game that crashes: △ › Report; pick a kind, type a line | an issue opened as you with the game's sections, its log and a `pc5-report` mark; "Reported as issue #…" | `PC5 report way=0`, `PC5 report result=0 issue=…` |
+| 504 | test13: linked, the same game again the same day: Report | "… was reported today", nothing sent | none sent |
+| 505 | test13: Settings › Network › My reports after a reply on the issue; open PC5 | a notice of the reply as PC5 opens; the report marked new; Still fails / Works now posts as you | `PC5 my report reply issue=… works=…` |
+| 506 | test13: unlinked, open PC5 four times | the notice that reporting needs a GitHub account the first three times only | `PC5 github notice=1` to `3`; `github_notices = 3` in `pc5/settings.txt` |
+| 507 | test13: a game whose issue wants a detailed log (/v1/wanted), after it fails | "Run … once more with detailed logging?"; Run now starts it; its log is sent whole | `PC5 detailed set game=… issue=…`, the game's `PC5 detailed log issue=… debug=…`, then `pc5/full-logs/` emptied |
+| 508 | test13: open PC5 and leave it on the library; start a game and play 10 minutes | `/v1/stats` online counts the console | `PC5 net` none failing for `/v1/ping`; the server keeps only the random id, version and time |
+
+## File cache on expansion storage
+
+| # | Do | Expect | In the log |
+|---|----|--------|------------|
+| 509 | In a Debug build with Read data files Off and Path of Exile 2 installed from Steam on `/mnt/ext1`, enter a zone, move through it and return to character selection | The game renders the zone and returns to the menu | Check that `PC5 file cache` shows increasing `reads`, `errors=0` and `resident_kib` at most 655360. The normal limit is 393216 KiB. Check the game log for failed file mappings and the PC5 log for unrecovered allocation failures. |

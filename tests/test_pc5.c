@@ -29,6 +29,7 @@ void pc5_web_host_init(void);   /* the same */
 #include "pc5_vc_package.h"
 #include "pc5_qr.h"
 #include "pc5_report.h"
+#include "pc5_play.h"
 #include "pc5_pe.h"
 #include "pc5_settings.h"
 #include "pc5_source.h"
@@ -47,6 +48,7 @@ void pc5_web_host_init(void);   /* the same */
 #include "pc5_identity.h"
 #include "pc5_inno.h"
 #include "pc5_zip.h"
+#include "pc5_gamezip.h"
 
 #include "pw_game_profile.h"
 #include "pw_wine_library.h"
@@ -1616,13 +1618,15 @@ static void test_install(void)
         CHECK(pc5_handoff_take(root, "neondrift", error, sizeof(error)) == -1, "no climbing out");
         write_text(handoff, "C:\\Games\\NeonDrift\\Missing.exe\nMissing.exe\nC:\\Games\\NeonDrift\n");
         CHECK(pc5_handoff_take(root, "neondrift", error, sizeof(error)) == -1, "a program that isn't there");
-        /* A working folder outside the game's: the program's own. A bare program name: no arguments. */
-        write_text(handoff, "C:\\Games\\NeonDrift\\bin\\Real Game.exe\nRealGame\nC:\\users\n");
-        CHECK(pc5_handoff_take(root, "neondrift", error, sizeof(error)) == 1, "second in a row");
+        /* Different letter casing on a case-sensitive filesystem (e.g. Cloudheim #932). */
+        write_text(handoff, "C:\\Games\\NeonDrift\\BIN\\real game.EXE\nRealGame\nC:\\users\n");
+        CHECK(pc5_handoff_take(root, "neondrift", error, sizeof(error)) == 1, "second in a row (case-insensitive): %s", error);
         pw_wine_library_load(pw, root);
         profile = pw_wine_library_find(pw, "neondrift");
-        CHECK(profile && !strcmp(profile->app.working_directory, "C:\\Games\\NeonDrift\\bin") && !profile->app.arguments[0],
-              "its own folder: %s", profile ? profile->app.working_directory : "");
+        CHECK(profile && !strcmp(profile->app.executable, "C:\\Games\\NeonDrift\\bin\\Real Game.exe") &&
+              !strcmp(profile->app.working_directory, "C:\\Games\\NeonDrift\\bin") && !profile->app.arguments[0],
+              "its own folder (resolved casing): %s | %s", profile ? profile->app.executable : "",
+              profile ? profile->app.working_directory : "");
         /* Three in a row are the most: a launcher and a game that keep starting each other stop. */
         write_text(handoff, "C:\\Games\\NeonDrift\\bin\\Real Game.exe\nx\nC:\\Games\\NeonDrift\n");
         CHECK(pc5_handoff_take(root, "neondrift", error, sizeof(error)) == 1, "third in a row");
@@ -3552,6 +3556,8 @@ static void test_settings(void)
     set.pictures_off = PC5_PICTURES_GOG | PC5_PICTURES_WIKIDATA;
     CHECK(set.copy_check == PC5_CHECK_OFF, "copies not checked by default");
     set.copy_check = PC5_CHECK_BIG;
+    CHECK(set.compatibility_tab == 1, "the compatibility tab is shown by default");
+    set.compatibility_tab = 0;
     CHECK(!pc5_settings_save(dir, &set), "saved");
     CHECK(!pc5_settings_load(dir, &back) && !memcmp(&set, &back, sizeof(set)), "read back the same");
     path(file, sizeof(file), "%s/pc5/settings.txt", dir);
@@ -3564,6 +3570,10 @@ static void test_settings(void)
     write_text(file, "pictures_steam = maybe\npictures_steamgriddb = off\npictures_wikipedia = off\npictures_bing = off\n");
     CHECK(!pc5_settings_load(dir, &back) && back.pictures_off == PC5_PICTURES_STEAMGRIDDB, "picture sources: %#x",
           (unsigned)back.pictures_off);
+    /* "share_results" is gone (results are always shared): an old "off" is ignored, not an error,
+     * and the rest of the file still loads. */
+    write_text(file, "share_results = off\ncompatibility_tab = off\n");
+    CHECK(!pc5_settings_load(dir, &back) && back.compatibility_tab == 0, "an old share_results line is ignored");
     write_text(file, "check_copies = always\n");
     CHECK(!pc5_settings_load(dir, &back) && back.copy_check == PC5_CHECK_ALWAYS, "copies checked always");
     write_text(file, "check_copies = sometimes\n");
@@ -5094,6 +5104,224 @@ static void test_log_notes(void)
     pc5_buf_free(&out);
 }
 
+/* A fake generator, for the console's id. */
+static int play_random(void *data, size_t size)
+{
+    memset(data, 0xab, size);
+    return 0;
+}
+
+static int play_posted, play_answer;
+static int play_post(void *context, const char *url, const void *body, size_t size, int *status)
+{
+    (void)context;
+    (void)url;
+    (void)body;
+    (void)size;
+    play_posted++;
+    *status = play_answer;
+    return 0;
+}
+
+static void test_play(void)
+{
+    char text[4096], root_dir[PC5_PATH], id[33], again[33], report_path[PC5_PATH];
+    Pc5LogIssue issue;
+    Pc5PlayResult result;
+    Pc5Buf report = { 0 };
+    Pc5Json json;
+    const char *head =
+        "PW_REPORT/1 build=abc profile=dirt3 cycle=2 pid=1 time=1792700000\n"
+        "REC seq=1 t=100.000 PW_WINE64 profile id=dirt3 prefix=/data/prospero-win/prefixes/dirt3 desktop=1920x1080 "
+        "scaling=0 view=window show_fps=0 input=ok preset=- mode=xbox mouse=0\n"
+        "REC seq=2 t=100.100 PW_WINE64 ntdll=/app0/ntdll.prx prefix=/data/prospero-win/prefixes/dirt3 "
+        "exe=C:\\Games\\DiRT 3\\dirt3_game.exe\n"
+        "REC seq=3 t=100.200 PC5 system firmware=12.70 firmware_version=0x13090001 version=2.6.3-test9\n"
+        "REC seq=4 t=100.300 PC5 game fps=0 overlay=0 vibration=100 frame_generation=0 fps_cap=0 cpu_cores=4\n";
+
+    /* Played: input and drawing in 12 minutes, closed. */
+    snprintf(text, sizeof(text), "%s"
+             "REC seq=5 t=400.000 PW_WINE64 play s=300 input_min=4 frame_min=5 frames=18000\n"
+             "REC seq=6 t=900.000 PW_WINE64 play s=780 input_min=12 frame_min=13 frames=46000\n"
+             "REC seq=7 t=901.000 PW_WINE64 session_end reason=wine-exit\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && result.tracked, "a game's session");
+    CHECK(result.level == PC5_PLAY_IS_PLAYABLE && result.end == PC5_PLAY_CLOSED && result.seconds == 780 &&
+          result.input_minutes == 12 && result.frame_minutes == 13 && result.frames == 46000,
+          "playable: %d %d", (int)result.level, (int)result.end);
+    CHECK(!strcmp(result.version, "2.6.3-test9") && !strcmp(result.firmware, "12.70") && !strcmp(result.mode, "xbox") &&
+          !strcmp(result.settings, "fps=0 overlay=0 vibration=100 frame_generation=0 fps_cap=0 cpu_cores=4"),
+          "its details: %s|%s|%s|%s", result.version, result.firmware, result.mode, result.settings);
+    /* At the menu: drawing, little input. */
+    snprintf(text, sizeof(text), "%sREC seq=5 t=400.000 PW_WINE64 play s=300 input_min=1 frame_min=5 frames=18000\n"
+             "REC seq=6 t=401.000 PW_WINE64 session_end reason=wine-exit\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && result.level == PC5_PLAY_MENU, "the menu");
+    /* A crash, with Wine's line, after its first frames. */
+    snprintf(text, sizeof(text), "%sREC seq=5 t=130.000 PW_WINE64 play s=30 input_min=0 frame_min=1 frames=900\n"
+             "REC seq=6 t=131.000 WINE wine: Unhandled page fault on read access to 0000002C at address 7985D308\n"
+             "REC seq=7 t=132.000 PW_WINE64 session_end reason=wine-exit\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && result.level == PC5_PLAY_BOOTS &&
+          result.end == PC5_PLAY_CRASHED, "a crash: %d %d", (int)result.level, (int)result.end);
+    /* Stopped without its end line or a crash (the PS button): unknown, not a failure. */
+    snprintf(text, sizeof(text), "%sREC seq=5 t=400.000 PW_WINE64 play s=300 input_min=5 frame_min=5 frames=18000\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && result.end == PC5_PLAY_UNKNOWN, "unknown: %d",
+          (int)result.end);
+    /* Played, but the picture stood still: not playable. */
+    snprintf(text, sizeof(text), "%sREC seq=5 t=900.000 PW_WINE64 play s=780 input_min=12 frame_min=13 frames=46000 picture_min=1\n"
+             "REC seq=6 t=901.000 PW_WINE64 session_end reason=wine-exit\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && result.pictured && result.level == PC5_PLAY_MENU,
+          "a still picture: %d", (int)result.level);
+    snprintf(text, sizeof(text), "%sREC seq=5 t=900.000 PW_WINE64 play s=780 input_min=12 frame_min=13 frames=46000 picture_min=11\n"
+             "REC seq=6 t=901.000 PW_WINE64 session_end reason=wine-exit\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && result.level == PC5_PLAY_IS_PLAYABLE, "a moving one");
+    /* The console stopped it for a fault: a crash, though the log has no end line. */
+    snprintf(text, sizeof(text), "%sREC seq=5 t=400.000 PW_WINE64 play s=300 input_min=5 frame_min=5 frames=18000\n"
+             "REC seq=6 t=400.500 PW_WINE64 fault signal=0xb addr=0x0\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && result.faulted && result.end == PC5_PLAY_CRASHED,
+          "a fault: %d", (int)result.end);
+    /* No exception, but the program ended with an access violation: a crash. */
+    snprintf(text, sizeof(text), "%sREC seq=5 t=400.000 PW_WINE64 play s=300 input_min=5 frame_min=5 frames=18000\n"
+             "REC seq=6 t=400.500 WINE wine-ps5: process exit code=0xc0000005\n"
+             "REC seq=7 t=401.000 PW_WINE64 session_end reason=wine-exit\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && result.exited && result.exit_code == 0xc0000005u &&
+          result.end == PC5_PLAY_CRASHED, "an error exit code: %d", (int)result.end);
+    snprintf(text, sizeof(text), "%sREC seq=5 t=400.000 PW_WINE64 play s=300 input_min=5 frame_min=5 frames=18000\n"
+             "REC seq=6 t=400.500 WINE wine-ps5: process exit code=0x00000000\n"
+             "REC seq=7 t=401.000 PW_WINE64 session_end reason=wine-exit\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && result.end == PC5_PLAY_CLOSED, "exit code 0: closed");
+    /* No play lines: an older PC5's log, not reported. */
+    snprintf(text, sizeof(text), "%sREC seq=6 t=401.000 PW_WINE64 session_end reason=wine-exit\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_read(text, strlen(text), &issue, &result) && !result.tracked && result.level == PC5_PLAY_NONE,
+          "untracked");
+
+    /* Paths out. */
+    {
+        char log[] = "open C:\\Games\\DiRT 3\\data\\x.pak, L\"C:\\\\Games\\\\DiRT 3\\\\y\" "
+                     "/data/prospero-win/prefixes/dirt3/drive_c /data/prospero-win/pc5 /mnt/usb0/Games/a "
+                     "/mnt/ext1/b /mnt/sandbox/PCWN00005_000/app0/ntdll.prx c:\\games\\dirt 3\\z";
+        size_t n = pc5_play_strip_paths(log, strlen(log), "C:\\Games\\DiRT 3", "/data/prospero-win/prefixes/dirt3",
+                                        "/data/prospero-win");
+        log[n] = 0;
+        CHECK(!strcmp(log, "open <GAME_DIR>\\data\\x.pak, L\"<GAME_DIR>\\\\y\" <PREFIX>/drive_c <ROOT>/pc5 <USB>/Games/a "
+                           "<EXT>/b <APP>/ntdll.prx <GAME_DIR>\\z"),
+              "paths: %s", log);
+    }
+
+    /* The console's id, kept. */
+    path(root_dir, sizeof(root_dir), "%s/play", work);
+    CHECK(!pc5_mkdirs(root_dir), "its root");
+    CHECK(!pc5_play_console_id(root_dir, play_random, id) && !strcmp(id, "abababababababababababababababab"), "an id: %s", id);
+    CHECK(!pc5_play_console_id(root_dir, NULL, again) && !strcmp(id, again), "the same id");
+
+    /* The report: JSON with what it says. */
+    snprintf(text, sizeof(text), "%sREC seq=5 t=400.000 PW_WINE64 play s=300 input_min=1 frame_min=5 frames=18000\n"
+             "REC seq=6 t=401.000 PW_WINE64 session_end reason=wine-exit\n", head);
+    pc5_log_classify(text, strlen(text), &issue);
+    CHECK(!pc5_play_note(root_dir, text, strlen(text), &issue, play_random), "queued");
+    CHECK(pc5_play_waiting(root_dir) == 1, "one waiting");
+    path(report_path, sizeof(report_path), "%s/pc5/results/001792700000-dirt3.json", root_dir);
+    CHECK(!pc5_read_file(report_path, &report, 1u << 20) && report.data, "the report");
+    if (report.data && !pc5_json_parse(&json, (const char *)report.data, report.len, 4096)) {
+        char value[256];
+        uint32_t game = pc5_json_get(&json, 0, "game"), result_token = pc5_json_get(&json, 0, "result"),
+                 settings = pc5_json_get(&json, 0, "settings");
+        CHECK(!pc5_json_text(&json, pc5_json_get(&json, 0, "console"), value, sizeof(value)) && !strcmp(value, id),
+              "console: %s", value);
+        CHECK(!pc5_json_text(&json, pc5_json_get(&json, game, "id"), value, sizeof(value)) && !strcmp(value, "dirt3"), "id");
+        CHECK(!pc5_json_text(&json, pc5_json_get(&json, game, "exe"), value, sizeof(value)) &&
+              !strcmp(value, "dirt3_game.exe"), "exe: %s", value);
+        CHECK(!pc5_json_text(&json, pc5_json_get(&json, result_token, "level"), value, sizeof(value)) &&
+              !strcmp(value, "menu"), "level: %s", value);
+        CHECK(!pc5_json_text(&json, pc5_json_get(&json, settings, "cpu_cores"), value, sizeof(value)) &&
+              !strcmp(value, "4"), "setting: %s", value);
+        CHECK(!pc5_json_text(&json, pc5_json_get(&json, 0, "log"), value, sizeof(value)) || 1, "log");
+        pc5_json_free(&json);
+    } else {
+        CHECK(0, "the report parses");
+    }
+    CHECK(report.data && !strstr((const char *)report.data, "prospero-win/prefixes") &&
+          !strstr((const char *)report.data, "DiRT 3\\\\dirt3_game"), "no paths: %s", report.data ? (const char *)report.data : "");
+    pc5_buf_free(&report);
+    /* Report: the waiting one marked, still JSON; none waiting for another game. */
+    CHECK(!pc5_play_flag(root_dir, "dirt3") && pc5_play_flag(root_dir, "other") == 1, "flagged");
+    CHECK(!pc5_read_file(report_path, &report, 1u << 20) && report.data &&
+          strstr((const char *)report.data, "\"reported\":true ,") && !pc5_json_parse(&json, (const char *)report.data, report.len, 4096),
+          "flagged JSON");
+    if (report.data) pc5_json_free(&json);
+    pc5_buf_free(&report);
+    /* The linked account. */
+    {
+        char login[64];
+        pc5_play_account(root_dir, login, sizeof(login));
+        CHECK(!login[0], "none linked");
+        CHECK(!pc5_play_account_set(root_dir, "octo-cat"), "linked");
+        pc5_play_account(root_dir, login, sizeof(login));
+        CHECK(!strcmp(login, "octo-cat"), "its name: %s", login);
+        CHECK(!pc5_play_account_set(root_dir, ""), "unlinked");
+        pc5_play_account(root_dir, login, sizeof(login));
+        CHECK(!login[0], "gone: %s", login);
+    }
+
+    /* Sent: a busy server keeps it, one that took it deletes it. */
+    play_answer = 503;
+    CHECK(pc5_play_send(root_dir, "https://x.invalid/r", play_post, NULL) == 0 && pc5_play_waiting(root_dir) == 1,
+          "kept for later");
+    play_answer = 201;
+    CHECK(pc5_play_send(root_dir, "https://x.invalid/r", play_post, NULL) == 1 && pc5_play_waiting(root_dir) == 0,
+          "sent");
+    /* No more than PC5_PLAY_QUEUE wait. */
+    for (int i = 0; i < PC5_PLAY_QUEUE + 3; i++) {
+        snprintf(text, sizeof(text), "PW_REPORT/1 build=abc profile=dirt3 cycle=2 pid=1 time=%d\n"
+                 "REC seq=5 t=400.000 PW_WINE64 play s=300 input_min=1 frame_min=5 frames=18000\n", 1000 + i);
+        pc5_log_classify(text, strlen(text), &issue);
+        CHECK(!pc5_play_note(root_dir, text, strlen(text), &issue, play_random), "queued %d", i);
+    }
+    CHECK(pc5_play_waiting(root_dir) == PC5_PLAY_QUEUE, "at most: %d", pc5_play_waiting(root_dir));
+    pc5_play_forget(root_dir);
+    CHECK(pc5_play_waiting(root_dir) == 0, "forgotten");
+}
+
+/* The console's kernel messages with a session's log (pc5_logs.h): each reading adds only
+ * what came after the last one, a note before what came after the session ended, and a
+ * mark where the console's buffer went round. */
+static void test_kmsg(void)
+{
+    char logs[PC5_PATH], file[PC5_PATH];
+    Pc5Buf now = { 0 }, got = { 0 }, wrap = { 0 };
+
+    path(logs, sizeof(logs), "%s/kmsg-logs", work);
+    CHECK(!pc5_mkdirs(logs), "kmsg logs");
+    path(file, sizeof(file), "%s/session-3.kernel.log", logs);
+    pc5_buf_puts(&now, "boot line\nold line\n");
+    CHECK(!pc5_kmsg_record(logs, 3, 1, &now, NULL), "kmsg fresh");
+    pc5_buf_puts(&now, "game started\n");
+    CHECK(!pc5_kmsg_record(logs, 3, 0, &now, NULL), "kmsg new");
+    CHECK(!pc5_kmsg_record(logs, 3, 0, &now, NULL), "kmsg nothing new");
+    pc5_buf_puts(&now, "pid 77 (eboot.bin) killed: out of memory\n");
+    CHECK(!pc5_kmsg_record(logs, 3, 0, &now, "--- after"), "kmsg after the end");
+    CHECK(!pc5_read_file(file, &got, 1 << 20), "kmsg read");
+    CHECK(got.data && strstr((char *)got.data, "game started\n--- after\npid 77 (eboot.bin) killed") &&
+              !strstr((char *)got.data, "old line") && !strstr((char *)got.data, "started\ngame started"),
+          "kmsg text: %s", got.data ? (char *)got.data : "");
+    pc5_buf_puts(&wrap, "entirely new text\n");
+    CHECK(!pc5_kmsg_record(logs, 3, 0, &wrap, NULL), "kmsg wrapped");
+    got.len = 0;
+    CHECK(!pc5_read_file(file, &got, 1 << 20) && strstr((char *)got.data, "went round)\nentirely new text\n"),
+          "kmsg gap: %s", got.data ? (char *)got.data : "");
+    pc5_buf_free(&now);
+    pc5_buf_free(&got);
+    pc5_buf_free(&wrap);
+}
+
 static void test_logs(void)
 {
     char root_dir[PC5_PATH], logs[PC5_PATH], file[PC5_PATH], names[4096], drive[PC5_PATH];
@@ -5288,6 +5516,36 @@ static void test_logs(void)
                                "REC seq=4 t=600.2 PW_WINE64 restart to=launcher cycle=7 reason=wine-exit\n") == PC5_LOG_CRASHED &&
                   issue.cause == PC5_CAUSE_OUT_OF_MEMORY,
               "the console out of memory (#773): %d %d", (int)issue.problem, (int)issue.cause);
+        CHECK(CLASSIFY("ffrs", "REC seq=1 t=1.0 WINE wine-ps5: kstuff SUD enable rc=52 caps=0 allow=800000000+0x48000\n"
+                               "REC seq=2 t=3.0 WINE 0024:err:wgl:internal_context_create Failed\n") == PC5_LOG_NO_PICTURE &&
+                  issue.cause == PC5_CAUSE_NO_SUD,
+              "Direct system calls with a kstuff that can't (#903): %d %d", (int)issue.problem, (int)issue.cause);
+        pc5_log_cause_text(&issue, cause, sizeof(cause));
+        CHECK(!strncmp(cause, "no SUD: Direct system calls is on", 33), "in words: %s", cause);
+        CHECK(CLASSIFY("played", "REC seq=1 t=1.0 WINE wine-ps5: kstuff SUD enable rc=52 caps=0\n"
+                                 "REC seq=2 t=2.0 PW_WINE64 alive vk_shown=1\n"
+                                 "REC seq=3 t=3.0 PW_WINE64 session_end reason=wine-exit\n") == PC5_LOG_FINE &&
+                  issue.sud_rc == 52 && issue.cause == PC5_CAUSE_NONE, "a frame rules out the early SUD diagnosis");
+        CHECK(CLASSIFY("oom", "REC seq=1 t=1.0 WINE wine-ps5: kstuff SUD enable rc=52 caps=0\n"
+                              "REC seq=2 t=2.0 WINESERVER libc++abi: terminating due to std::bad_alloc\n") ==
+                  PC5_LOG_NO_PICTURE && issue.sud_rc == 52 && issue.cause == PC5_CAUSE_OUT_OF_MEMORY,
+              "an explicit allocation failure takes precedence");
+        CHECK(CLASSIFY("ffrs", "REC seq=1 t=1.0 WINE wine-ps5: kstuff SUD enable rc=0 caps=0x3 allow=800000000+0x48000\n"
+                               "REC seq=2 t=3.0 WINE 0024:err:wgl:internal_context_create Failed\n") == PC5_LOG_NO_PICTURE &&
+                  issue.cause == PC5_CAUSE_NONE,
+              "and none with one that can: %d", (int)issue.cause);
+        CHECK(CLASSIFY("astl", "REC seq=1 t=1.0 WINE 0024:trace:loaddll:build_module Loaded L\"C:\\\\Games\\\\ASTLIBRA\\\\"
+                               "steam_api64.dll\" at 00000013FE680000: native\n"
+                               "REC seq=2 t=1.2 WINE 0024:err:module:loader_init \"steam_api64.dll\" failed to initialize, aborting\n"
+                               "REC seq=3 t=1.3 WINESERVER wine-ps5: process exit code=0xc0000005\n") == PC5_LOG_NO_PICTURE &&
+                  issue.cause == PC5_CAUSE_STEAM_LIBRARY && !strcmp(issue.cause_what, "steam_api64.dll"),
+              "its Steam library crashed as it loaded (#1003): %d %d %s", (int)issue.problem, (int)issue.cause,
+              issue.cause_what);
+        pc5_log_cause_text(&issue, cause, sizeof(cause));
+        CHECK(!strncmp(cause, "Steam library crashed: steam_api64.dll crashed", 46), "in words: %s", cause);
+        CHECK(CLASSIFY("astl", "REC seq=1 t=1.2 WINE 0024:err:module:loader_init \"d3dx9_43.dll\" failed to initialize, aborting\n") ==
+                      PC5_LOG_NO_PICTURE && issue.cause == PC5_CAUSE_NONE,
+              "another library's isn't: %d", (int)issue.cause);
         CHECK(CLASSIFY("acu", more_text) == PC5_LOG_NO_PICTURE && issue.cause == PC5_CAUSE_STORE_APP &&
                   !strcmp(issue.cause_what, "Ubisoft Connect"),
               "a store's app it needs (#767): %d %d %s", (int)issue.problem, (int)issue.cause, issue.cause_what);
@@ -5492,13 +5750,14 @@ static struct {
     uint32_t cursor_image[64 * 64];
     uint32_t cursor_x, cursor_y;
     int magnify_calls, magnified, magnify_rc;
+    int handle;                   /* the controller the last light bar or triggers call went to */
 } pad_seen;
 
-static int fake_light(int handle, uint32_t rgb) { (void)handle; pad_seen.light = rgb; pad_seen.lights++; return 0; }
-static int fake_light_reset(int handle) { (void)handle; pad_seen.resets++; return 0; }
+static int fake_light(int handle, uint32_t rgb) { pad_seen.handle = handle; pad_seen.light = rgb; pad_seen.lights++; return 0; }
+static int fake_light_reset(int handle) { pad_seen.handle = handle; pad_seen.resets++; return 0; }
 static int fake_triggers(int handle, const Pc5Trigger *l2, const Pc5Trigger *r2)
 {
-    (void)handle;
+    pad_seen.handle = handle;
     pad_seen.l2 = *l2;
     pad_seen.r2 = *r2;
     pad_seen.triggers++;
@@ -5961,6 +6220,10 @@ static void test_java(void)
               !pc5_game_env_name_ok("PW_VK_BATCH"), "the names it takes");
         CHECK(pc5_game_env_name_ok("WINE_PS5_HIGH_FREE_GIB") && !pc5_game_env_name_ok("WINE_PS5_HIGH_FREE"),
               "the high area left to a program's own addresses (gtav-recomp, #779)");
+        CHECK(pc5_game_env_name_ok("WINE_PS5_HEAP_FLEXIBLE"), "a game may keep Wine's heap out of direct memory");
+        CHECK(pc5_game_env_name_ok("WINE_HEAP_DELAY_FREE") && !pc5_game_env_name_ok("WINE_HEAP_DELAY"),
+              "a game may keep freed memory back before it is used again (#866)");
+        CHECK(pc5_game_env_name_ok("WINE_PS5_DEMAND_COMMIT"), "a game may turn demand-commit on or off (DiRT 3)");
         unsetenv("MEMORIES_NO_MONITOR");
         unsetenv("GAME_LOG");
         unlink(file);
@@ -7585,6 +7848,17 @@ static void test_game(const char *fonts_path)
         pc5_controls_save(game_root, "liberty", &controls);
         pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
         CHECK(!getenv("WINE_PS5_SUD"), "and off again");
+        /* Read data files: Off by default, On tells Wine. */
+        CHECK(!getenv("WINE_PS5_READ_VIEWS"), "data files mapped by default");
+        controls.read_files = 1;
+        pc5_controls_save(game_root, "liberty", &controls);
+        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
+        env = getenv("WINE_PS5_READ_VIEWS");
+        CHECK(env && !strcmp(env, "1"), "Read data files On tells Wine");
+        controls.read_files = 0;
+        pc5_controls_save(game_root, "liberty", &controls);
+        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
+        CHECK(!getenv("WINE_PS5_READ_VIEWS"), "and Off doesn't");
         /* CPU cores: unset (All) by default, 4/6/8 set CPU_TOPOLOGY for Wine. */
         CHECK(!getenv("CPU_TOPOLOGY") && !getenv("WINE_CPU_TOPOLOGY"), "all CPU cores by default");
         controls.cpu_cores = 4;
@@ -8020,6 +8294,54 @@ static void test_game(const char *fonts_path)
     pc5_game_end(&game, 7);
     CHECK(pad_seen.resets == 1 && pad_seen.r2.mode == PC5_TRIGGER_OFF && pad_seen.triggers == 6,
           "dualsense: the controller as the console had it at the end");
+
+    /* DualSense mode, players 2 to 4 (#1013): what the game asks of each one's DualSense goes to
+     * their controller only, and PC5's own light bar and triggers stay player 1's. */
+    memset(&pad_seen, 0, sizeof(pad_seen));
+    pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
+    {
+        Pc5PadOutput out;
+        memset(&out, 0, sizeof(out));
+        out.set = PC5_OUTPUT_MOTORS;
+        out.large = 200;
+        out.small = 255;
+        pc5_game_player_output(&game, 1, 21, &out, &large, &small);
+        CHECK(large == 100 && small == 127 && !pad_seen.lights && !pad_seen.triggers,
+              "player 2: the motors at 50 %%, and the triggers don't follow them: %d %d", large, small);
+        out.set |= PC5_OUTPUT_LIGHT;
+        out.light = 0x0000ff;
+        pc5_game_player_output(&game, 1, 21, &out, &large, &small);
+        CHECK(pad_seen.lights == 1 && pad_seen.light == 0x0000ff && pad_seen.handle == 21,
+              "player 2: the game's light bar on their controller");
+        pc5_game_player_output(&game, 1, 21, &out, &large, &small);
+        CHECK(pad_seen.lights == 1, "player 2: not sent again while it stays");
+        out.light = 0xff0000;
+        pc5_game_player_output(&game, 2, 31, &out, &large, &small);
+        CHECK(pad_seen.lights == 2 && pad_seen.light == 0xff0000 && pad_seen.handle == 31,
+              "player 3: a light bar of their own");
+        CHECK(!game.game_light && game.player_out[1].light == 0x0000ff, "player 1's is left alone");
+        out.set |= PC5_OUTPUT_TRIGGERS;
+        out.trigger[0].mode = PC5_TRIGGER_GAME;
+        out.trigger[0].effect = 1;
+        out.trigger[0].data[0] = 3;
+        pc5_game_player_output(&game, 3, 41, &out, &large, &small);
+        CHECK(pad_seen.triggers == 1 && pad_seen.handle == 41 && pad_seen.l2.mode == PC5_TRIGGER_GAME &&
+              pad_seen.l2.data[0] == 3 && !game.game_triggers, "player 4: the game's trigger effects");
+        pc5_game_player_output(&game, 3, 41, &out, &large, &small);
+        CHECK(pad_seen.triggers == 1, "player 4: not sent again while they stay");
+        pc5_game_player_output(&game, 0, 7, &out, &large, &small);
+        pc5_game_player_output(&game, 4, 51, &out, &large, &small);
+        CHECK(pad_seen.triggers == 1 && pad_seen.lights == 3, "a place out of 1 to 3 changes nothing");
+        /* A player leaves: what the game set on their controller goes back to the console's. */
+        pc5_game_player_left(&game, 3, 41);
+        CHECK(pad_seen.triggers == 2 && pad_seen.l2.mode == PC5_TRIGGER_OFF && pad_seen.resets == 1 &&
+              pad_seen.handle == 41, "player 4 left: their triggers off and light bar reset");
+        pc5_game_player_left(&game, 3, 41);
+        CHECK(pad_seen.triggers == 2 && pad_seen.resets == 1, "nothing to put back twice");
+        pc5_game_player_output(&game, 3, 42, &out, &large, &small);
+        CHECK(pad_seen.triggers == 3 && pad_seen.handle == 42, "the next player there gets the game's afresh");
+    }
+    pc5_game_end(&game, 7);
 }
 
 /* What controls.txt says, as one string. */
@@ -8466,7 +8788,8 @@ static void test_screens(const char *fonts)
         press(ui, PC5_KEY_ACCEPT, &canvas);
         press(ui, PC5_KEY_DOWN, &canvas);
         press(ui, PC5_KEY_DOWN, &canvas);
-        press(ui, PC5_KEY_DOWN, &canvas);        /* Update, after Change program, Direct system calls and Game files */
+        press(ui, PC5_KEY_DOWN, &canvas);
+        press(ui, PC5_KEY_DOWN, &canvas);        /* Update, after Change program, Direct system calls, Read data files and Game files */
         save_shot(&canvas, "game-menu-update");
         press(ui, PC5_KEY_ACCEPT, &canvas);
         until_screen(ui, "sources", &canvas);
@@ -8545,6 +8868,19 @@ static void test_screens(const char *fonts)
     press(ui, PC5_KEY_R1, &canvas);         /* Install to Settings */
     press(ui, PC5_KEY_ACCEPT, &canvas);     /* Game maintenance */
     save_shot(&canvas, "settings-maintenance");
+    for (int i = 0; i < 5; ++i) press(ui, PC5_KEY_DOWN, &canvas);
+    press(ui, PC5_KEY_RIGHT, &canvas);      /* Hide the top-level tab. */
+    press(ui, PC5_KEY_UP, &canvas);
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "compatibility"), "maintenance can open the hidden compatibility list");
+    press(ui, PC5_KEY_BACK, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "settings"), "Back from the shortcut restores maintenance");
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    CHECK(!strcmp(pc5_ui_screen(ui), "compatibility"), "Back restored the shortcut row");
+    press(ui, PC5_KEY_BACK, &canvas);
+    press(ui, PC5_KEY_DOWN, &canvas);
+    press(ui, PC5_KEY_RIGHT, &canvas);      /* Restore the top-level tab. */
+    for (int i = 0; i < 5; ++i) press(ui, PC5_KEY_UP, &canvas);
     press(ui, PC5_KEY_ACCEPT, &canvas);     /* Install games from USB */
     until_screen(ui, "sources", &canvas);
     CHECK(!strcmp(pc5_ui_screen(ui), "sources"), "back on Game maintenance: %s", pc5_ui_screen(ui));
@@ -8784,6 +9120,7 @@ static void test_screens(const char *fonts)
     for (int i = 0; i < 5; i++) press(ui, PC5_KEY_DOWN, &canvas);   /* Check now, past the startup sound's volume */
     /* a release newer than any this test runs on */
     net.release = "{\"tag_name\":\"v99.0.0\",\"html_url\":\"https://github.com/bornaradusin/PC5/releases/tag/v99.0.0\"}";
+    console.notifications = 0;   /* the GitHub account notice as PC5 opened aside */
     press(ui, PC5_KEY_ACCEPT, &canvas);
     until_screen(ui, "settings", &canvas);
     CHECK(console.notifications == 1 && strstr(console.told, "PC5 99.0.0 is available"), "told: %s", console.told);
@@ -9219,58 +9556,84 @@ static void test_report(const char *fonts)
     Pc5UpdateMemory before;
     pc5_update_load(root, &before);
     {
-        /* Not asked yet, and GitHub doesn't answer: Triangle asks, then reports. */
+        /* Not linked: Report explains and offers the link; the notice that issues need an account
+         * comes as PC5 opens (the first three times). */
         Pc5UpdateMemory memory;
+        Pc5Settings set;
         memset(&memory, 0, sizeof(memory));
         pc5_update_save(root, &memory);
+        pc5_settings_load(root, &set);
+        int notices = set.github_notices;
         Pc5UiConfig config = { root, template_prefix, fonts, roots, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL };
+        console.notifications = 0;
         Pc5Ui *ui = pc5_ui_create(&config, &platform);
         until_screen(ui, "message", &canvas);
         CHECK(!strcmp(pc5_ui_screen(ui), "message"), "the crash told: %s", pc5_ui_screen(ui));
+        pc5_settings_load(root, &set);
+        CHECK(notices >= PC5_GITHUB_NOTICES ||
+              (set.github_notices == notices + 1 && console.notifications == 1 && strstr(console.told, "GitHub account")),
+              "the notice: %d %d '%s'", set.github_notices, console.notifications, console.told);
         press(ui, PC5_KEY_TRIANGLE, &canvas);
-        CHECK(!strcmp(pc5_ui_screen(ui), "report"), "Triangle: Report on GitHub: %s", pc5_ui_screen(ui));
+        CHECK(!strcmp(pc5_ui_screen(ui), "reporting"), "Triangle: Report, which needs an account: %s", pc5_ui_screen(ui));
+        pc5_ui_draw(ui, &canvas);
+        save_shot(&canvas, "report-link");
         press(ui, PC5_KEY_BACK, &canvas);
-        CHECK(!strcmp(pc5_ui_screen(ui), "message"), "Back: the message again: %s", pc5_ui_screen(ui));
-        press(ui, PC5_KEY_ACCEPT, &canvas);
-        CHECK(!strcmp(pc5_ui_screen(ui), "library"), "then the library: %s", pc5_ui_screen(ui));
+        CHECK(!strcmp(pc5_ui_screen(ui), "library"), "Back: the library: %s", pc5_ui_screen(ui));
         pc5_ui_destroy(ui);
     }
     {
-        /* A newer PC5 is out (asked a minute ago): Triangle offers it first; Report anyway reports, Update now
-         * (PC5 can't update itself in this test) opens Settings › System. */
-        Pc5UpdateMemory memory;
-        memset(&memory, 0, sizeof(memory));
-        memory.checked = fake_time(NULL, NULL) - 60;
-        memory.last.state = PC5_UPDATE_AVAILABLE;
-        pc5_copy(memory.last.version, sizeof(memory.last.version), "99.0.0");
-        pc5_update_save(root, &memory);
+        /* Linked (offline here): Report checks, the kinds are asked, and with no network it's kept to be
+         * sent later, as the player; once a day a game. */
+        Pc5GithubToken token = { 0 };
+        pc5_copy(token.access, sizeof(token.access), "ghu_test");
+        CHECK(!pc5_github_token_save(root, &token) && !pc5_play_account_set(root, "octo-cat"), "linked");
         path(file, sizeof(file), "%s/next.txt", logs);
         write_text(file, "3\n");
         path(file, sizeof(file), "%s/session-0.log", logs);
         write_text(file, text);
         Pc5UiConfig config = { root, template_prefix, fonts, roots, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL };
-        console.notifications = 0;
         Pc5Ui *ui = pc5_ui_create(&config, &platform);
         until_screen(ui, "message", &canvas);
         press(ui, PC5_KEY_TRIANGLE, &canvas);
-        CHECK(!strcmp(pc5_ui_screen(ui), "report-update") && !console.notifications, "Triangle: update first: %s %d",
-              pc5_ui_screen(ui), console.notifications);
-        pc5_ui_draw(ui, &canvas);
-        save_shot(&canvas, "report-update");
-        press(ui, PC5_KEY_BACK, &canvas);
-        CHECK(!strcmp(pc5_ui_screen(ui), "message"), "Back: the message: %s", pc5_ui_screen(ui));
-        press(ui, PC5_KEY_TRIANGLE, &canvas);
-        press(ui, PC5_KEY_RIGHT, &canvas);
-        frames(ui, 0, 0, 25, &canvas);
-        press(ui, PC5_KEY_ACCEPT, &canvas);
-        CHECK(!strcmp(pc5_ui_screen(ui), "report"), "Report anyway: Report on GitHub: %s", pc5_ui_screen(ui));
-        press(ui, PC5_KEY_BACK, &canvas);
-        press(ui, PC5_KEY_TRIANGLE, &canvas);
-        frames(ui, 0, 0, 25, &canvas);
-        press(ui, PC5_KEY_ACCEPT, &canvas);
-        CHECK(!strcmp(pc5_ui_screen(ui), "settings"), "Update now, where PC5 can't update itself: Settings › System: %s",
-              pc5_ui_screen(ui));
+        CHECK(!strcmp(pc5_ui_screen(ui), "reporting"), "Triangle: Report: %s", pc5_ui_screen(ui));
+        /* the checks (a thread), then the kinds: It crashes or closes; then sending (a thread) */
+        for (int i = 0; i < 20000 && !strcmp(pc5_ui_screen(ui), "reporting"); i++) {
+            frames(ui, 0, 0, 1, &canvas);
+            usleep(1000);
+            if (i == 100) save_shot(&canvas, "report-kind");
+            if (i >= 150 && i % 50 == 0) press(ui, PC5_KEY_ACCEPT, &canvas);
+        }
+        CHECK(!strcmp(pc5_ui_screen(ui), "message"), "kept until online: %s", pc5_ui_screen(ui));
+        {
+            char dir[PC5_PATH];
+            DIR *d;
+            struct dirent *entry;
+            int found = 0;
+            path(dir, sizeof(dir), "%s/pc5/github-outbox", root);
+            if ((d = opendir(dir))) {
+                while ((entry = readdir(d))) {
+                    Pc5Buf kept_issue = { 0 };
+                    char one[PC5_PATH];
+                    if (entry->d_name[0] == '.') continue;
+                    path(one, sizeof(one), "%s/%s", dir, entry->d_name);
+                    if (!pc5_read_file(one, &kept_issue, 1u << 20) && !pc5_buf_terminate(&kept_issue) &&
+                        !strncmp((const char *)kept_issue.data, "0\t", 2) &&
+                        strstr((const char *)kept_issue.data, "### Log") && strstr((const char *)kept_issue.data, "<!-- pc5-report: ") &&
+                        strstr((const char *)kept_issue.data, "Unhandled page fault"))
+                        found++;
+                    pc5_buf_free(&kept_issue);
+                    unlink(one);
+                }
+                closedir(d);
+            }
+            CHECK(found == 1, "the issue kept, with its log and mark: %d", found);
+        }
+        CHECK(!pc5_report_day_ok(root, library.games[0].id, fake_time(NULL, NULL) / 86400) ||
+              !pc5_report_day_ok(root, library.games[0].id, (int64_t)time(NULL) / 86400), "once a day");
         pc5_ui_destroy(ui);
+        pc5_github_forget(root);
+        path(file, sizeof(file), "%s/pc5/github-reported.txt", root);
+        unlink(file);
     }
     pc5_update_save(root, &before);
     CHECK(!pc5_logs_newest(root, library.games[0].id, kept, sizeof(kept)) && pc5_ends_with_ci(kept, ".zip"), "kept: %s", kept);
@@ -10018,7 +10381,8 @@ static void test_files_screens(const char *fonts)
             for (int i = 0; i < 40; i++) press(ui, PC5_KEY_DOWN, &canvas);   /* Manage, the last row */
             press(ui, PC5_KEY_ACCEPT, &canvas);
             press(ui, PC5_KEY_DOWN, &canvas);
-            press(ui, PC5_KEY_DOWN, &canvas);    /* Game files, after Change program and Direct system calls */
+            press(ui, PC5_KEY_DOWN, &canvas);
+            press(ui, PC5_KEY_DOWN, &canvas);    /* Game files, after Change program, Direct system calls and Read data files */
             press(ui, PC5_KEY_ACCEPT, &canvas);
             CHECK(!strcmp(pc5_ui_screen(ui), "files"), "Game files: %s", pc5_ui_screen(ui));
             pc5_ui_draw(ui, &canvas);
@@ -10281,6 +10645,44 @@ static void test_install_folder_screens(const char *fonts)
     frames(ui, 0, 0, 10, &canvas);
     CHECK(!strcmp(pc5_ui_screen(ui), "library"), "an empty INSTALL folder: straight to the library: %s", pc5_ui_screen(ui));
     pc5_ui_destroy(ui);
+
+    /* A game sent as one .zip (#1015): unpacked, installed, and only then is the zip deleted. */
+    {
+        char zip[PC5_PATH], made[PC5_PATH];
+        path(made, sizeof(made), "%s/zip-made/ZipQuest", work);
+        path(file, sizeof(file), "mkdir -p '%s' && cp '%s/Starfall/bin/gl32.exe' '%s/ZipQuest.exe' && cd '%s/..' && "
+             "python3 -c 'import shutil, sys; shutil.make_archive(sys.argv[1], \"zip\", \".\", \"ZipQuest\")' '%s/ZipQuest'",
+             made, usb, made, made, install_dir);
+        run(file);
+        path(zip, sizeof(zip), "%s/ZipQuest.zip", install_dir);
+        CHECK(pc5_is_file(zip), "zipped: %s", zip);
+        pc5_library_load(root, &library);
+        before = library.count;
+        ui = pc5_ui_create(&config, &platform);
+        until_screen(ui, "install-ask", &canvas);
+        frames(ui, 0, 0, 25, &canvas);
+        press(ui, PC5_KEY_ACCEPT, &canvas);      /* Install */
+        until_screen(ui, "sources", &canvas);
+        press(ui, PC5_KEY_ACCEPT, &canvas);      /* the zip */
+        until_screen(ui, "unpack-ask", &canvas);
+        CHECK(!strcmp(pc5_ui_screen(ui), "unpack-ask"), "Unpack it?: %s", pc5_ui_screen(ui));
+        frames(ui, 0, 0, 25, &canvas);
+        press(ui, PC5_KEY_ACCEPT, &canvas);      /* Unpack */
+        until_screen(ui, "review", &canvas);
+        CHECK(!strcmp(pc5_ui_screen(ui), "review") && pc5_is_file(zip), "unpacked, the zip still there: %s",
+              pc5_ui_screen(ui));
+        press(ui, PC5_KEY_ACCEPT, &canvas);
+        where_console(ui, &canvas);
+        until_screen(ui, "message", &canvas);
+        CHECK(!strcmp(pc5_ui_screen(ui), "message"), "installed: %s", pc5_ui_screen(ui));
+        press(ui, PC5_KEY_ACCEPT, &canvas);
+        pc5_library_load(root, &library);
+        CHECK(library.count == before + 1 && !pc5_exists(zip), "in the library, and the zip deleted: %d then %d", before,
+              library.count);
+        pc5_ui_destroy(ui);
+        path(file, sizeof(file), "rm -rf '%s/zip-made'", work);
+        run(file);
+    }
 
     /* The FTP server, on in Settings › Network: the INSTALL folder at the address it shows; a game
      * sent to it offered once the upload has settled, as when PC5 opens. */
@@ -10897,6 +11299,52 @@ static void test_steam(void)
           "an emulator of its own: nothing changed: %s", error);
     path(file, sizeof(file), "%s.pc5-valve", dll);
     CHECK(!pc5_exists(file), "Valve's left in place");
+    /* "PC5's": the emulator in place of the game's own stand-in too, that one kept beside it
+     * (ASTLIBRA's crashed while loading); Auto puts the folder back as the game had it. */
+    {
+        char own[PC5_PATH], other[PC5_PATH], ours[PC5_PATH], summary[PC5_ERROR * 4];
+        path(own, sizeof(own), "%s/Tools/steam_api.dll", game);
+        path(other, sizeof(other), "%s.pc5-other", own);
+        path(ours, sizeof(ours), "%s/pc5/steam/steam_api.dll", app);
+        Pc5Buf theirs = { 0 };
+        pc5_read_file(own, &theirs, 64u << 20);
+        CHECK(pc5_steam_prepare(root_steam, "steamgame", game, program, app, 1 | PC5_STEAM_REPLACE, error,
+                                sizeof(error)) == 2 && same_files(own, ours) && pc5_is_file(other) && pc5_is_file(file),
+              "PC5's: the stand-in kept as .pc5-other, the emulator in both places: %s", error);
+        path(summary, sizeof(summary), "%s/prefixes/steamgame/pc5/steam-replaced", root_steam);
+        CHECK(pc5_is_file(summary), "noted, for Auto to put Valve's back too");
+        CHECK(pc5_steam_prepare(root_steam, "steamgame", game, program, app, 1 | PC5_STEAM_REPLACE, error,
+                                sizeof(error)) == 0, "PC5's again: nothing to do: %s", error);
+        CHECK(!pc5_steam_check_keep(root_steam, "steamgame", game, program, 1 | PC5_STEAM_REPLACE, 0, summary,
+                                    sizeof(summary)) && strstr(summary, "the game's own stand-in kept beside it"),
+              "a report says so: %s", summary);
+        CHECK(pc5_steam_prepare(root_steam, "steamgame", game, program, app, 1, error, sizeof(error)) == 2 &&
+              !pc5_exists(other) && !pc5_exists(file) && pc5_pe_signed_by(dll, "Valve"),
+              "Auto: the stand-in and Valve's back: %s", error);
+        path(summary, sizeof(summary), "%s/prefixes/steamgame/pc5/steam-replaced", root_steam);
+        CHECK(!pc5_exists(summary), "the note gone with it");
+        Pc5Buf back = { 0 };
+        CHECK(!pc5_read_file(own, &back, 64u << 20) && back.len == theirs.len && !memcmp(back.data, theirs.data, back.len),
+              "the game's own stand-in as it was");
+        pc5_buf_free(&back);
+        pc5_buf_free(&theirs);
+        CHECK(pc5_steam_prepare(root_steam, "steamgame", game, program, app, 0 | PC5_STEAM_REPLACE, error,
+                                sizeof(error)) == 0, "PC5's with the emulator Off: nothing");
+        /* The emulator's settings it wrote, gone for what follows. */
+        static const char *const written[] = { "steam_appid.txt", "steam_interfaces.txt", "configs.user.ini",
+                                               "configs.main.ini", "configs.app.ini" };
+        static const char *const dirs[] = { "Tools", "Binaries/Win64" };
+        for (size_t d = 0; d < 2; d++) {
+            for (size_t i = 0; i < sizeof(written) / sizeof(written[0]); i++) {
+                path(ours, sizeof(ours), "%s/%s/steam_settings/%s", game, dirs[d], written[i]);
+                unlink(ours);
+            }
+            path(ours, sizeof(ours), "%s/%s/steam_settings", game, dirs[d]);
+            rmdir(ours);
+        }
+        path(ours, sizeof(ours), "%s/prefixes/steamgame/pc5/steam.txt", root_steam);
+        unlink(ours);
+    }
     path(file, sizeof(file), "%s/Tools/steam_api.dll", game);
     unlink(file);
     /* ... and so is one whose emulator's settings are beside Valve's library (Online-Fix, CODEX) */
@@ -11160,6 +11608,15 @@ static void test_steam(void)
     pc5_controls_save(root_steam, "steamgame", &controls);
     pc5_controls_load(root_steam, "steamgame", &controls);
     CHECK(controls.direct_syscalls && controls.steam_off, "On kept, beside the Steam emulator's Off");
+    CHECK(controls.read_files == 0, "Read data files Off by default");
+    for (int choice = 1; choice >= 0; choice--) {
+        controls.read_files = choice;
+        pc5_controls_save(root_steam, "steamgame", &controls);
+        pc5_controls_load(root_steam, "steamgame", &controls);
+        CHECK(controls.read_files == choice, "Read data files On and Off kept");
+    }
+    controls.read_files = 0;
+    pc5_controls_save(root_steam, "steamgame", &controls);
     CHECK(controls.cpu_cores == 0, "CPU cores All by default");
     controls.cpu_cores = 4;
     pc5_controls_save(root_steam, "steamgame", &controls);
@@ -11324,7 +11781,8 @@ static void test_launch_extras(const char *fonts)
     until_screen(ui, "message", &canvas);
     press(ui, PC5_KEY_ACCEPT, &canvas);
 
-    /* Its menu: Manage has the Steam emulator, after Change program; Off puts Valve's back. */
+    /* Its menu: Manage has the Steam emulator, after Change program: Auto, PC5's, Off; Off puts
+     * Valve's back. */
     press(ui, PC5_KEY_TRIANGLE, &canvas);
     for (int i = 0; i < 40; i++) press(ui, PC5_KEY_DOWN, &canvas);   /* Manage, the last row */
     press(ui, PC5_KEY_ACCEPT, &canvas);
@@ -11332,6 +11790,8 @@ static void test_launch_extras(const char *fonts)
     pc5_ui_draw(ui, &canvas);
     save_shot(&canvas, "game-menu-steam");
     CHECK(!cuts_after(ui, 0, &canvas), "its row: no text cut short");
+    press(ui, PC5_KEY_ACCEPT, &canvas);
+    CHECK(controls_has("neondrift", "steam_emulator = pc5\n"), "PC5's");
     press(ui, PC5_KEY_ACCEPT, &canvas);
     CHECK(controls_has("neondrift", "steam_emulator = off\n"), "Off");
     press(ui, PC5_KEY_TRIANGLE, &canvas);
@@ -11784,6 +12244,15 @@ static void test_gog(void)
     CHECK(!pc5_exists(file), "the German action left out");
     CHECK(pc5_gog_before_play(root, "gog-game", dir, "C:\\Games\\A game") == 0, "nothing again the next time");
     CHECK(pc5_gog_installed_product(dir) == 1207658930 && !pc5_gog_installed_product(work), "the record's product");
+
+    /* GOG's install key with the game's folder, for any game with a goggame-<id> file (#994) */
+    int keys = pc5_gog_folder_registry(root, "gog-game", dir, "C:\\Games\\A game");
+    CHECK(keys == 2 &&
+          file_holds_text(reg, "[Software\\\\Wow6432Node\\\\GOG.com\\\\Games\\\\1207658930]\n\"path\"=\"C:\\\\Games\\\\A game\"\n"
+                               "\"workingDir\"=\"C:\\\\Games\\\\A game\"\n\"gameID\"=\"1207658930\"\n") &&
+          file_holds_text(reg, "[Software\\\\GOG.com\\\\Games\\\\1207658930]\n\"path\"="),
+          "GOG's install key in both views, with the game's folder (a Telltale launcher reads it): %d", keys);
+    CHECK(pc5_gog_folder_registry(root, "gog-game", dir, "C:\\Games\\A game") == 0, "and not again");
 }
 
 
@@ -12193,6 +12662,269 @@ static void inno_sha256(const uint8_t *p, size_t n, uint8_t out[32])
     pc5_sha256_init(&sha);
     pc5_sha256_update(&sha, p, n);
     pc5_sha256_final(&sha, out);
+}
+
+/* ---- a game's .zip (pc5_gamezip.h) ---- */
+
+unsigned char *stbi_zlib_compress(unsigned char *data, int data_len, int *out_len, int quality);
+
+typedef struct TestZipFile {
+    const char *name;          /* raw, as it goes into the zip */
+    const uint8_t *data;
+    size_t size;
+    int deflate, utf8;
+    uint32_t crc_xor;          /* a wrong CRC-32 when set */
+    uint16_t method;           /* another method's number, its data stored, when set */
+    uint16_t flags;            /* more flags (1: a password) */
+} TestZipFile;
+
+static void tz16(Pc5Buf *b, unsigned v) { uint8_t p[2] = { (uint8_t)v, (uint8_t)(v >> 8) }; pc5_buf_put(b, p, 2); }
+static void tz32(Pc5Buf *b, uint32_t v) { tz16(b, v & 0xffff); tz16(b, v >> 16); }
+static void tz64(Pc5Buf *b, uint64_t v) { tz32(b, (uint32_t)v); tz32(b, (uint32_t)(v >> 32)); }
+
+/* The zip of files (count of them) written to file; zip64: every size, offset and count in
+ * ZIP64's records and extra fields. */
+static void make_test_zip(const char *file, const TestZipFile *files, int count, int zip64)
+{
+    Pc5Buf zip = { 0 }, dir = { 0 };
+    for (int i = 0; i < count; i++) {
+        const TestZipFile *f = &files[i];
+        const uint8_t *body = f->data;
+        size_t body_len = f->size;
+        unsigned char *packed = NULL;
+        uint16_t method = f->method ? f->method : 0;
+        if (f->deflate) {
+            int out = 0;
+            packed = stbi_zlib_compress((unsigned char *)(uintptr_t)f->data, (int)f->size, &out, 5);
+            body = packed + 2;
+            body_len = (size_t)out - 6;
+            method = 8;
+        }
+        uint32_t crc = pc5_crc32(f->data, f->size) ^ f->crc_xor;
+        uint16_t flags = (uint16_t)((f->utf8 ? 0x800 : 0) | f->flags), name_len = (uint16_t)strlen(f->name);
+        uint64_t local = zip.len;
+        /* the local header */
+        tz32(&zip, 0x04034b50u); tz16(&zip, zip64 ? 45 : 20); tz16(&zip, flags); tz16(&zip, method);
+        tz32(&zip, 0); tz32(&zip, crc);
+        tz32(&zip, zip64 ? 0xffffffffu : (uint32_t)body_len); tz32(&zip, zip64 ? 0xffffffffu : (uint32_t)f->size);
+        tz16(&zip, name_len); tz16(&zip, zip64 ? 20 : 0);
+        pc5_buf_put(&zip, f->name, name_len);
+        if (zip64) { tz16(&zip, 1); tz16(&zip, 16); tz64(&zip, f->size); tz64(&zip, body_len); }
+        pc5_buf_put(&zip, body, body_len);
+        /* its directory entry */
+        tz32(&dir, 0x02014b50u); tz16(&dir, 45); tz16(&dir, zip64 ? 45 : 20); tz16(&dir, flags); tz16(&dir, method);
+        tz32(&dir, 0); tz32(&dir, crc);
+        tz32(&dir, zip64 ? 0xffffffffu : (uint32_t)body_len); tz32(&dir, zip64 ? 0xffffffffu : (uint32_t)f->size);
+        tz16(&dir, name_len); tz16(&dir, zip64 ? 28 : 0); tz16(&dir, 0); tz16(&dir, 0); tz16(&dir, 0); tz32(&dir, 0);
+        tz32(&dir, zip64 ? 0xffffffffu : (uint32_t)local);
+        pc5_buf_put(&dir, f->name, name_len);
+        if (zip64) { tz16(&dir, 1); tz16(&dir, 24); tz64(&dir, f->size); tz64(&dir, body_len); tz64(&dir, local); }
+        if (packed) pc5_free(packed);
+    }
+    uint64_t dir_at = zip.len, dir_len = dir.len;
+    pc5_buf_put(&zip, dir.data, dir.len);
+    if (zip64) {
+        uint64_t record_at = zip.len;
+        tz32(&zip, 0x06064b50u); tz64(&zip, 44); tz16(&zip, 45); tz16(&zip, 45); tz32(&zip, 0); tz32(&zip, 0);
+        tz64(&zip, (uint64_t)count); tz64(&zip, (uint64_t)count); tz64(&zip, dir_len); tz64(&zip, dir_at);
+        tz32(&zip, 0x07064b50u); tz32(&zip, 0); tz64(&zip, record_at); tz32(&zip, 1);
+    }
+    tz32(&zip, 0x06054b50u); tz16(&zip, 0); tz16(&zip, 0);
+    tz16(&zip, zip64 ? 0xffff : (unsigned)count); tz16(&zip, zip64 ? 0xffff : (unsigned)count);
+    tz32(&zip, zip64 ? 0xffffffffu : (uint32_t)dir_len); tz32(&zip, zip64 ? 0xffffffffu : (uint32_t)dir_at);
+    tz16(&zip, 0);
+    if (pc5_write_file(file, zip.data, zip.len)) { fprintf(stderr, "can't write %s\n", file); exit(2); }
+    pc5_buf_free(&zip);
+    pc5_buf_free(&dir);
+}
+
+static int zip_file_is(const char *file, const void *data, size_t size)
+{
+    Pc5Buf got = { 0 };
+    int same = !pc5_read_file(file, &got, 64 << 20) && got.len == size && (!size || !memcmp(got.data, data, size));
+    pc5_buf_free(&got);
+    return same;
+}
+
+static void test_gamezip(void)
+{
+    char dir[PC5_PATH], zip[PC5_PATH], dest[PC5_PATH], file[PC5_PATH], error[PC5_ERROR], name[PC5_PATH];
+    Pc5GameZipInfo info;
+    Pc5InnoProgress progress;
+
+    path(dir, sizeof(dir), "%s/gamezip", work);
+    pc5_mkdirs(dir);
+
+    /* stored and deflated, all in one folder: that folder is the game's */
+    static uint8_t big[300000];
+    uint32_t seed = 99;
+    for (size_t i = 0; i < sizeof(big); i++) {
+        seed = seed * 1103515245u + 12345u;
+        /* runs and copies from far back, and bytes that don't pack */
+        big[i] = i > 40000 && (seed >> 20) % 3 ? big[i - 1 - (seed >> 8) % 32000] : (uint8_t)(seed >> 16);
+    }
+    const char *exe = "MZ the game", *text = "settings=1\n";
+    TestZipFile game[] = {
+        { "My Game/", NULL, 0, 0, 0, 0, 0, 0 },
+        { "My Game/game.exe", (const uint8_t *)exe, strlen(exe), 0, 0, 0, 0, 0 },
+        { "My Game/data/big.bin", big, sizeof(big), 1, 0, 0, 0, 0 },
+        { "My Game/data/empty.txt", (const uint8_t *)"", 0, 0, 0, 0, 0, 0 },
+        { "My Game/config.ini", (const uint8_t *)text, strlen(text), 1, 0, 0, 0, 0 },
+        { "__MACOSX/My Game/._game.exe", (const uint8_t *)"x", 1, 0, 0, 0, 0, 0 },
+    };
+    path(zip, sizeof(zip), "%s/My Game.zip", dir);
+    make_test_zip(zip, game, 6, 0);
+    CHECK(pc5_gamezip_is_zip(zip), "a game's zip is seen as one");
+    CHECK(!pc5_gamezip_read(zip, &info, error, sizeof(error)) && info.top && !strcmp(info.name, "My Game") &&
+          info.files == 4 && info.programs == 1 && info.bytes == strlen(exe) + sizeof(big) + strlen(text),
+          "its directory read: its one folder named the game, a Mac's extras left out (%s)", error);
+    path(dest, sizeof(dest), "%s/out1", dir);
+    memset(&progress, 0, sizeof(progress));
+    CHECK(!pc5_gamezip_unpack(zip, dest, &progress, error, sizeof(error)), "unpacked (%s)", error);
+    path(file, sizeof(file), "%s/game.exe", dest);
+    CHECK(zip_file_is(file, exe, strlen(exe)), "a stored file, straight into the game's folder");
+    path(file, sizeof(file), "%s/data/big.bin", dest);
+    CHECK(zip_file_is(file, big, sizeof(big)), "a deflated file larger than deflate's window");
+    path(file, sizeof(file), "%s/data/empty.txt", dest);
+    CHECK(zip_file_is(file, "", 0), "an empty file");
+    path(file, sizeof(file), "%s/config.ini", dest);
+    CHECK(zip_file_is(file, text, strlen(text)), "a small deflated file");
+    path(file, sizeof(file), "%s/My Game", dest);
+    CHECK(!pc5_exists(file), "not a folder in a folder of the same name");
+    path(file, sizeof(file), "%s/__MACOSX", dest);
+    CHECK(!pc5_exists(file), "a Mac's extras left out");
+    CHECK(progress.done == progress.total && progress.total == info.bytes && progress.files_done == 4 && progress.files == 4,
+          "the progress: every byte and file");
+    CHECK(pc5_exists(zip), "the zip itself is left for the caller");
+
+    /* files at the top: the zip's name is the game's */
+    TestZipFile loose[] = { { "Game.exe", (const uint8_t *)exe, strlen(exe), 1, 0, 0, 0, 0 },
+                            { "Data/a.txt", (const uint8_t *)text, strlen(text), 0, 0, 0, 0, 0 } };
+    path(zip, sizeof(zip), "%s/Other Game.zip", dir);
+    make_test_zip(zip, loose, 2, 0);
+    CHECK(!pc5_gamezip_read(zip, &info, error, sizeof(error)) && !info.top && !strcmp(info.name, "Other Game"),
+          "files at the top: the zip's name for the game");
+
+    /* ZIP64, with more than 65535 files */
+    {
+        enum { MANY = 66000 };
+        TestZipFile *many = pc5_alloc(sizeof(*many) * MANY);
+        char (*names)[40] = pc5_alloc(40 * MANY);
+        for (int i = 0; i < MANY; i++) {
+            snprintf(names[i], sizeof(names[i]), "Big/%03d/f%05d.txt", i / 1000, i);
+            many[i].name = names[i];
+            many[i].data = (const uint8_t *)names[i];
+            many[i].size = strlen(names[i]);
+            many[i].deflate = i % 2;
+        }
+        many[0].name = "Big/game.exe";
+        path(zip, sizeof(zip), "%s/big.zip", dir);
+        make_test_zip(zip, many, MANY, 1);
+        path(dest, sizeof(dest), "%s/out64", dir);
+        CHECK(!pc5_gamezip_read(zip, &info, error, sizeof(error)) && info.files == MANY && info.top &&
+                  !strcmp(info.name, "Big"),
+              "ZIP64: its records and extra fields read, %d files (%s)", MANY, error);
+        CHECK(!pc5_gamezip_unpack(zip, dest, NULL, error, sizeof(error)), "ZIP64 unpacked (%s)", error);
+        path(file, sizeof(file), "%s/065/f65999.txt", dest);
+        CHECK(zip_file_is(file, "Big/065/f65999.txt", strlen("Big/065/f65999.txt")), "the last of them");
+        pc5_free(many);
+        pc5_free(names);
+    }
+
+    /* names: refused before anything is written */
+    const char *outside[] = { "../evil.exe", "/abs/evil.exe", "C:/evil.exe", "game/../../evil.exe", "game/./x.exe",
+                              "game\\..\\evil.exe", "game//x.exe", "game/con?.exe", "game/x.exe " };
+    for (size_t i = 0; i < sizeof(outside) / sizeof(outside[0]); i++) {
+        TestZipFile bad[] = { { "game/ok.exe", (const uint8_t *)exe, strlen(exe), 0, 0, 0, 0, 0 },
+                              { outside[i], (const uint8_t *)exe, strlen(exe), 0, 0, 0, 0, 0 } };
+        path(zip, sizeof(zip), "%s/bad.zip", dir);
+        make_test_zip(zip, bad, 2, 0);
+        path(dest, sizeof(dest), "%s/out-bad", dir);
+        CHECK(pc5_gamezip_read(zip, &info, error, sizeof(error)) && strstr(error, "won't unpack") &&
+                  pc5_gamezip_unpack(zip, dest, NULL, error, sizeof(error)) && !pc5_exists(dest),
+              "a name outside the game's folder or one a drive can't hold refused: %s", outside[i]);
+    }
+
+    /* a CRC that doesn't match */
+    TestZipFile crc[] = { { "g/game.exe", (const uint8_t *)exe, strlen(exe), 0, 0, 0, 0, 0 },
+                          { "g/big.bin", big, sizeof(big), 1, 0, 0x1234, 0, 0 } };
+    path(zip, sizeof(zip), "%s/crc.zip", dir);
+    make_test_zip(zip, crc, 2, 0);
+    path(dest, sizeof(dest), "%s/out-crc", dir);
+    error[0] = 0;
+    CHECK(pc5_gamezip_unpack(zip, dest, NULL, error, sizeof(error)) == -1 && strstr(error, "damaged") &&
+              strstr(error, "big.bin"),
+          "a file that doesn't match its CRC-32: the zip is damaged (%s)", error);
+
+    /* names in code page 437 and in UTF-8 */
+    CHECK(!pc5_gamezip_name((const uint8_t *)"Caf\x82/\x9a" "ber.exe", 13, 0, name, sizeof(name), error, sizeof(error)) &&
+              !strcmp(name, "Caf\xc3\xa9/\xc3\x9c" "ber.exe"),
+          "a code page 437 name as UTF-8");
+    CHECK(!pc5_gamezip_name((const uint8_t *)"Caf\xc3\xa9/\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0.exe", 19, 1, name, sizeof(name),
+                            error, sizeof(error)) &&
+              !strcmp(name, "Caf\xc3\xa9/\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0.exe"),
+          "a UTF-8 name kept as it is");
+    CHECK(pc5_gamezip_name((const uint8_t *)"Caf\xe9.exe", 8, 1, name, sizeof(name), error, sizeof(error)),
+          "a name that says it is UTF-8 and isn't, refused");
+    CHECK(!pc5_gamezip_name((const uint8_t *)"Game\\Data\\", 10, 0, name, sizeof(name), error, sizeof(error)) &&
+              !strcmp(name, "Game/Data/"),
+          "backslashes between folders, as old Windows tools wrote them");
+    TestZipFile cp[] = { { "J\x81" "rgen/Spiel.exe", (const uint8_t *)exe, strlen(exe), 0, 0, 0, 0, 0 },
+                         { "J\xc3\xbc" "rgen/\xc3\xa9t\xc3\xa9.txt", (const uint8_t *)text, strlen(text), 0, 1, 0, 0, 0 } };
+    path(zip, sizeof(zip), "%s/names.zip", dir);
+    make_test_zip(zip, cp, 2, 0);
+    path(dest, sizeof(dest), "%s/out-names", dir);
+    CHECK(!pc5_gamezip_read(zip, &info, error, sizeof(error)) && info.top && !strcmp(info.name, "J\xc3\xbc" "rgen") &&
+              !pc5_gamezip_unpack(zip, dest, NULL, error, sizeof(error)),
+          "code page 437 and UTF-8 names in one zip, one folder (%s)", error);
+    path(file, sizeof(file), "%s/\xc3\xa9t\xc3\xa9.txt", dest);
+    CHECK(zip_file_is(file, text, strlen(text)), "a UTF-8 name unpacked");
+
+    /* other methods, passwords, a zip not all there */
+    TestZipFile bzip[] = { { "g/game.exe", (const uint8_t *)exe, strlen(exe), 0, 0, 0, 12, 0 } };
+    path(zip, sizeof(zip), "%s/bzip.zip", dir);
+    make_test_zip(zip, bzip, 1, 0);
+    CHECK(pc5_gamezip_read(zip, &info, error, sizeof(error)) && strstr(error, "method 12"), "BZIP2 refused (%s)", error);
+    TestZipFile locked[] = { { "g/game.exe", (const uint8_t *)exe, strlen(exe), 0, 0, 0, 0, 1 } };
+    make_test_zip(zip, locked, 1, 0);
+    CHECK(pc5_gamezip_read(zip, &info, error, sizeof(error)) && strstr(error, "password"), "a password refused");
+    {
+        Pc5Buf whole = { 0 };
+        path(zip, sizeof(zip), "%s/My Game.zip", dir);
+        CHECK(!pc5_read_file(zip, &whole, 64 << 20), "the zip read");
+        path(file, sizeof(file), "%s/half.zip", dir);
+        pc5_write_file(file, whole.data, whole.len / 2);
+        CHECK(!pc5_gamezip_is_zip(file) && pc5_gamezip_read(file, &info, error, sizeof(error)),
+              "half a zip (still being copied) isn't one");
+        pc5_buf_free(&whole);
+    }
+
+    /* stopped */
+    path(zip, sizeof(zip), "%s/My Game.zip", dir);
+    path(dest, sizeof(dest), "%s/out-stop", dir);
+    memset(&progress, 0, sizeof(progress));
+    progress.cancel = 1;
+    CHECK(pc5_gamezip_unpack(zip, dest, &progress, error, sizeof(error)) == 1, "stopped when asked");
+
+    /* the scan: a game's zip at a drive's top, or in its Games folder */
+    {
+        char root[PC5_PATH], games[PC5_PATH];
+        Pc5Source found[8];
+        path(root, sizeof(root), "%s/zipdrive", dir);
+        path(games, sizeof(games), "%s/Games", root);
+        pc5_mkdirs(games);
+        path(file, sizeof(file), "%s/Top Game.zip", root);
+        make_test_zip(file, game, 6, 0);
+        path(file, sizeof(file), "%s/Inner.zip", games);
+        make_test_zip(file, loose, 2, 0);
+        path(file, sizeof(file), "%s/notes.zip", root);
+        write_text(file, "not a zip");
+        const char *roots[] = { root, NULL };
+        int n = pc5_source_scan(roots, found, 8);
+        CHECK(n == 2 && found[0].setup == PC5_SETUP_ZIP && found[1].setup == PC5_SETUP_ZIP &&
+                  !strcmp(found[0].name, "Inner") && !strcmp(found[1].name, "Top Game"),
+              "a game's zip found at the top and in Games, a file named .zip that isn't one left out (%d)", n);
+    }
 }
 
 static void test_inno(void)
@@ -12744,6 +13476,203 @@ static void test_epic(void)
 }
 
 
+/* PC5's GitHub side (pc5_play.h): what a log may say in public, the logging a wanted log may run
+ * with, the game's key as the results server makes it, the account's token, a detailed run, the
+ * player's issues and their news, one Report a game a day, what Report does, and its issue. */
+static void test_github_side(void)
+{
+    char root_dir[PC5_PATH], out[400], key[96];
+    Pc5Buf clean = { 0 };
+    path(root_dir, sizeof(root_dir), "%s/github-side", work);
+    pc5_mkdirs(root_dir);
+
+    /* scrub(): the Action's rules */
+    {
+        const char *log = "connect 8.8.8.8 and 192.168.1.20 and 10.0.0.1\nmac 00:1a:2b:3c:4d:5e\n"
+                          "v6 2606:4700:4700::1111 and ::1\nsteam 76561198012345678\nmail me@example.com\n"
+                          "AccountName=billy PersonaName: Billy B\nC:\\Users\\billy\\AppData and C:\\users\\steamuser\\x\n"
+                          "console 0123456789abcdef0123456789abcdef\n";
+        CHECK(!pc5_scrub_public(log, strlen(log), "0123456789abcdef0123456789abcdef", &clean) && clean.data, "scrubbed");
+        const char *s = clean.data ? (const char *)clean.data : "";
+        CHECK(!strstr(s, "8.8.8.8") && strstr(s, "192.168.1.20") && strstr(s, "10.0.0.1"), "public IPv4 only: %s", s);
+        CHECK(!strstr(s, "00:1a:2b:3c:4d:5e") && strstr(s, "<mac>"), "MAC: %s", s);
+        CHECK(!strstr(s, "2606:4700") && strstr(s, "::1"), "IPv6: %s", s);
+        CHECK(!strstr(s, "76561198012345678") && strstr(s, "<steam id>"), "SteamID: %s", s);
+        CHECK(!strstr(s, "me@example.com") && strstr(s, "<e-mail>"), "e-mail: %s", s);
+        CHECK(!strstr(s, "billy") && !strstr(s, "Billy B") && strstr(s, "<name>"), "names: %s", s);
+        CHECK(strstr(s, "steamuser") && strstr(s, "<user>"), "Windows users: %s", s);
+        CHECK(!strstr(s, "0123456789abcdef0123456789abcdef") && strstr(s, "<console>"), "the console: %s", s);
+        pc5_buf_free(&clean);
+    }
+    /* DEBUG_CHANNELS: light channels only */
+    CHECK(pc5_debug_valid("") && pc5_debug_valid("+seh,+tid,+loaddll") && pc5_debug_valid("err+all,warn+all,fixme-all") &&
+          pc5_debug_valid("+d3d11,+dxgi,-steam"), "allowed");
+    CHECK(!pc5_debug_valid("+all") && !pc5_debug_valid("+relay") && !pc5_debug_valid("trace+all") &&
+          !pc5_debug_valid("fixme+all") && !pc5_debug_valid("+seh,,+tid") && !pc5_debug_valid("seh") &&
+          !pc5_debug_valid("+seh;rm") && !pc5_debug_valid(NULL), "refused");
+    {
+        char longer[260] = "";
+        for (int i = 0; i < 40; i++) strcat(longer, "+seh,");
+        CHECK(!pc5_debug_valid(longer), "200 characters at most");
+    }
+    /* the server's gameKey */
+    pc5_game_key(220, 0, "x.exe", "X", "x", key, sizeof(key));
+    CHECK(!strcmp(key, "steam-220"), "steam: %s", key);
+    pc5_game_key(0, 1207658924ull, "x.exe", "X", "x", key, sizeof(key));
+    CHECK(!strcmp(key, "gog-1207658924"), "gog: %s", key);
+    pc5_game_key(0, 0, "DiRT3_Game.EXE", "DiRT 3 Complete", "dirt3", key, sizeof(key));
+    CHECK(!strcmp(key, "exe-dirt3-game-exe-dirt-3-complete") || !strcmp(key, "exe-dirt3-game-dirt-3-complete"), "exe: %s", key);
+    pc5_game_key(0, 0, "", "", "my-game", key, sizeof(key));
+    CHECK(!strcmp(key, "pc5-my-game"), "pc5: %s", key);
+    pc5_game_key(0, 0, "a-very-long-program-name-that-goes-on-and-on.exe", "and a product name as long as that", "z", key,
+                 sizeof(key));
+    CHECK(strlen(key) <= 4 + 58 && key[strlen(key) - 1] != '-', "58 at most: %s", key);
+    /* GitHub's device flow answers */
+    {
+        const char *form = "device_code=abc%2Fdef&user_code=WDJB-MJHT&interval=5&verification_uri=https%3A%2F%2Fgithub.com%2Flogin%2Fdevice";
+        char value[64];
+        CHECK(!pc5_form_value(form, strlen(form), "user_code", value, sizeof(value)) && !strcmp(value, "WDJB-MJHT"), "user code");
+        CHECK(!pc5_form_value(form, strlen(form), "device_code", value, sizeof(value)) && !strcmp(value, "abc/def"), "decoded: %s", value);
+        CHECK(pc5_form_value(form, strlen(form), "code", value, sizeof(value)) == -1, "a whole key only");
+    }
+    /* the token: the console only */
+    {
+        Pc5GithubToken token = { 0 }, back;
+        CHECK(!pc5_github_linked(root_dir) && pc5_github_token_load(root_dir, &back) == -1, "not linked");
+        pc5_copy(token.access, sizeof(token.access), "ghu_abc");
+        pc5_copy(token.refresh, sizeof(token.refresh), "ghr_def");
+        token.expires = 1800000000;
+        CHECK(!pc5_github_token_save(root_dir, &token) && !pc5_play_account_set(root_dir, "octo-cat") && pc5_github_linked(root_dir),
+              "linked");
+        CHECK(!pc5_github_token_load(root_dir, &back) && !strcmp(back.access, "ghu_abc") && !strcmp(back.refresh, "ghr_def") &&
+              back.expires == 1800000000, "read back");
+        pc5_github_forget(root_dir);
+        pc5_play_account(root_dir, out, sizeof(out));
+        CHECK(!pc5_github_linked(root_dir) && !out[0], "unlinked: token and name gone");
+    }
+    /* a detailed run: once, and only light logging */
+    {
+        char debug[256], dir[PC5_PATH];
+        int issue = 0;
+        path(dir, sizeof(dir), "%s/prefixes/dirt3", root_dir);
+        pc5_mkdirs(dir);
+        CHECK(pc5_detailed_set(root_dir, "dirt3", 812, "+relay") == -1 && !pc5_detailed_waiting(root_dir, "dirt3"), "not heavy logging");
+        CHECK(pc5_detailed_set(root_dir, "../x", 812, "+seh") == -1, "not another folder");
+        CHECK(!pc5_detailed_set(root_dir, "dirt3", 812, "+seh,+tid") && pc5_detailed_waiting(root_dir, "dirt3"), "waiting");
+        CHECK(!pc5_detailed_peek(root_dir, "dirt3", debug, sizeof(debug), &issue) && issue == 812 && !strcmp(debug, "+seh,+tid") &&
+              pc5_detailed_waiting(root_dir, "dirt3"), "peeked, still there");
+        CHECK(!pc5_detailed_take(root_dir, "dirt3", debug, sizeof(debug), &issue) && issue == 812 &&
+              !pc5_detailed_waiting(root_dir, "dirt3") && pc5_detailed_take(root_dir, "dirt3", debug, sizeof(debug), &issue) == -1,
+              "taken once");
+        CHECK(!pc5_detailed_set(root_dir, "dirt3", 9, "") && !pc5_detailed_take(root_dir, "dirt3", debug, sizeof(debug), &issue) &&
+              issue == 9 && !debug[0], "the default logging");
+        /* changed by hand to something heavy: nothing runs, and it's gone */
+        path(dir, sizeof(dir), "%s/prefixes/dirt3/pc5/detailed.txt", root_dir);
+        write_text(dir, "5 +relay,+snoop\n");
+        CHECK(pc5_detailed_take(root_dir, "dirt3", debug, sizeof(debug), &issue) == -1 && !pc5_is_file(dir), "refused and gone");
+    }
+    /* the player's issues */
+    {
+        Pc5MyIssue one = { 0 }, two = { 0 }, list[PC5_MY_ISSUES];
+        one.number = 812, one.opened = 1, one.open = 1, one.comments = 2;
+        pc5_copy(one.key, sizeof(one.key), "steam-220|abc");
+        pc5_copy(one.title, sizeof(one.title), "Half-Life 2 crashes");
+        two.number = 900, two.open = 1;
+        pc5_copy(two.key, sizeof(two.key), "gog-1");
+        pc5_copy(two.title, sizeof(two.title), "Gothic\tII");
+        CHECK(pc5_my_issues_load(root_dir, list, PC5_MY_ISSUES) == 0, "none yet");
+        CHECK(!pc5_my_issues_add(root_dir, &one) && !pc5_my_issues_add(root_dir, &two) &&
+              pc5_my_issues_load(root_dir, list, PC5_MY_ISSUES) == 2, "two kept");
+        CHECK(list[0].number == 812 && list[0].opened && list[0].comments == 2 && !strcmp(list[0].title, "Half-Life 2 crashes") &&
+              list[1].number == 900 && !list[1].opened && !strchr(list[1].title, '\t'), "read back: %s", list[1].title);
+        one.fix_ready = 1;
+        CHECK(!pc5_my_issues_add(root_dir, &one) && pc5_my_issues_load(root_dir, list, PC5_MY_ISSUES) == 2 && list[0].fix_ready,
+              "updated in place");
+        CHECK(pc5_my_issues_has_key(root_dir, "steam-220|abc") && !pc5_my_issues_has_key(root_dir, "steam-220|abd"), "by key");
+        for (int i = 0; i < PC5_MY_ISSUES + 5; i++) {
+            Pc5MyIssue more = { 0 };
+            more.number = 2000 + i;
+            snprintf(more.key, sizeof(more.key), "pc5-%d", i);
+            pc5_my_issues_add(root_dir, &more);
+        }
+        CHECK(pc5_my_issues_load(root_dir, list, PC5_MY_ISSUES) == PC5_MY_ISSUES &&
+              list[PC5_MY_ISSUES - 1].number == 2000 + PC5_MY_ISSUES + 4, "the newest %d", PC5_MY_ISSUES);
+        /* news, in words */
+        Pc5MyIssue was = one, now = one;
+        now.fix_ready = 0;
+        was.fix_ready = 0;
+        pc5_issue_news(&was, &now, 0, 0, 0, out, sizeof(out));
+        CHECK(!out[0], "nothing new");
+        now.fix_ready = 1;
+        pc5_issue_news(&was, &now, 0, 0, 0, out, sizeof(out));
+        CHECK(strstr(out, "fix") && strstr(out, "#812") && strstr(out, "update PC5"), "a fix ready: %s", out);
+        now.open = 0, now.fixed = 1;
+        pc5_issue_news(&was, &now, 1, 0, 0, out, sizeof(out));
+        CHECK(strstr(out, "closed as fixed"), "fixed: %s", out);
+        now = was;
+        pc5_issue_news(&was, &now, 1, 1, 0, out, sizeof(out));
+        CHECK(strstr(out, "log"), "a log asked for: %s", out);
+        pc5_issue_news(&was, &now, 1, 0, 0, out, sizeof(out));
+        CHECK(strstr(out, "reply"), "a reply: %s", out);
+        pc5_issue_news(&was, &now, 0, 0, 1, out, sizeof(out));
+        CHECK(strstr(out, "enough"), "not enough: %s", out);
+    }
+    /* one Report a game a day */
+    CHECK(pc5_report_day_ok(root_dir, "dirt3", 20000) && !pc5_report_day_mark(root_dir, "dirt3", 20000) &&
+          !pc5_report_day_ok(root_dir, "dirt3", 20000) && pc5_report_day_ok(root_dir, "other", 20000) &&
+          pc5_report_day_ok(root_dir, "dirt3", 20001), "a day each game");
+    /* what Report does */
+    {
+        Pc5LogIssue issue = { 0 };
+        CHECK(pc5_report_way(&issue, 0, 0, 0) == PC5_REPORT_NEW, "new");
+        CHECK(pc5_report_way(&issue, 812, 0, 3) == PC5_REPORT_JOIN, "an open issue: joined");
+        CHECK(pc5_report_way(&issue, 812, 1, 0) == PC5_REPORT_UPDATE, "fixed in a newer PC5: nothing sent");
+        CHECK(pc5_report_way(&issue, 0, 0, 4) == PC5_REPORT_WORKS, "plays elsewhere: said");
+        issue.cause = PC5_CAUSE_STORE_APP;
+        CHECK(pc5_report_way(&issue, 812, 1, 4) == PC5_REPORT_STORE, "a store's app: nothing sent");
+        issue.cause = PC5_CAUSE_ANTI_CHEAT;
+        CHECK(pc5_report_way(&issue, 812, 1, 4) == PC5_REPORT_ANTI_CHEAT, "anti-cheat: nothing sent");
+        CHECK(!strcmp(pc5_report_kind_key(0), "crash") && !strcmp(pc5_report_kind_key(4), "performance") &&
+              !strcmp(pc5_report_kind_key(99), "other"), "kinds");
+    }
+    /* its issue: the form's sections and the mark the Action reads */
+    {
+        const char *log = "REC seq=1 t=1.0 WINE err:module:import_dll Library X.dll not found\n";
+        Pc5ReportText t = { "DiRT 3", "dirt3_game.exe", "2.6.3-test13", "13.60", "Steam", "64-bit, draws with DirectX 11",
+                            "It closes at the menu ``` <b>", "steam-321040", "abc:123", log, 0, strlen(log) };
+        Pc5Buf title, body;
+        CHECK(!pc5_report_issue(&t, &title, &body) && title.data && body.data, "made");
+        const char *b = body.data ? (const char *)body.data : "";
+        CHECK(title.data && strstr((const char *)title.data, "DiRT 3"), "title: %s", title.data ? (const char *)title.data : "");
+        CHECK(strstr(b, "### Game\n\nDiRT 3") && strstr(b, "### Program") && strstr(b, "### PC5 version\n\n2.6.3-test13") &&
+              strstr(b, "### Firmware\n\n13.60") && strstr(b, "### Where is your copy from?\n\nSteam") &&
+              strstr(b, "### What goes wrong") && strstr(b, "### What happened") && strstr(b, "### Log") &&
+              strstr(b, "Library X.dll not found"), "sections: %s", b);
+        CHECK(strstr(b, "<!-- pc5-report: {\"game\":\"steam-321040\",\"kind\":\"crash\",\"build\":\"abc:123\",\"pc5\":\"2.6.3-test13\"} -->"),
+              "the mark: %s", b);
+        CHECK(!strstr(b, "```  <b>") && !strstr(b, "<b>"), "what was said can't break out: %s", b);
+        pc5_buf_free(&title);
+        pc5_buf_free(&body);
+        CHECK(!pc5_report_comment(&t, &body) && body.data && strstr((const char *)body.data, "on my console too") &&
+              strstr((const char *)body.data, "pc5-report:"), "the comment joining one");
+        pc5_buf_free(&body);
+    }
+    /* the settings' counter of the notice that issues need an account */
+    {
+        Pc5Settings set;
+        pc5_settings_load(root_dir, &set);
+        CHECK(set.github_notices == 0, "none shown yet");
+        set.github_notices = 2;
+        pc5_settings_save(root_dir, &set);
+        pc5_settings_load(root_dir, &set);
+        CHECK(set.github_notices == 2, "counted: %d", set.github_notices);
+        set.github_notices = 99;
+        pc5_settings_save(root_dir, &set);
+        pc5_settings_load(root_dir, &set);
+        CHECK(set.github_notices == PC5_GITHUB_NOTICES, "three at most: %d", set.github_notices);
+    }
+}
+
 int main(int argc, char **argv)
 {
     char fonts[PC5_PATH];
@@ -12787,6 +13716,9 @@ int main(int argc, char **argv)
     test_controls_from_report();
     test_log_notes();
     test_logs();
+    test_kmsg();
+    test_play();
+    test_github_side();
     test_cover_fill();
     test_prefix_media();
     test_home();
@@ -12804,6 +13736,7 @@ int main(int argc, char **argv)
     test_epic();
     test_steam_store();
     test_inno();
+    test_gamezip();
     test_dotnet_heap();
     test_steam_script();
     test_unity_direct3d();

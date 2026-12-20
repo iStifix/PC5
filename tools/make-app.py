@@ -235,7 +235,8 @@ The app as a whole is under the GNU GPL 3.0 or later, as PC5's own code is (sinc
 prospero-win and PC5's patches to it are under the GNU LGPL 2.1 or later.
 The source of everything in it is PPSA11018-sources.tar.xz, released with it.
 
-Built from <https://github.com/bornaradusin/PC5> at commit {repo_commit}:
+Built from <https://github.com/iStifix/PC5> at commit {repo_commit}.
+This fork incorporates upstream PC5 from <https://github.com/bornaradusin/PC5>.
 
 - prospero-win <https://github.com/mpereiraesaa/prospero-win> v0.2.0 (644e32e) with that
   repository's `patches/prospero-win` and `title/` (PC5's own code), as commit

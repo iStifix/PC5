@@ -40,6 +40,7 @@ static void compatibility_input(Pc5Ui *ui, uint32_t k, uint32_t back, uint32_t a
     }
     if (k & back) {
         if (ui->compat_detail) { ui->compat_detail = ui->compat_scroll = 0; ui->dirty = 1; }
+        else if (ui->tab != TAB_COMPATIBILITY) settings_open(ui, PAGE_MAINTENANCE, ROW_COMPATIBILITY);
         return;
     }
     if (k & PC5_KEY_OPTIONS) {

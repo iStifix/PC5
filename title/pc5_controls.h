@@ -130,12 +130,19 @@ typedef struct Pc5Controls {
     int cpu_cores;
     Pc5Graphics graphics;         /* who turns the game's Direct3D or DirectDraw into Vulkan */
     int steam_off;                /* 1: Valve's steam_api DLL as the game has it; 0, Auto: the Steam emulator (pc5_steam.h) */
+    int steam_replace;            /* 1, "PC5's" (with steam_off 0): the emulator in place of the game's own stand-in too */
     int steam_online;             /* 1: real Valve auth tickets via PC5 Steam Online bridge; 0 (default): offline emulator */
     /* 1: the Windows system calls a game makes directly reach Wine (kstuff-ng's Syscall User
      * Dispatch, Wine patch 1058, WINE_PS5_SUD=1), which sends every syscall of the game through
      * kstuff; 0 (the default): the console's own path, for any game that doesn't need it.
      * "direct_system_calls = on|off". */
     int direct_syscalls;
+    /* Read data files (Manage): a game's read-only data files of up to 128 MB copied into memory
+     * instead of mapped (Wine patch 1100, WINE_PS5_READ_VIEWS=1), for a game that stalls on its
+     * loading screen while one is mapped (Path of Exile 2, #905). The copy doesn't see what is
+     * written to the file later, so it is a switch for each game: 1 On; 0 Off (the default).
+     * "read_data_files = on|off". */
+    int read_files;
     /* Sound output: 0 stereo; 1 5.1, 2 7.1, the speakers the game is offered (WINE_PS5_SPEAKERS
      * 6 or 8 for the title and Wine's audio driver, the console's port then in 7.1).
      * "speakers = 2|6|8". */

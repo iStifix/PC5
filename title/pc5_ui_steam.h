@@ -403,23 +403,11 @@ static void steam_card_begin(Pc5Ui *ui, const Pc5Game *game)
 static void steam_hand_to_install(Pc5Ui *ui, const char *folder)
 {
     const char *leaf = strrchr(folder, '/');
-    if (!leaf || !leaf[1] || pc5_steam_installed_app(folder) != ui->steam.job_app) {
+    if (!leaf || !leaf[1] || !ui->steam.job_app || pc5_steam_installed_app(folder) != ui->steam.job_app) {
         message(ui, 0, T("PC5 can't read that folder"), T("Check that the selected drive is available."), S_STEAM);
         return;
     }
-    pc5_copy(ui->steam.ready_folder, sizeof(ui->steam.ready_folder), folder);
-    ui->sources[0] = (Pc5Source){ 0 };
-    pc5_copy(ui->sources[0].path, sizeof(ui->sources[0].path), folder);
-    pc5_copy(ui->sources[0].name, sizeof(ui->sources[0].name), leaf + 1);
-    ui->scan_roots[0] = ui->steam.job_drive[0] ? ui->steam.job_drive : ui->install_dir;
-    ui->scan_roots[1] = NULL;
-    ui->source_count = 1;
-    ui->install_only = 1;
-    ui->update_for = 0;
-    memset(ui->ticked, 0, sizeof(ui->ticked));
-    ui->menu = 0;
-    ui->list_top = 0;
-    go(ui, S_READING);
+    read_install_folder(ui, folder, ui->steam.job_drive[0] ? ui->steam.job_drive : ui->install_dir, 1);
 }
 
 /* ---- each frame ---- */

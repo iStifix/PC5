@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* PC5 in a game's process (pc5_game.h). */
 #include "pc5_game.h"
+#include "pc5_logs.h"
 #include "pc5_cab.h"
 #include "pc5_i18n.h"
 #include "pc5_controls.h"
@@ -9,6 +10,7 @@
 #include "pc5_pe.h"
 #include "pc5_steam_store.h"
 #include "pc5_identity.h"
+#include "pc5_play.h"
 #include "pw_pc5_hud.h"
 
 #include <ctype.h>
@@ -28,6 +30,17 @@
 #include "pc5_net.h"
 #include "pc5_steam_online.h"
 void pc5_net_ps5_init(const char *app, void (*log)(const char *line));
+#ifdef PW_PC5
+static int game_ping_post(void *context, const char *url, const void *body, size_t size, int *status)
+{
+    Pc5Buf answer = { 0 };
+    int rc;
+    (void)context;
+    rc = pc5_net_request(NULL, "POST", url, "application/json", body, size, &answer, 4096, status, NULL, NULL, 0);
+    pc5_buf_free(&answer);
+    return rc;
+}
+#endif
 static void *game_ws_open(const char *url, char *error, size_t size) { return pc5_ws_open(url, error, size); }
 static int game_ws_send(void *ws, const void *data, size_t size) { return pc5_ws_send((Pc5Ws *)ws, data, size); }
 static int game_ws_recv(void *ws, Pc5Buf *out, size_t cap, int timeout_ms) { return pc5_ws_recv((Pc5Ws *)ws, out, cap, timeout_ms); }
@@ -2399,11 +2412,17 @@ int pc5_game_env_name_ok(const char *name)
      * wait spins before it sleeps (Wine patch 0998; 0 off), and how long the pointer stays on
      * screen unused (Wine patch 0999; 0 always), and turning off read-ahead (Wine patch 1001; 0 off),
      * and the GiB of the high area left to a program's own addresses (Wine patch 1042: an Xbox 360
-     * recompilation's guest memory, gtav-recomp, #779), and Direct system calls (Wine patch 1069). */
+     * recompilation's guest memory, gtav-recomp, #779), and Direct system calls (Wine patch 1069),
+     * and reading data files instead of mapping them (Wine patch 1100), and keeping Wine's own heap
+     * out of direct memory (prospero-win's heap backing), and keeping freed memory back before it is
+     * used again, for a game that uses an object just after freeing it (Wine patch 1113, #866), and
+     * turning demand-commit on or off for a game (Wine patch 1107: on for 64-bit programs). */
     static const char *const profile[] = { "PW_NATIVE_PROFILE", "PW_VK_RADV_PROFILE", "PW_VK_RADV_EVENT_US",
                                            "PW_NATIVE_SLOW_SYSCALL_US", "WINE_PS5_SYNC_SPIN_US",
                                            "WINE_PS5_CURSOR_IDLE_MS", "WINE_PS5_READ_AHEAD",
-                                           "WINE_PS5_HIGH_FREE_GIB", "WINE_PS5_NO_SELF_HANDOFF", "WINE_PS5_SUD" };
+                                           "WINE_PS5_HIGH_FREE_GIB", "WINE_PS5_NO_SELF_HANDOFF", "WINE_PS5_SUD",
+                                           "WINE_PS5_READ_VIEWS", "WINE_PS5_HEAP_FLEXIBLE", "WINE_HEAP_DELAY_FREE",
+                                           "WINE_PS5_DEMAND_COMMIT" };
     for (size_t i = 0; i < sizeof(profile) / sizeof(profile[0]); i++)
         if (!strcmp(name, profile[i])) return 1;
     if (!name[0] || strlen(name) > 64 || !((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z') ||
@@ -2459,6 +2478,8 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     game->cover_tint = cover_tint(root, prefix ? prefix : "");
     pc5_copy(game->root, sizeof(game->root), root ? root : "");
     pc5_copy(game->prefix, sizeof(game->prefix), prefix ? prefix : "");
+    /* The console's kernel messages with the game's log, from now (pc5_logs.h). */
+    if (root && root[0]) pc5_kmsg_start(root, ops->log);
     game->light_target = bright(game->cover_tint);
     game->trigger_amplitude = 0;
     game->resistance = game->settings.triggers == PC5_TRIGGERS_RESISTANCE || game->settings.triggers == PC5_TRIGGERS_BOTH;
@@ -2525,6 +2546,15 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
                     if (gog) say(game, "PC5 GOG install script %s %d", gog > 0 ? "values set" : "partly failed", gog > 0 ? gog : 0);
                 }
             }
+            /* Any game from GOG, however it came: GOG's install key with its folder, which a launcher
+             * may read to find its game (Telltale's episode menus, #994). */
+            if (!pc5_game_folder(root, prefix, gog_dir, sizeof(gog_dir))) {
+                const char *folder = strrchr(gog_dir, '/');
+                if (!pc5_format(gog_windows, sizeof(gog_windows), "C:\\Games\\%s", folder ? folder + 1 : gog_dir)) {
+                    int key = pc5_gog_folder_registry(root, prefix, gog_dir, gog_windows);
+                    if (key) say(game, "PC5 GOG install key %s %d", key > 0 ? "written" : "failed", key > 0 ? key : 0);
+                }
+            }
             if (!pc5_game_folder(root, prefix, gog_dir, sizeof(gog_dir))) {
                 /* A Steam game's install script: its Registry section, as Steam applies it on the
                  * first start (Fallout: New Vegas's launcher looks for its Installed Path). */
@@ -2563,7 +2593,7 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
      * reads (patch 0882, WINE_PS5_SCHED=1; the profile says it too, but PC5 writes
      * only the profiles of the games it installed). */
     int memory_4gb = 0, stretch = 0, cpu_sharing = 0, cpu_cores = 0, video_memory_full = 0, video_memory_mb = 0, pointer_hide = 0;
-    int surround = 0, direct_syscalls = 0, steam_online = 0;
+    int surround = 0, direct_syscalls = 0, steam_online = 0, read_files = 0;
     game->create_kept = 0;
     game->fps_cap = 0;
     if (prefix && prefix[0]) {
@@ -2580,10 +2610,11 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
         pointer_hide = controls.pointer_hide;
         surround = controls.surround;
         direct_syscalls = controls.direct_syscalls;
+        read_files = controls.read_files;
         steam_online = controls.steam_online && !controls.steam_off;
         if (!steam_online && strcmp(prefix, "default"))
             say(game, "PC5 Steam Online: disabled in Manage (Steam emulator=%s, Steam Online=%s, appid=%u)",
-                controls.steam_off ? "off" : "auto", controls.steam_online ? "on" : "off", (unsigned)steam_appid);
+                controls.steam_off ? "off" : controls.steam_replace ? "pc5" : "auto", controls.steam_online ? "on" : "off", (unsigned)steam_appid);
         else if (steam_online && steam_appid)
             say(game, "PC5 Steam Online: appid=%u from %s", (unsigned)steam_appid, steam_source);
         /* A two-finger click mapped to a key (Keyboard & mouse): the game's, not PC5's keyboard. */
@@ -2632,6 +2663,15 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
         if (dxvk_config[0]) setenv("DXVK_CONFIG", dxvk_config, 1);
         else unsetenv("DXVK_CONFIG");
     }
+    /* Read data files (Manage): a game's data files copied into memory instead of mapped (Wine
+     * patch 1100; Path of Exile 2 needs it, #905), only for a game whose switch is On, as the
+     * copy doesn't see what is written to the file later. A game's env.txt, applied after, can
+     * set WINE_PS5_READ_VIEWS too. */
+    if (read_files) {
+        setenv("WINE_PS5_READ_VIEWS", "1", 1);
+        say(game, "PC5 this game's data files are read into memory, not mapped");
+    } else
+        unsetenv("WINE_PS5_READ_VIEWS");
     /* One generator at most: PC5's own (PW_PC5_FRAMEGEN=1; 60 -> 120, or 30 -> 60 at 60 Hz) or
      * MihawkGen at three pictures a frame (PW_FRAMEGEN=3; 40 -> 120). That one only with 120 Hz
      * output: without, it would be 30 -> 60 as PC5's own is, and the menu shows it as that. */
@@ -2663,6 +2703,11 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     }
     if (stretch) setenv("PW_PC5_STRETCH", "1", 1);
     else unsetenv("PW_PC5_STRETCH");
+    /* Mesa's multipart shader cache defaults to 50 partitions, holding 200 regular-file
+     * descriptors open permanently (~80% of PS5's ~250 open-file limit) once shaders grow
+     * across updates (Phantom Blade Zero #927). Cap at 4 partitions (16 FDs) while keeping
+     * the full 1 GiB cache size (4 x 256 MiB). */
+    setenv("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "4", 0);
     /* A launcher that starts the game: Wine hands that program to PC5 (Wine patch 0923,
      * pc5_handoff_take), which starts it in the launcher's place. */
     char handoff[PC5_PATH], handoff_dir[PC5_PATH];
@@ -2717,9 +2762,21 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     /* DirectX 12 Ultimate feature level 12_2 for Forza Horizon 6 (bypasses FH204
      * "Your graphics card is not supported"); env.txt, applied after, can still override. */
     unsetenv("VKD3D_FEATURE_LEVEL");
+    /* The game's program by name for Mesa, which matches its per-game options by it and has
+     * none from the console (Wolfenstein: Youngblood's exact swapchain image count, patches/radv
+     * 0019); env.txt, applied after, can still name another. After Playden's prospero-win
+     * 460564d (https://github.com/leolobato/prospero-win). */
+    unsetenv("MESA_PROCESS_NAME");
     if (prefix && prefix[0]) {
         char prog[PC5_PATH];
         if (!pc5_game_program(root, prefix, prog, sizeof(prog))) {
+            const char *base = strrchr(prog, '/'), *back = strrchr(prog, '\\');
+            if (back && (!base || back > base)) base = back;
+            base = base ? base + 1 : prog;
+            if (base[0]) {
+                setenv("MESA_PROCESS_NAME", base, 1);
+                say(game, "PC5 process name=%s", base);
+            }
             if (pc5_ends_with_ci(prog, "forzahorizon6.exe")) {
                 setenv("VKD3D_FEATURE_LEVEL", "12_2", 1);
                 say(game, "PC5 Forza Horizon 6: VKD3D_FEATURE_LEVEL=12_2");
@@ -2728,6 +2785,11 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
                  * unsupported locales like zh_CN, leaving all UI text and buttons blank (#805). */
                 setenv("PW_PC5_LOCALE", "en_US.UTF-8", 1);
                 say(game, "PC5 From Glory To Goo: PW_PC5_LOCALE=en_US.UTF-8");
+            } else if (pc5_ends_with_ci(prog, "aot3.exe")) {
+                /* Attack on Titan 3 checks TiledResourcesTier >= 2 under FL 12_1 and asserts
+                 * "can't create resource" if Tier 1 is reported; FL 12_0 uses the Tier 1 path (#887). */
+                setenv("VKD3D_FEATURE_LEVEL", "12_0", 1);
+                say(game, "PC5 Attack on Titan 3: VKD3D_FEATURE_LEVEL=12_0");
             }
         }
     }
@@ -2747,6 +2809,15 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
             unsetenv("DOTNET_TieredCompilation");
             unsetenv("DOTNET_ReadyToRun");
         }
+    }
+    /* Run once more with detailed logging for its issue (pc5_detailed_set): its profile has the
+     * channels already; said in the log (its report is then marked detailed, never counted, and
+     * its whole log is sent for the issue), and taken: once. */
+    {
+        char debug[256];
+        int issue;
+        if (root && root[0] && prefix && prefix[0] && !pc5_detailed_take(root, prefix, debug, sizeof(debug), &issue))
+            say(game, "PC5 detailed log issue=%d debug=%s", issue, debug[0] ? debug : "-");
     }
     /* The game's own settings it reads from its environment (pc5/env.txt, pc5_game.h). */
     {
@@ -2776,6 +2847,11 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     else unsetenv("WINEPATH");
 
 #ifdef PW_PC5
+    /* The heartbeat while the game runs (PC5's screens aren't up): PC5 is open (pc5_play.h). */
+    if (root && root[0] && app && app[0]) {
+        pc5_net_ps5_init(app, game->ops.log);
+        pc5_ping_start(root, pc5_net_random, game_ping_post);
+    }
     unsetenv("PC5_STEAM_ONLINE_HOST");
     unsetenv("PC5_STEAM_ONLINE_PORT");
     unsetenv("PC5_STEAM_ONLINE_TOKEN");
@@ -3009,6 +3085,45 @@ void pc5_game_output(Pc5GameSession *game, int pad, const Pc5PadOutput *output, 
         set_trigger_pair(game, pad, &output->trigger[0], &output->trigger[1], "game");
     }
     pc5_game_rumble(game, pad, (uint32_t)output->large * 257u, (uint32_t)output->small * 257u, large, small);
+}
+
+void pc5_game_player_output(Pc5GameSession *game, unsigned place, int pad, const Pc5PadOutput *output,
+                            uint8_t *large, uint8_t *small)
+{
+    uint32_t light = output->light & 0xffffffu;
+
+    pc5_game_player_rumble(game, (uint32_t)output->large * 257u, (uint32_t)output->small * 257u, large, small);
+    if (place < 1 || place > 3 || pad < 0) return;
+    if ((output->set & PC5_OUTPUT_LIGHT) && game->ops.light_bar &&
+        (!game->player_out[place].light_set || light != game->player_out[place].light)) {
+        int rc = game->ops.light_bar(pad, light);
+        if (!game->player_out[place].light_set || rc)
+            say(game, "PC5 player %u light bar the game's %06x rc=%d", place + 1, (unsigned)light, rc);
+        game->player_out[place].light_set = 1;
+        game->player_out[place].light = light;
+    }
+    if ((output->set & PC5_OUTPUT_TRIGGERS) && game->ops.triggers &&
+        (!game->player_out[place].triggers_set ||
+         !same_trigger(&output->trigger[0], &game->player_out[place].trigger[0]) ||
+         !same_trigger(&output->trigger[1], &game->player_out[place].trigger[1]))) {
+        int rc = game->ops.triggers(pad, &output->trigger[0], &output->trigger[1]);
+        if (!game->player_out[place].triggers_set || rc)
+            say(game, "PC5 player %u triggers game effects=%d,%d rc=%d", place + 1, output->trigger[0].effect,
+                output->trigger[1].effect, rc);
+        game->player_out[place].triggers_set = 1;
+        game->player_out[place].trigger[0] = output->trigger[0];
+        game->player_out[place].trigger[1] = output->trigger[1];
+    }
+}
+
+void pc5_game_player_left(Pc5GameSession *game, unsigned place, int pad)
+{
+    Pc5Trigger off = { .mode = PC5_TRIGGER_OFF };
+
+    if (place < 1 || place > 3) return;
+    if (pad >= 0 && game->player_out[place].triggers_set && game->ops.triggers) game->ops.triggers(pad, &off, &off);
+    if (pad >= 0 && game->player_out[place].light_set && game->ops.light_bar_reset) game->ops.light_bar_reset(pad);
+    memset(&game->player_out[place], 0, sizeof(game->player_out[place]));
 }
 
 void pc5_game_pad(Pc5GameSession *game, int pad, uint64_t now_ms, uint32_t screen)

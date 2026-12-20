@@ -18,7 +18,7 @@ DRIVER = "win/wine/lib/wine/x86_64-unix/libvulkan.prx"
 STEPS = "title radv tools hostwine wineps5 dxvk vkd3d zink package app".split()
 MARKERS = {
     "eboot.bin": (b"WINE_PS5_TRACE_STARTUP", b"PC5 file cache views=", b"PW_WINE64 alive tick=", b"PC5 pager open_us="),
-    DRIVER: (b"radv/ps5: checkpoints enabled", b"pw_pc5_hud: second fps=", b"backing_us=", b"radv/ps5: phases deps_us="),
+    DRIVER: (b"radv/ps5: checkpoints enabled", b"backing_us=", b"radv/ps5: phases deps_us="),
 }
 
 

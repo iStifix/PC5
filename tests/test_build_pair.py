@@ -35,6 +35,8 @@ class BuildPair(unittest.TestCase):
             manifest = ""
             for name, markers in pair.MARKERS.items():
                 data = b" ".join(markers) if trace else b"optimized"
+                if name == pair.DRIVER:
+                    data += b" pw_pc5_hud: second fps=%u"
                 info = zipfile.ZipInfo(f"{pair.TITLE}/{name}")
                 info.external_attr = 0o100755 << 16
                 z.writestr(info, data)

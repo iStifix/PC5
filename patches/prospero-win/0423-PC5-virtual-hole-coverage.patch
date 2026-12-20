@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: youss17x <youss17x@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 06:00:00 +0700
+Subject: [PATCH] PC5: check the full address-only range before publishing a reservation
+
+Use the virtual-memory part of upstream 0247. Preserve the RADV
+exclusion, the aligned last probe and the checked R94 run-table index.
+Skip a new unmap of a giant reservation with no backing in the range.
+---
+diff --git a/wine/patches/1228-pc5-virtual-hole-coverage.patch b/wine/patches/1228-pc5-virtual-hole-coverage.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1228-pc5-virtual-hole-coverage.patch
+@@ -0,0 +1,36 @@
++Subject: [PATCH] check the full address-only range before publishing a reservation
++
++Use the virtual-memory part of upstream 0247. Preserve the RADV
++exclusion, the aligned last probe and the checked R94 run-table index.
++Skip a new unmap of a giant reservation with no backing in the range.
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3133,14 +3133,20 @@
++              uint8_t flags; char name[32]; } info;
++     const size_t probe_size = granularity_mask + 1;
++     void *probes[3] = { addr, addr + ((length / 2) & ~granularity_mask), addr + ((length - probe_size) & ~granularity_mask) };
+++    char *cur = addr, *end = addr + length;
++     int query, i;
++ 
++-    memset( &info, 0, sizeof(info) );
++-    query = sceKernelVirtualQuery( addr, 1, &info, sizeof(info) );
++-    if (!query && !((!info.protection && !info.flags && (char *)info.end >= addr + length) ||
++-                    (char *)info.start >= addr + length))
++-        return FALSE;
++-
+++    while (cur < end)
+++    {
+++        memset( &info, 0, sizeof(info) );
+++        query = sceKernelVirtualQuery( cur, 1, &info, sizeof(info) );
+++        if (query == (int)0x8002000d) break;
+++        if (query != 0) return FALSE;
+++        if ((char *)info.start >= end) break;
+++        if (info.protection || info.flags || info.name[0]) return FALSE;
+++        if ((char *)info.end <= cur) return FALSE;
+++        cur = info.end;
+++    }
++     for (i = 0; i < 3; i++)
++     {
++         void *p = probes[i];
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -461,8 +461,17 @@
+ 
+     protection &= 7;
+     lock(d);
+-    if (prepare_replace(d, address, bytes, protection, &index) ||
+-        d->ops.unmap(d->ops.context, address, bytes)) {
++    if (prepare_replace(d, address, bytes, protection, &index)) {
++        d->stats.failures++;
++        unlock(d);
++        return -1;
++    }
++    if (!protection && bytes > (16ULL << 30) &&
++        (index >= d->run_count || d->runs[index].address >= address + bytes)) {
++        unlock(d);
++        return 0;
++    }
++    if (d->ops.unmap(d->ops.context, address, bytes)) {
+         d->stats.failures++;
+         unlock(d);
+         return -1;

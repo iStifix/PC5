@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: youss17x <youss17x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 19:23:00 +0100
+Subject: [PATCH] vkd3d: support the DXVK local-share metadata fallback
+
+Query DXVKLocalShareGetMetadata from d3d11.dll for same-process
+handles on devices without VK_KHR_external_memory_win32. The returned
+D3D12 texture has the matching description and independent storage.
+
+Leave each command queue signal in submission order. A lower value
+can rewind a fence, including at the same Vulkan timeline point.
+---
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index f8798e6..bc3ff87 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -7206,6 +7206,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
+         struct d3d12_resource *resource;
+         D3D12_RESOURCE_DESC1 desc;
+         bool kmt_handle = false;
++        bool local_dxvk_share = false;
+ 
+         heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+         heap_props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+@@ -7226,27 +7227,45 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
+             return return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
+         }
+ 
+-        if (handle_is_kmt_style(handle))
++        if (!device->vk_info.KHR_external_memory_win32)
+         {
+-            handle = vkd3d_open_kmt_handle(handle);
+-            kmt_handle = true;
+-
+-            if (handle == INVALID_HANDLE_VALUE)
++            typedef bool (__cdecl *PFN_DXVKLocalShareGetMetadata)(HANDLE, struct DxvkSharedTextureMetadata *);
++            HMODULE d3d11_mod = GetModuleHandleW(L"d3d11.dll");
++            PFN_DXVKLocalShareGetMetadata get_meta = d3d11_mod
++                    ? (PFN_DXVKLocalShareGetMetadata)GetProcAddress(d3d11_mod, "DXVKLocalShareGetMetadata")
++                    : NULL;
++            if (get_meta && get_meta(handle, &metadata))
+             {
+-                WARN("Failed to open KMT-style ID3D12Resource shared handle.\n");
+-                *object = NULL;
+-                return E_INVALIDARG;
++                WARN("Opening DXVK local-share handle %p without VK_KHR_external_memory_win32 as standalone D3D12 texture (%ux%u fmt=%u).\n",
++                        handle, metadata.Width, metadata.Height, metadata.Format);
++                local_dxvk_share = true;
+             }
+         }
+ 
+-        if (!vkd3d_get_shared_metadata(handle, &metadata, sizeof(metadata), NULL))
++        if (!local_dxvk_share)
+         {
+-            WARN("Failed to get ID3D12Resource shared handle metadata.\n");
+-            if (kmt_handle)
+-                CloseHandle(handle);
++            if (handle_is_kmt_style(handle))
++            {
++                handle = vkd3d_open_kmt_handle(handle);
++                kmt_handle = true;
+ 
+-            *object = NULL;
+-            return E_INVALIDARG;
++                if (handle == INVALID_HANDLE_VALUE)
++                {
++                    WARN("Failed to open KMT-style ID3D12Resource shared handle.\n");
++                    *object = NULL;
++                    return E_INVALIDARG;
++                }
++            }
++
++            if (!vkd3d_get_shared_metadata(handle, &metadata, sizeof(metadata), NULL))
++            {
++                WARN("Failed to get ID3D12Resource shared handle metadata.\n");
++                if (kmt_handle)
++                    CloseHandle(handle);
++
++                *object = NULL;
++                return E_INVALIDARG;
++            }
+         }
+ 
+         memset(&desc, 0, sizeof(desc));
+@@ -7287,7 +7306,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
+         desc.SamplerFeedbackMipRegion.Depth = 0;
+ 
+         hr = d3d12_resource_create_committed(device, &desc, &heap_props,
+-                D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, handle, &resource);
++                local_dxvk_share ? D3D12_HEAP_FLAG_NONE : D3D12_HEAP_FLAG_SHARED,
++                D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL,
++                local_dxvk_share ? NULL : handle, &resource);
+         if (kmt_handle)
+             CloseHandle(handle);
+ 

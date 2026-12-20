@@ -486,7 +486,7 @@ int main(int argc, char **argv)
         put(file, "Sample\n1\nx.eyJzdWIiOiIxIiwiZXhwIjo0MDAwMDAwMDAwfQ.y\n");
         fmt(file, sizeof(file), "%s/usb0", work);
         pc5_mkdirs(file);
-        for (int i = 0; i < 5; i++) step(ui, PC5_KEY_DOWN, 1);
+        for (int i = 0; i < 7; i++) step(ui, PC5_KEY_DOWN, 1);
         step(ui, PC5_KEY_ACCEPT, 1);
         settle(ui);
         save("06ca-steam-library");
@@ -601,7 +601,7 @@ int main(int argc, char **argv)
     step(ui, PC5_KEY_ACCEPT, 1);           /* Manage */
     settle(ui);
     save("15m-game-menu-manage");
-    for (int i = 0; i < 5; i++) step(ui, PC5_KEY_DOWN, 1);   /* Direct system calls, Game files, Update, Report a problem, Report it works */
+    for (int i = 0; i < 6; i++) step(ui, PC5_KEY_DOWN, 1);   /* Direct system calls, Read data files, Game files, Update, Report a problem, Report it works */
     step(ui, PC5_KEY_ACCEPT, 1);
     settle(ui);
     save("15r-report-works");

@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 06:00:00 +0700
+Subject: [PATCH] PC5: report final process status alongside the termination request
+
+Integrate upstream 0245 for the existing title session parser. Preserve
+the separate termination phase and thread identifier recorded by R92.
+---
+diff --git a/wine/patches/1227-pc5-process-exit-result.patch b/wine/patches/1227-pc5-process-exit-result.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1227-pc5-process-exit-result.patch
+@@ -0,0 +1,17 @@
++Subject: [PATCH] report final process status alongside the termination request
++
++Integrate upstream 0245 for the existing title session parser. Preserve
++the separate termination phase and thread identifier recorded by R92.
++
++diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
++--- a/dlls/ntdll/unix/process.c
+++++ b/dlls/ntdll/unix/process.c
++@@ -1223,6 +1223,8 @@
++         fprintf( stderr, "wine-ps5: terminate tid=%04x code=%#x final=%u\n",
++                  (unsigned int)GetCurrentThreadId(), (unsigned int)exit_code, !!handle );
++     write_gather_flush();
+++    if (handle == GetCurrentProcess())
+++        fprintf( stderr, "wine-ps5: process exit code=0x%08x\n", (unsigned int)exit_code );
++ #endif
++ 
++     SERVER_START_REQ( terminate_process )

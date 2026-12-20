@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 05:00:00 +0700
+Subject: [PATCH] ntdll: include fixed-width types for the host protection cache
+
+The shared cache helpers use uint32_t and uint64_t on both host and target.
+---
+diff --git a/wine/patches/1242-pc5-vm-integer-types.patch b/wine/patches/1242-pc5-vm-integer-types.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1242-pc5-vm-integer-types.patch
+@@ -0,0 +1,13 @@
++Subject: [PATCH] ntdll: include fixed-width types for the host protection cache
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -28,6 +28,7 @@
++ #include <errno.h>
++ #include <fcntl.h>
++ #include <stdarg.h>
+++#include <stdint.h>
++ #include <stdio.h>
++ #include <string.h>
++ #include <stdlib.h>

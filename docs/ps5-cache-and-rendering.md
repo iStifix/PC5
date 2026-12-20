@@ -19,7 +19,7 @@ The application also reported failures opening its shader and pipeline databases
 
 On the next launches the two LMDB environments opened with 100 GiB maximum sizes. The shader database was reopened at 2.5 MiB and later 2.6 MiB. The pipeline environment still reported only 4 KiB of contents. A successful open alone does not establish reuse of pipeline binaries.
 
-Two guest exceptions occurred during scene loading. One was a near-null read. Another was a write into the 2 GiB tail left by rounding two 100 GiB views up to 101 GiB each. The old high-area allocator could publish that tail to ordinary allocations even though the virtual-only area had no kernel backing and extended into RADV's arena. R8 keeps ordinary growth below 256 GiB, leaves the 256â€“512 GiB interval to RADV, and places large virtual-only ranges above it at host-page granularity. This prevents that overlap. The exception records cannot establish which component last mapped an individual page.
+Two guest exceptions occurred during scene loading. One was a near-null read. Another was a write into the 2 GiB tail left by rounding two 100 GiB views up to 101 GiB each. The old high-area allocator could publish that tail to ordinary allocations even though the virtual-only area had no kernel backing and extended into RADV's arena. R8 keeps ordinary growth below 256 GiB, leaves the 256–512 GiB interval to RADV, and places large virtual-only ranges above it at host-page granularity. This prevents that overlap. The exception records cannot establish which component last mapped an individual page.
 
 The later GPU hang reproduced after loading completed. At the stalled release the geometry engine and primitive assembly were idle, with pixel interpolation, rasterization, shader export and color processing busy. The application reported TransferFlush after the driver's initial timeout. The recorded command processor marker did not prove the preceding draw had completed.
 
@@ -90,7 +90,7 @@ After the read-only files in Wine became reclaimable, the R15 log still recorded
 
 ## Phantom Blade Zero and shared memory on PS5
 
-A 3840Ã—2160 session stopped producing frames after a 640 MiB committed allocation failed. A later sample showed 599 MiB free in a 12 GiB direct pool, with 506 MiB in the largest block. All 1,140,317 submissions had completed. Check the resource error and the first missing submission before investigating a stalled frame as a GPU timeout. A later memory sample cannot prove how many pages were free at the instant of failure.
+A 3840×2160 session stopped producing frames after a 640 MiB committed allocation failed. A later sample showed 599 MiB free in a 12 GiB direct pool, with 506 MiB in the largest block. All 1,140,317 submissions had completed. Check the resource error and the first missing submission before investigating a stalled frame as a GPU timeout. A later memory sample cannot prove how many pages were free at the instant of failure.
 
 The [Khronos memory allocation guide](https://docs.vulkan.org/guide/latest/memory_allocation.html) describes the tradeoff between sharing CPU-visible device memory and competing for the same physical pages. For immutable default vertex, fragment and compute shaders, RADV now keeps the CPU's code pointer in the mapped shader arena. The owner releases the block once. DMA, capture and replay, RTLD and ray tracing retain independent storage. The host test compares serialized code bytes and exercises destruction and relocation.
 
@@ -112,7 +112,7 @@ For the next Full experiment the game-specific `ProjectPBZ/Saved/Config/Windows/
 
 ## Reading a trace
 
-Use `bash tools/build.sh pair` to produce `PPSA11018-Debug.zip` and `PPSA11018-Release.zip` with matching SHA-256 files. Both use optimized builds. Starting with R30, Debug enables GPU progress packets on request with `RADV_PS5_CHECKPOINTS=1` or `dense`. Release omits checkpoint activation and the periodic frame, submit and pager reports. The on-screen FPS display and failure reporting remain available. The two variants have different overhead and may warm different shader caches.
+Use `bash tools/build.sh pair` to produce `PPSA11018-Debug.zip` and `PPSA11018-Release.zip` with matching SHA-256 files. Both use optimized builds. Starting with R30, Debug enables GPU progress packets on request with `RADV_PS5_CHECKPOINTS=1` or `dense`. Release omits checkpoint activation and detailed submit and pager timings. It retains HUD samples, queue and CPU activity (`hwq` and `hwcpu`), swap I/O statistics (`swap_io`) and failure reports. The two variants have different overhead and may warm different shader caches.
 
 Run `python3 tools/pc5-perf.py session.log --csv seconds.csv` or pass a PC5 report ZIP. Each input starts its own counter history. A blank delta is an absent counter, the initial reading or a reset. Use the interval column for each group. Counters reported in the same whole second can cover different time ranges.
 

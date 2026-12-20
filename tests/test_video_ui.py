@@ -6,10 +6,12 @@ import subprocess
 import sys
 
 root = Path(__file__).resolve().parents[1]
-out = root / '.build/video-ui-check'
+out = Path(os.environ.get('PC5_BUILD_DIR') or root / '.build') / 'video-ui-check'
 out.mkdir(parents=True, exist_ok=True)
 ui = (root / 'title/pc5_ui.c').read_text(encoding='utf-8')
-menu = ui[ui.index('typedef enum GameRow'):ui.index('/* Button mapping:')]
+# Skip the drawer's forward declaration, which depends on the full UI.
+menu = (ui[ui.index('typedef enum GameRow'):ui.index('static int setting_about(')] +
+        ui[ui.index('static const GameRow game_page_rows'):ui.index('/* Button mapping:')])
 header = (root / 'title/pc5_video.h').read_text(encoding='utf-8').replace('#include "pc5.h"', '')
 appearance = (root / 'title/pc5_appearance.h').read_text(encoding='utf-8').replace('#include "pc5.h"', '')
 appearance_impl = (root / 'title/pc5_appearance.c').read_text(encoding='utf-8')
@@ -28,7 +30,7 @@ support = r'''
 #include <assert.h>
 typedef uintptr_t VideoTestThread;
 enum { PC5_PATH = 1024, PC5_ERROR = 256, PC5_PAD_KEYBOARD = 2 };
-typedef struct Pc5Controls { int mode; } Pc5Controls;
+typedef struct Pc5Controls { int mode, steam_off; } Pc5Controls;
 #define N_(x) x
 static void pc5_free(void *p) { free(p); }
 static void pc5_copy(char *out, size_t size, const char *s) { snprintf(out, size, "%s", s); }
@@ -36,11 +38,66 @@ static void pc5_copy(char *out, size_t size, const char *s) { snprintf(out, size
 static int video_test_join(VideoTestThread t, void **out) { (void)t; (void)out; return 0; }
 '''
 main = r'''
+static void check_page(const Pc5Controls *controls, int kind, int page, const GameRow *expected, int count)
+{
+    GameRow rows[GAME_ROWS + 1];
+    assert(count <= GAME_ROWS);
+    rows[GAME_ROWS] = GR_PLAY;
+    assert(game_rows(controls, kind, page, rows) == count);
+    assert(rows[GAME_ROWS] == GR_PLAY);
+    for (int i = 0; i < count; ++i) {
+        int parent = -1;
+        assert(rows[i] == expected[i]);
+        assert(game_row_find(controls, kind, rows[i], &parent) == i && parent == page);
+    }
+}
+
+static void test_game_menu(void)
+{
+    Pc5Controls controls = { 0 };
+#define CHECK_PAGE(kind, page, ...) do { \
+    const GameRow expected[] = { __VA_ARGS__ }; \
+    check_page(&controls, kind, page, expected, (int)(sizeof(expected) / sizeof(expected[0]))); \
+} while (0)
+    CHECK_PAGE(0, GP_APPEARANCE, GR_MEDIA, GR_HOME, GR_ICON);
+    CHECK_PAGE(0, GP_MEDIA, GR_COVER, GR_BACKGROUND);
+    CHECK_PAGE(0, GP_BACKGROUND, GR_BACKGROUND_IMAGE);
+    CHECK_PAGE(GAME_MEDIA, GP_APPEARANCE, GR_MEDIA, GR_MUSIC, GR_HOME, GR_ICON);
+    CHECK_PAGE(GAME_MEDIA, GP_MEDIA, GR_COVER, GR_BACKGROUND, GR_LOADING, GR_MEDIA_OPTIONS);
+    CHECK_PAGE(GAME_MEDIA, GP_BACKGROUND, GR_BACKGROUND_IMAGE, GR_BACKGROUND_VIDEO);
+    CHECK_PAGE(GAME_MEDIA, GP_LOADING, GR_LOADING_FILE, GR_LOADING_BACKGROUND, GR_LOADING_CLEAR);
+    CHECK_PAGE(GAME_MEDIA, GP_MUSIC, GR_MUSIC_FILE, GR_MUSIC_CLEAR);
+    CHECK_PAGE(GAME_MEDIA, GP_VIDEO, GR_VIDEO_FILE, GR_VIDEO_CLEAR);
+    assert(game_page_rows[GP_APPEARANCE] == GR_APPEARANCE && game_page_rows[GP_MEDIA] == GR_MEDIA);
+    assert(game_page_rows[GP_BACKGROUND] == GR_BACKGROUND && game_page_rows[GP_LOADING] == GR_LOADING);
+    assert(game_page_rows[GP_MUSIC] == GR_MUSIC && game_page_rows[GP_VIDEO] == GR_BACKGROUND_VIDEO);
+    assert(!strcmp(game_page_titles[GP_MEDIA], "Media settings and backup"));
+    assert(!strcmp(game_page_titles[GP_LOADING], "Loading screen"));
+    assert(!strcmp(game_page_titles[GP_BACKGROUND], "Background"));
+    assert(!strcmp(game_page_titles[GP_MUSIC], "Library music"));
+    assert(!strcmp(game_page_titles[GP_VIDEO], "Background video"));
+
+    /* The largest Manage page has both optional Steam rows and Visual C++.
+     * Removing one option shifts the following rows and their Back targets. */
+    const int full = GAME_PC5 | GAME_MEDIA | GAME_STEAM | GAME_VC;
+    assert(game_page_rows[GP_MANAGE] == GR_MANAGE);
+    CHECK_PAGE(full, GP_MANAGE, GR_PROGRAM, GR_STEAM, GR_STEAM_ONLINE, GR_VC, GR_DIRECT_SYSCALLS,
+               GR_READ_FILES, GR_FILES, GR_UPDATE, GR_REPORT, GR_WORKS, GR_RESET, GR_UNINSTALL);
+    controls.steam_off = 1;
+    CHECK_PAGE(full, GP_MANAGE, GR_PROGRAM, GR_STEAM, GR_VC, GR_DIRECT_SYSCALLS, GR_READ_FILES,
+               GR_FILES, GR_UPDATE, GR_REPORT, GR_WORKS, GR_RESET, GR_UNINSTALL);
+    CHECK_PAGE(full & ~GAME_STEAM, GP_MANAGE, GR_PROGRAM, GR_VC, GR_DIRECT_SYSCALLS, GR_READ_FILES,
+               GR_FILES, GR_UPDATE, GR_REPORT, GR_WORKS, GR_RESET, GR_UNINSTALL);
+    CHECK_PAGE(0, GP_MANAGE, GR_PROGRAM, GR_DIRECT_SYSCALLS, GR_READ_FILES, GR_REPORT, GR_WORKS, GR_UNINSTALL);
+#undef CHECK_PAGE
+}
+
 int main(void) {
     test_decoder_errno();
     test_video_memory();
     test_video_follow();
     test_media_delete();
+    test_game_menu();
     assert(phone_row_kind(GR_COVER) == PC5_PHONE_COVER);
     assert(phone_row_kind(GR_BACKGROUND_IMAGE) == PC5_PHONE_BACKGROUND);
     assert(phone_row_kind(GR_ICON) == PC5_PHONE_ICON);
@@ -48,40 +105,11 @@ int main(void) {
     assert(phone_row_kind(GR_MUSIC_FILE) == PC5_PHONE_MUSIC);
     assert(phone_row_kind(GR_BACKGROUND_VIDEO) == PC5_PHONE_VIDEO);
     assert(phone_row_kind(GR_VIDEO_FILE) == PC5_PHONE_VIDEO);
+    assert(phone_row_kind(GR_LOADING) == PC5_PHONE_LOADING);
+    assert(phone_row_kind(GR_LOADING_FILE) == PC5_PHONE_LOADING);
+    assert(phone_row_kind(GR_LOADING_BACKGROUND) == -1 && phone_row_kind(GR_LOADING_CLEAR) == -1);
     assert(phone_row_kind(GR_BACKGROUND) == -1);
     assert(phone_row_kind(GR_MUSIC_CLEAR) == -1 && phone_row_kind(GR_VIDEO_CLEAR) == -1);
-    Pc5Controls controls = { 0 };
-    GameRow rows[GAME_ROWS];
-    /* A game PC5 installed in a folder of its own has music and a video; another, none. */
-    assert(game_rows(&controls, 0, GP_APPEARANCE, rows) == 4 && game_rows(&controls, 0, GP_BACKGROUND, rows) == 1);
-    int n = game_rows(&controls, GAME_MEDIA, GP_APPEARANCE, rows), background = 0;
-    assert(n == 6);
-    for (int i = 0; i < n; i++) {
-        if (rows[i] == GR_BACKGROUND) background++;
-        assert(rows[i] != GR_BACKGROUND_IMAGE && rows[i] != GR_BACKGROUND_VIDEO);
-        assert(rows[i] != GR_MUSIC_FILE && rows[i] != GR_VIDEO_FILE);
-        assert(rows[i] != GR_MUSIC_CLEAR && rows[i] != GR_VIDEO_CLEAR);
-    }
-    assert(background == 1 && game_page_rows[GP_BACKGROUND] == GR_BACKGROUND);
-    assert(!strcmp(game_page_titles[GP_BACKGROUND], "Background"));
-    assert(game_rows(&controls, GAME_MEDIA, GP_BACKGROUND, rows) == 2);
-    assert(rows[0] == GR_BACKGROUND_IMAGE && rows[1] == GR_BACKGROUND_VIDEO);
-    assert(game_rows(&controls, 0, GP_MUSIC, rows) == 2);
-    assert(rows[0] == GR_MUSIC_FILE && rows[1] == GR_MUSIC_CLEAR);
-    assert(game_rows(&controls, 0, GP_VIDEO, rows) == 2);
-    assert(rows[0] == GR_VIDEO_FILE && rows[1] == GR_VIDEO_CLEAR);
-    assert(game_page_rows[GP_MUSIC] == GR_MUSIC && game_page_rows[GP_VIDEO] == GR_BACKGROUND_VIDEO);
-    assert(!strcmp(game_page_titles[GP_MUSIC], "Library music"));
-    assert(!strcmp(game_page_titles[GP_VIDEO], "Background video"));
-    int page;
-    assert(game_row_find(&controls, 0, GR_BACKGROUND, &page) == 1 && page == GP_APPEARANCE);
-    assert(game_row_find(&controls, 0, GR_BACKGROUND_IMAGE, &page) == 0 && page == GP_BACKGROUND);
-    assert(game_row_find(&controls, GAME_MEDIA, GR_MUSIC, &page) == 4 && page == GP_APPEARANCE);
-    assert(game_row_find(&controls, GAME_MEDIA, GR_BACKGROUND_VIDEO, &page) == 1 && page == GP_BACKGROUND);
-    assert(game_row_find(&controls, GAME_MEDIA, GR_MUSIC_FILE, &page) == 0 && page == GP_MUSIC);
-    assert(game_row_find(&controls, GAME_MEDIA, GR_MUSIC_CLEAR, &page) == 1 && page == GP_MUSIC);
-    assert(game_row_find(&controls, GAME_MEDIA, GR_VIDEO_FILE, &page) == 0 && page == GP_VIDEO);
-    assert(game_row_find(&controls, GAME_MEDIA, GR_VIDEO_CLEAR, &page) == 1 && page == GP_VIDEO);
     Pc5Video player = { 0 };
     assert(pc5_video_start(&player, "/missing.mp4") == -1);
     assert(!pc5_video_poll(&player)); pc5_video_stop(&player);
@@ -89,7 +117,7 @@ int main(void) {
     Pc5VideoImport job;
     assert(pc5_video_import_start(&job, "/source.mp4", "/dest.mp4") == -1);
     pc5_video_import_end(&job);
-    puts("video UI checks passed: nested music/video file/delete pages, parent routing, QR kinds and unavailable-decoder fallback");
+    puts("video UI checks passed: media, loading, Manage with Steam and VC, parent routing, QR and decoder fallback");
     return 0;
 }
 '''
@@ -170,7 +198,8 @@ typedef struct Pc5Ui {
     unsigned video_report_shown;
     Pc5Video video;
 } Pc5Ui;
-static int follow_starts, follow_stops, follow_fail;
+static int follow_starts, follow_stops, follow_fail, follow_rtl;
+static int right_to_left(void) { return follow_rtl; }
 static const char *follow_saved[] = { "/one/clip-a.mp4", "/two/clip-b.mp4", NULL };
 static int video_paths(Pc5Ui *ui, const Pc5Game *game, char *config, char *dir, char *a, char *b) {
     (void)ui;
@@ -232,7 +261,9 @@ static void test_video_follow(void) {
     video_follow(&ui);
     assert(follow_starts == 1 && ui.video.running && !strcmp(ui.video.path, follow_saved[0]));
     assert(ui.video.options.volume == 30 && ui.video.options.video_start == 0);
-    video_follow(&ui); assert(follow_starts == 1 && follow_stops == 0);
+    follow_rtl = 1;
+    video_follow(&ui); assert(follow_starts == 1 && follow_stops == 0 && atomic_load(&ui.video.rtl));
+    follow_rtl = 0;
     ui.selected = 1; video_follow(&ui);
     assert(follow_starts == 2 && follow_stops == 1 && !strcmp(ui.video.path, follow_saved[1]));
     assert(ui.video.options.volume == 70 && ui.video.options.video_start == 3);
@@ -316,7 +347,8 @@ static void test_media_delete(void) {
 }
 '''.replace('DELETE_HELPERS', delete_helpers)
 phone_mapping = ui[ui.index('static int phone_row_kind('):ui.index('static void phone_end(')]
-phone_kinds = 'enum { PC5_PHONE_COVER, PC5_PHONE_BACKGROUND, PC5_PHONE_ICON, PC5_PHONE_MUSIC, PC5_PHONE_VIDEO };\n'
+web = (root / 'title/pc5_web.h').read_text(encoding='utf-8')
+phone_kinds = web[web.index('enum { PC5_PHONE_COVER'):web.index('typedef struct Pc5PhoneStatus')]
 unit.write_text(support + header + menu + video + errno_test.replace('DECODER_NEXT', decoder_next) + memory_test + follow_test + delete_test + phone_kinds + phone_mapping + main, encoding='utf-8')
 exe = out / ('video_ui.exe' if os.name == 'nt' else 'video_ui')
 if '--msvc' in sys.argv:

@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 06:00:00 +0700
+Subject: [PATCH] PC5: route upstream memory options through the private pager
+
+Integrate the settings from upstream 0236 and 0243. Keep one owner for
+the protection map, initialized physical pages and host I/O pins.
+The default 64-bit policy remains pressure driven. An explicit opt-in
+also admits large fresh commits without pressure. Never copy a shared
+writable view or supersede the growing-file or direct-memory mapping.
+---
+diff --git a/wine/patches/1222-pc5-view-and-commit-options.patch b/wine/patches/1222-pc5-view-and-commit-options.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1222-pc5-view-and-commit-options.patch
+@@ -0,0 +1,74 @@
++Subject: [PATCH] route upstream memory options through the private pager
++
++Integrate the settings from upstream 0236 and 0243. Keep one owner for
++the protection map, initialized physical pages and host I/O pins.
++The default 64-bit policy remains pressure driven. An explicit opt-in
++also admits large fresh commits without pressure. Never copy a shared
++writable view or supersede the growing-file or direct-memory mapping.
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -1054,7 +1054,8 @@
++ 
++ /* Where ordinary backed reservations end. */
++ static char *ps5_high_top = (char *)PS5_HIGH_BASE;
++-static BOOL ps5_cache_files;
+++static BOOL ps5_cache_files, ps5_read_views;
+++static int ps5_demand_mode = -1;
++ /* Where an allocation free to go anywhere starts in the high areas. WINE_PS5_HIGH_FREE_GIB=n
++  * leaves their first n GiB to a program that maps there at addresses of its own: a static
++  * recompilation of an Xbox 360 game (gtav-recomp, ReXGlue, Xenia's memory) maps its guest
++@@ -1293,10 +1294,14 @@
++     {
++         void *heap = NULL;
++         const char *cache = getenv( "WINE_PS5_FILE_CACHE" );
+++        const char *read_views = getenv( "WINE_PS5_READ_VIEWS" );
+++        const char *demand = getenv( "WINE_PS5_DEMAND_COMMIT" );
++         void *high = PS5_HIGH_BASE;
++         if (!sceKernelReserveVirtualRange( &heap, PS5_HEAP_RESERVE, 0, granularity_mask + 1 ))
++             mmap_add_reserved_area( heap, PS5_HEAP_RESERVE );
++         ps5_cache_files = !cache || strcmp( cache, "0" );
+++        ps5_read_views = read_views && atoi( read_views ) > 0;
+++        ps5_demand_mode = demand && *demand ? *demand != '0' : -1;
++         if (!sceKernelReserveVirtualRange( &high, PS5_HIGH_RESERVE, PS5_MAP_FIXED | PS5_MAP_NO_OVERWRITE,
++                                            granularity_mask + 1 ))
++         {
++@@ -3477,6 +3482,9 @@
++         if (pread( fd, &dmem_magic, sizeof(dmem_magic), 0 ) == sizeof(dmem_magic) &&
++             dmem_magic == 0x505335444D454D31ULL)
++             use_dmem_direct = FALSE;
+++        else if (ps5_read_views && (view->protect & (SEC_FILE | SEC_IMAGE)) == SEC_FILE &&
+++                 view->size <= ((size_t)128 << 20) && !(vprot & VPROT_EXEC))
+++            use_dmem_direct = TRUE;
++         else if (ps5_cache_files && (view->protect & (SEC_FILE | SEC_IMAGE)) == SEC_FILE &&
++                  view->size <= ((size_t)128 << 20) && !(vprot & (VPROT_EXEC | VPROT_WRITE)) &&
++                  (vprot & VPROT_WRITECOPY || view->read_only_data))
++@@ -3685,7 +3693,15 @@
++ static BOOL ps5_defer_commit( SIZE_T bytes )
++ {
++     if (bytes < PS5_PRIVATE_MIN || !server_private_ready()) return FALSE;
+++#ifdef __PROSPERO__
+++    /* wow_peb may first become available after early allocations.
+++     * Remember the override, never the architecture of the first caller. */
+++    if (!ps5_demand_mode || (ps5_demand_mode < 0 && is_wow64())) return FALSE;
+++#endif
++     ps5_zero_level = __wine_ps5_private_pressure( bytes );
+++#ifdef __PROSPERO__
+++    if (ps5_demand_mode == 1 && !ps5_zero_level && bytes >= (1u << 20)) ps5_zero_level = 1;
+++#endif
++     return ps5_zero_level && ps5_private_size( bytes );
++ }
++ 
++@@ -6020,7 +6036,10 @@
++     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
++ #ifdef __PROSPERO__
++     view->read_only_data = data_path && *data_path;
++-    if (!growing && view->read_only_data && !(alloc_type & MEM_REPLACE_PLACEHOLDER) && !force_exec_prot &&
+++    /* An explicit request for an eager snapshot of short data views
+++     * takes priority over automatic paging. Larger views keep the pager. */
+++    if (!growing && view->read_only_data && (!ps5_read_views || size > ((SIZE_T)128 << 20)) &&
+++        !(alloc_type & MEM_REPLACE_PLACEHOLDER) && !force_exec_prot &&
++         mmap_is_in_reserved_area( view->base, size ) == 1)
++         view->file_cache = __wine_ps5_file_begin( view->base, size, offset.QuadPart, unix_handle, data_path );
++     if (growing)
