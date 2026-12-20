@@ -61,7 +61,8 @@ GAUGES = {
     "pulse": ("available_kib", "goal_kib", "hints", "hot_hints", "hot_out", "saved_kib", "worst_us"),
     "direct": ("direct_free_mib", "largest_free_mib"),
     "swap_io": ("pread_max_us", "pwrite_max_us", "batch_max_us", "batch_max_write_us", "batch_max_pages",
-                "batch_max_calls", "batch_last_us", "batch_last_write_us"),
+                "batch_max_calls", "batch_last_us", "batch_last_write_us", "unlocked_runs",
+                "unlocked_pages", "unlocked_retired"),
     "cache": ("resident_kib", "worst_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"

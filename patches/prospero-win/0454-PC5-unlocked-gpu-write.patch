@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: release the VM during sealed foreground writeback
+
+Publish page state under virtual_mutex, keep the server signal mask and
+the single allocation leader, and permit page faults during the write.
+The mandatory and voluntary paths keep their existing lock policy.
+---
+diff --git a/wine/patches/1250-pc5-unlocked-gpu-write.patch b/wine/patches/1250-pc5-unlocked-gpu-write.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1250-pc5-unlocked-gpu-write.patch
+@@ -0,0 +1,109 @@
++Subject: [PATCH] ntdll: release the VM during sealed foreground writeback
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3889,9 +3889,18 @@
++ 
++ static ULONG64 ps5_uma_now(void);
++ static ULONG64 ps5_age_yields;
+++static int ps5_closing, ps5_foreground;
+++static pthread_mutex_t ps5_pulse_gate = PTHREAD_MUTEX_INITIALIZER;
+++
+++/* GPU budget and recovery already run inside a Wine uninterrupted
+++ * section. Retain that signal mask while the kernel owns the output.
+++ * Never expose a half-finished page or yield from a fault callback. */
+++extern int __wine_ps5_batch_gpu( void (*unlock)(void), void (*lock)(void) );
+++static void ps5_writeback_unlock(void) { mutex_unlock( &virtual_mutex ); }
+++static void ps5_writeback_lock(void)   { mutex_lock( &virtual_mutex ); }
++ 
++ static unsigned int ps5_capture_batch( unsigned int pages, unsigned int keep, unsigned int *examined,
++-                                       BOOL urgent, ULONG64 voluntary_start )
+++                                       BOOL urgent, ULONG64 voluntary_start, BOOL gpu )
++ {
++     unsigned int taken = 0;
++     BOOL opened = FALSE;
++@@ -3958,10 +3967,26 @@
++     }
++     /* The store owns a resident copy after any failed or short write.
++      * Finish any started batch, including one whose first save failed. */
++-    if (opened && __wine_ps5_batch_end()) ++ps5_fault_errors;
++-    ps5_walking = 0;
++     ps5_out += taken;
++     ps5_scanned += *examined;
+++    /* Stop waits on this gate before process_exiting disables Wine's
+++     * mutex wrappers. Never wait for the gate while holding the VM. */
+++    if (opened && gpu && !pthread_mutex_trylock( &ps5_pulse_gate ))
+++    {
+++        /* Only ps5_foreground can submit an unlocked write. No pointer
+++         * to a view or a protection entry survives this handoff. The
+++         * owner checks the physical pool again before a Vulkan retry. */
+++        ps5_walking = 0;
+++        if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) ?
+++            __wine_ps5_batch_end() : __wine_ps5_batch_gpu( ps5_writeback_unlock, ps5_writeback_lock ))
+++            ++ps5_fault_errors;
+++        pthread_mutex_unlock( &ps5_pulse_gate );
+++    }
+++    else
+++    {
+++        if (opened && __wine_ps5_batch_end()) ++ps5_fault_errors;
+++        ps5_walking = 0;
+++    }
++     return taken;
++ }
++ 
++@@ -3969,12 +3994,12 @@
++  * existing bounds. Never charge the speculative time slice to a fault. */
++ static unsigned int ps5_take_batch( unsigned int pages, unsigned int keep, unsigned int *examined, BOOL urgent )
++ {
++-    return ps5_capture_batch( pages, keep, examined, urgent, 0 );
+++    return ps5_capture_batch( pages, keep, examined, urgent, 0, FALSE );
++ }
++ 
++ static unsigned int ps5_age_batch( unsigned int pages, unsigned int keep, unsigned int *examined, ULONG64 start )
++ {
++-    return ps5_capture_batch( pages, keep, examined, FALSE, start );
+++    return ps5_capture_batch( pages, keep, examined, FALSE, start, FALSE );
++ }
++ 
++ /* A refault-heavy interval means the useful working set is getting
++@@ -4010,8 +4035,6 @@
++  * One batch per pulse, including when graphics requests cease entirely.
++  * All VM state below is protected by virtual_mutex. The closing flag
++  * also prevents new pulses after the guest stops using mutexes. */
++-static int ps5_closing, ps5_foreground;
++-static pthread_mutex_t ps5_pulse_gate = PTHREAD_MUTEX_INITIALIZER;
++ static SIZE_T ps5_idle_debt;
++ static ULONG64 ps5_deadline_ns, ps5_check_ns, ps5_peak_until;
++ static ULONG64 ps5_idle_saved, ps5_idle_calls, ps5_idle_worst, ps5_idle_report;
++@@ -4347,7 +4370,8 @@
++     if (clock_gettime( CLOCK_MONOTONIC, &begin )) return;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++     free_bytes = __wine_ps5_pool_available( bytes, &pool, &extent );
++-    if (!pool || bytes >= pool || ps5_walking) goto done;
+++    if (!pool || bytes >= pool || ps5_walking ||
+++        __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) goto done;
++     ps5_gpu_seen = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec;
++     if (bytes >= ps5_peak_gpu) ps5_peak_until = ps5_gpu_seen + 120000000000ULL;
++     /* Fragmented pools truncate the cheap 512-query lower bound.
++@@ -4432,8 +4456,9 @@
++         if (ps5_depth <= keep && reclaimed + free_bytes >= bytes + pool / 192 + consumed) break;
++         /* A single delayed write or competing VM owner must not trigger
++          * another batch after the request's time budget expired. */
++-        if (attempts && ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns) break;
++-        n = ps5_take_batch( PS5_CLUSTER, keep, &count, urgent );
+++        if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) ||
+++            (attempts && ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns)) break;
+++        n = ps5_capture_batch( PS5_CLUSTER, keep, &count, urgent, 0, TRUE );
++         scanned += count;
++         attempts += count + 1;
++         reclaimed += n * host_page_size;
++@@ -4570,7 +4595,7 @@
++             now = ps5_uma_now();
++             if (!now || now < measured || now - start >= allowance || ps5_fault_errors != errors ||
++                 __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
++-            n = ps5_take_batch( pages < width ? pages : width, 512, &count, TRUE );
+++            n = ps5_capture_batch( pages < width ? pages : width, 512, &count, TRUE, 0, TRUE );
++             if (n > PS5_CLUSTER) ++wide;
++             scanned += count;
++             moved += n * host_page_size;

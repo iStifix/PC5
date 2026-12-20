@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 12:53:00 +0700
+Subject: [PATCH] PC5: pin immutable disk runs during foreground writeback
+
+Reserve the original slots through completion. A concurrent restore can
+read the published bytes or retire a record without waiting for I/O.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -35,7 +35,9 @@
+  * retains the entire affected run including any successfully written prefix. */
+ static struct {
+     unsigned active, failed, base;
+-    uint64_t mask;
++    /* The writer pins disk slots and bytes even after a concurrent
++     * discard. Only the VM owner may change mask or writing. */
++    uint64_t mask, writing;
+     unsigned char pages[PC5_BATCH_PAGES][PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+ } pc5_batch;
+ 
+@@ -62,6 +64,7 @@
+ };
+ static struct pc5_io_timing private_read_time, private_write_time;
+ static uint64_t private_write_calls, private_write_bytes, private_clock_bad;
++static uint64_t pc5_unlocked_runs, pc5_unlocked_pages, pc5_unlocked_reused;
+ static unsigned private_io_seq;
+ 
+ static inline uint64_t pc5_io_stamp(void)
+@@ -210,6 +213,8 @@
+         uint64_t max_ns = PC5_GET(pc5_batch_cost.max_ns), max_write_ns = PC5_GET(pc5_batch_cost.max_write_ns);
+         uint64_t pages = PC5_GET(pc5_batch_cost.max_pages), calls = PC5_GET(pc5_batch_cost.max_calls);
+         uint64_t last_ns = PC5_GET(pc5_batch_cost.last_ns), last_write_ns = PC5_GET(pc5_batch_cost.last_write_ns);
++        uint64_t unlocked = PC5_GET(pc5_unlocked_runs), pages_out = PC5_GET(pc5_unlocked_pages);
++        uint64_t reused = PC5_GET(pc5_unlocked_reused);
+         __atomic_thread_fence(__ATOMIC_ACQUIRE);
+         if (seq == PC5_GET(private_io_seq)) {
+             last = now;
+@@ -222,12 +227,14 @@
+                     " pread_bad=%llu pwrite_calls=%llu pwrite_bytes=%llu pwrite_us=%llu pwrite_max_us=%llu"
+                     " pwrite_bad=%llu window_hits=%llu clock_bad=%llu"
+                     " batch_count=%llu batch_us=%llu batch_pwrite_us=%llu batch_max_us=%llu batch_max_write_us=%llu"
+-                    " batch_max_pages=%llu batch_max_calls=%llu batch_last_us=%llu batch_last_write_us=%llu\n",
++                    " batch_max_pages=%llu batch_max_calls=%llu batch_last_us=%llu batch_last_write_us=%llu"
++                    " unlocked_runs=%llu unlocked_pages=%llu unlocked_retired=%llu\n",
+                     PC5_U64(reads), PC5_U64(in), PC5_U64(r_ns / 1000), PC5_U64(r_max / 1000), PC5_U64(r_bad),
+                     PC5_U64(writes), PC5_U64(out), PC5_U64(w_ns / 1000), PC5_U64(w_max / 1000), PC5_U64(w_bad),
+                     PC5_U64(hits), PC5_U64(clock_bad), PC5_U64(batches), PC5_U64(ns / 1000), PC5_U64(write_ns / 1000),
+                     PC5_U64(max_ns / 1000), PC5_U64(max_write_ns / 1000), PC5_U64(pages), PC5_U64(calls),
+-                    PC5_U64(last_ns / 1000), PC5_U64(last_write_ns / 1000));
++                    PC5_U64(last_ns / 1000), PC5_U64(last_write_ns / 1000),
++                    PC5_U64(unlocked), PC5_U64(pages_out), PC5_U64(reused));
+ #undef PC5_U64
+         }
+     }
+@@ -238,6 +245,9 @@
+ 
+ void __wine_ps5_batch_begin(void)
+ {
++    /* A competing demand fault can use the original single-page path.
++     * It cannot stage into the immutable bank or flush the owner's data. */
++    if (pc5_batch.writing) return;
+     if (!fault_recycling) {
+         int saved = errno;
+         pc5_batch_start.saves = PC5_GET(private_saves);
+@@ -254,6 +264,7 @@
+ 
+ int __wine_ps5_batch_end(void)
+ {
++    if (pc5_batch.writing) return 0;
+     int saved = errno;
+     pc5_batch.active = 0;
+     int status = pc5_batch_flush();
+@@ -409,12 +420,86 @@
+             if (r->length == PC5_CODEC_BYTES) pc5_invalidate_read(r->first - 1);
+             unsigned i = r->first - 1 - pc5_batch.base;
+             if (r->length == PC5_CODEC_BYTES && i < PC5_BATCH_PAGES) {
+-                pc5_batch.mask &= ~(UINT64_C(1) << i);
++                uint64_t bit = UINT64_C(1) << i;
++                pc5_batch.mask &= ~bit;
++                if (pc5_batch.writing & bit) {
++                    /* Remove the address immediately but quarantine the
++                     * reserved slot and its fd until pwrite returns. */
++                    pc5_store_unlink(link);
++                    return;
++                }
+                 if (!pc5_batch.mask) pc5_batch.failed = 0;
+             }
+         }
+     }
+     pc5_store_drop(addr);
++}
++
++/* Called under the VM lock by the foreground allocation owner only.
++ * Every captured VA has already been published as saved. Keep signal
++ * masking unchanged across the syscall. No pointers into the record
++ * hash, guest mappings or VM metadata survive the unlocked region.
++ * Readers consume immutable staged bytes, including on a short write. */
++int __wine_ps5_batch_gpu(void (*unlock)(void), void (*lock)(void));
++int __wine_ps5_batch_gpu(void (*unlock)(void), void (*lock)(void))
++{
++    uint64_t mask = pc5_batch.mask;
++    if (!mask || (mask & (mask + 1)) || !pc5_batch.active || pc5_batch.writing ||
++        pc5_batch.failed || fault_recycling || pc5_swap_fd < 0)
++        return __wine_ps5_batch_end();
++
++    int saved = errno, fd = pc5_swap_fd;
++    unsigned count = mask == UINT64_MAX ? PC5_BATCH_PAGES : (unsigned)__builtin_ctzll(~mask);
++    unsigned base = pc5_batch.base;
++    size_t bytes = (size_t)count * PC5_CODEC_BYTES;
++    uint64_t prior_ns = __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED);
++    uint64_t prior_calls = __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED);
++    uint64_t prior_saves = __atomic_load_n(&private_saves, __ATOMIC_RELAXED);
++    pc5_batch.active = 0;
++    pc5_batch.writing = mask;
++
++    unlock();
++    uint64_t start = pc5_io_stamp();
++    ssize_t written = pwrite(fd, pc5_batch.pages[0], bytes, (off_t)base * PC5_CODEC_BYTES);
++    uint64_t end = pc5_io_stamp();
++    lock();
++
++    /* Concurrent single page writes have their own timing. Exclude
++     * them from this batch and serialize all counter publication. */
++    pc5_batch_start.write_ns += __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) - prior_ns;
++    pc5_batch_start.calls += __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) - prior_calls;
++    pc5_batch_start.saves += __atomic_load_n(&private_saves, __ATOMIC_RELAXED) - prior_saves;
++    pc5_io_complete(&private_write_time, start, end, written, bytes);
++    unsigned seq = __atomic_load_n(&private_io_seq, __ATOMIC_RELAXED);
++    __atomic_store_n(&private_io_seq, seq + 1, __ATOMIC_RELAXED);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    PRIVATE_TICK(pc5_unlocked_runs);
++    __atomic_store_n(&pc5_unlocked_pages, __atomic_load_n(&pc5_unlocked_pages, __ATOMIC_RELAXED) + count,
++                     __ATOMIC_RELAXED);
++    /* Concurrent sequential readahead could have fetched these slots
++     * during I/O. Never use that speculative data on a later fault. */
++    if (pc5_window.valid)
++        for (unsigned i = 0; i < count; ++i) pc5_invalidate_read(base + i);
++    for (uint64_t retired = mask & ~pc5_batch.mask; retired; retired &= retired - 1) {
++        pc5_disk_put(&pc5_store.disk, base + (unsigned)__builtin_ctzll(retired) + 1);
++        PRIVATE_TICK(pc5_unlocked_reused);
++    }
++    __atomic_store_n(&private_io_seq, seq + 2, __ATOMIC_RELEASE);
++    pc5_batch.writing = 0;
++    int status = written == (ssize_t)bytes ? 0 : -1;
++    if (!status) {
++        if (base + count > pc5_window.high) pc5_window.high = base + count;
++        __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
++                         __ATOMIC_RELAXED);
++        pc5_batch.mask = 0;
++    } else {
++        pc5_batch.failed = !!pc5_batch.mask;
++        PRIVATE_TICK(private_errors);
++    }
++    pc5_close_if_idle();
++    pc5_batch_complete(end);
++    errno = saved;
++    return status;
+ }
+ 
+ static int pc5_restore_private(uintptr_t addr, unsigned kind)

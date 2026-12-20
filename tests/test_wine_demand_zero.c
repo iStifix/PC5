@@ -168,6 +168,8 @@ int __wine_ps5_discard_private(void *p)
     return 0;
 }
 static pthread_mutex_t virtual_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void mutex_unlock(pthread_mutex_t *mutex) { assert(!pthread_mutex_unlock(mutex)); }
+static void mutex_lock(pthread_mutex_t *mutex) { assert(!pthread_mutex_lock(mutex)); }
 static void server_enter_uninterrupted_section(pthread_mutex_t *m, sigset_t *s)
 {
     (void)s;
@@ -217,6 +219,19 @@ int __wine_ps5_batch_end(void)
 #define clock_gettime test_clock
 #include "zero.inc"
 #undef clock_gettime
+
+static unsigned unlocked_batches;
+int __wine_ps5_batch_gpu(void (*release)(void), void (*acquire)(void))
+{
+    assert(batch_open && !ps5_walking && ps5_foreground && !recycling);
+    release();
+    assert(pthread_mutex_trylock(&ps5_pulse_gate) == EBUSY);
+    assert(!pthread_mutex_trylock(&virtual_mutex));
+    assert(!pthread_mutex_unlock(&virtual_mutex));
+    ++unlocked_batches;
+    acquire();
+    return __wine_ps5_batch_end();
+}
 
 int __wine_ps5_zero_commit(void *p, size_t n)
 {
@@ -778,8 +793,16 @@ static void test_recovery_progress_deadline(void)
     recovery_budget = budget;
     batch_ns = 3000000;
     unsigned prior = batches;
+    unsigned released = unlocked_batches;
     assert(__wine_ps5_gpu_recover(16u << 20));
     assert(batches - prior == 16 && physical_free() == (18u << 20));
+    assert(unlocked_batches - released == 16);
+    recovery_budget = budget;
+    released = unlocked_batches;
+    assert(!pthread_mutex_lock(&ps5_pulse_gate));
+    assert(__wine_ps5_gpu_recover(4u << 20));
+    assert(unlocked_batches == released && !batch_open);
+    assert(!pthread_mutex_unlock(&ps5_pulse_gate));
     assert(ps5_recovery_slice(1, 1u << 20, 5000000) == 16000000);
     assert(ps5_recovery_slice(1u << 20, 1u << 20, 50000000) == 75000000);
     assert(ps5_recovery_slice(1u << 20, p, 50000000) == 192000000);

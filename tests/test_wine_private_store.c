@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,8 +53,19 @@ int __real_unlink(const char *path)
     ++unlinks;
     return unlink(name);
 }
+static pthread_barrier_t writer_join;
+static int interleave_io;
+static void handoff(void)
+{
+    int result = pthread_barrier_wait(&writer_join);
+    assert(!result || result == PTHREAD_BARRIER_SERIAL_THREAD);
+}
 static ssize_t write_record(int fd, const void *p, size_t size, off_t offset)
 {
+    if (interleave_io && size == 16 * LEN) {
+        handoff();
+        handoff();
+    }
     struct stat st;
     assert(!fstat(fd, &st) && !st.st_nlink && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
     assert(size && size <= 64 * LEN && !(size % LEN));
@@ -728,6 +740,217 @@ static void read_window(void)
     puts("Private read window: 32 pages in 6 preads in both directions, 32 random reads without extra bytes");
 }
 
+/* Model a second VM owner while the first owner is between unlock and
+ * relock. The file and both kinds of write still use the host filesystem. */
+static struct {
+    unsigned pages, cancel, mode, stage, closes, writes;
+    int fd;
+    uint64_t mask, live;
+} gpu;
+
+static void gpu_pinned(void)
+{
+    assert(!pc5_batch.active && !pc5_batch.failed);
+    assert(pc5_batch.writing == gpu.mask && pc5_batch.mask == gpu.live);
+    assert(pc5_swap_fd == gpu.fd && fcntl(gpu.fd, F_GETFD) >= 0 && closes == gpu.closes);
+    assert(pc5_batch.base == 1);
+    for (unsigned i = 0; i < gpu.pages; ++i) {
+        assert(!pc5_disk_is_free(&pc5_store.disk, i + 1));
+        assert(!memcmp(pc5_batch.pages[i], source[4 + i], LEN));
+    }
+}
+
+static void gpu_unlock(void)
+{
+    assert(!gpu.stage && write_calls == gpu.writes);
+    gpu.stage = 1;
+    gpu_pinned();
+    load_rw(3); /* The old page is on disk, below the staged interval. */
+    unsigned calls = read_calls;
+    load_rw(4);
+    assert(read_calls == calls); /* A staged page is immediately readable. */
+    gpu.live &= ~UINT64_C(1);
+    for (unsigned i = 1; i < gpu.pages; ++i) {
+        if (!gpu.cancel && i != gpu.pages - 1) continue;
+        assert(!__wine_ps5_drop_rw((void *)address[4 + i]));
+        closed[4 + i] = 0;
+        gpu.live &= ~(UINT64_C(1) << i);
+    }
+    assert(pc5_store.disk.used == gpu.pages);
+    if (gpu.cancel) assert(!pc5_store_active());
+    gpu_pinned();
+
+    /* Reuse the VA of the retired leading page, and force allocation
+     * of a second slot while every original staging slot stays pinned.
+     * The nested fault must not flush or overwrite the staging bank. */
+    fault_recycling = 1;
+    __wine_ps5_batch_begin();
+    assert(!pc5_batch.active);
+    source[4][79] ^= 0xab;
+    save_rw(4);
+    save_rw(100);
+    assert(!__wine_ps5_batch_end() && write_calls == gpu.writes + 2);
+    assert(pc5_store.records[*pc5_store_find(address[4]) - 1].first == 1);
+    assert(pc5_store.records[*pc5_store_find(address[100]) - 1].first == gpu.pages + 2);
+    load_rw(100);
+    load_rw(4);
+    source[4][79] ^= 0xab;
+    fault_recycling = 0;
+    assert(pc5_store.disk.used == gpu.pages);
+    gpu_pinned();
+    short_write = gpu.mode == 1;
+    fail_write = gpu.mode == 2;
+    errno = EAGAIN;
+}
+
+static void gpu_lock(void)
+{
+    assert(gpu.stage == 1 && write_calls == gpu.writes + 3 && last_write == gpu.pages * LEN);
+    gpu.stage = 2;
+    short_write = fail_write = 0;
+    gpu_pinned();
+    /* Simulate a speculative read completing while the write was in
+     * progress. Its stale bytes must be invalidated on both outcomes. */
+    pc5_window.base = 2;
+    pc5_window.valid = 1;
+    memset(pc5_read_pages[0], 0x93, LEN);
+    errno = EBUSY;
+}
+
+static void gpu_writeback(unsigned pages, unsigned cancel, unsigned mode)
+{
+    fresh_batch();
+    save_rw(3);
+    /* A first write has no live fd to pin and must stay synchronous. */
+    assert(!__wine_ps5_batch_gpu(gpu_unlock, gpu_lock));
+    assert(pc5_swap_fd >= 0 && write_calls == 1 && !pc5_batch.writing);
+    memset(&gpu, 0, sizeof(gpu));
+    gpu.fd = pc5_swap_fd;
+    gpu.pages = pages;
+    gpu.cancel = cancel;
+    gpu.mode = mode;
+    gpu.mask = gpu.live = UINT64_MAX >> (64 - pages);
+    gpu.closes = closes;
+    gpu.writes = write_calls;
+    uint64_t runs = pc5_unlocked_runs, output = pc5_unlocked_pages, retired = pc5_unlocked_reused;
+    uint64_t calls = private_write_calls, errors = private_write_time.bad, bytes = private_write_bytes;
+    memset(&pc5_batch_cost, 0, sizeof(pc5_batch_cost));
+    __wine_ps5_batch_begin();
+    for (unsigned i = 0; i < pages; ++i) save_rw(4 + i);
+    assert(pc5_batch.active && !pc5_batch.writing && pc5_batch.mask == gpu.mask);
+    errno = EDOM;
+    assert(__wine_ps5_batch_gpu(gpu_unlock, gpu_lock) == (mode ? -1 : 0));
+    assert(errno == EDOM && gpu.stage == 2 && !pc5_batch.writing && !pc5_batch.active);
+    assert(!pc5_window.valid && !pc5_store.pending);
+    assert(pc5_batch.mask == (mode ? gpu.live : 0) && pc5_batch.failed == (mode && !cancel));
+    assert(pc5_unlocked_runs == runs + 1 && pc5_unlocked_pages == output + pages);
+    assert(pc5_unlocked_reused == retired + (cancel ? pages : 2));
+    assert(private_write_calls == calls + 3 && private_write_time.bad == errors + !!mode);
+    assert(private_write_bytes == bytes + 2 * LEN + (mode == 2 ? 0 : mode == 1 ? LEN + 97 : pages * LEN));
+    assert(pc5_batch_cost.count == 1 && pc5_batch_cost.max_calls == 1 && pc5_batch_cost.max_pages == pages);
+    assert(pc5_store.disk.used == (cancel ? 0 : pages - 2));
+    for (unsigned i = 0; i < pages; ++i)
+        assert(pc5_disk_is_free(&pc5_store.disk, 1 + i) == (cancel || !i || i == pages - 1));
+    if (!cancel) {
+        assert(pc5_swap_fd == gpu.fd && closes == gpu.closes);
+        unsigned before = read_calls;
+        if (mode) {
+            /* Even a fully written prefix of a short run remains staged. */
+            pc5_batch.pages[1][LEN - 1] ^= 1;
+            assert(__wine_ps5_load_rw((void *)address[5]) == -1 && closed[5]);
+            pc5_batch.pages[1][LEN - 1] ^= 1;
+            assert(__wine_ps5_save_rw((void *)address[101]) == -1 && !closed[101]);
+        }
+        for (unsigned i = 1; i + 1 < pages; ++i) load_rw(4 + i);
+        assert(mode ? read_calls == before : read_calls > before);
+    }
+    assert(closes == gpu.closes + 1 && !pc5_batch.failed && !pc5_batch.mask);
+    empty();
+    /* Do not reset the index. Reuse the retired positions with different
+     * payloads, then check every record against the newly written bytes. */
+    unsigned high = pc5_store.disk.high;
+    for (unsigned i = 0; i < high; ++i) save_rw(80 + i);
+    assert(pc5_store.disk.high == high && pc5_store.disk.used == high);
+    for (unsigned i = 0; i < high; ++i) load_rw(80 + i);
+    empty();
+}
+
+static pthread_mutex_t owner = PTHREAD_MUTEX_INITIALIZER;
+static void unlock_owner(void) { assert(!pthread_mutex_unlock(&owner)); }
+static void lock_owner(void) { assert(!pthread_mutex_lock(&owner)); }
+static void *read_during_write(void *unused)
+{
+    (void)unused;
+    handoff();
+    lock_owner();
+    assert(pc5_batch.writing == 65535 && pc5_batch.mask == 65535);
+    load_rw(6);
+    assert(pc5_batch.mask == 65531 && !pc5_disk_is_free(&pc5_store.disk, 3));
+    /* The fault writer cannot borrow the active bank. Its short write
+     * must survive as HELD even after the original owner completes. */
+    fault_recycling = 1;
+    __wine_ps5_batch_begin();
+    short_write = 1;
+    save_rw(6);
+    short_write = 0;
+    assert(!__wine_ps5_batch_end() && pc5_store.pending);
+    assert(pc5_store.records[pc5_store.pending - 1].length == PC5_STORE_HELD);
+    fault_recycling = 0;
+    unlock_owner();
+    handoff();
+    return NULL;
+}
+static void threaded_writeback(void)
+{
+    pthread_t reader;
+    fresh_batch();
+    save_rw(3);
+    assert(!__wine_ps5_batch_end());
+    assert(!pthread_barrier_init(&writer_join, NULL, 2));
+    lock_owner();
+    __wine_ps5_batch_begin();
+    for (unsigned i = 4; i < 20; ++i) save_rw(i);
+    interleave_io = 1;
+    assert(!pthread_create(&reader, NULL, read_during_write, NULL));
+    assert(!__wine_ps5_batch_gpu(unlock_owner, lock_owner));
+    interleave_io = 0;
+    assert(pc5_store.pending && !pc5_batch.writing && !pc5_batch.mask);
+    assert(pc5_disk_is_free(&pc5_store.disk, 3));
+    assert(__wine_ps5_save_rw((void *)address[24]) == -1 && !closed[24]);
+    load_rw(6);
+    assert(!pc5_store.pending);
+    for (unsigned i = 3; i < 20; ++i) if (i != 6) load_rw(i);
+    unlock_owner();
+    assert(!pthread_join(reader, NULL));
+    assert(!pthread_barrier_destroy(&writer_join));
+    empty();
+    puts("GPU writeback: concurrent read, address reuse and separate HELD write passed");
+}
+
+static void gpu_fallback(void)
+{
+    uint64_t runs = pc5_unlocked_runs;
+    fresh_batch();
+    save_rw(3);
+    assert(!__wine_ps5_batch_end());
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        fault_recycling = scenario == 1;
+        __wine_ps5_batch_begin();
+        save_rw(4);
+        save_rw(5);
+        save_rw(6);
+        if (scenario != 1) load_rw(scenario == 0 ? 5 : 4);
+        /* Discontinuous mask, mandatory fault, or missing leading bit. */
+        assert(!__wine_ps5_batch_gpu(gpu_unlock, gpu_lock));
+        assert(pc5_unlocked_runs == runs && !pc5_batch.writing && !pc5_batch.mask);
+        fault_recycling = 0;
+        for (unsigned i = 4; i <= 6; ++i) if (closed[i]) load_rw(i);
+    }
+    load_rw(3);
+    empty();
+    puts("GPU writeback: pinned runs, nested faults, cancellation, retry, short and failed writes passed");
+}
+
 static void report_at(uint64_t us, unsigned expected)
 {
     tick = 0;
@@ -781,7 +1004,8 @@ static void batch_cost(void)
     report_at(6000000, 2);
     assert(strstr(summary, " batch_count=2 batch_us=86000 batch_pwrite_us=72000"));
     assert(strstr(summary, " batch_max_us=84000 batch_max_write_us=72000 batch_max_pages=65 batch_max_calls=2"));
-    assert(strstr(summary, " batch_last_us=2000 batch_last_write_us=0\n"));
+    assert(strstr(summary, " batch_last_us=2000 batch_last_write_us=0 unlocked_runs="));
+    assert(strstr(summary, " unlocked_pages=") && strstr(summary, " unlocked_retired="));
 
     /* Required faults retain the existing timestamps of the write
      * itself, with no new per-page or batch clocks. */
@@ -827,6 +1051,13 @@ int main(void)
     indexed_runs();
     moving_batch();
     read_window();
+    for (unsigned mode = 0; mode < 3; ++mode)
+        for (unsigned cancel = 0; cancel < 2; ++cancel) {
+            gpu_writeback(64, cancel, mode);
+            gpu_writeback(17, cancel, mode);
+        }
+    gpu_fallback();
+    threaded_writeback();
     assert(private_read_calls && private_write_calls && private_read_bytes && private_write_bytes);
     assert(private_read_time.bad && private_write_time.bad && !(private_io_seq & 1));
     assert(private_read_time.ns >= private_read_time.max_ns);
