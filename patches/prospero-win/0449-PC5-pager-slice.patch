@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 11:02:00 +0700
+Subject: [PATCH] PC5: stop speculative capture after a slow VM operation
+
+Check measured elapsed time between complete pages. Finalizing a batch
+is mandatory. A native operation already in progress may exceed the
+requested time slice. Do not delay a required page or a GPU recovery.
+---
+diff --git a/wine/patches/1248-pc5-pager-slice.patch b/wine/patches/1248-pc5-pager-slice.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1248-pc5-pager-slice.patch
+@@ -0,0 +1,112 @@
++Subject: [PATCH] ntdll: slice voluntary page capture between completed pages
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3887,8 +3887,11 @@
++     return desired;
++ }
++ 
++-static unsigned int ps5_take_batch( unsigned int pages, unsigned int keep, unsigned int *examined,
++-                                    BOOL urgent )
+++static ULONG64 ps5_uma_now(void);
+++static ULONG64 ps5_age_yields;
+++
+++static unsigned int ps5_capture_batch( unsigned int pages, unsigned int keep, unsigned int *examined,
+++                                       BOOL urgent, ULONG64 voluntary_start )
++ {
++     unsigned int taken = 0;
++     BOOL opened = FALSE;
++@@ -3939,6 +3942,19 @@
++         if (hot) ++ps5_urgent_out;
++         ps5_saved_pages = TRUE;
++         ++taken;
+++        /* Charge the probe as well as capture. Test after the first
+++         * page and then at four-page boundaries. Do not start another
+++         * group after a slow capture or an intermediate write. Always
+++         * finish the opened batch, including any pending raw run. */
+++        if (voluntary_start && taken < pages && (taken == 1 || !(taken & 3)))
+++        {
+++            ULONG64 now = ps5_uma_now();
+++            if (now < voluntary_start || now - voluntary_start >= 2000000)
+++            {
+++                ++ps5_age_yields;
+++                break;
+++            }
+++        }
++     }
++     /* The store owns a resident copy after any failed or short write.
++      * Finish any started batch, including one whose first save failed. */
++@@ -3949,16 +3965,22 @@
++     return taken;
++ }
++ 
++-static unsigned int ps5_age_batch( unsigned int pages, unsigned int keep, unsigned int *examined )
++-{
++-    return ps5_take_batch( pages, keep, examined, FALSE );
+++/* Mandatory page exchanges and explicit GPU shortfalls retain their
+++ * existing bounds. Never charge the speculative time slice to a fault. */
+++static unsigned int ps5_take_batch( unsigned int pages, unsigned int keep, unsigned int *examined, BOOL urgent )
+++{
+++    return ps5_capture_batch( pages, keep, examined, urgent, 0 );
+++}
+++
+++static unsigned int ps5_age_batch( unsigned int pages, unsigned int keep, unsigned int *examined, ULONG64 start )
+++{
+++    return ps5_capture_batch( pages, keep, examined, FALSE, start );
++ }
++ 
++ /* A refault-heavy interval means the useful working set is getting
++  * evicted. Slow the background hand but still honor a real GPU request.
++  * Repeated calls without headway get a finite backoff. */
++ static ULONG64 ps5_backoff_ns;
++-static ULONG64 ps5_uma_now(void);
++ static void ps5_refault_feedback(void)
++ {
++     ULONG64 out, in;
++@@ -4102,6 +4124,7 @@
++     ULONG64 commit_kib = 0, closed_kib = 0, service_us = 0, skipped = 0;
++     ULONG64 small_kib = 0, clean_kib = 0, burst_kib = 0;
++     unsigned int checks = 0;
+++    ULONG64 slices = 0;
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || !server_private_ready()) return;
++     start = ps5_uma_now();
++     if (!start || start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED ) ||
++@@ -4185,7 +4208,7 @@
++      * stale or pinned hints without counting them as physical progress. */
++     moved = ps5_age_batch( ps5_slow_streak ? 4 :
++                            (ps5_idle_available < (96u << 20) && ps5_idle_debt >= 16 * host_page_size ? 16 : 8),
++-                           4096, &scanned ) * host_page_size;
+++                           4096, &scanned, start ) * host_page_size;
++     ps5_idle_debt -= moved < ps5_idle_debt ? moved : ps5_idle_debt;
++     ps5_idle_saved += moved;
++     ++ps5_idle_calls;
++@@ -4222,6 +4245,7 @@
++         closed_kib = ps5_closed_saved >> 10;
++         service_us = ps5_pressure_ns / 1000;
++         skipped = ps5_pressure_skips;
+++        slices = ps5_age_yields;
++         small_kib = ps5_small_cursor >> 10;
++         burst_kib = ps5_small_peak >> 10;
++         clean_kib = ps5_small_clean >> 10;
++@@ -4237,9 +4261,9 @@
++         if (small_kib)
++             fprintf( stderr, "wine-ps5: UMA demand small_kib=%llu burst_kib=%llu clean_kib=%llu checks=%u\n",
++                      (unsigned long long)small_kib, (unsigned long long)burst_kib, (unsigned long long)clean_kib, checks );
++-        fprintf( stderr, "wine-ps5: UMA pace commit_kib=%llu closed_kib=%llu service_us=%llu skipped=%llu\n",
+++        fprintf( stderr, "wine-ps5: UMA pace commit_kib=%llu closed_kib=%llu service_us=%llu skipped=%llu slices=%llu\n",
++                  (unsigned long long)commit_kib, (unsigned long long)closed_kib,
++-                 (unsigned long long)service_us, (unsigned long long)skipped );
+++                 (unsigned long long)service_us, (unsigned long long)skipped, (unsigned long long)slices );
++         fprintf( stderr, "wine-ps5: UMA pulse available_kib=%llu goal_kib=%llu hints=%llu calls=%llu saved_kib=%llu restored=%llu worst_us=%llu hot_hints=%llu hot_out=%llu\n",
++                  (unsigned long long)available, (unsigned long long)goal, (unsigned long long)depth,
++                  (unsigned long long)calls, (unsigned long long)saved_kib,
++@@ -4282,7 +4306,7 @@
++     }
++     if (!ps5_goal) return;
++     --ps5_next_check;
++-    taken = ps5_age_batch( 8, 4096, &scanned );
+++    taken = ps5_age_batch( 8, 4096, &scanned, start );
++     ps5_commit_saved += taken * host_page_size;
++     ps5_pressure_charge( start, ps5_uma_now(), ps5_commit_available );
++     ps5_idle_debt -= ps5_idle_debt < taken * host_page_size ? ps5_idle_debt : taken * host_page_size;

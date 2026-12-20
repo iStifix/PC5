@@ -116,11 +116,13 @@ static void set_page_vprot(void *p, SIZE_T n, BYTE value)
     memset(subpages(p), value, n / page_size);
 }
 static BYTE get_host_page_vprot(const void *p) { return guest[index_for(p)]; }
+static ULONG64 model_clock, capture_ns;
 int __wine_ps5_save_rw(void *p)
 {
     unsigned i = index_for(p);
     assert(live[i] && !was_saved[i]);
     if (io_error) return -1;
+    model_clock += capture_ns;
     stored[i] = contents[i];
     was_saved[i] = 1;
     live[i] = 0;
@@ -180,7 +182,6 @@ static void server_leave_uninterrupted_section(pthread_mutex_t *m, sigset_t *s)
 }
 static unsigned batch_open, batches;
 static int batch_error;
-static ULONG64 model_clock;
 static int test_clock(clockid_t id, struct timespec *ts)
 {
     if (!model_clock) return clock_gettime(id, ts);
@@ -436,7 +437,7 @@ static void test_refault_isolation(void)
     }
     assert(ps5_prepare_io(start, p));
     for (unsigned i = 0; i < 100; ++i)
-        assert(!ps5_age_batch(PS5_CLUSTER, 0, &scanned));
+        assert(!ps5_age_batch(PS5_CLUSTER, 0, &scanned, 0));
     assert(ps5_depth == 0 && ps5_recent_count == 4097 && !ps5_out);
     free_pool = 430 * mib;
     ps5_peak_gpu = 892 * mib;
@@ -716,6 +717,34 @@ static void test_empty_pool_recovery(void)
     puts("Wine empty pool recovered both image attempts, buffer and odd sizes during concurrent replacement");
 }
 
+static void test_capture_budget(void)
+{
+    unsigned scanned;
+    ULONG64 before = ps5_age_yields;
+    model_clock = 30000000000ULL;
+    ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        char *addr = start + i * (SIZE_T)host_page_size;
+        assert(live[i] && !was_saved[i]);
+        host_prot_record(addr, host_page_size, PS5_ZERO_READY);
+        ps5_queue_page(addr);
+    }
+    capture_ns = 84037000;
+    assert(ps5_age_batch(16, 0, &scanned, model_clock) == 1 && scanned == 1);
+    assert(!batch_open && !ps5_walking && ps5_depth == 15 && was_saved[0] && live[1]);
+    capture_ns = 500000;
+    assert(ps5_age_batch(8, 0, &scanned, model_clock) == 4 && scanned == 4);
+    /* A prior pool walk consumes the same service window. */
+    assert(ps5_age_batch(8, 0, &scanned, model_clock - 1500000) == 1);
+    assert(ps5_take_batch(8, 0, &scanned, TRUE) == 8);
+    assert(ps5_age_yields == before + 3 && !ps5_walking && !batch_open);
+    capture_ns = 0;
+    assert(ps5_age_batch(2, 0, &scanned, model_clock) == 2);
+    assert(ps5_zero_prepare(start, 16 * (SIZE_T)host_page_size));
+    model_clock = 0;
+    puts("Wine slow batch stopped between captures and preserved mandatory progress");
+}
+
 static void test_vm_service_time(void)
 {
     const SIZE_T mib = 1u << 20, pool = 12288 * mib;
@@ -976,7 +1005,7 @@ int main(void)
     }
     assert(ps5_prepare_io(start + 7 * page, 1));
     unsigned scanned;
-    assert(ps5_age_batch(3, 0, &scanned) == 3 && scanned == 4);
+    assert(ps5_age_batch(3, 0, &scanned, 0) == 3 && scanned == 4);
     assert(was_saved[6] && live[7] && was_saved[8] && was_saved[9]);
     io_error = 1;
     assert(ps5_zero_fill(start + 6 * page, page) < 0 && was_saved[6] && !live[6]);
@@ -984,15 +1013,15 @@ int main(void)
     assert(!ps5_zero_fill(start + 6 * page, page) && live[6] && contents[6] == 0xc6);
     assert(ps5_prepare_io(start + 8 * page, 2 * page));
     assert(contents[8] == 0xc8 && contents[9] == 0xc9);
-    assert(ps5_age_batch(2, 0, &scanned) == 2 && was_saved[10] && was_saved[11]);
-    assert(!ps5_age_batch(1, 2, &scanned) && !scanned && live[6]);
+    assert(ps5_age_batch(2, 0, &scanned, 0) == 2 && was_saved[10] && was_saved[11]);
+    assert(!ps5_age_batch(1, 2, &scanned, 0) && !scanned && live[6]);
     /* Stale hints and repeated full turns cannot evict this refault. */
     for (unsigned i = 0; i < 4097; ++i) ps5_queue_page(start + 6 * page);
-    for (unsigned i = 0; i < 64; ++i) assert(!ps5_age_batch(32, 0, &scanned));
+    for (unsigned i = 0; i < 64; ++i) assert(!ps5_age_batch(32, 0, &scanned, 0));
     assert(live[6] && !ps5_depth);
     assert(*host_prot_entry((UINT_PTR)(start + 6 * page) >> 14, 0) == PS5_ZERO_HOT);
     assert(ps5_prepare_io(start + 10 * page, 2 * page));
-    assert(!ps5_age_batch(1, ps5_depth, &scanned));
+    assert(!ps5_age_batch(1, ps5_depth, &scanned, 0));
     assert(ps5_working_target(12ull << 30, 1ull << 30) > (1ull << 30));
     assert(ps5_working_target(12ull << 30, 2ull << 30) > (2ull << 30));
     ps5_private_commit_pressure(page);
@@ -1044,6 +1073,7 @@ int main(void)
     test_uma_accounting();
     test_recovery_after_stale_hints();
     test_empty_pool_recovery();
+    test_capture_budget();
     test_vm_service_time();
     test_small_burst();
     test_quiet_interval(&view);

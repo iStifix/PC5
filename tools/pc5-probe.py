@@ -41,6 +41,7 @@ COUNTERS = {
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
 GAUGES = {
+    "pace": ("slices",),
     "UMA demand": ("small_kib", "burst_kib", "clean_kib", "checks"),
     "UMA skip": ("bytes", "reason"),
     "budget": ("extent", "measured", "calls", "us"),
