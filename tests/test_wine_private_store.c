@@ -17,7 +17,7 @@ static unsigned char source[N][LEN], restored[N][LEN], closed[N];
 static uintptr_t address[N];
 static unsigned opens, closes, unlinks, spills, restores;
 static size_t last_write;
-static unsigned write_calls;
+static unsigned write_calls, short_call;
 static int fail_write;
 static unsigned read_calls, read_ranges;
 static int partial_prefetch, deny_read;
@@ -56,12 +56,12 @@ static ssize_t write_record(int fd, const void *p, size_t size, off_t offset)
 {
     struct stat st;
     assert(!fstat(fd, &st) && !st.st_nlink && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
-    assert(size && size <= 32 * LEN && !(size % LEN));
+    assert(size && size <= 64 * LEN && !(size % LEN));
     assert(offset >= 0 && offset + (off_t)size <= (off_t)LEN * 262144 && !(offset % LEN));
     ++write_calls;
     last_write = size;
     if (fail_write) { errno = ENOSPC; return -1; }
-    return pwrite(fd, p, short_write ? (size > LEN ? LEN + 97 : 97) : size, offset);
+    return pwrite(fd, p, short_write || short_call == write_calls ? (size > LEN ? LEN + 97 : 97) : size, offset);
 }
 static unsigned index_of(const void *addr)
 {
@@ -179,7 +179,7 @@ static void check_destination(void *contents)
     }
     unsigned slot = pc5_store.records[pc5_store.pending - 1].first - 1;
     unsigned i = slot - pc5_batch.base;
-    assert(i < PC5_BATCH_PAGES && !(pc5_batch.mask & (UINT32_C(1) << i)));
+    assert(i < PC5_BATCH_PAGES && !(pc5_batch.mask & (UINT64_C(1) << i)));
     assert(contents == pc5_batch.pages[i]);
     ++staged;
 }
@@ -411,13 +411,15 @@ static void batched_io(void)
     assert(!__wine_ps5_batch_end() && !write_calls);
     fresh_batch();
     uint64_t count = private_writes;
-    for (unsigned i = 3; i < 35; ++i) save_rw(i);
+    for (unsigned i = 3; i < 67; ++i) save_rw(i);
     assert(!write_calls);
-    save_rw(35);
-    assert(write_calls == 1 && last_write == 32 * LEN);
+    assert(pc5_batch.mask == UINT64_MAX);
+    save_rw(67);
+    assert(write_calls == 1 && last_write == 64 * LEN);
+    assert(pc5_batch.mask == 1 && pc5_batch.base == 64);
     assert(!__wine_ps5_batch_end() && errno == EDOM);
-    assert(write_calls == 2 && last_write == LEN && private_writes - count == 33);
-    for (unsigned i = 3; i <= 35; ++i) load_rw(i);
+    assert(write_calls == 2 && last_write == LEN && private_writes - count == 65);
+    for (unsigned i = 3; i <= 67; ++i) load_rw(i);
     empty();
     /* An entirely released run is reusable in a single write. */
     write_calls = 0;
@@ -441,17 +443,17 @@ static void batched_io(void)
     for (int partial = 0; partial < 2; ++partial) {
         fresh_batch();
         count = private_reads;
-        for (unsigned i = 3; i < 35; ++i) save_rw(i);
+        for (unsigned i = 3; i < 67; ++i) save_rw(i);
         short_write = partial;
         fail_write = !partial;
         if (partial) {
             /* Failure on a full batch must not capture the next page. */
-            assert(__wine_ps5_save_rw((void *)address[35]) == -1 && !closed[35]);
+            assert(__wine_ps5_save_rw((void *)address[67]) == -1 && !closed[67]);
         }
         assert(__wine_ps5_batch_end() == -1 && write_calls == 1);
-        assert(pc5_batch.failed && pc5_batch.mask == UINT32_MAX);
+        assert(pc5_batch.failed && pc5_batch.mask == UINT64_MAX);
         short_write = fail_write = 0;
-        assert(__wine_ps5_save_rw((void *)address[35]) == -1);
+        assert(__wine_ps5_save_rw((void *)address[67]) == -1);
         assert(__wine_ps5_save_closed((void *)address[1]) == -1);
         fail_restore = 3;
         assert(__wine_ps5_load_rw((void *)address[3]) == -1);
@@ -459,9 +461,9 @@ static void batched_io(void)
         pc5_batch.pages[0][LEN - 1] ^= 0x80;
         assert(__wine_ps5_load_rw((void *)address[3]) == -1);
         pc5_batch.pages[0][LEN - 1] ^= 0x80;
-        for (unsigned i = 35; i-- > 4;) load_rw(i);
+        for (unsigned i = 67; i-- > 4;) load_rw(i);
         assert(pc5_batch.failed && !pc5_store.pending && private_reads == count);
-        assert(__wine_ps5_save_rw((void *)address[35]) == -1);
+        assert(__wine_ps5_save_rw((void *)address[67]) == -1);
         load_rw(3);
         assert(!pc5_batch.failed && !pc5_batch.mask && private_reads == count);
         save_rw(35);
@@ -494,11 +496,12 @@ static void disk_index_pressure(void)
             unsigned id = pc5_disk_take(&disk);
             assert(id && id <= PC5_STORE_DISK && !occupied[id - 1]);
             occupied[id - 1] = 1;
-            pc5_batch.base = (id - 1) & ~31u;
+            pc5_batch.base = id - 1;
             pc5_batch.mask = 1;
         }
         assert(!pc5_disk_take(&disk) && !disk.hint && !disk.any.top[0] && !disk.any.top[1]);
         assert(!disk.full.top[0] && !disk.full.top[1]);
+        assert(!disk.pair.top[0] && !disk.pair.top[1]);
     }
     pc5_batch.active = pc5_batch.mask = pc5_batch.base = 0;
 }
@@ -507,7 +510,7 @@ static void fragmented_slots(void)
 {
     fresh_batch();
     for (unsigned i = 3; i < 99; ++i) save_rw(i);
-    assert(!__wine_ps5_batch_end() && write_calls == 3);
+    assert(!__wine_ps5_batch_end() && write_calls == 2);
     /* Interleave releases from three different 512 KiB groups. */
     for (unsigned i = 0; i < 32; ++i) {
         load_rw(35 + (i * 13 % 32));
@@ -521,6 +524,110 @@ static void fragmented_slots(void)
     assert(pc5_store.disk.high == 96);
     for (unsigned i = 3; i < 131; ++i) if (closed[i]) load_rw(i);
     empty();
+}
+
+static void moving_batch(void)
+{
+    /* A partial file tail and isolated holes previously forced a split
+     * at the next multiple of 32. Each old live neighbour must survive. */
+    for (unsigned n = 32; n <= 64; n += 32) {
+        for (unsigned first = 1; first < 32; ++first) {
+            fresh_batch();
+            for (unsigned i = 3; i < 35 + first; ++i) save_rw(i);
+            assert(!__wine_ps5_batch_end());
+            load_rw(4);
+            load_rw(9);
+            write_calls = 0;
+            __wine_ps5_batch_begin();
+            for (unsigned i = 0; i < n; ++i) {
+                save_rw(70 + i);
+                assert(pc5_batch.base == 32 + first);
+                assert(pc5_batch.mask == (UINT64_MAX >> (63 - i)));
+            }
+            assert(!write_calls && !__wine_ps5_batch_end());
+            assert(write_calls == 1 && last_write == n * LEN);
+            for (unsigned i = 3; i < N; ++i) if (closed[i]) load_rw(i);
+            empty();
+        }
+    }
+    /* A compressed candidate gives its temporary tail slot back. */
+    fresh_batch();
+    for (unsigned i = 3; i < 34; ++i) save_rw(i);
+    for (unsigned i = 0; i < 128; ++i) {
+        save_rw(1);
+        load_rw(1);
+        assert(pc5_store.disk.high == 32 && pc5_store.disk.used == 31);
+    }
+    for (unsigned i = 34; i < 67; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_end() && write_calls == 1 && last_write == 64 * LEN);
+    for (unsigned i = 3; i < 67; ++i) load_rw(i);
+    empty();
+
+    /* Commit the low run, short-write the high run, and verify the
+     * authoritative bytes in both places, including the very last bit. */
+    fresh_batch();
+    for (unsigned i = 3; i < 67; ++i) save_rw(i);
+    load_rw(34);
+    assert(pc5_batch.mask == ~(UINT64_C(1) << 31));
+    short_call = 2;
+    assert(__wine_ps5_batch_end() == -1 && write_calls == 2 && last_write == 32 * LEN);
+    short_call = 0;
+    assert(pc5_batch.mask == (UINT64_MAX << 32) && pc5_batch.failed);
+    unsigned calls = read_calls;
+    for (unsigned i = 35; i < 67; ++i) load_rw(i);
+    assert(!pc5_batch.failed && !pc5_batch.mask && read_calls == calls);
+    for (unsigned i = 3; i < 34; ++i) load_rw(i);
+    assert(read_calls > calls);
+    empty();
+
+    /* Write the last available MiB in one syscall up to exactly 4 GiB. */
+    fresh_batch();
+    pc5_store.disk.high = PC5_STORE_DISK - 64;
+    for (unsigned i = 3; i < 67; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_end() && write_calls == 1 && last_write == 64 * LEN);
+    struct stat st;
+    assert(!fstat(pc5_swap_fd, &st) && st.st_size == (off_t)PC5_STORE_DISK * LEN);
+    for (unsigned i = 3; i < 67; ++i) load_rw(i);
+    empty();
+    puts("Private staging: 62 unaligned 32/64-page runs in 62 writes, high bit and 4 GiB boundary passed");
+}
+
+static void indexed_runs(void)
+{
+    static struct pc5_disk_list slots;
+    pc5_batch.active = 1;
+    pc5_batch.mask = 0;
+    slots.high = slots.used = 8192;
+    /* Isolated group, plus three empty groups crossing index words. */
+    for (unsigned i = 0; i < 32; ++i) pc5_disk_put(&slots, 1 + i);
+    for (unsigned i = 0; i < 96; ++i) pc5_disk_put(&slots, 63 * 32 + 1 + i);
+    assert(pc5_disk_pick(&slots.pair) == 63);
+    assert(pc5_disk_take(&slots) == 63 * 32 + 1);
+    assert(pc5_disk_pick(&slots.pair) == 64);
+    pc5_batch.base = 63 * 32;
+    for (unsigned i = 1; i < 64; ++i) {
+        pc5_batch.mask = (UINT64_C(1) << i) - 1;
+        assert(pc5_disk_take(&slots) == 63 * 32 + 1 + i);
+    }
+    assert(pc5_disk_pick(&slots.pair) == PC5_STORE_DISK / 32);
+    assert(slots.high == 8192);
+    pc5_batch.mask = 0;
+    assert(pc5_disk_take(&slots) == 1);
+    memset(&slots, 0, sizeof(slots));
+    slots.high = slots.used = 32;
+    pc5_disk_put(&slots, 32);
+    for (unsigned i = 0; i < 128; ++i) {
+        assert(pc5_disk_take(&slots) == 32 && slots.high == 32);
+        pc5_disk_put(&slots, 32);
+    }
+    memset(&slots, 0, sizeof(slots));
+    slots.high = slots.used = 2 * PC5_DISK_GAP_LIMIT;
+    for (unsigned i = 1; i < slots.high; i += 2) pc5_disk_put(&slots, i);
+    unsigned high = slots.high;
+    assert(slots.high - slots.used == PC5_DISK_GAP_LIMIT && !pc5_disk_can_extend(&slots));
+    assert(pc5_disk_take(&slots) == 1 && slots.high == high);
+    assert(pc5_disk_can_extend(&slots));
+    pc5_batch.active = 0;
 }
 
 static void setup_window(void)
@@ -583,15 +690,22 @@ static void read_window(void)
         load_rw(4);
         load_rw(5);
         assert(pc5_window.valid & 2);
+        if (batch) for (unsigned i = 37; i < 40; ++i) save_rw(i);
         assert(!__wine_ps5_drop_rw((void *)address[6]));
         closed[6] = 0;
         assert(!(pc5_window.valid & 2));
-        if (batch) __wine_ps5_batch_begin();
+        if (batch) {
+            /* Fill the preceding holes, then simulate a full extent.
+             * The batch must be able to use the sole remaining hole. */
+            pc5_store.disk.high = PC5_STORE_DISK;
+            __wine_ps5_batch_begin();
+        }
         save_rw(36);
         if (batch) assert(!__wine_ps5_batch_end());
         uint32_t *link = pc5_store_find(address[36]);
         assert(link && *link && pc5_store.records[*link-1].first == 4);
         load_rw(36);
+        if (batch) for (unsigned i = 37; i < 40; ++i) load_rw(i);
         for (unsigned i = 7; i < 35; ++i) load_rw(i);
         empty();
     }
@@ -636,13 +750,13 @@ static void batch_cost(void)
     tick = 0;
     fresh_batch();
     assert(errno == EDOM);
-    for (unsigned i = 3; i <= 35; ++i) save_rw(i);
+    for (unsigned i = 3; i <= 67; ++i) save_rw(i);
     assert(!__wine_ps5_batch_end() && errno == EDOM && tick == tick_count);
     tick_count = 0;
-    for (unsigned i = 3; i <= 35; ++i) load_rw(i);
+    for (unsigned i = 3; i <= 67; ++i) load_rw(i);
     assert(pc5_batch_cost.count == 1 && pc5_batch_cost.max_ns == 84000000);
     assert(pc5_batch_cost.max_write_ns == 72000000 && pc5_batch_cost.max_calls == 2);
-    assert(pc5_batch_cost.max_pages == 33);
+    assert(pc5_batch_cost.max_pages == 65);
     report_at(0, 0);
     ++private_io_seq;
     report_at(1000000, 0);
@@ -666,7 +780,7 @@ static void batch_cost(void)
     report_at(5999999, 1);
     report_at(6000000, 2);
     assert(strstr(summary, " batch_count=2 batch_us=86000 batch_pwrite_us=72000"));
-    assert(strstr(summary, " batch_max_us=84000 batch_max_write_us=72000 batch_max_pages=33 batch_max_calls=2"));
+    assert(strstr(summary, " batch_max_us=84000 batch_max_write_us=72000 batch_max_pages=65 batch_max_calls=2"));
     assert(strstr(summary, " batch_last_us=2000 batch_last_write_us=0\n"));
 
     /* Required faults retain the existing timestamps of the write
@@ -710,6 +824,8 @@ int main(void)
     batched_io();
     disk_index_pressure();
     fragmented_slots();
+    indexed_runs();
+    moving_batch();
     read_window();
     assert(private_read_calls && private_write_calls && private_read_bytes && private_write_bytes);
     assert(private_read_time.bad && private_write_time.bad && !(private_io_seq & 1));

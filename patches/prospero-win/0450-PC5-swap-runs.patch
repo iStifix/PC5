@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 12:30:00 +0700
+Subject: [PATCH] PC5: coalesce swap writes across unaligned 32-slot boundaries
+
+Use a sliding 64-slot write buffer. Prefer contiguous successors,
+then empty adjacent groups, empty single groups and the free tail.
+Bound extension in the presence of scattered holes. Retain ownership
+of every pending run on a short write. No on-disk format changes.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -30,8 +30,8 @@
+ };
+ 
+ /* A raw 16 KiB page is one bit. Index groups of 32 slots by
+- * availability and by complete runs. Empty slots are recycled before
+- * extending the file. A fragmented set of holes is still usable when
++ * availability and by complete runs. A batch may pass over isolated
++ * holes to extend a run. Fragmented slots remain available when
+  * there is no space for a new run. All arrays are initially zero. */
+ struct pc5_disk_index {
+     uint64_t top[2], bits[128];
+@@ -40,6 +40,9 @@
+     uint32_t high, used, hint;
+     uint32_t free[PC5_STORE_DISK / 32];
+     struct pc5_disk_index any, full;
++#ifdef PC5_BATCHED_DISK
++    struct pc5_disk_index pair; /* Start of two adjacent empty groups. */
++#endif
+ };
+ _Static_assert(PC5_STORE_DISK == 32 * 64 * 128, "disk index capacity");
+ 
+@@ -65,15 +68,54 @@
+     return word * 64 + __builtin_ctzll(map->bits[word]);
+ }
+ 
++/* A group can complete up to two overlapping pairs. Each update and
++ * lookup touches a bounded number of words, even at the 4 GiB limit. */
++static inline void pc5_disk_full(struct pc5_disk_list *list, unsigned group, int set)
++{
++    pc5_disk_mark(&list->full, group, set);
++#ifdef PC5_BATCHED_DISK
++    if (group && list->free[group - 1] == UINT32_MAX)
++        pc5_disk_mark(&list->pair, group - 1, set);
++    if (group + 1 < PC5_STORE_DISK / 32 && list->free[group + 1] == UINT32_MAX)
++        pc5_disk_mark(&list->pair, group, set);
++#endif
++}
++
+ static inline void pc5_disk_put(struct pc5_disk_list *list, unsigned id)
+ {
+     unsigned group = (id - 1) >> 5;
+     if (!list->free[group]) pc5_disk_mark(&list->any, group, 1);
+     list->free[group] |= UINT32_C(1) << ((id - 1) & 31);
+-    if (list->free[group] == UINT32_MAX) pc5_disk_mark(&list->full, group, 1);
++    if (list->free[group] == UINT32_MAX) pc5_disk_full(list, group, 1);
+     list->hint = id;
+     --list->used;
+ }
++
++#ifdef PC5_BATCHED_DISK
++/* Stop growing when scattered holes reach 1/64 of the 4 GiB store.
++ * Ordinary releases may create more holes, but cannot grow the file. */
++enum { PC5_DISK_GAP_LIMIT = PC5_STORE_DISK / 64 };
++
++static inline int pc5_disk_can_extend(const struct pc5_disk_list *list)
++{
++    return list->high < PC5_STORE_DISK && list->high - list->used < PC5_DISK_GAP_LIMIT;
++}
++
++static inline int pc5_disk_is_free(const struct pc5_disk_list *list, unsigned slot)
++{
++    return slot < list->high && (list->free[slot >> 5] & (UINT32_C(1) << (slot & 31)));
++}
++
++/* The final group often ends in a slot just returned by compression.
++ * Reuse that suffix before extending into fresh slots. */
++static inline unsigned pc5_disk_tail(const struct pc5_disk_list *list)
++{
++    if (!list->high) return 0;
++    unsigned last = list->high - 1;
++    uint32_t live = ~list->free[last >> 5] & (UINT32_MAX >> (31 - (last & 31)));
++    return (last & ~31u) + (live ? 32 - __builtin_clz(live) : 0);
++}
++#endif
+ 
+ static uint32_t pc5_disk_take(struct pc5_disk_list *list)
+ {
+@@ -82,27 +124,37 @@
+     uint32_t bit = 0;
+ #ifdef PC5_BATCHED_DISK
+     if (pc5_batch.active) {
+-        /* Keep an open batch together. Compression may have just
+-         * returned the next slot, so reuse holes in this group first. */
+-        unsigned open = pc5_batch.base >> 5;
+-        if (pc5_batch.mask && list->free[open]) group = open;
+-        else if (list->hint && ((list->hint - 1) >> 5) == (list->high >> 5) && (list->high & 31))
+-            group = (list->hint - 1) >> 5;
+-        else if ((list->high & 31) && (!pc5_batch.mask || open == list->high / 32))
+-            goto extend;
+-        else if ((group = pc5_disk_pick(&list->full)) == limit &&
+-                 list->high < PC5_STORE_DISK && list->high - list->used >= 32)
+-            goto extend;
+-    }
+-#endif
+-    if (group == limit && list->hint) {
++        uint64_t mask = pc5_batch.mask;
++        if (mask && mask != UINT64_MAX) {
++            /* Prefer an interior slot freed while staging. Otherwise
++             * keep extending the run across arbitrary group boundaries. */
++            unsigned gap = pc5_batch.base + __builtin_ctzll(~mask);
++            if (pc5_disk_is_free(list, gap)) {
++                group = gap >> 5;
++                bit = UINT32_C(1) << (gap & 31);
++            } else if (gap == list->high && pc5_disk_can_extend(list)) goto extend;
++        }
++        if (group == limit) group = pc5_disk_pick(&list->pair);
++        if (group == limit) group = pc5_disk_pick(&list->full);
++        if (group == limit) {
++            unsigned tail = pc5_disk_tail(list);
++            if (tail < list->high) {
++                group = tail >> 5;
++                bit = UINT32_C(1) << (tail & 31);
++            } else if (pc5_disk_can_extend(list)) goto extend;
++            /* At the extent or gap limit consume even isolated holes
++             * in ascending order. No scan of the file or slot table. */
++        }
++    } else
++#endif
++    if (list->hint) {
+         group = (list->hint - 1) >> 5;
+         bit = UINT32_C(1) << ((list->hint - 1) & 31);
+     }
+     if (group == limit) group = pc5_disk_pick(&list->any);
+     if (group != limit) {
+         uint32_t mask = list->free[group];
+-        if (mask == UINT32_MAX) pc5_disk_mark(&list->full, group, 0);
++        if (mask == UINT32_MAX) pc5_disk_full(list, group, 0);
+         if (!bit) bit = mask & (0u - mask);
+         list->free[group] = mask ^ bit;
+         if (!list->free[group]) pc5_disk_mark(&list->any, group, 0);
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -28,13 +28,14 @@
+ 
+ #include "pw_page_codec.h"
+ 
+-enum { PC5_BATCH_PAGES = 32 };
++enum { PC5_BATCH_PAGES = 64 };
++_Static_assert(PC5_BATCH_PAGES == sizeof(uint64_t) * 8, "one bit per staging slot");
+ /* The VM owner serializes capture, readback and slot reuse. An outstanding
+  * bit means this copy, not the file, is authoritative. A short pwrite
+  * retains the entire affected run including any successfully written prefix. */
+ static struct {
+     unsigned active, failed, base;
+-    uint32_t mask;
++    uint64_t mask;
+     unsigned char pages[PC5_BATCH_PAGES][PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+ } pc5_batch;
+ 
+@@ -125,17 +126,18 @@
+ {
+     if (pc5_batch.failed) return -1;
+     while (pc5_batch.mask) {
+-        unsigned first = __builtin_ctz(pc5_batch.mask), count = 1;
+-        uint32_t mask = UINT32_C(1) << first;
+-        while (first + count < PC5_BATCH_PAGES &&
+-               (pc5_batch.mask & (UINT32_C(1) << (first + count))))
+-            mask |= UINT32_C(1) << (first + count++);
++        uint64_t mask = pc5_batch.mask;
++        unsigned first = __builtin_ctzll(mask);
++        uint64_t holes = ~(mask >> first);
++        unsigned count = holes ? __builtin_ctzll(holes) : PC5_BATCH_PAGES;
+         if (pc5_write_run(pc5_batch.base + first, pc5_batch.pages[first], count)) {
+             pc5_batch.failed = 1;
+             PRIVATE_TICK(private_errors);
+             return -1;
+         }
+-        pc5_batch.mask &= ~mask;
++        /* Carry through the low run of ones, including bit 63. A
++         * full-width run wraps to zero without a shift by 64. */
++        pc5_batch.mask = mask & (mask + (UINT64_C(1) << first));
+     }
+     return 0;
+ }
+@@ -265,11 +267,11 @@
+     pc5_invalidate_read(slot);
+     if (!pc5_batch.active) return pc5_write_run(slot, page, 1);
+     unsigned i = slot - pc5_batch.base;
+-    if (i >= PC5_BATCH_PAGES || (pc5_batch.mask & (UINT32_C(1) << i))) return -1;
++    if (i >= PC5_BATCH_PAGES || (pc5_batch.mask & (UINT64_C(1) << i))) return -1;
+     /* Fresh captures are already in place. Only retrying a HELD
+      * record could supply the separate permanent capture buffer. */
+     if (page != pc5_batch.pages[i]) memcpy(pc5_batch.pages[i], page, PC5_CODEC_BYTES);
+-    pc5_batch.mask |= UINT32_C(1) << i;
++    pc5_batch.mask |= UINT64_C(1) << i;
+     return 0;
+ }
+ 
+@@ -285,7 +287,7 @@
+ static int pc5_disk_read(unsigned slot, void *page)
+ {
+     unsigned i = slot - pc5_batch.base;
+-    if (i < PC5_BATCH_PAGES && (pc5_batch.mask & (UINT32_C(1) << i))) {
++    if (i < PC5_BATCH_PAGES && (pc5_batch.mask & (UINT64_C(1) << i))) {
+         memcpy(page, pc5_batch.pages[i], PC5_CODEC_BYTES);
+         return 0;
+     }
+@@ -343,19 +345,19 @@
+     unsigned slot = pc5_store.records[pc5_store.pending - 1].first - 1;
+     pc5_invalidate_read(slot);
+     if (pc5_batch.active) {
+-        /* A group of aligned raw slots belongs to one staging buffer.
++        /* Anchor at the first actual slot, including partial file tails.
+          * Never release the next page if flushing the old run failed. */
+         if (pc5_batch.mask && slot - pc5_batch.base >= PC5_BATCH_PAGES && pc5_batch_flush()) {
+             pc5_store_cancel((uintptr_t)addr);
+             errno = saved;
+             return -1;
+         }
+-        if (!pc5_batch.mask) pc5_batch.base = slot & ~(PC5_BATCH_PAGES - 1u);
++        if (!pc5_batch.mask) pc5_batch.base = slot;
+         /* Reserve the destination before revoking the guest mapping.
+          * The VM owner keeps the batch stable. The bit stays clear until
+          * a successful raw capture, or permanently clear after packing. */
+         unsigned i = slot - pc5_batch.base;
+-        if (i >= PC5_BATCH_PAGES || (pc5_batch.mask & (UINT32_C(1) << i))) {
++        if (i >= PC5_BATCH_PAGES || (pc5_batch.mask & (UINT64_C(1) << i))) {
+             pc5_store_cancel((uintptr_t)addr);
+             errno = saved;
+             return -1;
+@@ -407,7 +409,7 @@
+             if (r->length == PC5_CODEC_BYTES) pc5_invalidate_read(r->first - 1);
+             unsigned i = r->first - 1 - pc5_batch.base;
+             if (r->length == PC5_CODEC_BYTES && i < PC5_BATCH_PAGES) {
+-                pc5_batch.mask &= ~(UINT32_C(1) << i);
++                pc5_batch.mask &= ~(UINT64_C(1) << i);
+                 if (!pc5_batch.mask) pc5_batch.failed = 0;
+             }
+         }
