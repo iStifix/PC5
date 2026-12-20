@@ -51,6 +51,7 @@ struct vkd3d_memory_chunk {
     struct vkd3d_memory_allocation allocation;
     struct vkd3d_memory_free_range *free_ranges;
     size_t free_ranges_size, free_ranges_count;
+    size_t live_slices, largest_free_bound;
 };
 static void *vkd3d_malloc(size_t n) {
     if (fail_metadata == metadata + 1) return NULL;
@@ -63,7 +64,7 @@ static void vkd3d_free(void *p) {
     free(p);
 }
 static bool vkd3d_array_reserve(void **p, size_t *capacity, size_t count, size_t size) {
-    assert(!*p && !*capacity && count == 1 && !backing);
+    assert(!*p && !*capacity && count == 2 && !backing);
     if (!(*p = vkd3d_malloc(count * size))) return false;
     *capacity = count;
     return true;
@@ -110,7 +111,8 @@ int main(void) {
     address_result = S_OK;
     assert(vkd3d_memory_chunk_create(&device, &allocator, &info, &chunk) == S_OK);
     assert(chunk && metadata == 2 && backing == 1 && attempts == 3);
-    assert(chunk->free_ranges_count == 1 && chunk->free_ranges_size >= 1);
+    assert(chunk->free_ranges_count == 1 && chunk->free_ranges_size >= 2);
+    assert(!chunk->live_slices && chunk->largest_free_bound == info.size);
     assert(!chunk->free_ranges[0].offset && chunk->free_ranges[0].length == info.size);
     vkd3d_memory_allocation_free(&chunk->allocation, &device, &allocator);
     vkd3d_free(chunk->free_ranges);

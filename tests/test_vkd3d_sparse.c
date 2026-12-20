@@ -121,6 +121,15 @@ static unsigned attempts, succeed_at, masks[4], deferrals, requested_mask;
 static uint64_t sizes[4];
 static struct vkd3d_memory_chunk created;
 
+/* No EXT_memory_budget in this device. The separate chunk_fit fixture
+ * exercises the real sizing policy with measured heap usage. */
+static VkDeviceSize vkd3d_pc5_chunk_size(struct d3d12_device *device, uint32_t mask,
+        VkDeviceSize minimum, VkDeviceSize preferred)
+{
+    assert(device && mask && minimum && minimum <= preferred);
+    return preferred;
+}
+
 static HRESULT vkd3d_memory_chunk_create(struct d3d12_device *device, struct vkd3d_memory_allocator *allocator,
         const struct vkd3d_allocate_memory_info *info, struct vkd3d_memory_chunk **out)
 {
