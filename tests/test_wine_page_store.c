@@ -7,17 +7,17 @@
 enum { PAGE_BYTES = 16384, DISK_PAGES = 262144 };
 static unsigned char mock[4][PAGE_BYTES], written[DISK_PAGES];
 static unsigned writes, reads;
-static int fail_write, fail_read, zero_disk;
+static int fail_write, fail_read, capacity_disk;
+static const unsigned char payload[PAGE_BYTES] = {[PAGE_BYTES - 1] = 0x81};
 
 /* Only a few raw records need distinct content. For the capacity test,
- * remember which slots actually received an all-zero page. No disk I/O. */
+ * remember which slots received a page with one nonzero byte. */
 static int pc5_disk_write(unsigned slot, const void *page)
 {
     assert(slot < DISK_PAGES && !((uintptr_t)page % PAGE_BYTES));
     ++writes;
-    if (zero_disk) {
-        static const unsigned char zero[PAGE_BYTES];
-        assert(!written[slot] && !memcmp(page, zero, sizeof(zero)));
+    if (capacity_disk) {
+        assert(!written[slot] && !memcmp(page, payload, PAGE_BYTES));
         written[slot] = 1;
     } else {
         assert(slot < 4);
@@ -30,9 +30,9 @@ static int pc5_disk_read(unsigned slot, void *page)
 {
     assert(slot < DISK_PAGES && !((uintptr_t)page % PAGE_BYTES));
     ++reads;
-    if (zero_disk) {
+    if (capacity_disk) {
         assert(written[slot]);
-        memset(page, 0, PAGE_BYTES);
+        memcpy(page, payload, PAGE_BYTES);
     } else {
         assert(slot < 4);
         memcpy(page, mock[slot], fail_read ? 97 : PAGE_BYTES);
@@ -141,6 +141,56 @@ static void recovery(void)
     empty();
 }
 
+/* A zero page keeps its identity even after the capture buffer and
+ * reserved slot are reused. No packed cell or disk I/O is required. */
+static void implicit_zero(unsigned i)
+{
+    static const unsigned char zero[PAGE_BYTES];
+    unsigned active = pc5_store.active, closed = pc5_store.closed;
+    unsigned ram = pc5_store.ram.used, disk = pc5_store.disk.used;
+    unsigned rd = reads, wr = writes;
+    for (unsigned kind = PC5_KIND_CLOSED; kind <= PC5_KIND_RW; ++kind) {
+        unsigned char *p = (pc5_store_begin)(va(i), kind);
+        assert(p && pc5_store.disk.used == disk + 1);
+        memset(p, 0, PAGE_BYTES);
+        pc5_store_finish(va(i), p);
+        memset(p, 0x5a, PAGE_BYTES);
+        memset(pc5_store.decoded, 0xcc, PAGE_BYTES);
+        assert(!pc5_store.pending && pc5_store.active == active + 1);
+        assert(pc5_store.closed == closed + (kind == PC5_KIND_CLOSED));
+        assert(pc5_store.disk.used == disk && pc5_store.ram.used == ram);
+        struct pc5_page_record *r = &pc5_store.records[*pc5_store_find(va(i)) - 1];
+        assert(!r->first && !r->length && r->kind == kind && r->crc == pc5_page_checksum(zero));
+        check(i, zero);
+        r->crc ^= 1;
+        assert(!pc5_store_load(va(i)));
+        r->crc ^= 1;
+        r->first = 1;
+        assert(!pc5_store_load(va(i)));
+        r->first = 0;
+        check(i, zero);
+        pc5_store_drop(va(i));
+        assert(pc5_store.active == active && pc5_store.closed == closed);
+        assert(pc5_store.disk.used == disk && pc5_store.ram.used == ram && rd == reads && wr == writes);
+    }
+}
+
+static void zero_edges(void)
+{
+    unsigned char page[PAGE_BYTES] = {0};
+    implicit_zero(0);
+    for (unsigned i = 0; i < PAGE_BYTES; ++i) {
+        page[i] = 1u << (i & 7);
+        assert(!pc5_store_is_zero(page));
+        page[i] = 0;
+    }
+    capture(0, payload);
+    assert(pc5_store.ram.used == 1 && !pc5_store.disk.used);
+    check(0, payload);
+    pc5_store_drop(va(0));
+    empty();
+}
+
 static void collision(void)
 {
     unsigned bucket_ids[PC5_STORE_DEPTH];
@@ -169,17 +219,20 @@ static void collision(void)
 }
 static void capacity(void)
 {
-    static const unsigned char zero[PAGE_BYTES];
     const int count = PC5_STORE_CELLS + DISK_PAGES;
     empty();
     memset(&pc5_store, 0, sizeof(pc5_store));
-    zero_disk = 1;
+    capacity_disk = 1;
     /* Populate all metadata, but only transfer payloads at the boundaries.
      * Rechecking CRC on 8 GiB would overwhelm the portable sanitizer run. */
     for (int i = 0; i < count; ++i) {
+        if (i == count - 1) {
+            assert(pc5_store.ram.used == PC5_STORE_CELLS && pc5_store.disk.used == DISK_PAGES - 1);
+            implicit_zero(i);
+        }
         if (i < PC5_STORE_CELLS || i == count - 1 || i == PC5_STORE_CELLS + 65535 ||
             i == PC5_STORE_CELLS + 65536 || i == PC5_STORE_CELLS + 131072) {
-            capture(i, zero);
+            capture(i, payload);
         } else {
             assert(pc5_store_begin(va(i)));
             struct pc5_page_record *r = &pc5_store.records[pc5_store.pending - 1];
@@ -191,14 +244,14 @@ static void capacity(void)
     assert(pc5_store_active() == count && !pc5_store_begin(va(count)));
     assert(pc5_store.ram.used == PC5_STORE_CELLS && pc5_store.disk.used == DISK_PAGES);
     for (int i = count; i-- > 0;) {
-        if (i < PC5_STORE_CELLS || written[i - PC5_STORE_CELLS]) check(i, zero);
+        if (i < PC5_STORE_CELLS || written[i - PC5_STORE_CELLS]) check(i, payload);
         uint32_t *link = pc5_store_find(va(i));
         assert(link && *link && pc5_store.records[*link - 1].addr == va(i));
         pc5_store_drop(va(i));
     }
     empty();
-    capture(0, zero);
-    check(0, zero);
+    capture(0, payload);
+    check(0, payload);
     pc5_store_drop(va(0));
     empty();
 }
@@ -206,8 +259,9 @@ int main(void)
 {
     transaction();
     recovery();
+    zero_edges();
     collision();
     capacity();
-    printf("PC5 page store: %u records, collisions, full reuse, CRC and failed I/O passed, BSS=%zu\n",
+    printf("PC5 page store: %u records, implicit zeros, collisions, full reuse, CRC and failed I/O passed, BSS=%zu\n",
            PC5_STORE_RECORDS, sizeof(pc5_store));
 }

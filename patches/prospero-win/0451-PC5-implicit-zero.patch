@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 12:35:00 +0700
+Subject: [PATCH] PC5: represent captured zero pages without a payload
+
+Reserve the raw slot before revoking the mapping as usual. Only a fully
+verified zero page can release the slot without acquiring a packed cell.
+Keep the original address, kind, lifetime and uncompressed CRC32C.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -283,6 +283,21 @@
+            ((uint32_t)encoded[2] << 16) | ((uint32_t)encoded[3] << 24);
+ }
+ 
++/* Check only stable, captured bytes. Reject ordinary pages on the
++ * first word. Use the codec's scalar accesses even in the fault path. */
++static inline int pc5_store_is_zero(const unsigned char *src)
++{
++    _Static_assert(PC5_CODEC_BYTES == 16384, "zero page CRC32C");
++    if (pc5_codec_load(src)) return 0;
++    if (pc5_codec_load(src + PC5_CODEC_BYTES - 8)) return 0;
++    if (pc5_codec_load(src + 8) | pc5_codec_load(src + 16)) return 0;
++    for (size_t pos = 24; pos < PC5_CODEC_BYTES - 8; pos += 32) {
++        if (pc5_codec_load(src + pos) | pc5_codec_load(src + pos + 8) |
++            pc5_codec_load(src + pos + 16) | pc5_codec_load(src + pos + 24)) return 0;
++    }
++    return 1;
++}
++
+ /* A BUSY capture may be in an unpublished staging slot. A HELD record
+  * always owns the permanent capture buffer, including on a failed retry. */
+ static void pc5_store_finish(uintptr_t addr, const unsigned char *captured)
+@@ -291,6 +306,16 @@
+     struct pc5_page_record *r = &pc5_store.records[pc5_store.pending - 1];
+     if (r->addr != addr) return;
+     if (r->length == PC5_STORE_BUSY) {
++        if (pc5_store_is_zero(captured)) {
++            /* Empty length and no chain identify a metadata-only page.
++             * CRC32C of 16 KiB of zeros, verified again on readback. */
++            pc5_disk_put(&pc5_store.disk, r->first);
++            r->first = 0;
++            r->crc = UINT32_C(0x94640b85);
++            r->length = 0;
++            pc5_store.pending = 0;
++            return;
++        }
+         size_t cap = (PC5_STORE_CELLS - pc5_store.ram.used) * PC5_STORE_CELL;
+         if (cap > PC5_CODEC_BYTES - PC5_STORE_CELL) cap = PC5_CODEC_BYTES - PC5_STORE_CELL;
+         size_t len = cap ? pc5_pack_page(captured, pc5_store.encoded, cap) : 0;
+@@ -336,6 +361,12 @@
+     if (!link || !*link) return NULL;
+     const struct pc5_page_record *r = &pc5_store.records[*link - 1];
+     uint32_t id = r->first;
++    if (!r->length) {
++        if (id) return NULL;
++        for (size_t pos = 0; pos < PC5_CODEC_BYTES; pos += 8)
++            pc5_codec_store(pc5_store.decoded + pos, 0);
++        return pc5_page_checksum(pc5_store.decoded) == r->crc ? pc5_store.decoded : NULL;
++    }
+     if (r->length == PC5_STORE_HELD) {
+         if (pc5_store.pending != *link || pc5_page_checksum(pc5_store.capture) != r->crc) return NULL;
+         return pc5_store.capture;
+@@ -365,6 +396,10 @@
+     struct pc5_page_record *r = &pc5_store.records[*link - 1];
+     uint32_t id = r->first;
+     if (r->length == PC5_STORE_BUSY) return;
++    if (!id) {
++        pc5_store_unlink(link);
++        return;
++    }
+     if (r->length == PC5_STORE_HELD || r->length == PC5_CODEC_BYTES) {
+         pc5_disk_put(&pc5_store.disk, id);
+     } else {
