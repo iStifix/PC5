@@ -142,7 +142,7 @@ static void check_bytes(size_t bytes, size_t pool, size_t avail, enum fault fail
         for (unsigned i = 0; i < n; i++) {
             assert((uintptr_t)ranges[i].at == next);
             if (mem.blocks) {
-                assert(mem.blocks[i].bytes == ranges[i].bytes);
+                assert(mem.blocks[i].end == next - RADV_PS5_REGION_BASE + ranges[i].bytes);
                 assert(mem.blocks[i].physical == (ranges[i].direct ? (int64_t)i : -1));
             }
             next += ranges[i].bytes;

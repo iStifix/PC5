@@ -304,7 +304,8 @@ static void r93(unsigned available_pages, unsigned runs, unsigned before_failure
     if (success) {
         assert(mem.bytes == 32 * MiB && mem.granules == 16 && mem.blocks);
         assert((uintptr_t)mem.cpu == RADV_PS5_REGION_BASE && mem.block_count == count + 1);
-        assert(mem.blocks[count].physical == -1 && mem.blocks[count].bytes == suffix);
+        assert(mem.blocks[count].physical == -1 && mem.blocks[count].end == mem.bytes);
+        assert(mem.blocks[count].end - (count ? mem.blocks[count - 1].end : 0) == suffix);
         assert(mapped + suffix == mem.bytes && flex_free == free_flex - suffix);
         assert(flex_free >= 96 * MiB && radv_ps5_flex_bytes == prior_flex + suffix);
         assert(radv_ps5_flex_bytes <= 128 * MiB && flex_calls == 1);

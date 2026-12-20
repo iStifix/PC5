@@ -1,0 +1,223 @@
+Subject: [PATCH] radv/ps5: bind sparse tiles to all direct extents of a split BO
+
+A split buffer has no single physical address. Index the immutable
+allocation ends in the existing 16-byte records. Map exactly the direct
+pieces requested, preserving per-allocation release boundaries. Reject
+anonymous backing before changing mappings and propagate kernel errors.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -56,7 +56,8 @@
+ 
+ struct radv_ps5_block {
+    int64_t physical;
+-   uint64_t bytes;
++   /* Exclusive logical end in bytes, in increasing VA order. */
++   uint64_t end;
+ };
+ 
+ #if defined(__PROSPERO__)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -346,27 +346,28 @@
+    bool clean = true;
+    for (uint32_t i = 0; i < count;) {
+       uint32_t end = i + 1;
+-      uint64_t bytes = blocks[i].bytes;
++      uint64_t bytes = blocks[i].end - at;
+       if (blocks[i].physical >= 0) {
+          while (end < count && blocks[end].physical == blocks[i].physical + (int64_t)bytes) {
+-            bytes += blocks[end].bytes;
++            bytes = blocks[end].end - at;
+             ++end;
+          }
+       }
+       const bool mapped = sceKernelMunmap(base + at, bytes) != 0;
+       for (; i < end; ++i) {
+          const struct radv_ps5_block *block = &blocks[i];
+-         if (mapped && sceKernelMunmap(base + at, block->bytes)) {
++         const uint64_t length = block->end - at;
++         if (mapped && sceKernelMunmap(base + at, length)) {
+             clean = false;
+          } else if (block->physical >= 0) {
+-            if (sceKernelReleaseDirectMemory(block->physical, block->bytes))
+-               fprintf(stderr, "radv/ps5: direct release failed bytes=%" PRIu64 "\n", block->bytes);
++            if (sceKernelReleaseDirectMemory(block->physical, length))
++               fprintf(stderr, "radv/ps5: direct release failed bytes=%" PRIu64 "\n", length);
+          } else {
+             simple_mtx_lock(&radv_ps5_flex_lock);
+-            radv_ps5_flex_bytes -= block->bytes;
++            radv_ps5_flex_bytes -= length;
+             simple_mtx_unlock(&radv_ps5_flex_lock);
+          }
+-         at += block->bytes;
++         at = block->end;
+       }
+    }
+    if (!clean)
+@@ -533,7 +534,7 @@
+             fprintf(stderr, "radv/ps5: failed to unmap misplaced prefix, retaining backing\n");
+          break;
+       }
+-      blocks[count++] = (struct radv_ps5_block){.physical = physical, .bytes = size};
++      blocks[count++] = (struct radv_ps5_block){.physical = physical, .end = done + size};
+       done += size;
+       size = bytes - done;
+    }
+@@ -653,7 +654,7 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+          if (!done) first_align = physical_align;
+ #endif
+-         blocks[count++] = (struct radv_ps5_block){.physical = physical, .bytes = size};
++         blocks[count++] = (struct radv_ps5_block){.physical = physical, .end = done + size};
+          done += size;
+          tail -= size;
+       }
+@@ -670,7 +671,7 @@
+    }
+    const uint64_t small = done - prefix;
+    if (flexible) {
+-      blocks[count++] = (struct radv_ps5_block){.physical = -1, .bytes = tail};
++      blocks[count++] = (struct radv_ps5_block){.physical = -1, .end = done + tail};
+       done += tail;
+    }
+    if (done == bytes && blocks == prefix_blocks) {
+@@ -885,7 +886,7 @@
+          if (!rc) stage = "misplaced";
+          break;
+       }
+-      blocks[count++] = (struct radv_ps5_block){.physical = physical, .bytes = size};
++      blocks[count++] = (struct radv_ps5_block){.physical = physical, .end = done + size};
+       done += size;
+       stage = "limit";
+    }
+@@ -1098,9 +1099,14 @@
+ radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
+ {
+    void *address = at;
+-   return sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, PS5_KERNEL_MAP_FIXED, physical,
+-                                   RADV_PS5_PAGE_BYTES) == 0 &&
+-          address == at;
++   const int32_t rc = sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, PS5_KERNEL_MAP_FIXED,
++                                                 physical, RADV_PS5_PAGE_BYTES);
++   if (!rc && address == at)
++      return true;
++   const int32_t cleanup = !rc && address ? sceKernelMunmap(address, bytes) : 0;
++   fprintf(stderr, "radv/ps5: map fixed at=%p bytes=%" PRIu64 " rc=%#x misplaced=%u cleanup=%#x\n",
++           (void *)at, bytes, (unsigned)rc, (unsigned)!rc, (unsigned)cleanup);
++   return false;
+ }
+ 
+ bool
+@@ -1118,14 +1124,86 @@
+    return true;
+ }
+ 
++/* PC5 sparse direct begin */
++/* Each immutable end is an exclusive BO byte offset. Find the first
++ * containing allocation without scanning a long fragmented prefix. */
++static __attribute__((noinline)) bool
++radv_ps5_bind_blocks(uint8_t *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
++{
++   const struct radv_ps5_block *const blocks = memory->blocks;
++   const uint32_t count = memory->block_count;
++   if (!blocks || !count || blocks[count - 1].end != memory->bytes)
++      return false;
++
++   uint32_t first = 0, hi = count;
++   while (first < hi) {
++      const uint32_t mid = first + (hi - first) / 2;
++      if (blocks[mid].end <= offset)
++         first = mid + 1;
++      else
++         hi = mid;
++   }
++
++   /* Validate all touched allocations before replacing any live mapping.
++    * A flexible suffix is not direct memory. It must never alias page 0. */
++   const uint64_t limit = offset + bytes;
++   const uint64_t start = first ? blocks[first - 1].end : 0;
++   uint64_t end = start;
++   if (start > offset || (start % RADV_PS5_PAGE_BYTES))
++      return false;
++   for (uint32_t i = first; end < limit; ++i) {
++      if (i >= count)
++         return false;
++      const struct radv_ps5_block *const b = &blocks[i];
++      if (b->physical < 0 || b->end <= end || b->end > memory->bytes ||
++          ((b->end | (uint64_t)b->physical) % RADV_PS5_PAGE_BYTES) ||
++          b->end - end > (uint64_t)(INT64_MAX - b->physical)) {
++         fprintf(stderr, "radv/ps5: sparse source block=%u flexible=%u offset=%" PRIu64 " bytes=%" PRIu64 "\n",
++                 i, (unsigned)(b->physical < 0), offset, bytes);
++         return false;
++      }
++      end = b->end;
++   }
++
++   uint64_t done = 0, in_block = offset - start;
++   uint32_t i = first;
++   do {
++      const struct radv_ps5_block *const b = &blocks[i++];
++      const uint64_t piece = MIN2(limit, b->end) - (offset + done);
++      if (!radv_ps5_map_fixed(at + done, piece, b->physical + (int64_t)in_block)) {
++         /* The submission must still fail. Drop only aliases installed by
++          * this bind. Ownership of every source allocation stays with its BO. */
++         const int32_t cleanup = done ? sceKernelMunmap(at, done) : 0;
++         fprintf(stderr, "radv/ps5: sparse partial mapped=%" PRIu64 " block=%u cleanup=%#x\n",
++                 done, i - 1, (unsigned)cleanup);
++         return false;
++      }
++      done += piece;
++      in_block = 0;
++   } while (done < bytes);
++
++   static unsigned reports;
++   if (__atomic_load_n(&reports, __ATOMIC_RELAXED) < 4 &&
++       __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 4)
++      fprintf(stderr, "radv/ps5: sparse split mapped bytes=%" PRIu64 " offset=%" PRIu64 " blocks=%u pieces=%u\n",
++              bytes, offset, count, i - first);
++   return true;
++}
++
+ bool
+ radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
+ {
+-   if (memory->physical < 0 || offset > memory->bytes || bytes > memory->bytes - offset ||
+-       (uintptr_t)at % RADV_PS5_PAGE_BYTES || offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
++   if (!bytes || offset > memory->bytes || bytes > memory->bytes - offset ||
++       (((uintptr_t)at | offset | bytes) % RADV_PS5_PAGE_BYTES) || bytes > UINTPTR_MAX - (uintptr_t)at)
++      return false;
++   if (memory->physical < 0)
++      return radv_ps5_bind_blocks(at, bytes, memory, offset);
++   if ((uint64_t)memory->physical % RADV_PS5_PAGE_BYTES ||
++       offset + bytes > (uint64_t)(INT64_MAX - memory->physical))
+       return false;
+    return radv_ps5_map_fixed(at, bytes, memory->physical + (int64_t)offset);
+ }
++/* PC5 sparse direct end */
+ 
+ /* A range in the window: a reservation where the kernel puts one it is given
+  * no address for, or at the captured address if nothing took it since, as
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -791,9 +791,13 @@
+    uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
+    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
+                         : radv_ps5_vrange_unbind(at, size);
+-   if (!done)
+-      fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed\n", bo ? "bind" : "unbind", size,
+-              (void *)at);
++   if (!done) {
++      const struct radv_ps5_memory *const src = bo ? &radv_ps5_bo(bo)->memory : NULL;
++      fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed dst=%" PRIu64 " src=%" PRIu64
++                      " offset=%" PRIu64 " source_bytes=%" PRIu64 " blocks=%u direct=%u\n",
++              bo ? "bind" : "unbind", size, (void *)at, parent->obj_id, bo ? bo->obj_id : UINT64_C(0),
++              bo_offset, src ? src->bytes : UINT64_C(0), src ? src->block_count : 0, (unsigned)(src && src->physical >= 0));
++   }
+    return done ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ }
+ 

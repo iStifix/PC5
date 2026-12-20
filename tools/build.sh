@@ -578,6 +578,7 @@ radv_cache_revision() {
                 2d5b0267baa7842f8851554da9c76d9fb09f96ecb42f4a24a415d60f412d5a37) ;; # 0084, alignment of private backing
                 1082a16fbb27302baa049e2cc8b0d069d1bdfb808b92acf3f69eadf81baf5201) ;; # 0085, shared physical extent selection
                 c491d44b57a853ccefe178b8112aef812e06d0218d6b1ae299458cda2d7dbf97) ;; # 0086, flexible tail admission
+                a23c41870dd01407f28e821607ed4553badac06ee1a271bfd97534f725228bb0) ;; # 0089, sparse physical aliases
                 *) continue ;;
             esac
         fi

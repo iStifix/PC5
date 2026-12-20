@@ -22,7 +22,8 @@ def main():
     allocator = section(platform, "#define RADV_PS5_MAX_BLOCKS", "bool\nradv_ps5_memory_alloc(")
     failure = section(device, "fail:\n   radv_free_memory(device, pAllocator, mem);", "\n}")
     assert "radv_ps5_log_allocation" in failure
-    assert "if (memory->physical < 0" in section(platform, "radv_ps5_vrange_bind(", "\n}")
+    # Sparse aliases of direct pieces are exercised by test_radv_ps5_sparse.
+    # A placed CPU map still requires a single direct allocation.
     assert "if (memory->physical < 0" in section(platform, "radv_ps5_memory_map_at(", "\n}")
     with tempfile.TemporaryDirectory(prefix="pc5-tail-") as folder:
         out = Path(folder)
