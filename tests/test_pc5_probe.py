@@ -31,6 +31,45 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_device_loss_and_fragmented_binds(self):
+        bind = "radv/ps5: sparse bind of 65536 bytes at 41b8c00000 failed"
+        lost = "WINE 0020:0094:err:vkd3d-proton:queue: Failed to perform sparse binding, vr -4."
+        result = summarize("radv/ps5: sparse split mapped bytes=65536 offset=65536 blocks=12 pieces=4",
+                           "radv/ps5: sparse source block=2 flexible=1 offset=65536 bytes=65536",
+                           "radv/ps5: map fixed at=0x41b8c00000 bytes=40960 rc=0x8002000c misplaced=0 cleanup=0",
+                           "radv/ps5: sparse partial mapped=16384 block=2 cleanup=0",
+                           bind + " dst=6 src=25 offset=4096 source_bytes=655360 blocks=3 direct=0",
+                           lost, "WINE err:vkd3d-proton:queue: Failed to submit semaphore waits, vr -4.")
+        self.assertEqual(result["first_device_loss"], {"seq": 6, "t": 6.125, "sparse": True})
+        self.assertEqual(result["device_loss_reports"], 2)
+        self.assertEqual(result["failed_reports"], 0)
+        self.assertEqual(result["oom_text"], 0)
+        mapped, source, failed, partial, refused = result["sparse_events"]
+        self.assertEqual([mapped["pieces"], source["flexible"], failed["rc"], partial["mapped"]],
+                         [4, 1, 0x8002000c, 16384])
+        self.assertEqual([refused[k] for k in ("op", "bytes", "src", "blocks")], ["bind", 65536, 25, 3])
+        self.assertNotIn("41b8c00000", json.dumps(result))
+        self.assertNotIn("first_device_loss", summarize(bind, lost.replace("-4.", "-40.")))
+        _, state = PROBE["summarize"](3, ID.strip(), {1: rec(1, lost).strip()})
+        later, _ = PROBE["summarize"](3, ID.strip(), {2: rec(2, "tick").strip()}, 1, state)
+        self.assertEqual(later["first_device_loss"]["seq"], 1)
+        self.assertEqual(later["device_loss_reports"], 0)
+
+    def test_archive_with_system_messages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            stem = "issue-2026-12-20_21-08_sample-kernel"
+            args = argparse.Namespace(local=folder, archive=stem + ".zip")
+            with zipfile.ZipFile(folder / args.archive, "w") as archive:
+                for i, suffix in enumerate(("-start", "-crash", "-earlier", ""), 1):
+                    archive.writestr(stem + suffix + ".log", ID + rec(i, "tick"))
+                archive.writestr(stem + "-kernel.log", "unrelated system data\n")
+                archive.writestr(stem + "-kernel-earlier.log", "other messages\n")
+            slot, identity, records = PROBE["snapshot"](args)
+            self.assertIsNone(slot)
+            self.assertEqual(identity, ID.strip())
+            self.assertEqual(sorted(records), [1, 2, 3, 4])
+
     def test_server_objects_and_klog(self):
         lock = "wait timed out in thread 00c0, blocked by 00d4, retrying"
         sample = "wine-ps5: objects tid4=" + "." * 52

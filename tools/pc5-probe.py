@@ -66,6 +66,8 @@ OBJECT_KINDS = dict(zip("QWIEMSTPDKFOZX", ("message", "message_set", "completion
                                            "other", "no_objects", "mixed")))
 OBJECTS = re.compile(rb"wine-ps5: objects tid4=([.qwiemstpdkfozx]{1,256})(?=\s|$)", re.I)
 DIALOG = re.compile(rb"wine-ps5: dialog tid=([\da-fA-F]{4,8}) width=(\d{1,5}) height=(\d{1,5}) desktop=(\d{1,5})x(\d{1,5})\b")
+SPARSE_FAILURE = re.compile(rb"radv/ps5: sparse (bind|unbind) of (\d{1,20}) bytes at \S+ failed\b")
+DEVICE_LOSS = re.compile(rb"err:vkd3d-proton:[^\r\n]*, vr -4\.\r?$")
 
 
 def kernel_summary(data, pid):
@@ -175,9 +177,12 @@ def snapshot(args):
             raise ValueError("Архив PC5 не найден")
         try:
             with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+                # 2.7 includes kernel messages without the PW_REPORT header.
+                # Use the exact archive stem so a profile ending in "-kernel" still works.
+                kernel = {args.archive[:-4] + tail for tail in ("-kernel.log", "-kernel-earlier.log")}
                 parts = [i for i in archive.infolist() if i.filename.endswith(".log")
-                         and "/" not in i.filename and "\\" not in i.filename]
-                if not 1 <= len(parts) <= 3 or sum(i.file_size for i in parts) > MAX_BYTES * 3:
+                         and i.filename not in kernel and "/" not in i.filename and "\\" not in i.filename]
+                if not 1 <= len(parts) <= 4 or sum(i.file_size for i in parts) > MAX_BYTES * 3:
                     raise ValueError("Некорректный набор частей журнала PC5")
                 identity, records = merge([archive.read(i) for i in parts])
         except (zipfile.BadZipFile, EOFError, RuntimeError) as exc:
@@ -258,6 +263,9 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     park = base.get("park")
     objects = base.get("objects")
     dialogs = []
+    sparse = []
+    device_loss = base.get("device_loss")
+    loss_reports = 0
     blocked, faults, terminating = [], [], []
     post_frames = post_ns = 0
     last_hud = base.get("last_hud", -1)
@@ -318,6 +326,30 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             continue
         if PERF["OOM"].search(line):
             oom += 1
+        if b"err:vkd3d-proton:" in line and DEVICE_LOSS.search(line):
+            loss_reports += 1
+            if device_loss is None:
+                device_loss = dict(seq=n, t=round(tick / NS, 6),
+                                   sparse=b"Failed to perform sparse binding," in line)
+        if b"radv/ps5: sparse " in line or b"radv/ps5: map fixed " in line:
+            event = None
+            if failure := SPARSE_FAILURE.search(line):
+                event = dict(op=failure[1].decode(), bytes=int(failure[2]))
+            elif b"radv/ps5: sparse split mapped " in line:
+                event = dict(op="mapped")
+            elif b"radv/ps5: sparse source " in line:
+                event = dict(op="source")
+            elif b"radv/ps5: sparse partial " in line:
+                event = dict(op="partial")
+            elif b"radv/ps5: map fixed " in line:
+                event = dict(op="map_error")
+            if event:
+                # Keep only numeric fields. Drop addresses and unrelated messages.
+                keys = (b"bytes", b"block", b"blocks", b"offset", b"pieces", b"source_bytes",
+                        b"direct", b"flexible", b"mapped", b"rc", b"misplaced", b"cleanup", b"src", b"dst")
+                event.update({k.decode(): int(v, 16 if v.startswith(b"0x") else 10)
+                              for k, v in NUMBER.findall(line) if k in keys})
+                sparse.append(dict(seq=n, t=round(tick / NS, 6), **event))
         if b"[ScePthread/System] Internal Memory is running out" in line:
             exhaustion.append(dict(seq=n, t=round(tick / NS, 6)))
         if b"wait timed out in thread " in line:
@@ -440,6 +472,10 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         report.update(blocked=blocked[-6:])
     if dialogs:
         report.update(dialogs=dialogs[-6:])
+    if sparse:
+        report.update(sparse_events=sparse[-12:])
+    if device_loss:
+        report.update(first_device_loss=device_loss, device_loss_reports=loss_reports)
     if faults:
         report.update(page_failures=faults[-8:])
     if terminating:
@@ -491,7 +527,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     report["deltas"] = {k: delta(k, v) for k, v in counters.items() if len(v) >= 2}
     state = {k: v[-1] for k, v in counters.items() if v}
     state.update(last_tick=last_tick, last_hud=last_hud, first_failure=first_failure,
-                 pending_hw=pending_hw, pacing=pacing, streak=streak, park=park, objects=objects)
+                 pending_hw=pending_hw, pacing=pacing, streak=streak, park=park, objects=objects,
+                 device_loss=device_loss)
     return report, state
 
 
