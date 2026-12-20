@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 01:00:00 +0700
+Subject: [PATCH] PC5: replace cold pages on mandatory faults and transfer direct offsets under the DMEM lock
+
+Keep a physical reserve even without the diagnostic poller. Distinguish
+native pool exhaustion from corruption, I/O and publication failures.
+When the reserve runs out, transfer ownership after revocation and
+capture instead of racing unrelated GPU allocations for the freed page.
+---
+diff --git a/wine/patches/1243-pc5-fault-replacement.patch b/wine/patches/1243-pc5-fault-replacement.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1243-pc5-fault-replacement.patch
+@@ -0,0 +1,195 @@
++Subject: [PATCH] ntdll: reclaim on a mandatory private fault under direct memory pressure
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -446,6 +446,8 @@
++ } ps5_page_loss[8];
++ static unsigned int ps5_lost_pages;
++ 
+++static void ps5_report_exchange(void);
+++
++ static void ps5_report_page_loss(void)
++ {
++     unsigned int i;
++@@ -472,6 +474,7 @@
++         ps5_report_wait_stats();
++         ps5_report_server_objects();
++         ps5_report_page_loss();
+++        ps5_report_exchange();
++     }
++ #endif
++     for (i = 0; out && i < count && i < VM_STAT_COUNT; i++)
++@@ -3815,6 +3818,21 @@
++     if (ps5_recent_count < PS5_RECENT) ++ps5_recent_count;
++     else ps5_recent_head = (ps5_recent_head + 1) & (PS5_RECENT - 1);
++ }
+++/* Written by the VM owner. Report outside fault handling, also at exit. */
+++static unsigned int ps5_exchange_zero, ps5_exchange_restore, ps5_exchange_failed, ps5_exchange_pages;
+++
+++static void ps5_report_exchange(void)
+++{
+++    extern void __wine_ps5_fault_report(void);
+++    unsigned int zero = __atomic_load_n( &ps5_exchange_zero, __ATOMIC_RELAXED );
+++    unsigned int restore = __atomic_load_n( &ps5_exchange_restore, __ATOMIC_RELAXED );
+++    unsigned int failed = __atomic_load_n( &ps5_exchange_failed, __ATOMIC_RELAXED );
+++    __wine_ps5_fault_report();
+++    if (zero || restore || failed)
+++        fprintf( stderr, "wine-ps5: exchange zero=%u restore=%u failed=%u saved=%u\n", zero, restore,
+++                 failed, __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) );
+++}
+++
++ static ULONG64 ps5_out, ps5_in, ps5_scanned, ps5_fault_errors;
++ static SIZE_T ps5_peak_gpu, ps5_cpu_window, ps5_next_check, ps5_goal;
++ static unsigned int ps5_cooldown, ps5_bad_passes;
++@@ -3836,15 +3854,16 @@
++ 
++ static int ps5_readback( char *page, unsigned char *entry )
++ {
+++    int rc;
++     if (ps5_walking) return -1;
++     ps5_walking = 1;
++-    if (__wine_ps5_load_rw( page ))
++-    {
++-        ++ps5_fault_errors;
++-        ps5_walking = 0;
++-        return -1;
++-    }
+++    rc = __wine_ps5_load_rw( page );
++     ps5_walking = 0;
+++    if (rc)
+++    {
+++        if (rc != -ENOMEM) ++ps5_fault_errors;
+++        return rc;
+++    }
++     *entry = PS5_ZERO_HOT;
++     ps5_protect_refault( page );
++     ++ps5_in;
++@@ -4032,6 +4051,8 @@
++     {
++         extern void __wine_ps5_fault_drain(void);
++         __wine_ps5_fault_drain();
+++        ps5_report_page_loss();
+++        ps5_report_exchange();
++     }
++ }
++ 
++@@ -4065,6 +4086,13 @@
++         ps5_idle_debt = 0;
++         ps5_idle_available = __wine_ps5_pool_available( ps5_peak_gpu + ((SIZE_T)2 << 30), &pool, NULL );
++         if (!pool) goto unlock;
+++        /* The release build never calls the trace-only memory_stats loop.
+++         * Use the existing physical sample for the real fault reserve. */
+++        if (ps5_idle_available >= pool / 64)
+++        {
+++            extern void __wine_ps5_fault_refill(void);
+++            __wine_ps5_fault_refill();
+++        }
++         /* A temporary allocation replaces its predecessor after overlap.
++          * Hold a burst margin, and keep the observed peak long enough to
++          * bridge a quiet interval between scene changes. */
++@@ -4133,6 +4161,7 @@
++     pthread_mutex_unlock( &ps5_pulse_gate );
++     if (log)
++     {
+++        ps5_report_exchange();
++         fprintf( stderr, "wine-ps5: UMA pace commit_kib=%llu closed_kib=%llu service_us=%llu skipped=%llu\n",
++                  (unsigned long long)commit_kib, (unsigned long long)closed_kib,
++                  (unsigned long long)service_us, (unsigned long long)skipped );
++@@ -4469,7 +4498,8 @@
++     {
++         UINT_PTR va = (UINT_PTR)page;
++         UINT_PTR *slot = &ps5_retry_tags[(va >> 14) & 4095];
++-        if (ps5_readback( page, entry )) return -1;
+++        backing = ps5_readback( page, entry );
+++        if (backing) return backing;
++         *slot = va | ((*slot + 1) & 0x3fff);
++         return 0;
++     }
++@@ -4484,9 +4514,9 @@
++     {
++         ps5_touch_pages = 1;
++         ps5_touch_left = 32;
++-        if (bytes == host_page_size) return -1;
+++        if (bytes == host_page_size) return backing;
++         bytes = host_page_size;
++-        if ((backing = __wine_ps5_zero_commit( page, bytes )) < 0) return -1;
+++        if ((backing = __wine_ps5_zero_commit( page, bytes )) < 0) return backing;
++     }
++     if (backing > 0)
++     {
++@@ -4519,6 +4549,65 @@
++     }
++     zero_filled += bytes;
++     return 0;
+++}
+++
+++static inline void ps5_fault_count( unsigned int *counter, unsigned int n )
+++{
+++    __atomic_store_n( counter, __atomic_load_n( counter, __ATOMIC_RELAXED ) + n, __ATOMIC_RELAXED );
+++}
+++
+++/* Only demand faults may replace another resident page. Range preparation
+++ * must never evict the prefix it has just validated. The first attempt has
+++ * already tried a single page, flexible backing if legal, and the reserve.
+++ * Only an explicit native allocation shortage permits replacement. */
+++static int __attribute__((cold, noinline)) ps5_fault_replace( char *page )
+++{
+++    extern void __wine_ps5_fault_recycle( int enable );
+++    unsigned int n, scanned, taken = 0;
+++    ULONG64 start, now, errors;
+++    BOOL restoring;
+++    int rc = -ENOMEM;
+++    if (ps5_walking || __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return rc;
+++    restoring = !ps5_zero_pending( page );
+++    start = ps5_uma_now();
+++    /* The VM lock excludes other owners of the history and the store.
+++     * Clean file blocks cost no write. A racing allocation may still
+++     * consume them, so retry exactly once before reserving a victim. */
+++    if (__wine_ps5_file_emergency( host_page_size ))
+++    {
+++        rc = ps5_zero_fill( page, host_page_size );
+++        if (rc != -ENOMEM) goto done;
+++    }
+++    errors = ps5_fault_errors;
+++    __wine_ps5_fault_recycle( 1 );
+++    /* A stale address costs a lookup, not an I/O. Bound scans, batch
+++     * size and retries even with a full store or a broken clock. A
+++     * started I/O must retain its authoritative snapshot until complete. */
+++    for (n = 0; n < 256; ++n)
+++    {
+++        taken = ps5_take_batch( restoring || ps5_slow_streak ? 1 : 4, 0, &scanned, TRUE );
+++        if (taken || !scanned || errors != ps5_fault_errors || !start) break;
+++        now = ps5_uma_now();
+++        if (now < start || now - start >= 4000000 ||
+++            __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
+++    }
+++    __wine_ps5_fault_recycle( 0 );
+++    if (taken)
+++    {
+++        ps5_fault_count( &ps5_exchange_pages, taken );
+++        rc = ps5_zero_fill( page, host_page_size );
+++    }
+++done:
+++    if (rc) ps5_fault_count( &ps5_exchange_failed, 1 );
+++    else if (restoring) ps5_fault_count( &ps5_exchange_restore, 1 );
+++    else ps5_fault_count( &ps5_exchange_zero, 1 );
+++    return rc;
+++}
+++
+++static inline int ps5_fault_fill( char *page, SIZE_T limit )
+++{
+++    int rc = ps5_zero_fill( page, limit );
+++    return rc == -ENOMEM ? ps5_fault_replace( page ) : rc;
++ }
++ 
++ /* A peer can publish before this fault obtains virtual_mutex. Retry
++@@ -7508,7 +7597,7 @@
++         {
++             int saved_errno = errno;
++             data->zero_retry_page = NULL;
++-            ret = ps5_zero_fill( page, min( (SIZE_T)0x40000, (SIZE_T)((char *)view->base + view->size - page) ) )
+++            ret = ps5_fault_fill( page, min( (SIZE_T)0x40000, (SIZE_T)((char *)view->base + view->size - page) ) )
++                   ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
++             if (ret && ps5_lost_pages < ARRAY_SIZE(ps5_page_loss))
++             {
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ #include "pw_wine_dmem.h"
+ #include <string.h>
++#include <errno.h>
+ 
+ enum { READ_WRITE = PW_WINE_DMEM_READ | PW_WINE_DMEM_WRITE };
+ 
+@@ -641,7 +642,11 @@
+         status = -5;
+         goto done;
+     }
+-    if (publish(address, bytes, contents, &offset, &d->stats)) goto done;
++    int rc = publish(address, bytes, contents, &offset, &d->stats);
++    if (rc) {
++        if (rc == -ENOMEM) status = -ENOMEM;
++        goto done;
++    }
+     /* publish maps the validated gap and updates statistics only. */
+     add_run_at(d, (PwWineDmemRun){address, bytes, offset}, i);
+     /* The kernel zeroes a flexible anonymous page at publication.
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -300,8 +300,11 @@
+ static int pc5_restore_private(uintptr_t addr, unsigned kind)
+ {
+     const unsigned char *buf = pc5_store_load(addr);
+-    if (!buf || (kind == PC5_KIND_RW ? __wine_ps5_restore_commit((void *)addr, buf, PC5_CODEC_BYTES)
+-                                     : __wine_ps5_closed_restore((void *)addr, buf))) {
++    int rc = !buf ? -1 : kind == PC5_KIND_RW ? __wine_ps5_restore_commit((void *)addr, buf, PC5_CODEC_BYTES)
++                                             : __wine_ps5_closed_restore((void *)addr, buf);
++    if (rc) {
++        /* A failed publication has not consumed the saved record. */
++        if (rc == -ENOMEM) return rc;
+         PRIVATE_TICK(private_errors);
+         return -1;
+     }
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -801,9 +801,31 @@
+ static struct {
+     int64_t offsets[FAULT_PAGES];
+     unsigned count, closing, used_zero, used_load, missed, flexible;
++    unsigned credit;
+ } fault_bank;
+ 
++/* Set and cleared only by the VM owner during a replacement pass.
++ * Only that owner calls spill_page. Offsets and credit are protected
++ * by the DMEM lock, including during concurrent reserve servicing. */
++static int fault_recycling;
++void __wine_ps5_fault_recycle(int enable);
++void __wine_ps5_fault_recycle(int enable)
++{
++    fault_recycling = enable;
++}
++
+ extern int pw_wine_dmem_try_service(PwWineDmem *, void (*)(PwWineDmemStats *));
++/* Called outside the fault handler and outside both locks. Never query
++ * the kernel or walk mappings just to report the reserve. */
++void __wine_ps5_fault_report(void);
++void __wine_ps5_fault_report(void)
++{
++    zero_report();
++    fprintf(stderr, "wine-ps5: fault_bank reserve_kib=%u drawn_zero=%u drawn_load=%u empty=%u flex_zero=%u\n",
++            CACHE_GET(fault_bank.count) * (PAGE >> 10), CACHE_GET(fault_bank.used_zero),
++            CACHE_GET(fault_bank.used_load), CACHE_GET(fault_bank.missed), CACHE_GET(fault_bank.flexible));
++}
++
+ void __wine_ps5_fault_refill(void);
+ void __wine_ps5_fault_drain(void);
+ 
+@@ -824,6 +846,7 @@
+ static void fault_drain_locked(PwWineDmemStats *stats)
+ {
+     unsigned n = CACHE_GET(fault_bank.count);
++    fault_bank.credit = 0;
+     while (n) {
+         if (sceKernelReleaseDirectMemory(fault_bank.offsets[n - 1], PAGE)) break;
+         ++stats->releases;
+@@ -857,6 +880,7 @@
+         return 0;
+     }
+     *offset = fault_bank.offsets[n - 1];
++    if (fault_bank.credit) --fault_bank.credit;
+     __atomic_store_n(&fault_bank.count, n - 1, __ATOMIC_RELAXED);
+     __atomic_store_n(counter, CACHE_GET(*counter) + 1, __ATOMIC_RELAXED);
+     return 1;
+@@ -1046,6 +1070,10 @@
+     void *alias = NULL, *dst = (void *)address;
+     int rc, protection = map_protection;
+     if (zero_pending.bytes && zero_cleanup(stats)) return -1;
++    /* Replacements already own an offset. Skip both the allocator and
++     * its error path until that many single-page requests are served. */
++    if (!closed && bytes == PAGE && fault_bank.credit && fault_draw(offset, contents != NULL))
++        goto acquired;
+     rc = sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset);
+     if (rc) {
+         zero_note(ZERO_ALLOC, address, bytes, protection, rc);
+@@ -1068,8 +1096,9 @@
+             }
+         }
+ #endif
+-        if (!fault_draw(offset, contents != NULL)) return -1;
++        if (!fault_draw(offset, contents != NULL)) return -ENOMEM;
+     } else stats->allocations++;
++acquired:
+     zero_pending.offset = *offset;
+     zero_pending.bytes = bytes;
+     zero_pending.address = address;
+@@ -1147,7 +1176,7 @@
+     if (result <= -2 && result >= -5)
+         zero_note((enum zero_stage)(-result - 1), va, bytes, 0, result);
+     errno = saved;
+-    return result < 0 ? -1 : result;
++    return result == -ENOMEM ? result : result < 0 ? -1 : result;
+ }
+ 
+ int __wine_ps5_zero_commit(void *addr, size_t bytes)
+@@ -1194,6 +1223,17 @@
+         return -1;
+     }
+     memcpy(contents, alias, PAGE);
++    if (fault_recycling && !CACHE_GET(fault_bank.closing)) {
++        unsigned n = CACHE_GET(fault_bank.count);
++        if (n < FAULT_PAGES && !sceKernelMunmap(alias, PAGE)) {
++            /* No live alias remains. Do not release to the global pool
++             * between a successful capture and its faulting replacement. */
++            fault_bank.offsets[n] = offset;
++            ++fault_bank.credit;
++            __atomic_store_n(&fault_bank.count, n + 1, __ATOMIC_RELAXED);
++            return 0;
++        }
++    }
+     zero_pending.alias = alias;
+     zero_pending.bytes = PAGE;
+     zero_pending.offset = offset;

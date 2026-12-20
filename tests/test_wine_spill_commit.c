@@ -14,7 +14,7 @@ enum { BANK_PAGES = 64, PAGES = BANK_PAGES + 8, RAW_BYTES = (PAGES + 1) * PAGE }
 enum { OK = 0, ALIAS_FAIL, RESERVE_FAIL, UNMAP_FAIL, RELEASE_FAIL, TARGET_FAIL };
 static unsigned char occupied[PAGES], snapshot[PAGE], *base, *alias;
 static int physical, fault, pages, late_store, discard, allocation_error;
-static unsigned closed_maps, probes;
+static unsigned closed_maps, probes, allocation_calls;
 static size_t flex_available;
 static int flex_query_error;
 
@@ -39,6 +39,7 @@ int sceKernelReserveVirtualRange(void **p, size_t bytes, int flags, size_t align
 int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, int64_t *offset)
 {
     assert(dmem.lock && alignment == PAGE && type == MEMORY_TYPE && !alias);
+    ++allocation_calls;
     if (allocation_error) return allocation_error;
     unsigned n = bytes / PAGE;
     for (unsigned i = 0, run = 0; i < PAGES; ++i) {
@@ -138,19 +139,19 @@ static void test_flex_gates(void)
     assert(!fault_bank.count && !pages && !dmem.run_count);
     allocation_error = (int)0x8002000c;
     flex_available = minimum;
-    assert(!dmem.map_gap && __wine_ps5_zero_commit(base, PAGE) == -1);
+    assert(!dmem.map_gap && __wine_ps5_zero_commit(base, PAGE) == -ENOMEM);
     dmem.map_gap = reject_gap;
-    assert(__wine_ps5_zero_commit(base, PAGE) == -1);
+    assert(__wine_ps5_zero_commit(base, PAGE) == -ENOMEM);
     dmem.map_gap = map_flexible_gap;
     flex_query_error = -1;
-    assert(__wine_ps5_zero_commit(base, PAGE) == -1);
+    assert(__wine_ps5_zero_commit(base, PAGE) == -ENOMEM);
     flex_query_error = 0;
     flex_available = minimum - 1;
-    assert(__wine_ps5_zero_commit(base, PAGE) == -1);
+    assert(__wine_ps5_zero_commit(base, PAGE) == -ENOMEM);
     flex_available = minimum;
     assert(__wine_ps5_zero_commit(base, 2 * PAGE) == -1);
     assert(__wine_ps5_closed_restore(base, snapshot) == -1);
-    assert(__wine_ps5_restore_commit(base, snapshot, PAGE) == -1);
+    assert(__wine_ps5_restore_commit(base, snapshot, PAGE) == -ENOMEM);
     allocation_error = (int)0x8002000d;
     assert(__wine_ps5_zero_commit(base, PAGE) == -1);
     assert(!dmem.run_count && !dmem.stats.backed_bytes && !pages && !alias && !zero_pending.bytes);
@@ -209,6 +210,42 @@ static void test_flex_burst(void)
     puts("Wine first touch: 67 flexible pages, direct boundaries, partial release and intact reserve passed");
 }
 
+static void test_offset_exchange(void)
+{
+    assert(!fault_bank.count && !pages && !dmem.run_count && !pc5_store_active());
+    assert(!__wine_ps5_zero_commit(base, PAGE));
+    unsigned char *old = base, *next = base + PAGE;
+    memset(old, 0x6a, PAGE);
+    allocation_error = (int)0x80020023;
+    assert(__wine_ps5_zero_commit(next, PAGE) == -ENOMEM);
+    const unsigned before = allocation_calls;
+    for (unsigned pass = 0; pass < 1025; ++pass) {
+        __wine_ps5_fault_recycle(1);
+        assert(!__wine_ps5_save_rw(old));
+        __wine_ps5_fault_recycle(0);
+        assert(!alias && !zero_pending.bytes && !dmem.run_count);
+        assert(pages == 1 && fault_bank.count == 1 && fault_bank.credit == 1);
+        if (!pass) {
+            assert(!__wine_ps5_zero_commit(next, PAGE));
+            for (int i = 0; i < PAGE; ++i) assert(!next[i]);
+            memset(next, 0x53, PAGE);
+        } else {
+            assert(!__wine_ps5_load_rw(next));
+            for (int i = 0; i < PAGE; ++i) assert(next[i] == (next == base ? 0x6a : 0x53));
+        }
+        assert(pc5_store_active() == 1 && pages == 1 && dmem.stats.backed_bytes == PAGE);
+        assert(!fault_bank.count && !fault_bank.credit && allocation_calls == before);
+        unsigned char *tmp = next;
+        next = old;
+        old = tmp;
+    }
+    assert(!__wine_ps5_drop_rw(next));
+    allocation_error = 0;
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, 2 * PAGE, 0));
+    assert(!pc5_store_active() && !dmem.run_count && !pages && !alias);
+    puts("1025 page exchanges with a single physical page and no new kernel allocations passed");
+}
+
 static void test_fault_bank(void)
 {
     const int again = (int)0x80020023, no_memory = (int)0x8002000c;
@@ -244,7 +281,7 @@ static void test_fault_bank(void)
         for (int j = 0; j < PAGE; ++j) assert(!p[j]);
         memset(p, i + 1, PAGE);
     }
-    assert(__wine_ps5_zero_commit(last, PAGE) == -1);
+    assert(__wine_ps5_zero_commit(last, PAGE) == -ENOMEM);
     assert(!pw_wine_dmem_backed(&dmem, (uintptr_t)last, PAGE));
     __wine_ps5_fault_refill();
     assert(!fault_bank.count && pages == BANK_PAGES && dmem.stats.backed_bytes == BANK_PAGES * PAGE);
@@ -257,7 +294,7 @@ static void test_fault_bank(void)
     for (int j = 0; j < PAGE; ++j) snapshot[j] = (unsigned char)(j * 31 + 17);
     memcpy(base, snapshot, PAGE);
     assert(!__wine_ps5_save_rw(base));
-    assert(__wine_ps5_load_rw(base) == -1 && pc5_store_active() == 1);
+    assert(__wine_ps5_load_rw(base) == -ENOMEM && pc5_store_active() == 1);
     allocation_error = 0;
     __wine_ps5_fault_refill();
     assert(fault_bank.count == 8 && pages == BANK_PAGES - 1 + 8);
@@ -388,6 +425,7 @@ int main(int argc, char **argv)
     assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, 8 * PAGE, 0));
     assert(!pages && !alias && !dmem.run_count && !dmem.stats.backed_bytes);
     test_flex_gates();
+    test_offset_exchange();
     test_fault_bank();
     assert(!munmap(raw, RAW_BYTES) && !close(physical));
     puts("Wine private spill passed final store, split, delayed cleanup, 100 cycles and fault bank recovery");

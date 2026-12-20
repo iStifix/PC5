@@ -64,6 +64,15 @@ SIZE_T __wine_ps5_pool_recount(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
 static unsigned pressure_callbacks, drained;
 static SIZE_T clean_credit;
 void __wine_ps5_fault_drain(void) { ++drained; }
+static unsigned refill_calls, recycling;
+static void ps5_report_page_loss(void) {}
+void __wine_ps5_fault_report(void) {}
+void __wine_ps5_fault_refill(void) { ++refill_calls; }
+void __wine_ps5_fault_recycle(int enable)
+{
+    assert(recycling != (unsigned)enable);
+    recycling = enable;
+}
 SIZE_T __wine_ps5_file_gpu_pressure(SIZE_T bytes, SIZE_T available)
 {
     assert(available < bytes + (64u << 20));
@@ -114,7 +123,8 @@ int __wine_ps5_load_rw(void *p)
 {
     unsigned i = index_for(p);
     assert(!live[i] && was_saved[i]);
-    if (io_error || !budget) return -1;
+    if (io_error) return -1;
+    if (!budget) return -ENOMEM;
     contents[i] = stored[i];
     was_saved[i] = 0;
     live[i] = 1;
@@ -195,6 +205,7 @@ int __wine_ps5_zero_commit(void *p, size_t n)
         contents[i] = 0;
         return 1;
     }
+    if (!budget && pages == 1) return -ENOMEM;
     if (pages > budget || pages > max_pages) return -1;
     budget -= pages;
     while (pages--) {
@@ -392,7 +403,7 @@ static void test_quiet_interval(struct file_view *view)
     assert(batches == before + 1);
     batch_error = 0;
     ps5_private_stop();
-    assert(drained == 1);
+    assert(drained == 1 && refill_calls);
     model_clock += 4000000000ULL;
     __wine_ps5_private_pulse();
     assert(batches == before + 1);
@@ -648,6 +659,52 @@ static void test_vm_service_time(void)
     puts("Wine pressure: shared service budget, active and idle ceilings passed");
 }
 
+static void test_fault_replacement(void)
+{
+    const size_t p = host_page_size;
+    char *fresh = start + (PAGES - 1) * p;
+    ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+    ps5_slow_streak = 0;
+    set_page_vprot(start, LENGTH, PS5_ZERO_RW);
+    host_prot_record(start, LENGTH, PS5_ZERO_READY);
+    assert(ps5_prepare_io(start, p));
+    host_prot_record(fresh, p, PS5_ZERO_PENDING);
+    live[PAGES - 1] = 0;
+    budget = 0;
+    clean_pool = 0;
+    model_clock = 1000000000;
+    for (unsigned i = 0; i < 4097; ++i) ps5_queue_page(start);
+    for (unsigned i = 1; i < PAGES - 1; ++i) {
+        contents[i] = (unsigned char)(i * 7);
+        ps5_queue_page(start + i * p);
+    }
+    /* Host range preparation must never recycle its own prefix. */
+    unsigned depth = ps5_depth;
+    assert(!__wine_ps5_prepare_host_access(fresh, p) && ps5_depth == depth);
+    assert(!ps5_fault_fill(fresh, p) && live[PAGES - 1] && !contents[PAGES - 1]);
+    assert(ps5_exchange_zero == 1 && ps5_exchange_pages == 4 && budget == 3);
+    assert(live[0] && !was_saved[0] && was_saved[1] && was_saved[4] && live[5]);
+    budget = 0;
+    depth = ps5_depth;
+    io_error = 1;
+    assert(ps5_fault_fill(start + p, p) == -1 && was_saved[1] && ps5_depth == depth);
+    io_error = 0;
+    assert(!ps5_fault_fill(start + p, p) && live[1] && contents[1] == 7);
+    assert(ps5_exchange_restore == 1 && ps5_exchange_pages == 5 && was_saved[5] && !budget);
+    ps5_head = ps5_depth = 0;
+    for (unsigned i = 0; i < 70000; ++i) ps5_queue_page(start);
+    assert(ps5_fault_fill(start + 2 * p, p) == -ENOMEM && was_saved[2]);
+    assert(ps5_exchange_failed == 1 && ps5_depth == 70000 - 65536);
+    assert(!recycling && !batch_open && !ps5_walking);
+    budget = PAGES;
+    for (unsigned i = 1; i < PAGES - 1; ++i) {
+        if (was_saved[i]) assert(!ps5_fault_fill(start + i * p, p));
+        assert(live[i] && contents[i] == (unsigned char)(i * 7));
+    }
+    model_clock = 0;
+    puts("Fault replacement passed pinned hints, zero, restore, I/O failure and bounded stale scans");
+}
+
 int main(void)
 {
     struct file_view view = {VPROT_READ | VPROT_WRITE, TRUE, start, LENGTH};
@@ -862,6 +919,7 @@ int main(void)
     for (unsigned i = 0; i < 4097; ++i) ps5_queue_page(start + 7 * page);
     ps5_private_commit_pressure(page);
     assert(ps5_cooldown == cool - page);
+    test_fault_replacement();
     test_shared_pool_bursts(&view);
     test_refault_isolation();
     test_verified_recovery();
