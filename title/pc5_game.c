@@ -3265,10 +3265,13 @@ int pc5_game_overlay_sample(Pc5GameSession *game, uint64_t now_ms, PwPc5HudStats
     unsigned cpus = 0;
 
     if (!lines || (game->stats_at && now_ms - game->stats_at < 1000)) return 0;
-    /* The CPU: the console's own count of all its CPUs' work when it gives one, else the
-     * game's process (its share of every CPU). The console's is kept for the log even
-     * with the CPU line off. */
-    if (game->ops.cpu_ticks) {
+    /* Trace builds keep CPU and thread samples for the log even when the
+     * line is hidden. Release needs neither probe for the other HUD lines. */
+    int sample_cpu = (lines & PW_PC5_HUD_CPU) != 0;
+#if defined(PC5_TRACE) && PC5_TRACE
+    sample_cpu = 1;
+#endif
+    if (sample_cpu && game->ops.cpu_ticks) {
         (void)console_cpu(game, &s.cpu_percent, &s.cpu_top_percent);
         console = game->stats_cpus != 0;   /* the console gave its counts (two are needed for a number) */
         cpus = game->stats_cpus;
@@ -3277,7 +3280,8 @@ int pc5_game_overlay_sample(Pc5GameSession *game, uint64_t now_ms, PwPc5HudStats
         uint64_t cpu = game->ops.cpu_time_us();
         cpus = game->ops.cpu_count ? game->ops.cpu_count() : 1;
         /* from the second time on: the CPU time since, of every CPU's */
-        if (game->stats_at && now_ms > game->stats_at && cpu >= game->stats_cpu_us && cpus) {
+        if ((game->stats.lines & PW_PC5_HUD_CPU) && game->stats_at && now_ms > game->stats_at &&
+            cpu >= game->stats_cpu_us && cpus) {
             uint64_t whole = (now_ms - game->stats_at) * 1000u * cpus;
             uint64_t percent = ((cpu - game->stats_cpu_us) * 100u + whole / 2) / whole;
             s.cpu_percent = percent > 100 ? 100 : (int)percent;
@@ -3297,12 +3301,16 @@ int pc5_game_overlay_sample(Pc5GameSession *game, uint64_t now_ms, PwPc5HudStats
     /* once, for the log: what the console answered */
     if (!game->stats_logged) {
         say(game, "PC5 overlay lines=%#x cpus=%u cpu_from=%s cpu_temp=%d rc=%#x soc_temp=%d rc=%#x memory=%lluM/%lluM rc=%#x",
-            lines, cpus, console ? "console" : "game", s.cpu_celsius, (unsigned)cpu_rc, s.soc_celsius, (unsigned)soc_rc,
+            lines, cpus, console ? "console" : cpus ? "game" : "off", s.cpu_celsius, (unsigned)cpu_rc, s.soc_celsius, (unsigned)soc_rc,
             (unsigned long long)(s.memory_used >> 20), (unsigned long long)(s.memory_total >> 20),
             (unsigned)memory_rc);
         game->stats_logged = 1;
     }
-    busiest_threads(game, now_ms);
+    if (sample_cpu) busiest_threads(game, now_ms);
+    else {
+        game->stats_cpus = game->stats_thread_count = 0;
+        game->stats_threads_at = 0;
+    }
     game->stats_at = now_ms;
     game->stats = s;
     *stats = s;

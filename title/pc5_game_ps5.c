@@ -160,10 +160,19 @@ static unsigned cpu_count(void)
 static unsigned cpu_ticks(uint64_t *busy, uint64_t *total, unsigned most)
 {
     enum { STATES = 5, IDLE = 4, MOST = 64 };
+    /* The title's HUD loop is the only reader. Remember access denial per
+     * counter for this process, without silencing transient failures. */
+    static int denied;
+    if (denied) return 0;
     long times[MOST * STATES];
     size_t length = sizeof(times);
 
-    if (sysctlbyname("kern.cp_times", times, &length, NULL, 0) || length < sizeof(long) * STATES) return 0;
+    if (sysctlbyname("kern.cp_times", times, &length, NULL, 0)) {
+        const int error = errno;
+        if (error == EPERM || error == EACCES) denied = 1;
+        return 0;
+    }
+    if (length < sizeof(long) * STATES) return 0;
     unsigned count = (unsigned)(length / (sizeof(long) * STATES));
     if (count > most) count = most;
     for (unsigned i = 0; i < count; i++) {
@@ -204,7 +213,8 @@ int pc5_kmsg_read(Pc5Buf *out)
 static unsigned thread_times(Pc5ThreadTime *out, unsigned most)
 {
     static uint8_t buffer[PC5_THREADS_MOST * 2048];
-    static int noted;
+    static int noted, denied;
+    if (denied) return 0;
     const size_t need_tid = offsetof(struct kinfo_proc, ki_tid) + sizeof(lwpid_t),
                  need_name = offsetof(struct kinfo_proc, ki_tdname) + sizeof(((struct kinfo_proc *)0)->ki_tdname),
                  need_cpu = offsetof(struct kinfo_proc, ki_lastcpu) + sizeof(int),
@@ -214,6 +224,7 @@ static unsigned thread_times(Pc5ThreadTime *out, unsigned most)
     int rc = sysctl(mib, 4, buffer, &length, NULL, 0), error = rc ? errno : 0, size = 0;
     char line[200];
 
+    if (error == EPERM || error == EACCES) denied = 1;
     if (length >= sizeof(int)) memcpy(&size, buffer, sizeof(int));
     /* more threads than room: the first ones, as many as fit (ENOMEM) */
     if ((rc && error != ENOMEM) || size < (int)need || (size_t)size > length) {
