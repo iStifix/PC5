@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: continue recovery only while the shared pool is growing
+
+Recheck free pages before committing another time slice. Use the last
+net physical gain to pace the next sample. Keep a hard stop across
+slices, release the VM between batches and never wait on a GPU queue.
+Let cheap, dense batches grow only during a verified shortfall.
+---
+diff --git a/wine/patches/1249-pc5-measured-recovery.patch b/wine/patches/1249-pc5-measured-recovery.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1249-pc5-measured-recovery.patch
+@@ -0,0 +1,124 @@
++Subject: [PATCH] ntdll: continue recovery only while the shared pool is growing
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4476,6 +4476,23 @@
++ 
++ extern SIZE_T __wine_ps5_file_emergency( SIZE_T requested );
++ 
+++/* Rate-based interval for the next native sample. A healthy slope
+++ * near the goal needs only a short pass. An optimistic estimate is
+++ * harmless because the next decision requires another physical sample.
+++ * Do the arithmetic in host pages, with the request capped at 64 GiB.
+++ * Only the slow path after an actual driver refusal enters here. */
+++static ULONG64 ps5_recovery_slice( SIZE_T need, SIZE_T gain, ULONG64 elapsed )
+++{
+++    ULONG64 pages = (need + host_page_size - 1) / host_page_size;
+++    ULONG64 released = gain / host_page_size;
+++    ULONG64 predicted;
+++    if (!released || !elapsed || elapsed >= 1500000000) return 192000000;
+++    predicted = (elapsed * pages) / released;
+++    if (predicted >= 128000000) return 192000000;
+++    predicted += predicted / 2;
+++    return predicted < 16000000 ? 16000000 : predicted;
+++}
+++
++ /* A driver refusal happens outside virtual_mutex and after RADV has
++  * relinquished its partial allocation. Recount the physical pool there.
++  * The normal 512-query sample is a lower bound on a heavily fragmented
++@@ -4490,7 +4507,9 @@
++     static unsigned int reports;
++     static ULONG64 retry_after, retry_out;
++     static SIZE_T retry_bytes;
++-    ULONG64 start, now, deadline, hot, errors, restored, filled, consumed = 0;
+++    ULONG64 start, now, hot, errors, restored, filled, consumed = 0;
+++    ULONG64 allowance = 192000000, measured, elapsed = 0;
+++    unsigned int extensions = 0, width = PS5_CLUSTER, fast = 0, wide = 0;
++     SIZE_T pool, extent = 0, before, after, clean = 0, moved = 0, target, margin;
++     SIZE_T base, checkpoint = 0, probe_stride;
++     unsigned int scanned = 0, reports_left, scan_limit, checks = 0, skipped = 0;
++@@ -4515,7 +4534,7 @@
++     before = __wine_ps5_pool_recount( target, &pool, &extent );
++     if (!pool || bytes >= pool) { blocked = 3; goto unlock; }
++     ps5_foreground = 1;
++-    deadline = start + 192000000;
+++    measured = start;
++     hot = ps5_urgent_out;
++     errors = ps5_fault_errors;
++     restored = ps5_in;
++@@ -4549,9 +4568,10 @@
++             SIZE_T left = target + consumed - base - (moved - checkpoint);
++             unsigned int pages = (left + host_page_size - 1) / host_page_size;
++             now = ps5_uma_now();
++-            if (!now || now < start || now >= deadline || ps5_fault_errors != errors ||
+++            if (!now || now < measured || now - start >= allowance || ps5_fault_errors != errors ||
++                 __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
++-            n = ps5_take_batch( pages < PS5_CLUSTER ? pages : PS5_CLUSTER, 512, &count, TRUE );
+++            n = ps5_take_batch( pages < width ? pages : width, 512, &count, TRUE );
+++            if (n > PS5_CLUSTER) ++wide;
++             scanned += count;
++             moved += n * host_page_size;
++             if (!count || ps5_fault_errors != errors ||
++@@ -4563,6 +4583,20 @@
++             skipped = 0;
++             server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++             server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++            if (n)
+++            {
+++                ULONG64 end = ps5_uma_now();
+++                /* Include competing VM owners in the elapsed cost.
+++                 * A slow or sparse batch immediately loses the wider
+++                 * window. Never widen speculative capture or a fault. */
+++                if (n < width || end <= now || end - now > 4000000)
+++                {
+++                    fast = 0;
+++                    width = PS5_CLUSTER;
+++                }
+++                else if (fast < 2 && ++fast == 2) width = 2 * PS5_CLUSTER;
+++                if (!end || end < now || end - start >= allowance) break;
+++            }
++             consumed = zero_filled - filled + (ps5_in - restored) * host_page_size;
++             if (moved > checkpoint && consumed > (moved - checkpoint) / 2 + probe_stride) break;
++             if (consumed > margin) consumed = margin;
++@@ -4584,9 +4618,23 @@
++          * A peer may consume all clean credit before any private pass. */
++         if (!(checks == 1 && clean && !moved) &&
++             (after <= (checks == 1 ? before : base) || moved == checkpoint)) break;
++-        if (checks >= 12 ||
++-            !now || now < start || now >= deadline || scanned >= scan_limit ||
++-            (ps5_depth <= 512 && ps5_recent_count <= PS5_HOT_KEEP)) break;
+++        if (checks >= 12 || !now || now < measured || now - start >= 1500000000 ||
+++            scanned >= scan_limit || (ps5_depth <= 512 && ps5_recent_count <= PS5_HOT_KEEP)) break;
+++        elapsed = now - start;
+++        if (elapsed >= allowance)
+++        {
+++            SIZE_T prior = checks == 1 ? before : base;
+++            ULONG64 slice;
+++            if (after <= prior || moved == checkpoint) break;
+++            slice = ps5_recovery_slice( bytes - after, after - prior, now - measured );
+++            allowance = elapsed + slice;
+++            if (allowance > 1500000000) allowance = 1500000000;
+++            /* Only the mandatory request and one cluster of safety
+++             * headroom remain once recovery has crossed the first slice. */
+++            target = bytes + PS5_CLUSTER * host_page_size;
+++            ++extensions;
+++        }
+++        measured = now;
++         base = after;
++         checkpoint = moved;
++         filled = zero_filled;
++@@ -4608,10 +4656,11 @@
++     if (reports_left) ++reports;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (reports_left)
++-        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u\n",
+++        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu\n",
++                  (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
++                  (size_t)after, (size_t)extent, scanned, retry,
++-                 (unsigned long long)(now >= start ? (now - start) / 1000 : 0), checks, !!pool );
+++                 (unsigned long long)(now >= start ? (now - start) / 1000 : 0), checks, !!pool,
+++                 extensions, wide, (unsigned long long)(allowance / 1000) );
++     goto done;
++ unlock:
++     reports_left = skips < 16;

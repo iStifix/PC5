@@ -485,7 +485,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             if all(k in data for k in keys):
                 entry = dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys})
                 if tag == "UMA recover":
-                    entry.update({k: data[k] for k in ("checks", "valid") if k in data})
+                    entry.update({k: data[k] for k in ("checks", "valid", "extensions", "wide", "limit_us")
+                                  if k in data})
                 if tag == "split refused":
                     entry["shortfall"] = max(0, data["bytes"] - data["direct"])
                 if tag == "page_tail" and "first_align" in data:

@@ -295,9 +295,11 @@ class Probe(unittest.TestCase):
         report = summarize(
             "wine-ps5: UMA skip bytes=4194304 reason=1",
             "wine-ps5: UMA recover bytes=2097152 before=0 clean=0 private=3145728 hot=0 "
-            "after=2359296 largest=65536 scanned=753982 retry=1 us=6792 checks=2 valid=1")
+            "after=2359296 largest=65536 scanned=753982 retry=1 us=6792 checks=2 valid=1 "
+            "extensions=0 wide=1 limit_us=192000")
         self.assertEqual(report["last"]["UMA skip"], {"bytes": 4194304, "reason": 1})
         self.assertEqual((report["recovery"][0]["valid"], report["recovery"][0]["checks"]), (1, 2))
+        self.assertEqual(report["recovery"][0]["limit_us"], 192000)
 
     def test_window(self):
         line = "radv/ps5: window32=1 stage={} bytes=16793600 direct={} blocks=5 align=2097152 " \

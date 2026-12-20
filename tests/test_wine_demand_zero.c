@@ -182,6 +182,9 @@ static void server_leave_uninterrupted_section(pthread_mutex_t *m, sigset_t *s)
 }
 static unsigned batch_open, batches;
 static int batch_error;
+static ULONG64 batch_ns, batch_stop;
+static unsigned drift_batches;
+static int drift_pages;
 static int test_clock(clockid_t id, struct timespec *ts)
 {
     if (!model_clock) return clock_gettime(id, ts);
@@ -190,12 +193,25 @@ static int test_clock(clockid_t id, struct timespec *ts)
     ts->tv_nsec = model_clock % 1000000000;
     return 0;
 }
-void __wine_ps5_batch_begin(void) { assert(!batch_open); batch_open = 1; }
+void __wine_ps5_batch_begin(void)
+{
+    assert(!batch_open && (!batch_stop || model_clock < batch_stop));
+    batch_open = 1;
+}
 int __wine_ps5_batch_end(void)
 {
     assert(batch_open);
     batch_open = 0;
     ++batches;
+    model_clock += batch_ns;
+    /* Competing allocations and releases affect the physical sample only,
+     * after a completed batch. Keep the VM's page-out estimate independent. */
+    if (drift_batches) {
+        int pages = drift_pages / (int)drift_batches;
+        recount_base = (SIZE_T)((int64_t)recount_base + (int64_t)pages * host_page_size);
+        drift_pages -= pages;
+        --drift_batches;
+    }
     return batch_error ? -1 : 0;
 }
 #define clock_gettime test_clock
@@ -717,6 +733,85 @@ static void test_empty_pool_recovery(void)
     puts("Wine empty pool recovered both image attempts, buffer and odd sizes during concurrent replacement");
 }
 
+static void test_recovery_progress_deadline(void)
+{
+    /* The first two observations reproduce the R100 heap attempts.
+     * 20 and 24 half-MiB batches took 195451 and 194289 us respectively. */
+    static const struct {
+        SIZE_T request, initial;
+        ULONG64 delay;
+        unsigned rounds;
+        int pages;
+    } cases[] = {
+        {53084160, 17498112, 9772550, 20, -136},
+        {53084160, 32440320, 8095375, 24, 261},
+        {(37u << 20) + 128, 3u << 20, 9000000, 0, 0},
+    };
+    enum { ready = 16384 };
+    const SIZE_T p = host_page_size;
+    unsigned failures = 0;
+    ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+    ps5_fault_errors = ps5_urgent_out = ps5_cooldown = 0;
+    clean_pool = reclaim_spent = stolen_clean = 0;
+    force_recount = 1;
+    host_prot_record(start, p, PS5_ZERO_PINNED);
+    host_prot_record(start + p, ready * p, PS5_ZERO_READY);
+    for (unsigned i = 1; i <= ready; ++i) ps5_queue_page(start + i * p);
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        ULONG64 begin = model_clock = 40000000000ULL + i * 3000000000ULL;
+        batch_stop = begin + 1500000000ULL;
+        batch_ns = cases[i].delay;
+        drift_batches = cases[i].rounds;
+        drift_pages = cases[i].pages;
+        recovery_budget = budget;
+        recount_base = cases[i].initial;
+        recount_calls = 0;
+        assert(physical_free() == cases[i].initial);
+        int retry = __wine_ps5_gpu_recover(cases[i].request);
+        assert(!batch_open && !ps5_foreground && !ps5_fault_errors && live[0]);
+        assert(!drift_batches && !drift_pages && model_clock - begin >= 192000000);
+        assert(!retry || (physical_free() >= cases[i].request && recount_calls >= 3));
+        if (!retry) ++failures;
+    }
+    /* A 16 MiB request, 2 MiB of margin and 3 MiB free require 15 MiB.
+     * Two quick 32-page batches should allow fourteen full 64-page writes. */
+    recovery_budget = budget;
+    batch_ns = 3000000;
+    unsigned prior = batches;
+    assert(__wine_ps5_gpu_recover(16u << 20));
+    assert(batches - prior == 16 && physical_free() == (18u << 20));
+    assert(ps5_recovery_slice(1, 1u << 20, 5000000) == 16000000);
+    assert(ps5_recovery_slice(1u << 20, 1u << 20, 50000000) == 75000000);
+    assert(ps5_recovery_slice(1u << 20, p, 50000000) == 192000000);
+    /* No extension for nominal saves when another owner takes every
+     * release. A slow in-flight write may finish past the deadline. */
+    competing = 1;
+    recovery_budget = budget;
+    batch_ns = 10000000;
+    batch_stop = model_clock + 192000000;
+    assert(!__wine_ps5_gpu_recover(52u << 20));
+    assert(budget > recovery_budget && physical_free() == recount_base);
+    competing = 0;
+    recovery_budget = budget;
+    /* Steady progress cannot extend recovery forever. There are still
+     * eligible pages at the deadline, so exhaustion cannot mask a loop. */
+    batch_stop = model_clock + 1500000000ULL;
+    assert(!__wine_ps5_gpu_recover(256u << 20));
+    assert(physical_free() > recount_base && ps5_depth > 512 && !ps5_foreground);
+    recovery_budget = budget;
+    /* One blocked batch exhausts even the hard limit despite progress. */
+    batch_stop = model_clock + 1500000000ULL;
+    batch_ns = 2100000000ULL;
+    unsigned before = batches;
+    assert(!__wine_ps5_gpu_recover(53u << 20));
+    assert(batches == before + 1 && physical_free() > recount_base && !batch_open && !ps5_foreground);
+    batch_ns = batch_stop = model_clock = 0;
+    force_recount = recovery_budget = 0;
+    assert(ps5_zero_prepare(start, (ready + 1) * p) && ps5_in == ps5_out && live[0]);
+    assert(!failures);
+    puts("Wine slow recovery passed measured R100 progress, competing allocations and deadline stops");
+}
+
 static void test_capture_budget(void)
 {
     unsigned scanned;
@@ -1073,6 +1168,7 @@ int main(void)
     test_uma_accounting();
     test_recovery_after_stale_hints();
     test_empty_pool_recovery();
+    test_recovery_progress_deadline();
     test_capture_budget();
     test_vm_service_time();
     test_small_burst();
