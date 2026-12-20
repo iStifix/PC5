@@ -1,0 +1,293 @@
+Subject: [PATCH] radv/ps5: expose remappable direct memory types for sparse binding
+
+Select backing at allocation time via Vulkan memory requirements. Keep
+the same heaps and visibility flags. A direct-only BO can span many
+extents but cannot acquire an anonymous flexible tail. Allocation failure
+thus reaches the existing UMA recovery before a queue changes any aliases.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
+--- a/src/amd/vulkan/radv_radeon_winsys.h
++++ b/src/amd/vulkan/radv_radeon_winsys.h
+@@ -54,6 +54,7 @@
+                       RADEON_FLAG_VM_PAD_1PAGE = (1 << 15),
+                       RADEON_FLAG_ENCRYPTED = (1 << 16),
+                       RADEON_FLAG_EMULATE_SPARSE_RESIDENCY = (1 << 17),
++                      RADEON_FLAG_PS5_REQUIRE_DIRECT = (1 << 18),
+ };
+ 
+ enum radeon_ctx_priority {
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -148,6 +148,9 @@
+ 
+    /* Bitmask of memory types that use the 32-bit address space. */
+    uint32_t memory_types_32bit;
++#ifdef RADV_PS5
++   uint32_t memory_types_sparse;
++#endif
+ 
+    /* Bitmask of memory types that are host-visible. */
+    uint32_t memory_types_host_visible;
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -501,6 +501,43 @@
+    return total_size - MIN2(total_size, (uint64_t)pdev->info.vram_vis_size_kb * 1024);
+ }
+ 
++#ifdef RADV_PS5
++/* Sparse tiles need another GPU VA for the same physical pages. Expose a
++ * direct-only variant immediately after each eligible type. Both variants
++ * charge the same heap; ordinary buffers remain compatible with either.
++ * The 32-bit window and protected allocations already require direct pages. */
++static unsigned
++radv_ps5_sparse_types(struct radv_physical_device *pdev, unsigned count)
++{
++   unsigned extra = 0;
++   const unsigned skip = RADEON_FLAG_32BIT | RADEON_FLAG_ENCRYPTED | RADEON_FLAG_GL2_BYPASS;
++   for (unsigned i = 0; i < count; ++i)
++      extra += !(pdev->memory_flags[i] & skip);
++
++   /* All masks below use 1u << count. If the table ever fills, keep
++    * existing types and conservatively require direct backing for them. */
++   const bool duplicate = count + extra < VK_MAX_MEMORY_TYPES;
++   unsigned next = count + (duplicate ? extra : 0);
++   for (unsigned i = count; i-- > 0;) {
++      const unsigned flags = pdev->memory_flags[i];
++      const unsigned copies = duplicate && !(flags & skip) ? 2 : 1;
++      for (unsigned j = copies; j-- > 0;) {
++         const unsigned slot = --next;
++         pdev->memory_properties.memoryTypes[slot] = pdev->memory_properties.memoryTypes[i];
++         pdev->memory_domains[slot] = pdev->memory_domains[i];
++         pdev->memory_flags[slot] = flags;
++         if (j || !duplicate || (flags & (RADEON_FLAG_32BIT | RADEON_FLAG_ENCRYPTED))) {
++            pdev->memory_types_sparse |= BITFIELD_BIT(slot);
++            if (!(flags & RADEON_FLAG_32BIT))
++               pdev->memory_flags[slot] |= RADEON_FLAG_PS5_REQUIRE_DIRECT;
++         }
++      }
++   }
++   assert(!next);
++   return duplicate ? count + extra : count;
++}
++#endif
++
+ static void
+ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+ {
+@@ -705,6 +742,12 @@
+       pdev->memory_properties.memoryTypeCount = type_count;
+    }
+ 
++#ifdef RADV_PS5
++   if (radv_sparse_enabled(pdev)) {
++      type_count = radv_ps5_sparse_types(pdev, type_count);
++      pdev->memory_properties.memoryTypeCount = type_count;
++   }
++#endif
+    for (unsigned i = 0; i < type_count; ++i) {
+       if (pdev->memory_flags[i] & RADEON_FLAG_32BIT)
+          pdev->memory_types_32bit |= BITFIELD_BIT(i);
+diff --git a/src/amd/vulkan/radv_buffer.c b/src/amd/vulkan/radv_buffer.c
+--- a/src/amd/vulkan/radv_buffer.c
++++ b/src/amd/vulkan/radv_buffer.c
+@@ -202,6 +202,9 @@
+       pMemoryRequirements->memoryRequirements.memoryTypeBits &= pdev->memory_types_protected;
+ 
+    if (flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
++#ifdef RADV_PS5
++      pMemoryRequirements->memoryRequirements.memoryTypeBits &= pdev->memory_types_sparse;
++#endif
+       pMemoryRequirements->memoryRequirements.alignment = RADV_SPARSE_BUFFER_ALIGNMENT;
+    } else {
+       if (usage & VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT)
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1830,6 +1830,11 @@
+    if (image->vk.create_flags & VK_IMAGE_CREATE_2_PROTECTED_BIT_KHR)
+       pMemoryRequirements->memoryRequirements.memoryTypeBits &= pdev->memory_types_protected;
+ 
++#ifdef RADV_PS5
++   if (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR)
++      pMemoryRequirements->memoryRequirements.memoryTypeBits &= pdev->memory_types_sparse;
++#endif
++
+    if (image->vk.usage & VK_IMAGE_USAGE_2_HOST_TRANSFER_BIT_KHR) {
+       /* Only expose host visible memory types for images that need to be mapped on the CPU. */
+       pMemoryRequirements->memoryRequirements.memoryTypeBits &= pdev->memory_types_host_visible;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -514,7 +514,7 @@
+ static bool
+ radv_ps5_private_page_layout(unsigned flags)
+ {
+-   const unsigned layout = flags & ~RADEON_FLAG_ZERO_VRAM;
++   const unsigned layout = flags & ~(RADEON_FLAG_ZERO_VRAM | RADEON_FLAG_PS5_REQUIRE_DIRECT);
+    const unsigned local = RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO;
+    return layout == (local | RADEON_FLAG_CPU_ACCESS) ||
+           layout == (local | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC) ||
+@@ -591,7 +591,8 @@
+       else
+ #ifdef __PROSPERO__
+          allocated = radv_ps5_memory_alloc_bo(size, alignment, window32,
+-                                              ordinary && radv_ps5_private_page_layout(flags), &bo->memory);
++                                              ordinary && radv_ps5_private_page_layout(flags),
++                                              (flags & RADEON_FLAG_PS5_REQUIRE_DIRECT) != 0, &bo->memory);
+ #else
+          allocated = radv_ps5_memory_alloc(size, alignment, window32, &bo->memory);
+ #endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -78,7 +78,7 @@
+ 
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
+-bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool private_pages,
++bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool private_pages, bool require_direct,
+                               struct radv_ps5_memory *out);
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);
+ /* Memory for capture and replay. A capture outside the window goes at the
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -467,7 +467,8 @@
+  * Every mapping lands exactly at the requested address or the
+  * buffer is given up, as in radv_ps5_memory_alloc. */
+ static bool
+-radv_ps5_memory_alloc_split(uint64_t bytes, uint64_t alignment, bool private_pages, struct radv_ps5_memory *out)
++radv_ps5_memory_alloc_split(uint64_t bytes, uint64_t alignment, bool private_pages, bool require_direct,
++                            struct radv_ps5_memory *out)
+ {
+ #if !defined(__PROSPERO__) && !defined(PC5_TEST_PAGE_EXTENTS)
+    (void)private_pages;
+@@ -548,19 +549,21 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+    /* Preserve flexible headroom for later bursts. Try up to 32
+     * direct fragments before considering an all-flexible suffix. */
+-   bool flex_checked = false, headroom_failed = false;
+-   const bool split_start = private_pages && !prefix && alignment == RADV_PS5_LARGE_BYTES;
++   /* Anonymous GPU-visible pages cannot be mapped at a second VA.
++    * Keep the private-page search enabled even when flexible is forbidden. */
++   bool flex_checked = require_direct, headroom_failed = false;
++   const bool split_start = private_pages && !prefix && (alignment == RADV_PS5_LARGE_BYTES || require_direct);
+    uint64_t first_align = 0;
+    struct radv_ps5_extent_cursor cursor = {0};
+    const uint64_t recovery_ns = radv_ps5_now_ns();
+-   if (!map_failed && tail && (alignment != RADV_PS5_LARGE_BYTES || tail <= RADV_PS5_LARGE_BYTES)) {
++   if (!require_direct && !map_failed && tail && (alignment != RADV_PS5_LARGE_BYTES || tail <= RADV_PS5_LARGE_BYTES)) {
+       flex_checked = true;
+       flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+    }
+ #else
+-   flexible = !map_failed && tail && radv_ps5_flex_tail(base + done, tail, &flex_fit);
++   flexible = !require_direct && !map_failed && tail && radv_ps5_flex_tail(base + done, tail, &flex_fit);
+ #endif
+-   if (!map_failed && !flexible && tail && alignment == RADV_PS5_LARGE_BYTES) {
++   if (!map_failed && !flexible && tail && (alignment == RADV_PS5_LARGE_BYTES || require_direct)) {
+ #if defined(__PROSPERO__) || defined(PC5_TEST_ALLOC_CLOCK)
+       const uint64_t start_ns = radv_ps5_now_ns();
+ #endif
+@@ -589,7 +592,7 @@
+           * flexible suffix before consuming the remaining 16 KiB holes.
+           * If size prevented the previous attempt, recheck only when
+           * the remaining suffix actually reaches the observed budget. */
+-         if (private_pages && ((!flex_checked && cursor.native) ||
++         if (!require_direct && private_pages && ((!flex_checked && cursor.native) ||
+                                (flex_fit != UINT64_MAX && tail <= flex_fit))) {
+             flex_checked = true;
+             if (radv_ps5_flex_tail(base + done, tail, &flex_fit)) {
+@@ -603,7 +606,7 @@
+          last_rc = sceKernelAvailableDirectMemorySize(0, pool, physical_align, &start, &largest);
+ #endif
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-         if (!cursor.native && !flex_checked && (count >= 32 || last_rc || largest < RADV_PS5_PAGE_BYTES)) {
++         if (!require_direct && !cursor.native && !flex_checked && (count >= 32 || last_rc || largest < RADV_PS5_PAGE_BYTES)) {
+             flex_checked = true;
+             if (radv_ps5_flex_tail(base + done, tail, &flex_fit)) {
+                flexible = true;
+@@ -659,13 +662,13 @@
+          tail -= size;
+       }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-      if (!map_failed && !flexible && tail && (done > prefix || !flex_checked) &&
++      if (!require_direct && !map_failed && !flexible && tail && (done > prefix || !flex_checked) &&
+           (!private_pages || !flex_checked || tail <= flex_fit))
+          flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+       if ((cursor.native || (split_start && first_align)) && (!tail || flexible))
+          headroom_failed = !radv_ps5_page_headroom(pool, recovery_ns);
+ #else
+-      if (!map_failed && done > prefix && tail)
++      if (!require_direct && !map_failed && done > prefix && tail)
+          flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+ #endif
+    }
+@@ -701,9 +704,9 @@
+       if (bytes >= (UINT64_C(1) << 20))
+          fprintf(stderr, "radv/ps5: split refused bytes=%" PRIu64 " direct=%" PRIu64
+                          " blocks=%u map_failed=%d align=%" PRIu64 " first=%zu rc=%#x metadata=%d small=%" PRIu64
+-                         " timeout=%d capacity=%u\n",
++                         " timeout=%d capacity=%u require_direct=%u\n",
+                  bytes, bytes - tail, count, map_failed, alignment, first_extent, (unsigned)last_rc, metadata_failed,
+-                 small, timed_out, capacity);
++                 small, timed_out, capacity, (unsigned)require_direct);
+       if (radv_ps5_blocks_give(base, blocks, count))
+          radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       if (blocks != prefix_blocks)
+@@ -720,24 +723,24 @@
+       .block_count = count,
+    };
+    fprintf(stderr, "radv/ps5: %" PRIu64 " bytes of device memory taken in %u blocks flex_bytes=%" PRIu64
+-                   " small=%" PRIu64 "\n", bytes, (unsigned)count, tail, small);
++                   " small=%" PRIu64 " require_direct=%u\n", bytes, (unsigned)count, tail, small, (unsigned)require_direct);
+    return true;
+ }
+ 
+ static bool
+ radv_ps5_memory_alloc_blocks(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
+ {
+-   return radv_ps5_memory_alloc_split(bytes, alignment, false, out);
++   return radv_ps5_memory_alloc_split(bytes, alignment, false, false, out);
+ }
+ 
+ bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+ {
+-   return radv_ps5_memory_alloc_bo(bytes, alignment, window32, false, out);
++   return radv_ps5_memory_alloc_bo(bytes, alignment, window32, false, false, out);
+ }
+ 
+ bool
+-radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool private_pages,
++radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool private_pages, bool require_direct,
+                          struct radv_ps5_memory *out)
+ {
+    *out = (struct radv_ps5_memory){.physical = -1};
+@@ -752,8 +755,8 @@
+                                      RADV_PS5_DIRECT_TYPE, &physical) != 0) {
+       if (window32)
+          return false;
+-      if (private_pages)
+-         return radv_ps5_memory_alloc_split(bytes, alignment, true, out);
++      if (private_pages || require_direct)
++         return radv_ps5_memory_alloc_split(bytes, alignment, private_pages, require_direct, out);
+       return radv_ps5_memory_alloc_blocks(bytes, alignment, out);
+    }
+ 
+@@ -1465,10 +1468,11 @@
+ }
+ 
+ bool
+-radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool private_pages,
++radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool private_pages, bool require_direct,
+                          struct radv_ps5_memory *out)
+ {
+    (void)private_pages;
++   (void)require_direct;
+    return radv_ps5_memory_alloc(bytes, alignment, window32, out);
+ }
+ 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise private layout admission and R88/R89/R93 fragmented PS5 allocations."""
+"""Exercise private layout admission and R88/R89/R93/R95 fragmented PS5 allocations."""
 import os
 from pathlib import Path
 import shlex

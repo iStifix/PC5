@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sun, 20 Dec 2026 22:00:00 +0000
+Subject: [PATCH] vkd3d: require sparse-compatible backing for explicit heaps
+
+PC5 exposes a subset of memory types for sparse resources. A D3D12
+heap can be used for tile mappings long after creation. Pass the mask
+through the allocation requirements so reuse, smaller chunks and
+system-memory fallback all respect it. Keep ordinary committed and
+scratch allocations eligible for flexible tails. A missing backing
+must never turn a tile update into an unbind.
+
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -779,7 +779,8 @@
+ {
+     D3D12_HEAP_DESC heap_desc;
+     void *host_ptr;
+     uint32_t extra_allocation_flags;
++    uint32_t sparse_type_mask; /* Explicit heaps which may back tiled resources. */
+     float vk_memory_priority;
+     VkBufferUsageFlags2KHR explicit_global_buffer_usage;
+ };
+@@ -4421,7 +4422,9 @@
+     VkMemoryPropertyFlags upload_heap_memory_properties;
+     VkMemoryPropertyFlags descriptor_heap_memory_properties;
+ 
++    /* Zero when the driver has no distinct sparse backing requirements. */
++    uint32_t sparse_heap_type_mask;
+     uint32_t rebar_budget_mask;
+     VkDeviceSize rebar_budget;
+     VkDeviceSize rebar_current;
+ 
+
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -9956,7 +9956,26 @@
+     }
+ 
+     VK_CALL(vkGetDeviceBufferMemoryRequirements(device->vk_device, &buffer_requirement_info, &memory_requirements));
+     buffer_type_mask = memory_requirements.memoryRequirements.memoryTypeBits;
++
++    /* PC5 exposes direct-only types for aliases on the same memory heaps.
++     * Query once without creating a buffer. The ordinary global buffer used
++     * for copies must support the selected types as well. */
++    info->sparse_heap_type_mask = 0;
++    if (device->device_info.features2.features.sparseBinding)
++    {
++        uint32_t sparse_types;
++
++        buffer_info.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
++        buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        VK_CALL(vkGetDeviceBufferMemoryRequirements(device->vk_device, &buffer_requirement_info, &memory_requirements));
++        sparse_types = memory_requirements.memoryRequirements.memoryTypeBits & buffer_type_mask;
++        if (sparse_types && sparse_types != buffer_type_mask)
++        {
++            info->sparse_heap_type_mask = sparse_types;
++            INFO("PC5 sparse heap types %#x, ordinary buffer types %#x.\n", sparse_types, buffer_type_mask);
++        }
++    }
+ 
+     memset(&image_info, 0, sizeof(image_info));
+     image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+
+diff --git a/libs/vkd3d/heap.c b/libs/vkd3d/heap.c
+--- a/libs/vkd3d/heap.c
++++ b/libs/vkd3d/heap.c
+@@ -318,7 +318,16 @@
+ 
+     memset(&alloc_info, 0, sizeof(alloc_info));
+     alloc_info.heap_desc = heap->desc;
+     alloc_info.host_ptr = host_address;
++
++    /* An explicit heap may later be used by UpdateTileMappings. Imported
++     * host pointers and write-watch allocations have their own backing.
++     * System-memory image-only heaps defer to committed resources. Buffer
++     * heaps still need both sparse compatibility and their CPU properties. */
++    if (!host_address && !(heap->desc.Flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH)
++            && (!(heap->desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS)
++            || !is_cpu_accessible_system_memory_heap(&heap->desc.Properties)))
++        alloc_info.sparse_type_mask = device->memory_info.sparse_heap_type_mask;
+ 
+     if ((alloc_info.heap_desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) &&
+             device->d3d12_caps.options.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2)
+
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -2260,7 +2260,8 @@
+     HRESULT hr;
+ 
+     memset(&alloc_info, 0, sizeof(alloc_info));
+-    alloc_info.memory_requirements.memoryTypeBits = ~0u;
++    /* Both the chunk lookup and every allocation attempt intersect this mask. */
++    alloc_info.memory_requirements.memoryTypeBits = info->sparse_type_mask ? info->sparse_type_mask : ~0u;
+     alloc_info.memory_requirements.alignment = info->heap_desc.Alignment;
+     alloc_info.memory_requirements.size = info->heap_desc.SizeInBytes;
+     alloc_info.heap_properties = info->heap_desc.Properties;
+@@ -2318,8 +2319,10 @@
+                 VK_OBJECT_TYPE_DEVICE_MEMORY, name_buffer);
+     }
+ 
+-    if (hr == E_OUTOFMEMORY && vkd3d_heap_allocation_accept_deferred_resource_placements(device,
++    /* Tile bindings need a real VkDeviceMemory even without CreatePlacedResource. */
++    if (hr == E_OUTOFMEMORY && !info->sparse_type_mask &&
++            vkd3d_heap_allocation_accept_deferred_resource_placements(device,
+             &info->heap_desc.Properties, info->heap_desc.Flags))
+     {
+         /* It's okay and sometimes expected that we fail here.
+          * Defer allocation until CreatePlacedResource(). */
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -21667,7 +21667,16 @@
+                 }
+             }
+ 
++            /* Reject the update before enqueueing any part. Only explicit NULL
++             * ranges may unbind. SKIP ranges do not require a heap either. */
++            if (range_flag != D3D12_TILE_RANGE_FLAG_NULL && range_flag != D3D12_TILE_RANGE_FLAG_SKIP
++                    && (!memory_heap || !memory_heap->allocation.device_allocation.vk_memory))
++            {
++                ERR("Sparse tile update requires a heap with memory backing.\n");
++                goto fail;
++            }
++
+             if (range_tile_counts)
+                 range_size = range_tile_counts[range_idx];
+ 
+             if (heap_range_offsets)

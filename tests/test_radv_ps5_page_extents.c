@@ -57,7 +57,7 @@ static int64_t physical(unsigned index)
 {
     /* Every extent starts between 2 MiB boundaries. The end cannot
      * extend to the next boundary except for the single-span case. */
-    if (requested_mib == 8)
+    if (requested_mib == 8 || requested_mib == 16)
         return 2 * MiB + PS5_KERNEL_DIRECT_ALIGNMENT + 16 * MiB * index + (index >= aligned ? PAGE : 0);
     if (index == 0) return 2 * MiB;
     return 32 * MiB + index * 4 * PAGE + (index >= aligned ? PAGE : 0);
@@ -65,6 +65,7 @@ static int64_t physical(unsigned index)
 static size_t length(unsigned index)
 {
     if (requested_mib == 8) return (index ? 1 : first_pages_r89) * PAGE;
+    if (requested_mib == 16) return (index < 23 ? 26 : index < 32 ? 25 : 1) * PAGE;
     return (index < first_pages - aligned ? 2 : 1) * PAGE;
 }
 static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t alignment,
@@ -72,7 +73,7 @@ static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t ali
 {
     ++queries;
     assert(lo >= 0 && hi <= sceKernelGetDirectMemorySize() && hi > lo);
-    if (requested_mib == 8 && alignment == 2 * MiB) return NO_MEMORY;
+    if ((requested_mib == 8 || requested_mib == 16) && alignment == 2 * MiB) return NO_MEMORY;
     if (alignment == 2 * MiB && (!count ? forced : 1)) return NO_MEMORY;
     if (count >= aligned && alignment > PAGE) return NO_MEMORY;
     for (unsigned i = count; i < aligned + extra_pages; ++i) {
@@ -99,7 +100,7 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes, s
             return TRY_AGAIN;
         }
         if (!count) first_alignment = alignment;
-    } else if (requested_mib == 8) {
+    } else if (requested_mib == 8 || requested_mib == 16) {
         if (alignment == 2 * MiB) return NO_MEMORY;
         if (alignment == PS5_KERNEL_DIRECT_ALIGNMENT && count == reject_after && reject_status) {
             ++short_attempts;
@@ -218,7 +219,7 @@ static void fragmented_start(unsigned flags, unsigned first, unsigned available,
     mapped = 0;
     struct radv_ps5_memory mem = {0};
     const bool allow = radv_ps5_private_page_layout(flags);
-    assert(radv_ps5_memory_alloc_split(8 * MiB, 2 * MiB, allow, &mem) == success);
+    assert(radv_ps5_memory_alloc_split(8 * MiB, 2 * MiB, allow, false, &mem) == success);
     if (success) {
         assert(allow && count && !flex_calls && mem.bytes == 8 * MiB && mapped == mem.bytes);
         assert(mem.physical < 0 && mem.blocks && mem.block_count == count && mem.granules == 4);
@@ -238,6 +239,7 @@ static void test_first_page(void)
 {
     const unsigned flags = 0x643;
     assert(radv_ps5_private_page_layout(flags) && radv_ps5_private_page_layout(0x644));
+    assert(radv_ps5_private_page_layout(0x644 | RADEON_FLAG_PS5_REQUIRE_DIRECT));
     assert(radv_ps5_private_page_layout(0x242) && radv_ps5_private_page_layout(0x243));
     const unsigned special[] = {
         flags & ~RADEON_FLAG_NO_INTERPROCESS_SHARING, flags | RADEON_FLAG_VIRTUAL,
@@ -248,6 +250,7 @@ static void test_first_page(void)
     };
     for (unsigned i = 0; i < sizeof(special)/sizeof(*special); ++i) {
         assert(!radv_ps5_private_page_layout(special[i]));
+        assert(!radv_ps5_private_page_layout(special[i] | RADEON_FLAG_PS5_REQUIRE_DIRECT));
         fragmented_start(special[i], 12, 640, 629, 0, 0, false);
         assert(!count && !first_alignment);
     }
@@ -298,7 +301,7 @@ static void r93(unsigned available_pages, unsigned runs, unsigned before_failure
     radv_ps5_flex_bytes = prior_flex;
     mapped = 0;
     struct radv_ps5_memory mem = {0};
-    assert(radv_ps5_memory_alloc_split(32 * MiB, 2 * MiB, radv_ps5_private_page_layout(0x644), &mem)
+    assert(radv_ps5_memory_alloc_split(32 * MiB, 2 * MiB, radv_ps5_private_page_layout(0x644), false, &mem)
            == success);
     assert(short_attempts == (before_failure < runs && before_failure < 32));
     if (success) {
@@ -356,6 +359,49 @@ static void test_r93_flex(void)
     puts("RADV R93: native allocation refusal, adaptive flexible suffix, quota, pressure and rollback passed");
 }
 
+/* R95's 16 MiB BO ended with 3,293,184 flexible bytes after 32 direct
+ * allocations. Model their observed total with 23 runs of 26 pages and
+ * nine of 25, then offer one-page extents and ample flexible memory. */
+static void r95(bool require_direct, unsigned tail_pages, bool success)
+{
+    const size_t prefix = 13484032, suffix = 3293184;
+    struct radv_ps5_memory mem = {0};
+    requested_mib = 16;
+    aligned = 32;
+    extra_pages = tail_pages;
+    count = released = unmapped = queries = page_calls = gaps = flex_calls = flex_queries = 0;
+    mapped = 0;
+    flex_free = 192 * MiB;
+    reject_status = 0;
+    const unsigned flags = 0x644 | (require_direct ? RADEON_FLAG_PS5_REQUIRE_DIRECT : 0);
+    assert(radv_ps5_memory_alloc_split(16 * MiB, 2 * MiB, radv_ps5_private_page_layout(flags),
+                                      require_direct, &mem) == success);
+    assert(count == 32 + page_calls);
+    assert(mapped == prefix + page_calls * PAGE);
+    if (require_direct) {
+        assert(!flex_calls && !flex_queries && !flex_va && !radv_ps5_flex_bytes);
+        assert(page_calls == (tail_pages < 201 ? tail_pages : 201));
+    } else {
+        assert(!page_calls && flex_calls == 1 && flex_len == suffix);
+        assert(flex_va == RADV_PS5_REGION_BASE + prefix && radv_ps5_flex_bytes == suffix);
+    }
+    if (success) {
+        assert(mem.bytes == 16 * MiB && mem.granules == 8 && mem.physical < 0 && mem.blocks);
+        assert((uintptr_t)mem.cpu == RADV_PS5_REGION_BASE && mem.block_count == count + !require_direct);
+        assert(mem.blocks[31].end == prefix && mem.blocks[mem.block_count - 1].end == mem.bytes);
+        if (!require_direct) assert(mem.blocks[32].physical == -1);
+        for (unsigned i = 0; i < count; ++i) {
+            assert(mem.blocks[i].physical == physical(i));
+            assert(mem.blocks[i].end == (i ? mem.blocks[i - 1].end : 0) + length(i));
+        }
+        assert(radv_ps5_blocks_give(mem.cpu, mem.blocks, mem.block_count));
+        radv_ps5_granules_give(&radv_ps5_region, mem.granule, mem.granules);
+        free(mem.blocks);
+    } else assert(!mem.cpu && !mem.blocks && !mem.block_count);
+    assert(count == released && count == unmapped && !va_busy);
+    assert(!flex_va && !radv_ps5_flex_bytes && flex_free == 192 * MiB);
+}
+
 int main(void)
 {
     run(1375, 1038, 673+32, 86, true);
@@ -384,5 +430,10 @@ int main(void)
     assert(flex_calls && page_calls == 673);
     test_first_page();
     test_r93_flex();
+    r95(false, 201 + 32, true);
+    r95(true, 201 + 32, true);
+    r95(true, 201 + 31, false);
+    r95(true, 200, false);
+    puts("RADV R95: 16 MiB split, flexible control, direct-only tail, reserve and rollback passed");
     puts("RADV 32 MiB: 16 KiB emergency extents, hybrid tails, reserve, bounded probes and exact cleanup passed");
 }

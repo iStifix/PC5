@@ -579,6 +579,7 @@ radv_cache_revision() {
                 1082a16fbb27302baa049e2cc8b0d069d1bdfb808b92acf3f69eadf81baf5201) ;; # 0085, shared physical extent selection
                 c491d44b57a853ccefe178b8112aef812e06d0218d6b1ae299458cda2d7dbf97) ;; # 0086, flexible tail admission
                 a23c41870dd01407f28e821607ed4553badac06ee1a271bfd97534f725228bb0) ;; # 0089, sparse physical aliases
+                b3fe9dbbf51083bed002e312bc2f189f6ce4e4c08897d20cf7b65f3be4f48ac5) ;; # 0090, aliasable memory types
                 *) continue ;;
             esac
         fi
