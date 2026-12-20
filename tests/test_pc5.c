@@ -5344,6 +5344,14 @@ static void test_logs(void)
         "REC seq=1 t=100.000 PW_WINE64 args argc=3 mode=game profile=quick\n"
         "REC seq=2 t=104.000 PW_WINE64 alive tick=60 sink_calls=1 frames_put=0 shown=0 rejected=0 vk_shown=0\n"
         "REC seq=3 t=105.000 PW_WINE64 session_end reason=wine-exit\n";
+    const char *sparse_loss =
+        "REC seq=11287 t=14660.951898125 WINESERVER radv/ps5: sparse bind of 65536 bytes at 41b8c00000 failed\n"
+        "REC seq=11288 t=14660.951921780 WINE 14660.951:0020:0094:err:vkd3d-proton:d3d12_command_queue_flush_bind_sparse: "
+        "Failed to perform sparse binding, vr -4.\n"
+        "REC seq=11289 t=14660.951963957 WINE 14660.951:0020:0094:err:vkd3d-proton:d3d12_command_queue_flush_waiters: "
+        "Failed to submit semaphore waits, vr -4.\n"
+        "REC seq=11912 t=14781.098154167 WINESERVER wine-ps5: process exit code=0x00000003\n"
+        "REC seq=11917 t=14781.117288654 PW_WINE64 session_end reason=wine-exit\n";
     const char *pc5_fine =
         "REC seq=1 t=10.000 PC5 start version=1.0.0\nREC seq=2 t=50.000 PC5 play id=blur\n"
         "REC seq=3 t=50.100 PW_WINE64 session_end reason=pc5\n";
@@ -5369,6 +5377,32 @@ static void test_logs(void)
     CHECK(CLASSIFY("launcher", crash) == PC5_LOG_FINE, "PC5's own session isn't a game's");
     CHECK(CLASSIFY("blur", played) == PC5_LOG_FINE, "a game played");
     CHECK(CLASSIFY("quick", quick) == PC5_LOG_NO_PICTURE, "closed before any picture");
+    CHECK(CLASSIFY("sparse", sparse_loss) == PC5_LOG_CRASHED && issue.closed && !issue.cause &&
+              strstr(issue.detail, "VK_ERROR_DEVICE_LOST") && strstr(issue.detail, "sparse binding"),
+          "keep the first Vulkan failure across later errors and a Wine exit: %s", issue.detail);
+    CHECK(CLASSIFY("launcher", sparse_loss) == PC5_LOG_FINE, "ignore a game's device loss in launcher logs");
+    CHECK(CLASSIFY("queue", "REC seq=1 t=1.0 WINE wine-ps5: kstuff SUD enable rc=52 caps=0\n"
+                            "REC seq=2 t=2.0 WINE err:vkd3d-proton:queue: Failed to submit queue(s), vr -4.\r\n") ==
+              PC5_LOG_CRASHED && !issue.cause && strstr(issue.detail, "VK_ERROR_DEVICE_LOST") && !strstr(issue.detail, "sparse"),
+          "queue loss is explicit, its cause unknown");
+    CHECK(CLASSIFY("other", "REC seq=1 t=1.0 WINESERVER radv/ps5: sparse bind of 65536 bytes at 41b8c00000 failed\n"
+                            "REC seq=2 t=2.0 WINE err:vkd3d-proton:queue: Failed to perform sparse binding, vr -40.\n"
+                            "REC seq=3 t=3.0 WINE err:vkd3d-proton:queue: Failed to perform sparse binding, vr 0.\n"
+                            "REC seq=4 t=4.0 WINE err:other:queue: Failed to submit queue(s), vr -4.\n"
+                            "REC seq=5 t=125.0 PW_WINE64 session_end reason=wine-exit\n") == PC5_LOG_FINE && !issue.detail[0],
+          "neither RADV alone nor an unrelated result confirms device loss");
+    CHECK(CLASSIFY("combo", "REC seq=1 t=1.0 PW_WINE64 close requested by=combo\n"
+                            "REC seq=2 t=2.0 WINE err:vkd3d-proton:queue: Failed to submit queue(s), vr -4.\n") ==
+              PC5_LOG_FINE && !issue.detail[0], "the player closed it");
+    CHECK(CLASSIFY("handoff", "REC seq=1 t=1.0 WINE err:vkd3d-proton:queue: Failed to submit queue(s), vr -4.\n"
+                              "REC seq=2 t=2.0 PW_WINE64 restart to=game cycle=1 reason=handoff\n") == PC5_LOG_FINE,
+          "a handoff still belongs to the starter");
+    CHECK(CLASSIFY("exception", "REC seq=1 t=1.0 WINE err:vkd3d-proton:queue: Failed to submit queue(s), vr -4.\n"
+                                "REC seq=2 t=2.0 WINE wine: Unhandled exception 0xc0000005\n") == PC5_LOG_GAME_CRASHED &&
+              strstr(issue.detail, "0xc0000005"), "keep the explicit Wine exception");
+    CHECK(CLASSIFY("oom", "REC seq=1 t=1.0 WINE err:vkd3d-proton:queue: Failed to submit queue(s), vr -4.\n"
+                          "REC seq=2 t=100.0 WINESERVER libc++abi: terminating due to std::bad_alloc\n") == PC5_LOG_CRASHED &&
+              issue.cause == PC5_CAUSE_OUT_OF_MEMORY, "keep explicit out-of-memory evidence");
     {
         /* Wine's activation result is evidence for this session, not a reason
          * to say a game crashed. Some games play without this feature. */
@@ -5720,6 +5754,12 @@ static void test_logs(void)
     log_file(logs, "session-0.log", "blur", now - 100, played);
     CHECK(pc5_logs_tidy(root_dir, 1, now, 0, NULL) == 0 && count_entries(logs, "log-") == 4, "keep all: %d",
           count_entries(logs, "log-"));   /* both of Blur's, longplay's and PC5's session before it */
+    log_file(logs, "session-0.start.log", "sparse", now - 1200, "REC seq=1 t=13647.0 PW_WINE64 display released to vulkan\n");
+    log_file(logs, "session-0.log", "sparse", now - 1200, sparse_loss);
+    CHECK(pc5_logs_tidy(root_dir, 0, now, 0, &issue) == 1 && strstr(issue.file, "/logs/issue-") &&
+              !zip_text(issue.file, "about.txt", names, sizeof(names)) &&
+              strstr(names, "What PC5 saw: ended unexpectedly: VK_ERROR_DEVICE_LOST") && strstr(names, "sparse binding"),
+          "a long session with device loss must produce an issue with the Vulkan failure in about.txt");
 }
 
 static void test_cover_fill(void)

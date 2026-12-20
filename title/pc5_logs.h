@@ -17,7 +17,7 @@ enum { PC5_LOG_DAYS = 7 };
 
 typedef enum Pc5LogProblem {
     PC5_LOG_FINE,
-    PC5_LOG_CRASHED,          /* the process ended without closing its log */
+    PC5_LOG_CRASHED,          /* unexpected end, including memory exhaustion or Vulkan device loss */
     PC5_LOG_GAME_CRASHED,     /* Wine reported an unhandled exception */
     PC5_LOG_NO_PICTURE,       /* the game closed within a minute, having shown nothing */
     PC5_LOG_FORCED,           /* the game didn't close when asked and was ended */

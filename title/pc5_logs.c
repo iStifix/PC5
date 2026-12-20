@@ -142,7 +142,7 @@ static void sud_result(const char *from, const char *end, Pc5LogIssue *issue)
 
 Pc5LogProblem pc5_log_classify(const char *text, size_t length, Pc5LogIssue *issue)
 {
-    const char *protection = NULL;
+    const char *protection = NULL, *device_loss = NULL;
     int protection_kind = 0;
     const char *end_of_text = text + length, *line = text;
     double first_t = -1, last_t = -1;
@@ -185,6 +185,16 @@ Pc5LogProblem pc5_log_classify(const char *text, size_t length, Pc5LogIssue *iss
             line_text(found, end, problem, sizeof(problem));
         }
         if (after(line, end, "display released to vulkan")) picture = 1;
+        /* A lost device can still end with Wine's normal session_end. Keep the
+         * first operation that reported loss, before its dependent waits fail. */
+        if (!device_loss && (found = after(line, end, "err:vkd3d-proton:"))) {
+            const char *tail = after(found, end, ", vr -4.");
+            while (tail && tail < end && (*tail == '\r' || *tail == ' ')) tail++;
+            if (tail == end)
+                device_loss = after(found, end, "Failed to perform sparse binding,")
+                                  ? "VK_ERROR_DEVICE_LOST (vr -4) during sparse binding"
+                                  : "VK_ERROR_DEVICE_LOST (vr -4) in vkd3d-proton";
+        }
         if (issue->sud == PC5_SUD_UNKNOWN && (found = after(line, end, "WINE wine-ps5: kstuff SUD ")))
             sud_result(found, end, issue);
         /* Causes a player can act on. A program the game tried to start that PC5 can't hand over to:
@@ -295,7 +305,7 @@ Pc5LogProblem pc5_log_classify(const char *text, size_t length, Pc5LogIssue *iss
         pc5_copy(issue->cause_what, sizeof(issue->cause_what), wrong_dll);
     } else if (out_of_memory) {
         issue->cause = PC5_CAUSE_OUT_OF_MEMORY;
-    } else if (issue->sud == PC5_SUD_FAILED && issue->sud_rc == 52 && !picture && !unhandled && !launch_failed) {
+    } else if (issue->sud == PC5_SUD_FAILED && issue->sud_rc == 52 && !picture && !unhandled && !launch_failed && !device_loss) {
         /* #903: the observed plain getppid result on an unsupported host.
          * Other errors stay in the session report without implying a cause. */
         issue->cause = PC5_CAUSE_NO_SUD;
@@ -319,6 +329,9 @@ Pc5LogProblem pc5_log_classify(const char *text, size_t length, Pc5LogIssue *iss
     } else if (launch_failed) {
         issue->problem = PC5_LOG_NO_PICTURE;
         pc5_copy(issue->detail, sizeof(issue->detail), "Wine couldn't start it.");
+    } else if (device_loss && !out_of_memory) {
+        issue->problem = PC5_LOG_CRASHED;
+        pc5_copy(issue->detail, sizeof(issue->detail), device_loss);
     } else if (!picture && first_t >= 0 && last_t - first_t < NO_PICTURE_S) {
         /* A game closed with the PS button soon after starting looks the same when it
          * ended unasked (no end line): both are reported, a quick close rarely. */
