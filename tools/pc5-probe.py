@@ -41,6 +41,7 @@ COUNTERS = {
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
 GAUGES = {
+    "scratch": ("growth", "available", "returned", "count"),
     "pace": ("slices",),
     "UMA demand": ("small_kib", "burst_kib", "clean_kib", "checks"),
     "UMA skip": ("bytes", "reason"),
@@ -65,7 +66,7 @@ GAUGES = {
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
                      rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|vk_memory_failure|pthread_failure|pthread)"
-                     rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
+                     rb"|PW_WINE64 (alive|memory)|PC5 (file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
 BLOCKED = re.compile(rb"wait timed out in thread ([0-9a-fA-F]{4,8}), blocked by ([0-9a-fA-F]{4,8})\b")

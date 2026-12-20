@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 11:47:00 +0700
+Subject: [PATCH] vkd3d: retire cold device scratch before private allocation growth
+
+Observe only scratch already returned to the device. Keep the four newest
+entries in each pool and require an unchanged prefix across sampling periods.
+When an eligible heap budget falls short, detach a bounded prefix and release
+outside locks. Let Wine and the driver verify actual physical progress.
+---
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -5251,6 +5251,7 @@
+     size_t scratch_buffer_size;
+     VkDeviceSize block_size;
+     unsigned int high_water_mark;
++    unsigned int pc5_idle_prefix;
+ };
+ 
+ enum vkd3d_queue_timeline_trace_state_type
+@@ -5568,6 +5569,8 @@
+     uint64_t sparse_init_timeline_value;
+ 
+     struct d3d12_device_scratch_pool scratch_pools[VKD3D_SCRATCH_POOL_KIND_COUNT];
++    uint32_t pc5_scratch_mask;
++    uint64_t pc5_scratch_next_ns;
+ 
+     struct vkd3d_query_pool query_pools[VKD3D_VIRTUAL_QUERY_POOL_COUNT];
+     size_t query_pool_count;
+@@ -5635,6 +5638,29 @@
+ 
+     bool independent_device;
+ };
++
++/* Every writer holds device->mutex. A lockless reader only uses the
++ * mask to skip work. Taking a non-tail element also moves a newer
++ * entry into its position, invalidating the rest of the aged prefix. */
++#define VKD3D_PC5_SCRATCH_KEEP 4u
++static inline void vkd3d_pc5_scratch_changed(struct d3d12_device *device, unsigned int kind, size_t first)
++{
++    struct d3d12_device_scratch_pool *pool = &device->scratch_pools[kind];
++    uint32_t mask;
++
++    if (pool->pc5_idle_prefix > first)
++        pool->pc5_idle_prefix = first;
++    if (pool->scratch_buffer_count != VKD3D_PC5_SCRATCH_KEEP &&
++            pool->scratch_buffer_count != VKD3D_PC5_SCRATCH_KEEP + 1)
++        return;
++
++    mask = vkd3d_atomic_uint32_load_explicit(&device->pc5_scratch_mask, vkd3d_memory_order_relaxed);
++    if (pool->scratch_buffer_count > VKD3D_PC5_SCRATCH_KEEP)
++        mask |= 1u << kind;
++    else
++        mask &= ~(1u << kind);
++    vkd3d_atomic_uint32_store_explicit(&device->pc5_scratch_mask, mask, vkd3d_memory_order_relaxed);
++}
+ 
+ HRESULT d3d12_device_create(struct vkd3d_instance *instance,
+         const struct vkd3d_device_create_info *create_info, struct d3d12_device **device);
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -4256,6 +4256,7 @@
+             *scratch = *candidate;
+             scratch->offset = 0;
+             pool->scratch_buffers[i - 1] = pool->scratch_buffers[--pool->scratch_buffer_count];
++            vkd3d_pc5_scratch_changed(device, kind, i - 1);
+             pthread_mutex_unlock(&device->mutex);
+             return S_OK;
+         }
+@@ -4275,6 +4276,8 @@
+             pool->scratch_buffer_count < pool->scratch_buffer_size)
+     {
+         pool->scratch_buffers[pool->scratch_buffer_count++] = *scratch;
++        if (pool->scratch_buffer_count == VKD3D_PC5_SCRATCH_KEEP + 1)
++            vkd3d_pc5_scratch_changed(device, kind, pool->scratch_buffer_count - 1);
+         if (pool->scratch_buffer_count > pool->high_water_mark)
+         {
+             pool->high_water_mark = pool->scratch_buffer_count;
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1321,6 +1321,7 @@
+                     continue;
+                 batch[count++] = *allocation;
+                 *candidate = pool->scratch_buffers[--pool->scratch_buffer_count];
++                vkd3d_pc5_scratch_changed(device, kind, i - 1);
+             }
+         }
+         pthread_mutex_unlock(&device->mutex);
+@@ -1338,6 +1339,147 @@
+     if (released)
+         vkd3d_pc5_large_memory("scratch_return", released, VK_NULL_HANDLE, 0, 0, 0);
+     return released;
++}
++
++static bool vkd3d_pc5_try_scratch_lock(struct d3d12_device *device)
++{
++#ifdef _WIN32
++    return TryAcquireSRWLockExclusive(&device->mutex.lock);
++#else
++    return !pthread_mutex_trylock(&device->mutex);
++#endif
++}
++
++/* Sample only when a cold prefix survived a full observation period.
++ * The two reported heaps share physical memory. Never add their budgets
++ * or claim that returning a handle freed any particular physical page. */
++static __attribute__((noinline)) void vkd3d_pc5_scratch_pressure(struct d3d12_device *device,
++        const struct vkd3d_allocate_memory_info *info, VkDeviceSize bytes, uint32_t types)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    const VkBaseInStructure *next = info->pNext;
++    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {0};
++    VkPhysicalDeviceMemoryProperties2 props = {0};
++    struct vkd3d_memory_allocation batch[16];
++    VkDeviceSize available = 0, released = 0;
++    unsigned int kind, i, count = 0;
++    uint64_t now, token, sampled;
++    bool eligible = false, valid = false;
++
++    if (!types || !device->vk_info.EXT_memory_budget || info->host_ptr ||
++            (info->flags & (VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH | VKD3D_ALLOCATION_FLAG_NO_FALLBACK)) ||
++            (info->heap_flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER |
++                                 D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH)) ||
++            (next && (next->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO || next->pNext)) ||
++            (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET) ||
++            vkd3d_address_binding_tracker_active(&device->address_binding_tracker))
++        return;
++
++    now = vkd3d_get_current_time_ns();
++    if (!now || !vkd3d_pc5_try_scratch_lock(device))
++        return;
++    if (now < device->pc5_scratch_next_ns)
++    {
++        pthread_mutex_unlock(&device->mutex);
++        return;
++    }
++
++    token = device->pc5_scratch_next_ns = now + 250000000;
++    for (kind = 0; kind < VKD3D_SCRATCH_POOL_KIND_COUNT; ++kind)
++    {
++        struct d3d12_device_scratch_pool *pool = &device->scratch_pools[kind];
++        if (pool->pc5_idle_prefix && pool->scratch_buffer_count > VKD3D_PC5_SCRATCH_KEEP)
++            eligible = true;
++    }
++    if (!eligible)
++        goto age;
++    pthread_mutex_unlock(&device->mutex);
++
++    props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
++    props.pNext = &budget;
++    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
++    VK_CALL(vkGetPhysicalDeviceMemoryProperties2(device->vk_physical_device, &props));
++    for (i = 0; i < props.memoryProperties.memoryTypeCount; ++i)
++    {
++        uint32_t heap = props.memoryProperties.memoryTypes[i].heapIndex;
++        if (!(types & (1u << i)) || heap >= props.memoryProperties.memoryHeapCount ||
++                !budget.heapBudget[heap] || budget.heapBudget[heap] > props.memoryProperties.memoryHeaps[heap].size)
++            continue;
++        valid = true;
++        if (budget.heapBudget[heap] > budget.heapUsage[heap])
++            available = max(available, budget.heapBudget[heap] - budget.heapUsage[heap]);
++    }
++    sampled = vkd3d_get_current_time_ns();
++    if (sampled < now || sampled - now > 100000000 || !vkd3d_pc5_try_scratch_lock(device))
++        return;
++    if (device->pc5_scratch_next_ns != token)
++    {
++        pthread_mutex_unlock(&device->mutex);
++        return;
++    }
++    if (!valid || available >= bytes)
++        goto age;
++
++    /* No allocator mutex on this path. The surviving prefix can only
++     * shrink during the unlocked query. Preserve the newest entries
++     * and detach only independent allocations with no budget or clear
++     * lock dependencies. Compact each pool once. */
++    for (kind = 0; kind < VKD3D_SCRATCH_POOL_KIND_COUNT && count < ARRAY_SIZE(batch) && released < bytes - available; ++kind)
++    {
++        struct d3d12_device_scratch_pool *pool = &device->scratch_pools[kind];
++        size_t read = 0, write = 0;
++
++        while (read < pool->pc5_idle_prefix && read + VKD3D_PC5_SCRATCH_KEEP < pool->scratch_buffer_count &&
++                count < ARRAY_SIZE(batch) && released < bytes - available)
++        {
++            const struct vkd3d_scratch_buffer *candidate = &pool->scratch_buffers[read++];
++            const struct vkd3d_memory_allocation *a = &candidate->allocation;
++            if ((a->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) &&
++                    !(a->flags & VKD3D_ALLOCATION_FLAG_ALLOW_WRITE_WATCH) && !a->chunk && !a->clear_semaphore_value &&
++                    !a->resource.view_map && a->device_allocation.vk_memory && a->device_allocation.size &&
++                    a->device_allocation.size <= VKD3D_SCRATCH_BUFFER_SIZE_DEFAULT &&
++                    a->device_allocation.vk_memory_type < props.memoryProperties.memoryTypeCount &&
++                    !(device->memory_info.rebar_budget_mask & (1u << a->device_allocation.vk_memory_type)))
++            {
++                batch[count++] = *a;
++                released += a->device_allocation.size;
++            }
++            else
++            {
++                if (write != read - 1)
++                    pool->scratch_buffers[write] = *candidate;
++                ++write;
++            }
++        }
++        if (write < read)
++        {
++            memmove(&pool->scratch_buffers[write], &pool->scratch_buffers[read],
++                    (pool->scratch_buffer_count - read) * sizeof(*pool->scratch_buffers));
++            pool->scratch_buffer_count -= read - write;
++            vkd3d_pc5_scratch_changed(device, kind, 0);
++        }
++    }
++    if (count)
++        device->pc5_scratch_next_ns = sampled + 1000000000;
++
++age:
++    for (kind = 0; kind < VKD3D_SCRATCH_POOL_KIND_COUNT; ++kind)
++    {
++        struct d3d12_device_scratch_pool *pool = &device->scratch_pools[kind];
++        pool->pc5_idle_prefix = pool->scratch_buffer_count > VKD3D_PC5_SCRATCH_KEEP ?
++                pool->scratch_buffer_count - VKD3D_PC5_SCRATCH_KEEP : 0;
++    }
++    pthread_mutex_unlock(&device->mutex);
++    for (i = 0; i < count; ++i)
++        vkd3d_free_memory(device, &device->memory_allocator, &batch[i]);
++    if (count)
++    {
++        static uint32_t reports;
++        if (vkd3d_atomic_uint32_load_explicit(&reports, vkd3d_memory_order_relaxed) < 16 &&
++                vkd3d_atomic_uint32_increment(&reports, vkd3d_memory_order_relaxed) <= 16)
++            INFO("PC5 scratch growth=%"PRIu64" available=%"PRIu64" returned=%"PRIu64" count=%u\n",
++                    bytes, available, released, count);
++    }
+ }
+ 
+ static bool vkd3d_is_imported_allocation(const struct vkd3d_allocate_memory_info *info)
+@@ -1526,6 +1668,11 @@
+     }
+     else
+     {
++        /* Suballocation growth uses NO_FALLBACK above under allocator->mutex.
++         * Observe large private growth here, before acquiring budget_lock. */
++        if (memory_requirements.size >= VKD3D_VA_BLOCK_SIZE &&
++                vkd3d_atomic_uint32_load_explicit(&device->pc5_scratch_mask, vkd3d_memory_order_relaxed))
++            vkd3d_pc5_scratch_pressure(device, info, memory_requirements.size, type_mask);
+         hr = vkd3d_allocate_device_memory(device, memory_requirements.size, type_flags,
+                 type_mask, &flags_info, allocation->heap_type == D3D12_HEAP_TYPE_UPLOAD, &allocation->device_allocation);
+         /* budget_lock is released by the low-level allocator. Private

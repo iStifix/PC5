@@ -271,6 +271,8 @@ class Probe(unittest.TestCase):
         self.assertEqual(report["pthread_warnings"], [dict(seq=4, t=4.125)])
 
     def test_recovery(self):
+        sample = summarize("PC5 scratch growth=53084160 available=51380224 returned=2097152 count=2")
+        self.assertEqual(sample["last"]["scratch"]["returned"], 2097152)
         report = summarize(
             "wine-ps5: UMA pace commit_kib=20 closed_kib=0 service_us=1200 skipped=1",
             "wine-ps5: UMA pace commit_kib=40 closed_kib=16 service_us=3400 skipped=3 slices=7",
