@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 10:40:00 +0700
+Subject: [PATCH] PC5: keep direct memory recovery active at zero free pages
+
+The full-pool kernel query can return ENOMEM when no page is available.
+Preserve the pool capacity for that case so the VM can reclaim and retry.
+Validate successful extents and share the first sample with the bounded
+walk. Leave allocation, heap placement and fault reserve probes alone.
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -75,24 +75,34 @@
+ 
+ static int largest_free_block(size_t pool, size_t *bytes);
+ 
+-/* All the free direct memory of the pool, block by block (as the title's
+- * minute line reads it): with the largest free block, it tells a full pool
+- * (little free) from a fragmented one (much free, no large block). At most
+- * 512 questions to the kernel; no allocation. */
+-static size_t pc5_free_bytes_bounded(size_t pool, size_t threshold, unsigned limit)
++static inline int pc5_valid_extent(int64_t low, int64_t high, int64_t start, size_t size)
++{
++    return start >= low && start < high && size && size <= (uint64_t)(high - start) &&
++           !(((uint64_t)start | size) & (PAGE - 1));
++}
++
++/* Count only disjoint, page-aligned intervals. The pager already knows
++ * the first extent. Reuse it instead of racing a second full-pool query
++ * that could fail after the first one established a valid capacity. */
++static size_t pc5_sum_extents(size_t pool, size_t threshold, unsigned limit, int64_t first, size_t length)
+ {
+     struct range { int64_t low, high; } waiting[64], now = { 0, (int64_t)pool };
+-    const size_t alignment = 0x4000;
++    const size_t alignment = PAGE;
+     unsigned count = 0, questions = 0;
+     size_t free_bytes = 0;
+ 
+     for (;;) {
+-        int64_t start = 0;
++        int64_t start = -1;
+         size_t size = 0;
+-
+-        if (now.high - now.low >= (int64_t)alignment && questions++ < limit &&
+-            !sceKernelAvailableDirectMemorySize(now.low, now.high, alignment, &start, &size) && size &&
+-            start >= now.low && start < now.high && size <= (uint64_t)(now.high - start)) {
++        if (now.high - now.low >= (int64_t)alignment && questions < limit) {
++            if (!questions && length) {
++                start = first;
++                size = length;
++            } else if (sceKernelAvailableDirectMemorySize(now.low, now.high, alignment, &start, &size))
++                size = 0;
++            ++questions;
++        }
++        if (pc5_valid_extent(now.low, now.high, start, size)) {
+             struct range after = { start + (int64_t)size, now.high };
+ 
+             free_bytes += size;
+@@ -115,6 +125,12 @@
+         now = waiting[--count];
+     }
+     return free_bytes;
++}
++
++static size_t pc5_free_bytes_bounded(size_t pool, size_t threshold, unsigned limit)
++{
++    if (!pool || pool > INT64_MAX || (pool & (PAGE - 1))) return 0;
++    return pc5_sum_extents(pool, threshold, limit, 0, 0);
+ }
+ 
+ static size_t free_bytes_until(size_t pool, size_t threshold)
+@@ -1374,40 +1390,48 @@
+     return rc;
+ }
+ 
+-/* Kernel free intervals already reflect every Wine and GPU allocation.
+- * Stop at the requested threshold. No addition of the Vulkan heap sizes.
+- * Leave metadata for distant, non-coalescing restores and live requests. */
+-size_t __wine_ps5_pool_available(size_t threshold, size_t *capacity, size_t *extent)
++/* Zero capacity tells the VM to skip recovery. An exhausted direct pool
++ * still has its full capacity and the VM can release cold pages into it.
++ * Only classify ENOMEM on this full-range, minimum-alignment query.
++ * In particular, EAGAIN from the kernel is not an empty-pool sample. */
++static size_t pc5_pool_sample(size_t threshold, size_t *capacity, size_t *extent, int recount)
+ {
+     PwWineDmemStats usage;
+     *capacity = 0;
++    if (extent) *extent = 0;
+     if (state <= 0 || pc5_store.pending) return 0;
+     pw_wine_dmem_stats(&dmem, &usage);
+     if (usage.runs >= RUNS - RUNS / 8) return 0;
+-    size_t pool = sceKernelGetDirectMemorySize(), largest = 0;
+-    if (!pool || largest_free_block(pool, &largest)) return 0;
++
++    const size_t pool = sceKernelGetDirectMemorySize();
++    if (!pool || pool > INT64_MAX || (pool & (PAGE - 1))) return 0;
++    int64_t start = -1;
++    size_t largest = 0;
++    const int rc = sceKernelAvailableDirectMemorySize(0, (int64_t)pool, PAGE, &start, &largest);
++    if (rc) {
++        if ((uint32_t)rc == UINT32_C(0x8002000c)) *capacity = pool;
++        return 0;
++    }
++    if (!pc5_valid_extent(0, (int64_t)pool, start, largest)) return 0;
+     *capacity = pool;
+     if (extent) {
+-        /* Foreground only cares about the request and the recovery margin.
+-         * Stop counting once those fit, even after a large historic peak. */
+         *extent = largest;
+-        threshold += pool / 192;
+-    }
+-    return largest >= threshold ? largest : free_bytes_until(pool, threshold);
+-}
+-
+-/* Called only after an allocation failure with VM serialization. A
+- * 32 MiB request may need 2048 isolated pages and an equal number
+- * of empty subranges. Keep the frequent path at its old cost. */
++        /* Foreground samples include a recovery margin. The retry
++         * caller has already included its own in the threshold. */
++        if (!recount) threshold = threshold > pool - pool / 192 ? pool : threshold + pool / 192;
++    }
++    if (largest >= threshold) return largest;
++    return pc5_sum_extents(pool, threshold, recount ? 8192 : 512, start, largest);
++}
++
++size_t __wine_ps5_pool_available(size_t threshold, size_t *capacity, size_t *extent)
++{
++    return pc5_pool_sample(threshold, capacity, extent, 0);
++}
++
++/* A 32 MiB request may need 2048 isolated pages and an equal number
++ * of empty subranges. Use the higher bound only on a real refusal. */
+ size_t __wine_ps5_pool_recount(size_t threshold, size_t *capacity, size_t *extent)
+ {
+-    PwWineDmemStats usage;
+-    *capacity = *extent = 0;
+-    if (state <= 0 || pc5_store.pending) return 0;
+-    pw_wine_dmem_stats(&dmem, &usage);
+-    if (usage.runs >= RUNS - RUNS / 8) return 0;
+-    size_t pool = sceKernelGetDirectMemorySize();
+-    if (!pool || largest_free_block(pool, extent) || *extent > pool) return 0;
+-    *capacity = pool;
+-    return *extent >= threshold ? *extent : pc5_free_bytes_bounded(pool, threshold, 8192);
+-}
++    return pc5_pool_sample(threshold, capacity, extent, 1);
++}
