@@ -31,6 +31,20 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_api_origin_and_recording_heap(self):
+        r = summarize("wine-ps5: pthread attempts=80 active=7 attr_bad=0 create_bad=0 joins=73 "
+                      "join_bad=1 join_rc=16 aborts=1 abort_status=0xc0000001",
+                      "radv/ps5: host_heap mapped_kib=2304 peak_kib=3500 segments=32 fallbacks=2 "
+                      "extent=32768 pressure=1 trims=4 retries=8",
+                      "radv/ps5: cs_failure words=65536 required=65536",
+                      "PC5 vk_failure vr=-1",
+                      "PC5 api_failure method=d3d12_device_CreateHeap1 stage=create hr=0x8007000e size=32768 type=1")
+        self.assertEqual(r["last"]["pthread"]["abort_status"], 0xc0000001)
+        self.assertEqual(r["last"]["host_heap"]["trims"], 4)
+        a, b, c = r["memory_events"]
+        self.assertEqual((a["required"], b["vr"], c["hr"]), (65536, -1, 0x8007000e))
+        self.assertEqual((c["method"], c["stage"]), ("d3d12_device_CreateHeap1", "create"))
+
     def test_driver_growth_and_heap_failures(self):
         r = summarize("radv/ps5: bo_failure stage=window bytes=131072 flags=0x143 priority=30 result=-2",
                       "radv/ps5: upload growth=131072 requested=16388 retry=32768 result=0",

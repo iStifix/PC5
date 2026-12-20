@@ -375,7 +375,7 @@ static void test_dedicated_claims(void)
     q.in_flight_first = last;
     q.ring.cpu = ring_words;
     fail_dedicated = true;
-    assert(!radv_ps5_queue_claim(&q, 65, 7));
+    assert(!radv_ps5_queue_claim(&q, RADV_PS5_RING_WORDS + 1, 7));
     assert(!q.in_flight_count && !q.ring_head && !releases);
     fail_dedicated = false;
     assert(radv_ps5_queue_claim(&q, 65, 7) == large_words);

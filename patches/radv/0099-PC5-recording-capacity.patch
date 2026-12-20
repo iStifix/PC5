@@ -1,0 +1,171 @@
+Subject: [PATCH] radv/ps5: limit idle recording capacity and reuse the queue under pressure
+
+Prefer the platform allocator for raw PM4 storage. On pressure, trim
+persistent overcapacity only after repeated small recordings and only
+at reset. Large dedicated claims may still use the existing ring with
+all overlap checks or a fragmented direct mapping in the shader window.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -210,6 +210,7 @@
+    struct radv_ps5_winsys *ws;
+    enum amd_ip_type ip_type;
+    bool is_secondary;
++   uint8_t small_resets; /* Consecutive underused command stream recordings. */
+    VkResult status;
+    /* Finished chunks, oldest first; the current one is base.buf. */
+    struct util_dynarray chunks;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -16,6 +16,9 @@
+ #include "util/u_math.h"
+ #include "sid.h"
+ #include "radv_ps5_trace.h"
++#ifdef __PROSPERO__
++#include <ps5platform/heap.h>
++#endif
+ 
+ struct radv_ps5_latency radv_ps5_latency;
+ const bool radv_ps5_latency_enabled = PC5_TRACE;
+@@ -895,12 +898,59 @@
+  * every part after the first starts with the preamble again. A stream asks for
+  * a split once it holds this many words past the last one. */
+ 
++/* Release samples pressure in the HUD, never on a recording thread.
++ * Use hysteresis, and retire a disproportionate high-water mark only
++ * after eight underfilled recordings. The old buffer stays usable if
++ * shrinking fails. Never move a recording before the caller resets it. */
++static unsigned radv_ps5_cs_pressure, radv_ps5_cs_trims, radv_ps5_cs_retries;
++
++static inline void
++radv_ps5_cs_trim(struct radv_ps5_cs *cs)
++{
++   if (cs->base.max_dw <= RADV_PS5_CS_INITIAL_DW || cs->words_in_chunks ||
++       cs->base.cdw > RADV_PS5_CS_INITIAL_DW / 2 || !__atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
++      cs->small_resets = 0;
++      return;
++   }
++   if (++cs->small_resets < 8)
++      return;
++   cs->small_resets = 0;
++#ifdef __PROSPERO__
++   uint32_t *next = ps5_heap_malloc(RADV_PS5_CS_INITIAL_DW * sizeof(*next));
++#else
++   uint32_t *next = malloc(RADV_PS5_CS_INITIAL_DW * sizeof(*next));
++#endif
++   if (next) {
++      free(cs->base.buf);
++      cs->base.buf = next;
++      cs->base.max_dw = RADV_PS5_CS_INITIAL_DW;
++      __atomic_fetch_add(&radv_ps5_cs_trims, 1, __ATOMIC_RELAXED);
++   }
++}
++
+ static bool
+-radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw)
+-{
+-   uint32_t *const words = malloc((size_t)max_dw * sizeof(uint32_t));
+-   if (!words)
++radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw, uint32_t required)
++{
++   uint32_t *words;
++#ifdef __PROSPERO__
++   /* The platform heap normally hands a failed large growth straight
++    * to libc. Try the mandatory recording capacity before that fallback.
++    * The SDK free wrapper recognizes either owner. */
++   words = ps5_heap_malloc((size_t)max_dw * sizeof(*words));
++#else
++   words = malloc((size_t)max_dw * sizeof(*words));
++#endif
++   if (!words) {
++      if (required < max_dw) {
++         max_dw = required;
++         __atomic_fetch_add(&radv_ps5_cs_retries, 1, __ATOMIC_RELAXED);
++      }
++      words = malloc((size_t)max_dw * sizeof(*words));
++   }
++   if (!words) {
++      fprintf(stderr, "radv/ps5: cs_failure words=%u required=%u\n", max_dw, required);
+       return false;
++   }
+    cs->base.buf = words;
+    cs->base.max_dw = max_dw;
+    cs->base.cdw = 0;
+@@ -920,7 +970,7 @@
+    cs->is_secondary = is_secondary;
+    cs->status = VK_SUCCESS;
+    util_dynarray_init(&cs->chunks, NULL);
+-   if (!radv_ps5_cs_alloc(cs, RADV_PS5_CS_INITIAL_DW)) {
++   if (!radv_ps5_cs_alloc(cs, RADV_PS5_CS_INITIAL_DW, RADV_PS5_CS_INITIAL_DW)) {
+       free(cs);
+       return NULL;
+    }
+@@ -976,7 +1026,8 @@
+    struct radv_ps5_cs_chunk *const slot = util_dynarray_grow(&cs->chunks, struct radv_ps5_cs_chunk, 1);
+    if (slot)
+       *slot = done;
+-   if (!slot || !radv_ps5_cs_alloc(cs, max_dw)) {
++   const uint32_t required = MAX2((uint64_t)min_size + 16, RADV_PS5_CS_INITIAL_DW);
++   if (!slot || !radv_ps5_cs_alloc(cs, max_dw, required)) {
+       if (slot)
+          (void)util_dynarray_pop(&cs->chunks, struct radv_ps5_cs_chunk);
+       cs->base.buf = done.words;
+@@ -1037,6 +1088,7 @@
+ radv_ps5_cs_reset(struct ac_cmdbuf *base)
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
++   radv_ps5_cs_trim(cs);
+    radv_ps5_cs_free_chunks(cs);
+    cs->base.cdw = 0;
+    cs->base.reserved_dw = 0;
+@@ -1359,6 +1411,21 @@
+    extern void vk_ps5_timeline_report(void);
+    vk_ps5_timeline_report();
+    radv_ps5_report_agc();
++   struct ps5_heap_stats heap;
++   ps5_heap_stats(&heap);
++   const uint64_t extent = radv_ps5_memory_available_bytes();
++   unsigned pressure = __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED);
++   if (extent <= RADV_PS5_RING_BYTES || heap.segments >= 896)
++      pressure = 1;
++   else if (extent >= 4 * RADV_PS5_RING_BYTES && heap.segments < 768)
++      pressure = 0;
++   __atomic_store_n(&radv_ps5_cs_pressure, pressure, __ATOMIC_RELAXED);
++   if (pressure || heap.libc_fallbacks)
++      fprintf(stderr, "radv/ps5: host_heap mapped_kib=%zu peak_kib=%zu segments=%u fallbacks=%llu"
++                      " extent=%llu pressure=%u trims=%u retries=%u\n",
++              heap.mapped_bytes >> 10, heap.peak_bytes >> 10, heap.segments, heap.libc_fallbacks,
++              (unsigned long long)extent, pressure, __atomic_load_n(&radv_ps5_cs_trims, __ATOMIC_RELAXED),
++              __atomic_load_n(&radv_ps5_cs_retries, __ATOMIC_RELAXED));
+    const unsigned long long ns = os_time_get_nano();
+    const unsigned long long completed = p_atomic_read(&queue->completed_seq);
+    const unsigned long long submitted = p_atomic_read(&queue->submitted_seq);
+@@ -1500,11 +1567,21 @@
+    struct radv_ps5_in_flight *const claim = &queue->in_flight[index];
+    if (count > RADV_PS5_RING_WORDS / 2) {
+       struct radv_ps5_memory *const dedicated = &queue->dedicated[index];
+-      if (!radv_ps5_memory_alloc((uint64_t)count * 4, RADV_PS5_LARGE_BYTES, true, dedicated))
++      const uint64_t bytes = (uint64_t)count * 4;
++      bool owned = radv_ps5_memory_alloc(bytes, RADV_PS5_LARGE_BYTES, true, dedicated);
++#ifdef __PROSPERO__
++      if (!owned && count > RADV_PS5_RING_WORDS)
++         owned = radv_ps5_memory_alloc_window_blocks(bytes, RADV_PS5_LARGE_BYTES, dedicated);
++#endif
++      if (owned) {
++         *claim = (struct radv_ps5_in_flight){.seq = seq};
++         queue->in_flight_count++;
++         return (uint32_t *)dedicated->cpu;
++      }
++      /* Half-ring is a concurrency preference. On allocation failure
++       * reuse the already resident ring if the entire claim fits. */
++      if (count > RADV_PS5_RING_WORDS)
+          return NULL;
+-      *claim = (struct radv_ps5_in_flight){.seq = seq};
+-      queue->in_flight_count++;
+-      return (uint32_t *)dedicated->cpu;
+    }
+ 
+    /* Streams start on a 64-byte line and follow one another round the ring. */

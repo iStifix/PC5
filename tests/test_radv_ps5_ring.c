@@ -118,7 +118,7 @@ static void claim(unsigned words, unsigned advance, unsigned fail_at, bool oom)
     uint64_t done = q.completed_seq, expected[2], overlap = 0;
     uint32_t start = ((head + 15) / 16) * 16;
     unsigned wanted = 0;
-    const bool large = words > WORDS / 2;
+    const bool large = words > WORDS / 2 && (!oom || words > WORDS);
     const uint32_t limit = q.ring_limit;
     if (last - done == N) expected[wanted++] = ++done;
     if (!large) {
@@ -187,7 +187,7 @@ int main(int argc, char **argv)
     claim(16, 0, 1, false);
     claim(16, 0, 0, false);
     assert(!visits && waits == 2);
-    claim(WORDS / 2 + 1, N, 0, true);
+    claim(WORDS + 1, N, 0, true);
     claim(WORDS / 2, 0, 0, false);
     claim(WORDS, 0, 0, false);
     claim(WORDS / 2, 0, 1, false);
@@ -199,6 +199,12 @@ int main(int argc, char **argv)
     claim(WORDS / 2, 0, 0, false);
     claim(WORDS / 2, 0, 2, false);
     claim(WORDS / 2, 0, 0, false);
+    /* A failed dedicated allocation may consume even the full ring,
+     * but only after its existing readers retire. */
+    claim(WORDS / 2 + 1, N, 0, true);
+    claim(WORDS, 0, 1, true);
+    claim(WORDS, 0, 0, true);
+    claim(WORDS + 1, 0, 0, true);
     for (unsigned i = 0; i < 100000; ++i) {
         unsigned r = random_word();
         unsigned size = (r & 31) == 0 ? WORDS / 2 + 1 : (r & 7) == 0 ? WORDS / 2 : 1 + (r % 4096);

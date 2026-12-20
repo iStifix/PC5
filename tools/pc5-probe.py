@@ -47,7 +47,8 @@ GAUGES = {
     "flexible_gap": ("mapped", "total_kib", "failed"),
     "iocp exhausted": ("count",),
     "timeline": ("created", "freed", "errors"),
-    "pthread": ("attempts", "active", "attr_bad", "create_bad"),
+    "pthread": ("attempts", "active", "attr_bad", "create_bad", "joins", "join_bad", "join_rc", "aborts", "abort_status"),
+    "host_heap": ("mapped_kib", "peak_kib", "segments", "fallbacks", "extent", "pressure", "trims", "retries"),
     "pthread_failure": ("stage", "rc", "active"),
     "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib",
              "reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
@@ -58,9 +59,9 @@ GAUGES = {
     "swap_io": ("pread_max_us", "pwrite_max_us"),
     "cache": ("resident_kib", "worst_us"),
 }
-MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget )"
+MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
                      rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA demand|vk_memory_failure|pthread_failure|pthread)"
-                     rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=|memory_failure))")
+                     rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
 BLOCKED = re.compile(rb"wait timed out in thread ([0-9a-fA-F]{4,8}), blocked by ([0-9a-fA-F]{4,8})\b")
@@ -426,17 +427,23 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             if stage:
                 row["stage"] = stage[1].decode("ascii")
             descriptors.append(row)
-        if tag in ("bo_failure", "upload growth=", "vk_memory_failure", "memory_failure"):
+        if tag in ("bo_failure", "upload growth=", "vk_memory_failure", "memory_failure",
+                   "api_failure", "vk_failure", "cs_failure"):
             # A refused speculative growth may be recovered on the next line.
             # Keep each layer distinct and never infer a device loss from it.
             keys = ("bytes", "align", "domain", "flags", "priority", "reclaim", "driver", "extent",
                     "result", "type", "mapped", "pointer", "imported", "exported", "mask", "pooled",
-                    "status", "growth", "requested", "retry")
+                    "status", "growth", "requested", "retry", "words", "required", "hr", "vr", "size",
+                    "dim", "width", "height", "depth", "format", "heap_flags", "count")
             event = dict(seq=n, t=round(tick / NS, 6), kind=tag.split()[0],
                          **{k: data[k] for k in keys if k in data})
             stage = re.search(rb"\bstage=(sparse_object|sparse_va|object|replay|window|backing|import_object)\b", line)
             if stage:
                 event["stage"] = stage[1].decode("ascii")
+            if tag == "api_failure":
+                api = re.search(rb"\bmethod=(d3d12_[A-Za-z0-9_]{1,96}) stage=([a-z_]{1,32})\b", line)
+                if api:
+                    event.update(method=api[1].decode("ascii"), stage=api[2].decode("ascii"))
             memory_events.append(event)
         if tag == "window32=1":
             stage = re.search(rb"\bstage=(metadata|reserve|window|deadline|limit|available|allocate|map|misplaced|headroom|success)\b", line)
