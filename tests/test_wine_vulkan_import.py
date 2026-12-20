@@ -20,10 +20,11 @@ def main():
     helper = section("static void release_external_host_memory(", "static VkExternalMemoryHandleTypeFlagBits")
     setup = section("    if (pointer_info &&", "    if (import_win32)", begin)
     alloc = section("    if ((res = device->p_vkAllocateMemory(", "    if (export_info)", begin)
+    small = section("    /* Small allocations are counted", "#endif", begin)
     failed = section("failed:", "\n}", begin)
     assert "memory->vm_map = mapping;" in src[begin:src.index("failed:", begin)]
     release = section("    if (memory->vm_map)\n", "    if (memory->semaphore)", src.index("static void win32u_vkFreeMemory("))
-    program = FIXTURE.replace("@HELPER@", helper).replace("@ALLOC@", alloc)
+    program = FIXTURE.replace("@HELPER@", helper).replace("@ALLOC@", alloc).replace("@SMALL@", small)
     program = program.replace("@SETUP@", setup).replace("@FAILED@", failed).replace("@FREE@", release)
     with tempfile.TemporaryDirectory(prefix="pc5-import-") as folder:
         exe = Path(folder) / "test"
@@ -72,6 +73,12 @@ struct vulkan_device {
 static unsigned owned, grants, allocated;
 static int fault;
 static unsigned recovery, attempts;
+static unsigned traffic;
+static void __wine_ps5_gpu_budget(size_t size)
+{
+    assert(size == 16385);
+    ++traffic;
+}
 static int __wine_ps5_gpu_recover(size_t size)
 {
     assert(!owned && size == (32u << 20));
@@ -149,6 +156,7 @@ static int run(int failure, int explicit, uint64_t size)
 @SETUP@
 @ALLOC@
     if (fault == 8) goto failed;
+@SMALL@
     memory->vm_map = mapping;
     drop(0, host_device_memory, NULL);
 @FREE@
@@ -157,6 +165,15 @@ static int run(int failure, int explicit, uint64_t size)
 @FAILED@
 }
 int main(void) {
+    VkMemoryAllocateInfo req = {16385, 0, NULL}, *alloc_info = &req;
+    int mapping = 0, pointer_info = 0, import_win32 = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        mapping = i & 1;
+        pointer_info = i & 2;
+        import_win32 = i & 4;
+@SMALL@
+    }
+    assert(traffic == 1);
     const int expected[] = {0, -1, -1, -1000072003, 0, -1, -4, -2, -1};
     assert(run(0, 0, UINT64_MAX) == -1 && !grants);
     for (int i = 0; i < 9; ++i) {

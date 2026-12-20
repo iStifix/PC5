@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 02:03:00 +0700
+Subject: [PATCH] PC5: account for batches of small GPU allocations in the UMA pager
+
+Avoid a kernel query or lock on each small allocation. Use recent bursts
+to trigger a bounded physical sample, returning idle file cache first and
+honouring refault backoff. Preserve the large-request and retry paths.
+---
+diff --git a/wine/patches/1244-pc5-uma-small-bursts.patch b/wine/patches/1244-pc5-uma-small-bursts.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1244-pc5-uma-small-bursts.patch
+@@ -0,0 +1,170 @@
++Subject: [PATCH] ntdll, win32u: account short allocation bursts off the allocating thread
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3996,6 +3996,38 @@
++ static ULONG64 ps5_pressure_next, ps5_gpu_seen, ps5_pressure_ns, ps5_pressure_skips;
++ static ULONG64 ps5_commit_saved, ps5_closed_saved;
++ static SIZE_T ps5_commit_available;
+++
+++/* Only newly backed small Vulkan allocations update this cache line.
+++ * The counter is traffic, never live memory. The title pulse owns all
+++ * other state and validates actual pool capacity before reclaiming. */
+++static ULONG64 ps5_small_traffic __attribute__((aligned(64)));
+++static ULONG64 ps5_small_cursor, ps5_small_sample, ps5_small_until, ps5_small_next;
+++static SIZE_T ps5_small_peak, ps5_small_clean;
+++static unsigned int ps5_small_checks;
+++
+++/* Coalesce independent producers. A full volume window can request an
+++ * early physical sample, never an allocation-thread VM scan. Age out
+++ * historical traffic including time spent unable to enter the VM. */
+++static BOOL ps5_small_pressure( ULONG64 now )
+++{
+++    ULONG64 total = __atomic_load_n( &ps5_small_traffic, __ATOMIC_RELAXED );
+++    ULONG64 delta = total - ps5_small_cursor;
+++    SIZE_T window = ps5_idle_available < (64u << 20) ? 4u << 20 : 16u << 20;
+++    if (now >= ps5_small_until) ps5_small_peak = 0;
+++    if (!delta || now < ps5_small_next) return FALSE;
+++    if (delta < window && ps5_small_sample && now - ps5_small_sample < 250000000) return FALSE;
+++    ps5_small_cursor = total;
+++    ps5_small_next = now + 32000000;
+++    if (!ps5_small_sample || now - ps5_small_sample > 500000000)
+++        delta = delta > window ? window : delta;
+++    ps5_small_sample = now;
+++    if (delta < (1u << 20)) return FALSE;
+++    if (delta > (128u << 20)) delta = 128u << 20;
+++    if (delta > ps5_small_peak) ps5_small_peak = delta;
+++    ps5_small_until = now + 250000000;
+++    ps5_gpu_seen = now;
+++    return delta >= window && ps5_idle_available < (256u << 20);
+++}
++ extern SIZE_T __wine_ps5_pool_recount( SIZE_T threshold, SIZE_T *pool, SIZE_T *extent );
++ 
++ /* CPU commits and the idle callback run under the same VM lock. A
++@@ -4064,6 +4096,8 @@
++     int saved = errno, log = 0;
++     ULONG64 saved_kib = 0, restored = 0, worst = 0, calls = 0, protected_depth = 0, urgent = 0;
++     ULONG64 commit_kib = 0, closed_kib = 0, service_us = 0, skipped = 0;
+++    ULONG64 small_kib = 0, clean_kib = 0, burst_kib = 0;
+++    unsigned int checks = 0;
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || !server_private_ready()) return;
++     start = ps5_uma_now();
++     if (!start || start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED ) ||
++@@ -4076,9 +4110,13 @@
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || ps5_walking || ps5_foreground ||
++         start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED )) goto unlock;
++     __atomic_store_n( &ps5_deadline_ns, start + 16000000, __ATOMIC_RELAXED );
++-    if (ps5_depth <= 4096 || !ps5_peak_gpu || start < ps5_backoff_ns || !ps5_pressure_due( start )) goto unlock;
+++    if (ps5_small_pressure( start )) ps5_check_ns = 0;
+++    /* Even when private pages just refaulted we can still return clean
+++     * file blocks. Never perform a speculative write during backoff. */
+++    if ((!ps5_peak_gpu && !ps5_small_peak) || !ps5_pressure_due( start )) goto unlock;
+++    if (!ps5_small_peak && (ps5_depth <= 4096 || start < ps5_backoff_ns)) goto unlock;
++     ps5_refault_feedback();
++-    if (start < ps5_backoff_ns) goto unlock;
+++    if (!ps5_small_peak && start < ps5_backoff_ns) goto unlock;
++     if (start >= ps5_check_ns)
++     {
++         SIZE_T reserve;
++@@ -4107,12 +4145,31 @@
++         ps5_idle_target = ps5_slow_streak ? ps5_peak_gpu + pool / 64 : reserve + pool / 64;
++         if (ps5_idle_target > pool / 4) ps5_idle_target = pool / 4;
++         ps5_idle_target = ps5_pressure_target( pool, ps5_idle_available, ps5_idle_target, start );
+++        if (ps5_small_peak)
+++        {
+++            SIZE_T burst = ps5_small_peak + pool / 768;
+++            SIZE_T cap = pool / (ps5_slow_streak ? 128 : 64);
+++            if (burst > cap) burst = cap;
+++            if (!ps5_peak_gpu || ps5_idle_target < burst) ps5_idle_target = burst;
+++            ++ps5_small_checks;
+++            now = ps5_uma_now();
+++            if (ps5_idle_available < burst && now >= start && now - start < 1500000 &&
+++                ps5_idle_available < ps5_small_peak + (64u << 20))
+++            {
+++                SIZE_T clean = __wine_ps5_file_gpu_pressure( ps5_small_peak, ps5_idle_available );
+++                if (clean <= pool - ps5_idle_available)
+++                {
+++                    ps5_idle_available += clean;
+++                    ps5_small_clean += clean;
+++                }
+++            }
+++        }
++         if (ps5_idle_available < ps5_idle_target)
++             ps5_idle_debt = ps5_idle_target - ps5_idle_available;
++         now = ps5_uma_now();
++         if (!now || now - start >= 2000000) goto unlock;
++     }
++-    if (!ps5_idle_debt) goto unlock;
+++    if (!ps5_idle_debt || ps5_depth <= 4096 || start < ps5_backoff_ns) goto unlock;
++     errors = ps5_fault_errors;
++     /* Keep a slow I/O batch off the next heartbeat. A scan can skip
++      * stale or pinned hints without counting them as physical progress. */
++@@ -4155,6 +4212,10 @@
++         closed_kib = ps5_closed_saved >> 10;
++         service_us = ps5_pressure_ns / 1000;
++         skipped = ps5_pressure_skips;
+++        small_kib = ps5_small_cursor >> 10;
+++        burst_kib = ps5_small_peak >> 10;
+++        clean_kib = ps5_small_clean >> 10;
+++        checks = ps5_small_checks;
++     }
++ unlock:
++     pthread_mutex_unlock( &virtual_mutex );
++@@ -4162,6 +4223,9 @@
++     if (log)
++     {
++         ps5_report_exchange();
+++        if (small_kib)
+++            fprintf( stderr, "wine-ps5: UMA demand small_kib=%llu burst_kib=%llu clean_kib=%llu checks=%u\n",
+++                     (unsigned long long)small_kib, (unsigned long long)burst_kib, (unsigned long long)clean_kib, checks );
++         fprintf( stderr, "wine-ps5: UMA pace commit_kib=%llu closed_kib=%llu service_us=%llu skipped=%llu\n",
++                  (unsigned long long)commit_kib, (unsigned long long)closed_kib,
++                  (unsigned long long)service_us, (unsigned long long)skipped );
++@@ -4239,7 +4303,12 @@
++     static unsigned int probes;
++     unsigned int stalled = 0, n, count, keep = 4096;
++     int saved = errno;
++-    if (bytes < (16u << 20) || bytes > ((ULONG64)1 << 36)) return;
+++    if (bytes < (16u << 20))
+++    {
+++        if (bytes) __atomic_fetch_add( &ps5_small_traffic, bytes, __ATOMIC_RELAXED );
+++        return;
+++    }
+++    if (bytes > ((ULONG64)1 << 36)) return;
++     if (clock_gettime( CLOCK_MONOTONIC, &begin )) return;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++     free_bytes = __wine_ps5_pool_available( bytes, &pool, &extent );
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -1087,6 +1087,12 @@
++         if (nt_shared && !(memory->shared = create_shared_resource_handle( memory->local, &export_win32 ))) goto failed;
++     }
++ 
+++#ifdef __PROSPERO__
+++    /* Small allocations are counted only on successful new backing. No
+++     * imports, aliases or failed attempts. The helper just adds bytes. */
+++    if (!mapping && !pointer_info && !import_win32 && alloc_info->allocationSize < (16u << 20))
+++        __wine_ps5_gpu_budget( alloc_info->allocationSize );
+++#endif
++     vulkan_object_init( &memory->obj.obj, host_device_memory );
++     memory->size = alloc_info->allocationSize;
++     memory->vm_map = mapping;
++@@ -1096,6 +1102,16 @@
++     return VK_SUCCESS;
++ 
++ failed:
+++#ifdef __PROSPERO__
+++    {
+++        static unsigned int failures;
+++        if (__atomic_load_n( &failures, __ATOMIC_RELAXED ) < 16 &&
+++            __atomic_fetch_add( &failures, 1, __ATOMIC_RELAXED ) < 16)
+++            fprintf( stderr, "wine-ps5: vk_memory_failure bytes=%llu type=%u result=%d mapped=%u pointer=%u imported=%u exported=%u\n",
+++                     (unsigned long long)alloc_info->allocationSize, alloc_info->memoryTypeIndex, (int)res,
+++                     !!mapping, !!pointer_info, !!import_win32, !!export_info );
+++    }
+++#endif
++     WARN( "Failed to allocate memory, res %d\n", res );
++     if (host_device_memory) device->p_vkFreeMemory( device->host.device, host_device_memory, NULL );
++     release_external_host_memory( mapping );

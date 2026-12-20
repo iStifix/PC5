@@ -659,6 +659,43 @@ static void test_vm_service_time(void)
     puts("Wine pressure: shared service budget, active and idle ceilings passed");
 }
 
+static void test_small_burst(void)
+{
+    const SIZE_T mib = 1u << 20;
+    const ULONG64 now = 41234000000000ULL;
+    static const SIZE_T burst[] = {2359296, 9322496, 7372800, 7340032, 7340032, 14680064, 4194304};
+    ULONG64 total = 0, out = ps5_out;
+    unsigned calls = pressure_callbacks;
+    ps5_idle_available = 5 * mib;
+    ps5_small_sample = now - 100000000;
+    /* No allocation thread may touch the VM, run a query or start a batch. */
+    assert(!pthread_mutex_lock(&virtual_mutex));
+    for (unsigned i = 0; i < sizeof(burst) / sizeof(*burst); ++i) {
+        __wine_ps5_gpu_budget(burst[i]);
+        total += burst[i];
+    }
+    assert(!pthread_mutex_unlock(&virtual_mutex));
+    assert(ps5_small_traffic == total && !ps5_small_checks && pressure_callbacks == calls && ps5_out == out);
+    ps5_backoff_ns = now + 1000000000;
+    ps5_pressure_next = ps5_deadline_ns = ps5_check_ns = 0;
+    ps5_peak_gpu = 0;
+    model_clock = now;
+    free_pool = 5 * mib;
+    clean_credit = 2 * mib;
+    __wine_ps5_private_pulse();
+    assert(ps5_small_checks == 1 && ps5_small_peak == total && ps5_small_cursor == total);
+    assert(ps5_small_clean == clean_credit && ps5_idle_available == 7 * mib && ps5_out == out);
+    assert(pressure_callbacks == calls + 1);
+    __wine_ps5_gpu_budget(8 * mib);
+    assert(!ps5_small_pressure(now + 31000000) && ps5_small_pressure(now + 32000000));
+    assert(!ps5_small_pressure(now + 300000000) && !ps5_small_peak);
+    model_clock = ps5_gpu_seen = ps5_small_traffic = ps5_small_cursor = 0;
+    ps5_small_next = ps5_small_sample = ps5_small_until = ps5_small_clean = ps5_small_checks = 0;
+    ps5_deadline_ns = ps5_check_ns = ps5_idle_debt = ps5_backoff_ns = clean_credit = 0;
+    free_pool = 10ull << 30;
+    puts("R97 small GPU burst: callback coalescing, clean credit, refault protection and expiry passed");
+}
+
 static void test_fault_replacement(void)
 {
     const size_t p = host_page_size;
@@ -926,6 +963,7 @@ int main(void)
     test_uma_accounting();
     test_recovery_after_stale_hints();
     test_vm_service_time();
+    test_small_burst();
     test_quiet_interval(&view);
     puts("Wine demand-zero passed cross-leaf preparation, budgets, retry, guard and 16 concurrent imports");
     return 0;
