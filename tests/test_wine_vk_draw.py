@@ -10,6 +10,11 @@ import subprocess
 import sys
 import tempfile
 
+ARRAY_CALLS = {"vkCmdSetDescriptorBufferOffsetsEXT"} | {
+    name + suffix for name in ("vkCmdBindVertexBuffers2", "vkCmdSetViewportWithCount", "vkCmdSetScissorWithCount")
+    for suffix in ("", "EXT")
+}
+
 
 def part(text, start, end):
     i = text.index(start)
@@ -27,7 +32,9 @@ def benchmark_code(entries, replay):
         name = signature.split("(", 1)[0].split()[-1]
         if name not in names:
             continue
-        fallback = body.split("#endif\n", 1)[1]
+        declaration, body = body.split("\n", 1)
+        assert declaration == f"    struct {name}_params params;"
+        fallback = declaration + "\n" + body.split("#endif\n", 1)[1]
         fallback = re.sub(r"#ifdef _WIN64\n.*?\n#else\n(.*?)\n#endif", r"\1", fallback, flags=re.S)
         assert f"UNIX_CALL({name}," in fallback and "record->" not in fallback, name
         before.append(signature.replace(name + "(", "old_" + name + "(") + "\n{\n" + fallback)
@@ -84,7 +91,9 @@ def main():
     assert "GetModuleFileName" not in init and "PW_VK_DRAW_PROBE" in init
     body = part(header, "#define PW_VK_DRAW_PROBE", "#endif")
     names = re.findall(r"struct (vkCmd\w+)_params ", body)
-    assert len(names) == 136 and len(set(names)) == len(names)
+    assert len(names) == 136 + len(ARRAY_CALLS) and len(set(names)) == len(names)
+    assert ARRAY_CALLS <= set(names) and "#define PW_VK_DRAW_LIST  0x44524c36u" in body
+    assert "probe.status == PW_VK_DRAW_LIST" in init and "p->status = PW_VK_DRAW_LIST" in unix
     native = (base / "vulkan_thunks.c").read_text().split("NTSTATUS pw_vk_batch_dispatch_native(")[1]
     direct = re.findall(r"cb->device->p_(vkCmd\w+)\(", native)
     commands = set(re.findall(r"^    unix_(vkCmd\w+),", thunks, re.M))
@@ -124,7 +133,8 @@ def main():
         assert expected in " ".join(branch.split()), name
         direct_call = expected.replace("cb->device->", "device->").replace("cb->host.command_buffer", "host")
         assert direct_call in " ".join(unix.split()), name
-        if index >= 12:
+        scalar = index >= 12 and name not in ARRAY_CALLS
+        if scalar:
             assert all("*" not in field for field in fields), name
             types.update(field.split()[0] for field in fields[1:] if field.startswith("Vk"))
             cases.append(f"case unix_{name}:\n{branch}\nreturn STATUS_SUCCESS;")
@@ -135,7 +145,12 @@ def main():
             entry = part(loader, signature, "\n}") + "\n}"
             if "struct pw_vk_draw_record *record" in entry:
                 entries.append(entry)
-                if index >= 12:
+                if name in ARRAY_CALLS:
+                    fallback = entry.split("#endif\n", 1)[1]
+                    assert f"pw_vk_draw_boundary(unix_{name}, &params, FALSE);" in fallback, name
+                    assert f"#else\n    UNIX_CALL({name}, &params);\n#endif" in fallback, name
+                    assert f"#else\n            thunk32_{name}(args);" in native, name
+                if scalar:
                     arguments = ", ".join(["x"] + ["0"] * (len(values) - 1))
                     direct_samples.append(f"    {name}({arguments});")
         members.append(f"    void (*p_{name})({args});")
@@ -144,7 +159,7 @@ def main():
         stubs.append(f"static void mock_{name}({args}) {{\n"
                      f"    struct {name}_params params = {{{init}}};\n"
                      f"    assert(!mock_device(unix_{name}, &params));\n}}")
-    assert len(entries) == 136 and len(direct_samples) == 124
+    assert len(entries) == len(names) and len(direct_samples) == 124
     known = {"VkBuffer", "VkPipeline", "VkPipelineLayout", "VkDeviceSize", "VkIndexType",
              "VkShaderStageFlags", "VkPipelineBindPoint"}
     wide = {"VkAccelerationStructureNV", "VkDeviceAddress", "VkEvent", "VkGpaSessionAMD",

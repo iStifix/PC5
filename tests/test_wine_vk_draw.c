@@ -46,6 +46,7 @@ static unsigned bind_calls, index_calls, observed_draws;
 static int trace_binds;
 static unsigned scalar_seen[unix_count];
 static int verify_scalars;
+static unsigned array_step;
 static VkDescriptorSet bound_sets[24];
 static uint32_t bound_offsets[3];
 static VkBuffer bound_index;
@@ -61,6 +62,36 @@ static NTSTATUS mock_device(unsigned int code, void *data)
         return STATUS_SUCCESS;
     }
     if (code == unix_vkCmdSetBlendConstants) return STATUS_INVALID_PARAMETER;
+    if (array_step) {
+        /* The inputs were overwritten before this batch reached the driver. */
+        switch (array_step++) {
+        case 1: {
+            const struct vkCmdSetViewportWithCount_params *p = data;
+            assert(code == unix_vkCmdSetViewportWithCount && p->viewportCount == 1 && p->pViewports[0].coords[5] == 1);
+            break;
+        }
+        case 2: {
+            const struct vkCmdSetScissorWithCountEXT_params *p = data;
+            assert(code == unix_vkCmdSetScissorWithCountEXT && p->scissorCount == 1 && p->pScissors[0].coords[3] == 720);
+            break;
+        }
+        case 3: {
+            const struct vkCmdSetDescriptorBufferOffsetsEXT_params *p = data;
+            assert(code == unix_vkCmdSetDescriptorBufferOffsetsEXT && p->layout == 55 && p->pipelineBindPoint == 1);
+            assert(p->firstSet == 2 && p->setCount == 3 && p->pBufferIndices[2] == 5);
+            assert(p->pOffsets[2] == UINT64_C(0x120000030) && (uintptr_t)p->pOffsets % 8 == 0);
+            break;
+        }
+        case 4: {
+            const struct vkCmdBindVertexBuffers2_params *p = data;
+            assert(code == unix_vkCmdBindVertexBuffers2 && p->firstBinding == 3 && p->bindingCount == 2);
+            assert(p->pBuffers[1] == 71 && p->pOffsets[1] == 64 && p->pSizes[1] == 512 && p->pStrides[1] == 16);
+            break;
+        }
+        default: abort();
+        }
+        return STATUS_SUCCESS;
+    }
     if (verify_scalars) {
         assert(!scalar_seen[code]++);
         return STATUS_SUCCESS;
@@ -134,7 +165,7 @@ static NTSTATUS mock_unix(unsigned int code, void *args)
     calls++;
     if (code == unix_pw_vk_batch)
         return decline ? STATUS_INVALID_PARAMETER : replay_draws(args);
-    if (code == unix_vkCmdDrawIndexed) return mock_device(code, args);
+    if (array_step || code == unix_vkCmdDrawIndexed) return mock_device(code, args);
     direct++;
     return STATUS_SUCCESS;
 }
@@ -318,6 +349,81 @@ static void test_exact_payloads(void)
     }
 }
 
+static void test_array_records(void)
+{
+    struct buffer a = {0};
+    VkCommandBuffer x = &a;
+    VkBuffer buffers[4] = {70, 71, 72, 73};
+    VkDeviceSize offsets[10] = {32, 64, UINT64_C(0x120000030)}, sizes[4] = {256, 512}, strides[4] = {8, 16};
+    uint32_t indices[10] = {1, 3, 5};
+    VkViewport views[5] = {{{0, 0, 1280, 720, 0, 1}}};
+    VkRect2D rects[8] = {{{0, 0, 1280, 720}}};
+
+    /* No recording buffer, invalid arrays and excessive counts must use the
+     * original synchronous path without reading any of the pointer payloads. */
+    calls = direct = 0;
+    vkCmdSetScissorWithCount(x, 1, rects);
+    assert(direct == 1);
+    assert(!pw_vk_draw_call(unix_vkBeginCommandBuffer, &x));
+    calls = direct = 0;
+    vkCmdSetScissorWithCount(x, 0, rects);
+    vkCmdSetScissorWithCountEXT(x, 9, rects);
+    vkCmdSetViewportWithCount(x, 6, views);
+    vkCmdSetViewportWithCountEXT(x, 1, NULL);
+    vkCmdBindVertexBuffers2(x, 0, 5, buffers, offsets, sizes, strides);
+    vkCmdBindVertexBuffers2EXT(x, 0, 1, NULL, offsets, NULL, NULL);
+    vkCmdBindVertexBuffers2(x, 0, 1, buffers, NULL, sizes, strides);
+    vkCmdSetDescriptorBufferOffsetsEXT(x, 0, 1, 0, UINT32_MAX, indices, offsets);
+    vkCmdSetDescriptorBufferOffsetsEXT(x, 0, 1, 0, 1, indices, NULL);
+    vkCmdSetDescriptorBufferOffsetsEXT(x, 0, 1, 0, 1, NULL, offsets);
+    assert(calls == 10 && direct == 10 && !x->draws->count && !x->draws->used_words);
+
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        vkCmdBindVertexBuffers2EXT(x, 2, 4, buffers, offsets, mask & 1 ? sizes : NULL, mask & 2 ? strides : NULL);
+        const struct vkCmdBindVertexBuffers2EXT_params *v = &x->draws->records[0].args.vkCmdBindVertexBuffers2EXT;
+        assert(v->bindingCount == 4 && v->firstBinding == 2 && v->pBuffers[3] == 73);
+        assert(v->pBuffers != buffers && v->pOffsets != offsets && v->pOffsets[2] == offsets[2]);
+        if (mask & 1) assert(v->pSizes != sizes && v->pSizes[1] == 512);
+        else assert(!v->pSizes);
+        if (mask & 2) assert(v->pStrides != strides && v->pStrides[1] == 16);
+        else assert(!v->pStrides);
+        assert(x->draws->used_words == 8 + 4 * ((mask & 1) + (mask >> 1)));
+        assert(!pw_vk_draw_call(unix_vkResetCommandBuffer, &x));
+    }
+    vkCmdSetViewportWithCountEXT(x, 5, views);
+    vkCmdSetScissorWithCount(x, 8, rects);
+    vkCmdSetDescriptorBufferOffsetsEXT(x, 0, 1, 0, 10, indices, offsets);
+    assert(x->draws->count == 3 && x->draws->used_words == 15 + 16 + 15);
+    assert(!pw_vk_draw_call(unix_vkResetCommandBuffer, &x));
+
+    for (unsigned fallback = 0; fallback < 2; ++fallback) {
+        assert(!pw_vk_draw_call(unix_vkBeginCommandBuffer, &x));
+        VkDeviceSize input[3] = {32, 64, UINT64_C(0x120000030)};
+        uint32_t ids[3] = {1, 3, 5};
+        views[0].coords[5] = 1;
+        rects[0].coords[3] = 720;
+        buffers[1] = 71;
+        sizes[1] = 512;
+        strides[1] = 16;
+        calls = direct = 0;
+        vkCmdSetViewportWithCount(x, 1, views);
+        vkCmdSetScissorWithCountEXT(x, 1, rects);
+        vkCmdSetDescriptorBufferOffsetsEXT(x, 1, 55, 2, 3, ids, input);
+        vkCmdBindVertexBuffers2(x, 3, 2, buffers, input, sizes, strides);
+        assert(!calls && x->draws->count == 4 && x->draws->used_words == 3 + 2 + 5 + 8);
+        views[0].coords[5] = rects[0].coords[3] = ids[2] = 0;
+        buffers[1] = input[1] = input[2] = sizes[1] = strides[1] = 0;
+        array_step = 1;
+        decline = fallback;
+        assert(!pw_vk_draw_call(unix_vkEndCommandBuffer, &x));
+        assert(array_step == 5 && calls == (fallback ? 6u : 1u));
+        assert(!x->draws->count && !x->draws->used_words);
+        array_step = decline = 0;
+    }
+    pw_vk_draw_free(x->draws);
+    calls = replays = direct = 0;
+}
+
 #if PC5_TRACE
 static void test_draw_mix(void)
 {
@@ -485,6 +591,7 @@ int main(void)
     test_draw_mix();
 #endif
     test_direct_snapshots();
+    test_array_records();
     test_scalar_records(emit_scalar_records);
     test_scalar_records(emit_direct_records);
     test_bind_replay();
@@ -569,7 +676,7 @@ int main(void)
     assert(sample_calls && sample_ticks == sample_calls && sample_records);
     LONG64 sampled = 0;
     for (unsigned i = 0; i <= DRAW_SCISSOR; ++i) sampled += draw_totals[i];
-    assert(sampled + draw_totals[DRAW_SCALAR] == sample_records);
+    assert(sampled + draw_totals[DRAW_SCALAR] + draw_totals[DRAW_BUFFER_OFFSETS] == sample_records);
     assert(draw_totals[DRAW_END] + draw_totals[DRAW_BARRIER] + draw_totals[DRAW_OTHER] == sample_tails);
 #endif
     puts("Wine Vulkan 64: 124 extra value commands via 2 packets, 8192 draws via 86 batches, 6 concurrent producers, reset, ordering and snapshots passed");

@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0700
+Subject: [PATCH] winevulkan: keep bounded x64 dynamic array commands in the draw batch
+
+Record core and EXT vertex buffers with stride, viewport and scissor with
+count, and descriptor buffer offsets. Snapshot arrays in the existing arena,
+including optional vertex sizes and strides. All seven x64 command signatures
+are verified against their direct thunks. Larger inputs and PE32 keep their
+synchronous and existing stream paths respectively. Negotiate a new command
+set so old PE and Unix modules keep working together through the fallback.
+---
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -71,13 +71,56 @@
+ void_names=re.findall(r'    \(void \*\)thunk32_(\w+),',orig)
+ helper='\nNTSTATUS pw_vk_batch_dispatch(unsigned int code,void *args)\n{\n    switch(code)\n    {\n'+''.join('        case unix_'+n+': thunk32_'+n+'(args); return STATUS_SUCCESS;\n' for n in void_names)+'        default:\n#ifdef _WIN64\n            return __wine_unix_call_wow64_funcs[code](args);\n#else\n            return __wine_unix_call_funcs[code](args);\n#endif\n    }\n}\n'
+ 
++# Only pointer arrays of plain values whose precise shape is checked against
++# the generated declarations. Each array starts on a UINT64 boundary.
++# Layout is in storage order, with the narrower indices at the end.
++array_records = {
++    'vkCmdSetDescriptorBufferOffsetsEXT': ('setCount', (
++        ('VkDeviceSize', 'pOffsets', True), ('uint32_t', 'pBufferIndices', True))),
++}
++for suffix in ('', 'EXT'):
++    array_records['vkCmdBindVertexBuffers2' + suffix] = ('bindingCount', (
++        ('VkBuffer', 'pBuffers', True), ('VkDeviceSize', 'pOffsets', True),
++        ('VkDeviceSize', 'pSizes', False), ('VkDeviceSize', 'pStrides', False)))
++    array_records['vkCmdSetViewportWithCount' + suffix] = ('viewportCount', (('VkViewport', 'pViewports', True),))
++    array_records['vkCmdSetScissorWithCount' + suffix] = ('scissorCount', (('VkRect2D', 'pScissors', True),))
++
++
++def array_snapshot(name, fields, names):
++    count, arrays = array_records[name]
++    assert f'    uint32_t {count};' in fields, name
++    assert {line.strip() for line in fields.splitlines() if '*' in line} == {
++        f'const {element} *{pointer};' for element, pointer, required in arrays}, name
++    width = ' + '.join(f'sizeof({element})' for element, pointer, required in arrays)
++    # Bound count before all multiplication, including absent optional arrays.
++    condition = f'list && {count} && {count} <= PW_VK_DRAW_BYTES / ({width})'
++    code = ['        UINT64 *storage = list->storage + list->used_words;']
++    for element, pointer, required in arrays:
++        names.remove(pointer)
++        if required:
++            condition += ' && ' + pointer
++        else:
++            code.extend([f'        out->{pointer} = NULL;', f'        if ({pointer})', '        {'])
++        indent = '        ' if required else '            '
++        code.extend([
++            indent + f'if ({count} == 1) memcpy(storage, {pointer}, sizeof({element}));',
++            indent + f'else memcpy(storage, {pointer}, {count} * sizeof({element}));',
++            indent + f'out->{pointer} = (const {element} *)storage;',
++            indent + f'storage += ({count} * sizeof({element}) + sizeof(UINT64) - 1) / sizeof(UINT64);',
++        ])
++        if not required:
++            code.append('        }')
++    code.append('        list->used_words = (UINT32)(storage - list->storage);')
++    return condition, code
++
++
+ # Only a complete, conversion-free x64 thunk can use the resolved device.
+ # Generate the PE encoder, the Unix preflight and the native calls together.
+ def stage_inline_records():
+     """Write x64 scalar arguments directly into their final command record."""
+     header = (d / 'pw_vk_batch.h').read_text()
+     members = dict(re.findall(r'struct (vkCmd\w+)_params (\w+);', header))
+-    assert len(members) == 136
++    assert len(members) == 136 + len(array_records)
+     loader = (d / 'loader_thunks.c').read_text()
+     direct = 0
+     for name, member in members.items():
+@@ -97,7 +140,9 @@
+ 
+         condition = 'list'
+         setup = []
+-        if name == 'vkCmdBindDescriptorSets':
++        if name in array_records:
++            condition, setup = array_snapshot(name, fields, names)
++        elif name == 'vkCmdBindDescriptorSets':
+             condition += ' && descriptorSetCount == 1 && dynamicOffsetCount <= 1 && pDescriptorSets &&\n        (!dynamicOffsetCount || pDynamicOffsets)'
+             setup = [
+                 '        UINT64 *storage = list->storage + list->used_words;',
+@@ -156,14 +201,17 @@
+         code.extend([f'        if ({full})',
+                      f'            pw_vk_draw_boundary(unix_{name}, out, TRUE);',
+                      '        return;', '    }', '#endif'])
+-        if not setup:
+-            # A missing list still takes the negotiated fallback.
++        if not setup or name in array_records:
++            # Oversize arrays and unavailable recording use the synchronous tail.
+             original = original.replace(expected[-1],
+                 f'#ifdef _WIN64\n    pw_vk_draw_boundary(unix_{name}, &params, FALSE);\n#else\n'
+                 + expected[-1] + '\n#endif')
++        # Keep the fallback structure declaration ahead of executable code.
++        declaration, original = original.split('\n', 1)
++        code.insert(0, declaration)
+         loader = loader[:pos] + '\n'.join(code) + '\n' + original + loader[end:]
+         direct += 1
+-    assert direct == 136, direct
++    assert direct == len(members), direct
+     print(f'PC5 Vulkan: {direct} PE entry points with direct x64 record stores')
+     (d / 'loader_thunks.c').write_text(loader)
+ 
+@@ -190,6 +238,7 @@
+     }
+     members, encoders, handlers, replay = [], [], {}, []
+     checked = set(handwritten)
++    array_members, array_replay = [], []
+     for name in recording:
+         if name not in void_names or name not in bodies:
+             continue
+@@ -205,7 +254,18 @@
+         if ' '.join(bodies[name].split()) != expected:
+             continue
+ 
+-        if name not in handwritten and len(args) <= 8 and all(
++        if name in array_records:
++            array_members.append(f'        struct {name}_params {name};')
++            checked.add(name)
++            array_replay.extend([
++                f'        case unix_{name}:',
++                '        {',
++                f'            const struct {name}_params *params = &record->args.{name};',
++                f'            device->p_{name}(host{suffix});',
++                '            break;',
++                '        }',
++            ])
++        elif name not in handwritten and len(args) <= 8 and all(
+             re.fullmatch(r'\w+ (?:DECLSPEC_ALIGN\(8\) )?\w+;', arg.strip())
+             and arg.split()[0] in value_types for arg in args[1:]
+         ):
+@@ -232,10 +292,13 @@
+     # A new layout or a different opcode set needs a new negotiated version.
+     assert len(handwritten) == 12 and len(members) == 124, len(members)
+     assert len(handlers) == 302, len(handlers)
++    assert len(array_members) == len(array_records) and checked <= handlers.keys()
++    edit('pw_vk_batch.h', lambda s: once(s, '        /* Generated array members */', '\n'.join(array_members)))
++    edit('pw_vk_batch_unix.c', lambda s: once(s, '        /* Generated array replay */', '\n'.join(array_replay)))
+     edit('pw_vk_batch.h', lambda s: once(s, '        /* Generated scalar members */', '\n'.join(members)))
+     edit('pw_vk_draw_pe.h', lambda s: once(s, '    /* Generated scalar encoders */', '\n'.join(encoders)))
+     # Generate a byte membership test for the complete batch preflight.
+-    assert len(checked) == 136
++    assert len(checked) == 136 + len(array_records)
+     checks = [f'        [unix_{name}] = 1,' for name in sorted(checked)]
+     edit('pw_vk_batch_unix.c', lambda s: once(s, '        /* Generated preflight */', '\n'.join(checks)))
+     edit('pw_vk_batch_unix.c', lambda s: once(s, '        /* Generated scalar replay */', '\n'.join(replay)))
+diff --git a/wine/ps5/vulkan/pw_vk_batch.h b/wine/ps5/vulkan/pw_vk_batch.h
+index 4225733..dfb342a 100644
+--- a/wine/ps5/vulkan/pw_vk_batch.h
++++ b/wine/ps5/vulkan/pw_vk_batch.h
+@@ -22,9 +22,9 @@ NTSTATUS pw_vk_batch_unix(void *);
+ /* Synchronous 64-bit recording. Keep the existing 32-bit codec separate.
+  * No new dispatcher index. Probe before use so older PRXs still work. */
+ #define PW_VK_DRAW_PROBE 0x44525031u
+-/* Bump the negotiated layout when moving storage. A mismatched PE/PRX
++/* Negotiate both layout and recorded commands. A mismatched PE/PRX
+  * pair continues to use the single-command path after the initial probe. */
+-#define PW_VK_DRAW_LIST  0x44524c35u
++#define PW_VK_DRAW_LIST  0x44524c36u
+ #define PW_VK_DRAW_MAX 96
+ #define PW_VK_DRAW_BYTES 128
+
+@@ -45,6 +45,7 @@ struct pw_vk_draw_record
+         struct vkCmdDispatch_params dispatch;
+         struct vkCmdSetViewport_params viewport;
+         struct vkCmdSetScissor_params scissor;
++        /* Generated array members */
+         /* Generated scalar members */
+     } args;
+ };
+diff --git a/wine/ps5/vulkan/pw_vk_batch_pe.c b/wine/ps5/vulkan/pw_vk_batch_pe.c
+index f439189..6ebf690 100644
+--- a/wine/ps5/vulkan/pw_vk_batch_pe.c
++++ b/wine/ps5/vulkan/pw_vk_batch_pe.c
+@@ -514,7 +514,7 @@ enum draw_metric {
+     DRAW_INSTANCES, DRAW_VERTICES, DRAW_INDICES, DRAW_PUSH_BYTES, DRAW_SET_COUNT,
+     DRAW_REPEAT_PIPELINE, DRAW_REPEAT_INDEX, DRAW_END, DRAW_BARRIER, DRAW_OTHER,
+     DRAW_SCALAR, DRAW_SINGLE_SET, DRAW_DYNAMIC_SETS, DRAW_MULTI_SETS,
+-    DRAW_LIMIT
++    DRAW_BUFFER_OFFSETS, DRAW_LIMIT
+ };
+ static DECLSPEC_ALIGN(8) LONG64 draw_totals[DRAW_LIMIT];
+
+@@ -570,6 +570,8 @@ static void sample_draw_mix(const struct pw_vk_draw_list *list, unsigned int cou
+             local[DRAW_SET_COUNT] += r->args.sets.descriptorSetCount;
+             break;
+         case unix_vkCmdBindVertexBuffers:
++        case unix_vkCmdBindVertexBuffers2:
++        case unix_vkCmdBindVertexBuffers2EXT:
+             local[DRAW_VERTEX]++;
+             break;
+         case unix_vkCmdPushConstants:
+@@ -577,11 +579,18 @@ static void sample_draw_mix(const struct pw_vk_draw_list *list, unsigned int cou
+             local[DRAW_PUSH_BYTES] += r->args.push.size;
+             break;
+         case unix_vkCmdSetViewport:
++        case unix_vkCmdSetViewportWithCount:
++        case unix_vkCmdSetViewportWithCountEXT:
+             local[DRAW_VIEWPORT]++;
+             break;
+         case unix_vkCmdSetScissor:
++        case unix_vkCmdSetScissorWithCount:
++        case unix_vkCmdSetScissorWithCountEXT:
+             local[DRAW_SCISSOR]++;
+             break;
++        case unix_vkCmdSetDescriptorBufferOffsetsEXT:
++            local[DRAW_BUFFER_OFFSETS]++;
++            break;
+         default:
+             local[DRAW_SCALAR]++;
+             index = NULL;
+@@ -612,8 +621,9 @@ static void report_draw_mix(void)
+                  METRIC(DRAW_INSTANCES), METRIC(DRAW_VERTICES), METRIC(DRAW_INDICES), METRIC(DRAW_PUSH_BYTES),
+                  METRIC(DRAW_SET_COUNT), METRIC(DRAW_REPEAT_PIPELINE), METRIC(DRAW_REPEAT_INDEX),
+                  METRIC(DRAW_END), METRIC(DRAW_BARRIER), METRIC(DRAW_OTHER));
+-    WINE_MESSAGE("PC5 Vulkan device scalar=%llu single_set=%llu dynamic_sets=%llu multi_sets=%llu\n",
+-                 METRIC(DRAW_SCALAR), METRIC(DRAW_SINGLE_SET), METRIC(DRAW_DYNAMIC_SETS), METRIC(DRAW_MULTI_SETS));
++    WINE_MESSAGE("PC5 Vulkan device scalar=%llu single_set=%llu dynamic_sets=%llu multi_sets=%llu buffer_offsets=%llu\n",
++                 METRIC(DRAW_SCALAR), METRIC(DRAW_SINGLE_SET), METRIC(DRAW_DYNAMIC_SETS), METRIC(DRAW_MULTI_SETS),
++                 METRIC(DRAW_BUFFER_OFFSETS));
+ #undef METRIC
+ }
+
+diff --git a/wine/ps5/vulkan/pw_vk_batch_unix.c b/wine/ps5/vulkan/pw_vk_batch_unix.c
+index ea8f5c0..9856b33 100644
+--- a/wine/ps5/vulkan/pw_vk_batch_unix.c
++++ b/wine/ps5/vulkan/pw_vk_batch_unix.c
+@@ -195,6 +195,7 @@ static NTSTATUS replay_draws(struct pw_vk_draw_list *list)
+                     params->groupCountZ);
+             break;
+         }
++        /* Generated array replay */
+         case unix_vkCmdSetViewport:
+         {
+             const struct vkCmdSetViewport_params *params = &record->args.viewport;
