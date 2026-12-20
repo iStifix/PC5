@@ -1,0 +1,77 @@
+Subject: [PATCH] radv/ps5: separate sampled AGC costs on the release console
+
+Use the existing timestamped AGC helper on a small subset of submits.
+Keep the ordinary path, all visibility fences, the suspend point and the
+host model intact. Only successful submissions contribute to the sample.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -797,6 +797,8 @@
+    }
+ }
+ 
++#endif /* PC5_TRACE */
++
+ #ifdef __PROSPERO__
+ #include "radv_ps5_agc.h"
+ 
+@@ -841,6 +843,7 @@
+ }
+ #endif
+ 
++#if PC5_TRACE
+ static void
+ radv_ps5_report_phases(void)
+ {
+@@ -1355,6 +1358,7 @@
+       return;
+    extern void vk_ps5_timeline_report(void);
+    vk_ps5_timeline_report();
++   radv_ps5_report_agc();
+    const unsigned long long ns = os_time_get_nano();
+    const unsigned long long completed = p_atomic_read(&queue->completed_seq);
+    const unsigned long long submitted = p_atomic_read(&queue->submitted_seq);
+@@ -2131,19 +2135,27 @@
+    const uint32_t *starts = words + count;
+    int submitted = 0;
+    uint32_t start = 0;
+-#if PC5_TRACE
+ #ifdef __PROSPERO__
+-   /* Hash the queue sequence to avoid selecting a fixed position in the frame. */
+-   const bool measure_agc = parts && ((uint32_t)seq * 2654435769u >> 27) == 0;
+-   struct radv_ps5_agc_sample agc = {0};
++   /* One in 256 in release, one in 32 under trace. Avoid a fixed frame
++    * position and keep the ordinary platform call free of sample clocks. */
++#if PC5_TRACE
++   const unsigned shift = 27;
++#else
++   const unsigned shift = 24;
++#endif
++   const bool measure_agc = parts && ((uint32_t)seq * 2654435769u >> shift) == 0;
++   struct radv_ps5_agc_sample agc;
++   if (measure_agc)
++      agc = (struct radv_ps5_agc_sample){0};
+ #endif
++#if PC5_TRACE
+    t[PS5_AGC] = os_time_get_nano();
+ #elif defined(__PROSPERO__)
+    hw[3] = os_time_get_nano();
+ #endif
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t end = i + 1 < parts ? starts[i] : count;
+-#if PC5_TRACE && defined(__PROSPERO__)
++#ifdef __PROSPERO__
+       if (measure_agc)
+          submitted = radv_ps5_submit_dcb(words + start, end - start, &agc);
+       else
+@@ -2155,6 +2167,8 @@
+    if (!submitted) {
+       hw[4] = os_time_get_nano();
+       radv_ps5_hw_submit(count, parts, hw);
++      if (measure_agc)
++         radv_ps5_account_agc(&agc, parts, count);
+    }
+ #endif
+    /* If any part failed, a later submission must never skip the missing

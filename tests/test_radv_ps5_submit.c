@@ -8,6 +8,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef PC5_BENCH
+#include <time.h>
+#endif
 
 #define MAX2(a, b) ((a) > (b) ? (a) : (b))
 #define MIN2(a, b) ((a) < (b) ? (a) : (b))
@@ -424,6 +427,87 @@ static void direct_copy(void)
     puts("Single command copy, rollover, replay and alignment passed");
 }
 
+static void check_direct_submit(void)
+{
+    enum { SEG = 64, MAX_WORDS = SEG * 3 * (STREAMS + 2) + 32 };
+    uint32_t src[3][SEG], saved[3][SEG], fast[MAX_WORDS], ref[MAX_WORDS];
+    for (unsigned k = 0; k < 1024; ++k) {
+        for (unsigned i = 0; i < 3; ++i)
+            for (unsigned j = 0; j < SEG; ++j) src[i][j] = draw(10000);
+        struct radv_ps5_cs_chunk chunks[] = {
+            { .words = src[0], .cdw = SEG },
+            { .words = src[1], .cdw = draw(1) * SEG, .starts_submission = true },
+        };
+        struct radv_ps5_cs a = {
+            .chunks = { sizeof(chunks), chunks }, .base = { src[2], SEG },
+            .words_in_chunks = SEG + chunks[1].cdw, .split_at = SEG, .buf_starts_submission = true,
+        };
+        struct radv_ps5_cs empty = {0};
+        radv_ps5_barrier_record(&chunks[0].barriers, src[0], 0, 0x10000, 20, 0);
+        radv_ps5_barrier_record(&a.barriers, src[2], SEG - RADV_PS5_BARRIER_DW, 0x10000, 20, 0);
+        memcpy(saved, src, sizeof(saved));
+        struct ac_cmdbuf *list[STREAMS], *extra[] = { &a.base };
+        for (unsigned i = 0; i < STREAMS; ++i) list[i] = draw(3) ? &a.base : &empty.base;
+        const unsigned stamp = k & 1 ? 14 : 0, start = stamp ? 6 : 0;
+        struct radv_winsys_submit_info s = { extra, list, extra, (k >> 1) & 1, 1 + draw(STREAMS - 1), (k >> 2) & 1 };
+        struct radv_ps5_layout p, q;
+        assert(radv_ps5_plan_split(&s, stamp, &p) && radv_ps5_plan(&s, stamp, &q));
+        assert(p.parts == 1 && p.parts == q.parts && p.peak == q.peak && p.claim == q.claim);
+        assert(p.room == q.room && p.preamble == q.preamble && p.words == q.words);
+        uint32_t x = UINT32_MAX - draw(6), y = x;
+        memset(fast, 0xa5, sizeof(fast));
+        memset(ref, 0xa5, sizeof(ref));
+        copy_calls = copy_bytes = 0;
+        assert(radv_ps5_assemble_split(&s, &p, ref, ref + start, NULL, &x) == ref + start + p.peak);
+        const unsigned calls = copy_calls;
+        copy_calls = copy_bytes = 0;
+        assert(radv_ps5_assemble(&s, &q, fast, fast + start, NULL, &y) == fast + start + p.peak);
+        assert(copy_calls == calls && copy_bytes == p.peak * sizeof(uint32_t));
+        assert(x == y && !memcmp(ref, fast, sizeof(ref)) && !memcmp(saved, src, sizeof(src)));
+    }
+    puts("1024 direct submissions match the general walker, pre/postambles, empty chunks and replay included");
+}
+
+#ifdef PC5_BENCH
+static uint64_t bench_ns(void)
+{
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &t));
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void bench_submit(unsigned n)
+{
+    struct radv_ps5_cs streams[STREAMS] = {0}, pre = { .base = { input, PRE } };
+    struct ac_cmdbuf *prelist[] = { &pre.base }, *list[STREAMS];
+    unsigned at = PRE;
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned size = (2181 - 22 - at) / (n - i);
+        streams[i].base = (struct ac_cmdbuf){ input + at, size };
+        list[i] = &streams[i].base;
+        at += size;
+    }
+    struct radv_winsys_submit_info s = { prelist, list, NULL, 1, n, 0 };
+    enum { ITERS = 200000 };
+    for (unsigned pass = 0; pass < 10; ++pass) {
+        bool direct = ((pass ^ (pass >> 1)) & 1) != 0;
+        uint64_t start = bench_ns();
+        for (unsigned i = 0; i < ITERS; ++i) {
+            uint32_t value = i;
+            struct radv_ps5_layout p;
+            bool ok = direct ? radv_ps5_plan(&s, 14, &p) : radv_ps5_plan_split(&s, 14, &p);
+            assert(ok && p.claim == 2181);
+            uint32_t *end = direct ? radv_ps5_assemble(&s, &p, output, output + 6, NULL, &value) :
+                                     radv_ps5_assemble_split(&s, &p, output, output + 6, NULL, &value);
+            assert(end == output + 2181 - 16);
+            __asm__ volatile("" : : "r"(output) : "memory");
+        }
+        printf("submit bench streams=%u path=%s ns=%.2f\n", n, direct ? "direct" : "general",
+               (double)(bench_ns() - start) / ITERS);
+    }
+}
+#endif
+
 int main(void)
 {
     six_streams();
@@ -433,5 +517,10 @@ int main(void)
     sample_groups();
     adaptive_groups();
     direct_copy();
+    check_direct_submit();
+#ifdef PC5_BENCH
+    bench_submit(1);
+    bench_submit(STREAMS);
+#endif
     return 0;
 }

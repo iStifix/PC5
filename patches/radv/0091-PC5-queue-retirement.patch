@@ -1,0 +1,169 @@
+Subject: [PATCH] radv/ps5: compact ring records and prepare free stamp slots by line
+
+Keep dedicated allocation state off the hot retirement path. Clear and
+flush only already free stamp slots, once per cache line when queue
+depth allows. Read every completed timestamp with its own invalidation.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -30,14 +30,15 @@
+  * buffer of its own. */
+ #define RADV_PS5_RING_BYTES (UINT64_C(16) << 20)
+ #define RADV_PS5_RING_WORDS ((uint32_t)(RADV_PS5_RING_BYTES / 4))
+ #define RADV_PS5_MAX_IN_FLIGHT 4096
+-
+-struct radv_ps5_in_flight {
+-   uint64_t seq;
+-   /* Words [start, end) of the ring, or a buffer of its own. */
+-   uint32_t start;
+-   uint32_t end;
+-   struct radv_ps5_memory dedicated;
++/* One guard line keeps all four slots free when reinitialising a line. */
++#define RADV_PS5_STAMP_SLOTS (RADV_PS5_MAX_IN_FLIGHT + 4)
++
++struct radv_ps5_in_flight {
++   uint64_t seq;
++   /* Words [start, end) of the ring. An end of zero denotes dedicated storage. */
++   uint32_t start;
++   uint32_t end;
+ };
+ 
+ /* The GPU queue, shared by every winsys in the process: each VkDevice gets a
+@@ -63,7 +64,7 @@
+    simple_mtx_t submit_lock;
+    struct radv_ps5_memory ring;
+    uint32_t ring_head;
+-   struct radv_ps5_in_flight in_flight[RADV_PS5_MAX_IN_FLIGHT];
++   struct radv_ps5_in_flight in_flight[RADV_PS5_MAX_IN_FLIGHT] __attribute__((aligned(64)));
+    uint32_t in_flight_first;
+    uint32_t in_flight_count;
+ 
+@@ -130,7 +131,10 @@
+ 
+    /* Waiters for a sync object to be submitted for signalling. */
+    mtx_t sync_lock;
+    struct u_cnd_monotonic sync_cond;
++
++   /* Cold storage, indexed by record index, only valid when end == 0. */
++   struct radv_ps5_memory dedicated[RADV_PS5_MAX_IN_FLIGHT];
+ };
+ 
+ /* The process's queue, created by the first winsys; NULL if it cannot be. */
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -55,7 +55,7 @@
+    *queue->marker = 0;
+    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
+    /* Without it the GPU's time is not measured, and nothing else changes. */
+-   if (radv_ps5_memory_alloc((uint64_t)RADV_PS5_MAX_IN_FLIGHT * 16, RADV_PS5_PAGE_BYTES, true, &queue->stamps)) {
++   if (radv_ps5_memory_alloc((uint64_t)RADV_PS5_STAMP_SLOTS * 16, RADV_PS5_PAGE_BYTES, true, &queue->stamps)) {
+       memset(queue->stamps.cpu, 0, (size_t)queue->stamps.bytes);
+       radv_ps5_cpu_flush(queue->stamps.cpu, (size_t)queue->stamps.bytes);
+    } else {
+@@ -262,7 +262,7 @@
+    int started = -1, ended = -1;
+    if (queue->stamps.cpu && p_atomic_read(&queue->completed_seq) == completed) {
+       const volatile uint64_t *slot =
+-         (const volatile uint64_t *)(queue->stamps.cpu + ((completed + 1) % RADV_PS5_MAX_IN_FLIGHT) * 16);
++         (const volatile uint64_t *)(queue->stamps.cpu + ((completed + 1) % RADV_PS5_STAMP_SLOTS) * 16);
+       radv_ps5_cpu_flush((const void *)slot, 16);
+       started = slot[0] != 0;
+       ended = slot[1] != 0;
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1387,8 +1387,25 @@
+ static volatile uint64_t *
+ radv_ps5_stamp_slot(struct radv_ps5_queue *queue, uint64_t seq)
+ {
+-   return (volatile uint64_t *)(queue->stamps.cpu + (seq % RADV_PS5_MAX_IN_FLIGHT) * 16);
++   return (volatile uint64_t *)(queue->stamps.cpu + (seq % RADV_PS5_STAMP_SLOTS) * 16);
++}
++
++/* The initial allocation is cleared once. Before slot reuse, the newest
++ * previous occupant of this line was seq - STAMP_SLOTS + 3. Even a full
++ * record ring has already retired it before the current claim succeeds.
++ * Keep the invalidate before every read, including stall diagnostics. */
++static inline void
++radv_ps5_stamp_prepare(uint64_t seq, volatile uint64_t *slot)
++{
++   _Static_assert(sizeof(struct radv_ps5_in_flight) == 16, "compact ring record");
++   _Static_assert(RADV_PS5_STAMP_SLOTS % 4 == 0, "whole timestamp lines");
++   _Static_assert(RADV_PS5_STAMP_SLOTS >= RADV_PS5_MAX_IN_FLIGHT + 4, "spare timestamp line");
++   if (seq < RADV_PS5_STAMP_SLOTS || (seq & 3))
++      return;
++
++   memset((void *)slot, 0, 64);
++   radv_ps5_cpu_flush((const void *)slot, 64);
+ }
+ 
+ static void
+ radv_ps5_stamp_start_words(uint32_t *words, uint64_t va)
+@@ -1455,7 +1472,8 @@
+       if (oldest->seq > completed)
+          break;
+       radv_ps5_stamp_count(queue, oldest->seq);
+-      radv_ps5_memory_free(&oldest->dedicated);
++      if (!oldest->end)
++         radv_ps5_memory_free(&queue->dedicated[queue->in_flight_first]);
+       queue->in_flight_first = (queue->in_flight_first + 1) % RADV_PS5_MAX_IN_FLIGHT;
+       queue->in_flight_count--;
+    }
+@@ -1474,14 +1492,15 @@
+          return NULL;
+       radv_ps5_queue_retire(queue);
+    }
+-   struct radv_ps5_in_flight *const claim =
+-      &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+-   if (count > RADV_PS5_RING_WORDS / 2) {
+-      *claim = (struct radv_ps5_in_flight){.seq = seq, .dedicated = {.physical = -1}};
+-      if (!radv_ps5_memory_alloc((uint64_t)count * 4, RADV_PS5_LARGE_BYTES, true, &claim->dedicated))
+-         return NULL;
+-      queue->in_flight_count++;
+-      return (uint32_t *)claim->dedicated.cpu;
++   const unsigned index = (queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT;
++   struct radv_ps5_in_flight *const claim = &queue->in_flight[index];
++   if (count > RADV_PS5_RING_WORDS / 2) {
++      struct radv_ps5_memory *const dedicated = &queue->dedicated[index];
++      if (!radv_ps5_memory_alloc((uint64_t)count * 4, RADV_PS5_LARGE_BYTES, true, dedicated))
++         return NULL;
++      *claim = (struct radv_ps5_in_flight){.seq = seq};
++      queue->in_flight_count++;
++      return (uint32_t *)dedicated->cpu;
+    }
+ 
+    /* Streams start on a 64-byte line and follow one another round the ring. */
+@@ -1495,7 +1514,7 @@
+    for (uint32_t i = queue->in_flight_count; i > 0; --i) {
+       const struct radv_ps5_in_flight *const record =
+          &queue->in_flight[(queue->in_flight_first + i - 1) % RADV_PS5_MAX_IN_FLIGHT];
+-      if (!record->dedicated.cpu && record->end > start && record->start < end) {
++      if (record->end > start && record->start < end) {
+          wait_seq = record->seq;
+          break;
+       }
+@@ -1507,7 +1526,7 @@
+    }
+    /* Retiring a prefix advances first and reduces count by the same
+     * amount, so the original free tail slot is still the free tail. */
+-   *claim = (struct radv_ps5_in_flight){.seq = seq, .start = start, .end = end, .dedicated = {.physical = -1}};
++   *claim = (struct radv_ps5_in_flight){.seq = seq, .start = start, .end = end};
+    queue->in_flight_count++;
+    queue->ring_head = end;
+    return (uint32_t *)queue->ring.cpu + start;
+@@ -2005,9 +2024,7 @@
+    uint32_t *at = words;
+    volatile uint64_t *const slot = stamped ? radv_ps5_stamp_slot(queue, seq) : NULL;
+    if (stamped) {
+-      slot[0] = 0;
+-      slot[1] = 0;
+-      radv_ps5_cpu_flush((const void *)slot, 16);
++      radv_ps5_stamp_prepare(seq, slot);
+       radv_ps5_stamp_start_words(at, (uint64_t)(uintptr_t)&slot[0]);
+       at += RADV_PS5_STAMP_START_WORDS;
+    }

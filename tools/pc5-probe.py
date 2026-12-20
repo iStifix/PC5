@@ -32,6 +32,7 @@ COUNTERS = {
     "alive": ("cpu_ms", "blocks_in", "blocks_out"),
     "hwq": ("submitted", "completed", "busy_ticks", "gap_ticks", "stamps", "bad", "gap1", "gap5"),
     "hwcpu": ("jobs", "words", "parts", "ready_ns", "lock_ns", "build_ns", "agc_ns"),
+    "agc_sample": ("batches", "parts", "words", "flush_ns", "submit_ns", "suspend_ns", "invalid"),
     "pace": ("commit_kib", "closed_kib", "service_us", "skipped"),
     "swap_io": ("pread_calls", "pread_bytes", "pread_us", "pread_bad", "pwrite_calls", "pwrite_bytes",
                 "pwrite_us", "pwrite_bad", "window_hits", "clock_bad"),
@@ -39,6 +40,8 @@ COUNTERS = {
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
 GAUGES = {
+    "fault_bank": ("reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
+    "exchange": ("zero", "restore", "failed", "saved"),
     "flexible_gap": ("mapped", "total_kib", "failed"),
     "iocp exhausted": ("count",),
     "timeline": ("created", "freed", "errors"),
@@ -53,8 +56,8 @@ GAUGES = {
     "swap_io": ("pread_max_us", "pwrite_max_us"),
     "cache": ("resident_kib", "worst_us"),
 }
-MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|allocation|window32=1|timeline|page_tail|split refused)"
-                     rb"|wine-ps5: (swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|pthread_failure|pthread)"
+MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused)"
+                     rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -225,6 +228,9 @@ def delta(name, rows):
         for key in ("busy", "gap"):
             result[key + "_ms"] = result.pop(key + "_ticks") / 100000
         result["inflight_end"] = rows[-1][1]["submitted"] - rows[-1][1]["completed"]
+    elif name == "agc_sample" and result["batches"]:
+        for stage in ("flush", "submit", "suspend"):
+            result[stage + "_us_per_batch"] = round(result[stage + "_ns"] / (1000 * result["batches"]), 3)
     elif name == "swap_io":
         for op in ("pread", "pwrite"):
             calls = result[op + "_calls"]

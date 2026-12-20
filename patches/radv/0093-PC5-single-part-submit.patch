@@ -1,0 +1,113 @@
+Subject: [PATCH] radv/ps5: assemble single-part command streams directly
+
+Use bounded cached lengths to recognize a single part, even when a
+recording has potential split points. Preserve the greedy planner and
+packet walker for multi-part streams and diagnostic writers. Rebind the
+same barrier links in the destination and preserve all PM4 words.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1591,7 +1591,7 @@
+ }
+ 
+ static bool
+-radv_ps5_plan(const struct radv_winsys_submit_info *submit, uint32_t stamp_words,
++radv_ps5_plan_split(const struct radv_winsys_submit_info *submit, uint32_t stamp_words,
+               struct radv_ps5_layout *layout)
+ {
+    const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS - stamp_words;
+@@ -1632,6 +1632,44 @@
+    return true;
+ }
+ 
++/* Recorded streams are immutable through submission. Split points give
++ * permission to start a new part, never an obligation. If all the recorded
++ * words fit we need neither the split cursor nor a table of offsets. */
++static inline bool
++radv_ps5_fit_streams(struct ac_cmdbuf *const *streams, unsigned n, uint32_t *used, uint32_t room)
++{
++   uint32_t total = *used;
++   for (unsigned i = 0; i < n; ++i) {
++      const uint64_t words = radv_ps5_cs_words(radv_ps5_cs(streams[i]));
++      if (words > room - total)
++         return false;
++      total += (uint32_t)words;
++   }
++   *used = total;
++   return true;
++}
++
++static bool
++radv_ps5_plan(const struct radv_winsys_submit_info *submit, uint32_t stamp_words,
++              struct radv_ps5_layout *layout)
++{
++   const uint32_t overhead = RADV_PS5_COMPLETION_WORDS + stamp_words;
++   const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - overhead;
++   uint32_t used = 0;
++   if (submit->postamble_count > UINT32_MAX - submit->cs_count ||
++       !radv_ps5_fit_streams(submit->initial_preamble_cs, submit->initial_preamble_count, &used, room))
++      return false;
++   const uint32_t preamble = used;
++   if (!radv_ps5_fit_streams(submit->cs_array, submit->cs_count, &used, room) ||
++       !radv_ps5_fit_streams(submit->postamble_cs, submit->postamble_count, &used, room))
++      return radv_ps5_plan_split(submit, stamp_words, layout);
++   *layout = (struct radv_ps5_layout){
++      .room = room, .preamble = preamble, .parts = 1, .peak = used,
++      .words = used + overhead, .claim = used + overhead,
++   };
++   return true;
++}
++
+ /* Only links written by the PS5 recording path are followed. Normal
+  * submissions pay one copy per chunk plus two immediates and the cleared
+  * link per render barrier. The source stays reusable by other submissions. */
+@@ -1847,7 +1885,7 @@
+ }
+ 
+ static uint32_t *
+-radv_ps5_assemble(const struct radv_winsys_submit_info *submit, const struct radv_ps5_layout *layout,
++radv_ps5_assemble_split(const struct radv_winsys_submit_info *submit, const struct radv_ps5_layout *layout,
+                   uint32_t *words, uint32_t *at, struct radv_ps5_writer *writer, uint32_t *value)
+ {
+    uint32_t *starts = words + layout->words;
+@@ -1874,6 +1912,38 @@
+    return at;
+ }
+ 
++/* Only the destination receives queue-specific barrier values. Do not
++ * revisit unit boundaries for an ordinary one-part command buffer. */
++static uint32_t *
++radv_ps5_copy_streams(uint32_t *at, struct ac_cmdbuf *const *streams, unsigned n, uint32_t *value)
++{
++   for (unsigned i = 0; i < n; ++i) {
++      const struct radv_ps5_cs *cs = radv_ps5_cs(streams[i]);
++      const unsigned chunks = radv_ps5_chunk_count(cs);
++      for (unsigned j = 0; j < chunks; ++j) {
++         const struct radv_ps5_cs_chunk *chunk = util_dynarray_element(&cs->chunks, struct radv_ps5_cs_chunk, j);
++         at = radv_ps5_copy_chunk(at, chunk, value);
++      }
++      const struct radv_ps5_cs_chunk tail = radv_ps5_chunk(cs, chunks);
++      at = radv_ps5_copy_chunk(at, &tail, value);
++   }
++   return at;
++}
++
++static uint32_t *
++radv_ps5_assemble(const struct radv_winsys_submit_info *submit, const struct radv_ps5_layout *layout,
++                  uint32_t *words, uint32_t *at, struct radv_ps5_writer *writer, uint32_t *value)
++{
++   if (writer || layout->parts != 1)
++      return radv_ps5_assemble_split(submit, layout, words, at, writer, value);
++   if (submit->initial_preamble_count)
++      at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count, value);
++   at = radv_ps5_copy_streams(at, submit->cs_array, submit->cs_count, value);
++   if (submit->postamble_count)
++      at = radv_ps5_copy_streams(at, submit->postamble_cs, submit->postamble_count, value);
++   return at;
++}
++
+ static VkResult
+ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
+                    const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)

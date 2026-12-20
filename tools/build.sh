@@ -580,6 +580,11 @@ radv_cache_revision() {
                 c491d44b57a853ccefe178b8112aef812e06d0218d6b1ae299458cda2d7dbf97) ;; # 0086, flexible tail admission
                 a23c41870dd01407f28e821607ed4553badac06ee1a271bfd97534f725228bb0) ;; # 0089, sparse physical aliases
                 b3fe9dbbf51083bed002e312bc2f189f6ce4e4c08897d20cf7b65f3be4f48ac5) ;; # 0090, aliasable memory types
+                9fd1a6fc96dff04a612c96d4fe650d515472bf703ca0f7919de19f5ea16b1fd5) ;; # 0091, ring retirement and timestamp slots
+                d2959b9b2e91b4b0dedf91a81da52da44d25358d7182772a06232b36f3b0c023) ;; # 0092, binary sync waiters
+                5518737e81d2a5b1dddef43a7c24f6ad873db9e398ec068898385a3b2b54390c) ;; # 0093, single-part command assembly
+                1be8115b3ae6e9016c2258fb93035acc9aa9bfd0e3b810f196818fe3ded86856) ;; # 0094, AGC CPU sampling
+                daf9f9567bdd0d0a5cf6a2afa8d7b18a16dbbe8618469bbb289214084682592f) ;; # 0095, FIFO free interval and queue publication
                 *) continue ;;
             esac
         fi

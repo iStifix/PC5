@@ -31,6 +31,25 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_fault_replacement(self):
+        result = summarize("wine-ps5: fault_bank reserve_kib=1024 drawn_zero=0 drawn_load=0 empty=0 flex_zero=0",
+                           "wine-ps5: fault_bank reserve_kib=48 drawn_zero=65 drawn_load=1 empty=2 flex_zero=7",
+                           "wine-ps5: exchange zero=1 restore=1 failed=0 saved=5")
+        self.assertEqual(result["last"]["fault_bank"]["reserve_kib"], 48)
+        self.assertEqual(result["last"]["fault_bank"]["empty"], 2)
+        self.assertEqual(result["last"]["exchange"], dict(zero=1, restore=1, failed=0, saved=5))
+
+    def test_submit_samples(self):
+        agc = ("radv/ps5: agc_sample batches={} parts={} words=500 flush_ns={} "
+               "submit_ns=301000 suspend_ns=201000 invalid={}")
+        a = agc.format(1, 3, 100, 1)
+        b = agc.format(3, 6, 8100, 2)
+        s = summarize(a, "radv/ps5: agc_sample batches=90", b)["deltas"]["agc_sample"]
+        self.assertEqual((s["batches"], s["parts"], s["invalid"]), (2, 3, 1))
+        self.assertEqual((s["flush_us_per_batch"], s["suspend_us_per_batch"]), (4, 0))
+        self.assertNotIn("submit_us_per_batch", summarize(a, a)["deltas"]["agc_sample"])
+        self.assertTrue(summarize(b, a)["deltas"]["agc_sample"]["reset"])
+
     def test_device_loss_and_fragmented_binds(self):
         bind = "radv/ps5: sparse bind of 65536 bytes at 41b8c00000 failed"
         lost = "WINE 0020:0094:err:vkd3d-proton:queue: Failed to perform sparse binding, vr -4."

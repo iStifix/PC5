@@ -1,0 +1,94 @@
+Subject: [PATCH] radv/ps5: cache the free interval of the FIFO and publish the initialized queue
+
+Reuse a checked contiguous range until the next live allocation or wrap.
+Dedicated storage does not consume the ring. Keep the full overlap check
+on every wrap, and the original queue wait and retirement rules.
+An acquire load suffices once queue creation has published the singleton.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -64,6 +64,7 @@
+    simple_mtx_t submit_lock;
+    struct radv_ps5_memory ring;
+    uint32_t ring_head;
++   uint32_t ring_limit; /* [ring_head, ring_limit) is free under submit_lock. */
+    struct radv_ps5_in_flight in_flight[RADV_PS5_MAX_IN_FLIGHT] __attribute__((aligned(64)));
+    uint32_t in_flight_first;
+    uint32_t in_flight_count;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -95,20 +95,24 @@
+       }
+    }
+ #endif
+-   p_atomic_set(&radv_ps5_queue_instance, queue);
++   /* No queue teardown. Publish only after all locks and storage are ready. */
++   __atomic_store_n(&radv_ps5_queue_instance, queue, __ATOMIC_RELEASE);
+ }
+ 
+ struct radv_ps5_queue *
+ radv_ps5_queue_get(void)
+ {
++   struct radv_ps5_queue *queue = radv_ps5_queue_peek();
++   if (queue)
++      return queue;
+    call_once(&radv_ps5_queue_once, radv_ps5_queue_create);
+-   return radv_ps5_queue_instance;
++   return radv_ps5_queue_peek();
+ }
+ 
+ struct radv_ps5_queue *
+ radv_ps5_queue_peek(void)
+ {
+-   return p_atomic_read(&radv_ps5_queue_instance);
++   return __atomic_load_n(&radv_ps5_queue_instance, __ATOMIC_ACQUIRE);
+ }
+ 
+ static void
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1512,21 +1512,27 @@
+    if (start + count > RADV_PS5_RING_WORDS)
+       start = 0;
+    const uint32_t end = start + count;
+-   /* The queue completes in order. The newest overlapping sequence covers
+-    * all older overlaps. A disjoint claim needs no second marker flush. */
+-   uint64_t wait_seq = 0;
+-   for (uint32_t i = queue->in_flight_count; i > 0; --i) {
+-      const struct radv_ps5_in_flight *const record =
+-         &queue->in_flight[(queue->in_flight_first + i - 1) % RADV_PS5_MAX_IN_FLIGHT];
+-      if (record->end > start && record->start < end) {
+-         wait_seq = record->seq;
++   /* A claim only advances the head, and FIFO retirement can only grow
++    * the free interval. Revalidate at the next occupied range or wrap.
++    * The newest overlap retires all older records, so only newer ones
++    * can limit the next interval. A failed wait commits nothing. */
++   if (!start || end > queue->ring_limit) {
++      uint32_t limit = RADV_PS5_RING_WORDS;
++      for (uint32_t i = queue->in_flight_count; i > 0; --i) {
++         const struct radv_ps5_in_flight *const record =
++            &queue->in_flight[(queue->in_flight_first + i - 1) % RADV_PS5_MAX_IN_FLIGHT];
++         if (record->end <= start)
++            continue;
++         if (record->start >= end) {
++            limit = MIN2(limit, record->start);
++            continue;
++         }
++         if (!radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE))
++            return NULL;
++         radv_ps5_queue_retire(queue);
+          break;
+       }
+-   }
+-   if (wait_seq) {
+-      if (!radv_ps5_queue_wait_seq(queue, wait_seq, OS_TIMEOUT_INFINITE))
+-         return NULL;
+-      radv_ps5_queue_retire(queue);
++      queue->ring_limit = limit;
+    }
+    /* Retiring a prefix advances first and reduces count by the same
+     * amount, so the original free tail slot is still the free tail. */

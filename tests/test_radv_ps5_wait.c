@@ -7,9 +7,10 @@
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
-#define RADV_PS5_MAX_IN_FLIGHT 4096
+#include "record.inc"
 #define MAX2(a, b) ((a) > (b) ? (a) : (b))
 #define MIN2(a, b) ((a) < (b) ? (a) : (b))
 #define p_atomic_set(p,v) __atomic_store_n((p),(v),__ATOMIC_RELEASE)
@@ -29,11 +30,6 @@ struct vk_sync_wait { struct radv_ps5_sync *sync; };
 #define OS_TIMEOUT_INFINITE UINT64_MAX
 #define align(x, a) (((x) + (a) - 1) & ~((a) - 1))
 struct radv_ps5_memory { void *cpu; int physical; };
-struct radv_ps5_in_flight {
-    uint64_t seq;
-    uint32_t start, end;
-    struct radv_ps5_memory dedicated;
-};
 struct radv_ps5_feed {
    uint64_t before_ready, same_thread, other_thread, cpu_min, cpu_max;
 };
@@ -54,11 +50,13 @@ struct radv_ps5_queue {
         bool idle_at_claim;
     } trace[RADV_PS5_MAX_IN_FLIGHT];
     struct radv_ps5_in_flight in_flight[RADV_PS5_MAX_IN_FLIGHT];
+    struct radv_ps5_memory dedicated[RADV_PS5_MAX_IN_FLIGHT];
     struct radv_ps5_memory ring;
-    uint32_t ring_head;
-    struct { uint8_t *cpu; } stamps;
+    uint32_t ring_head, ring_limit;
+    struct { uint8_t *cpu; size_t bytes; } stamps;
     void *checkpoints;
     int sync_lock, sync_cond;
+    unsigned sync_waiters;
 };
 
 /* Checkpoint placement and contents are exercised by test_radv_ps5_submit. */
@@ -73,9 +71,18 @@ static struct vk_device device;
 static struct radv_ps5_sync syncs[2];
 static const struct vk_sync_wait waits[2] = { { &syncs[0] }, { &syncs[1] } };
 static uint64_t radv_ps5_allocated_bytes = UINT64_C(321) << 20;
-static uint64_t now, finish_at, signal_at, timestamps[2 * RADV_PS5_MAX_IN_FLIGHT];
+static uint64_t now, finish_at, signal_at;
+static _Alignas(64) uint64_t timestamps[2 * RADV_PS5_STAMP_SLOTS];
+static bool preparing, fail_dedicated;
+static unsigned prepare_flushes, stamp_reads, init_flushes;
 static unsigned polls, releases, naps, first_nap;
-static unsigned sync_locks;
+struct vk_sync_signal { struct radv_ps5_sync *sync; };
+static unsigned sync_locks, broadcasts;
+static void u_cnd_monotonic_broadcast(int *cond)
+{
+    assert(cond == &q.sync_cond && q.sync_lock && q.sync_waiters);
+    ++broadcasts;
+}
 static bool replace_after_unlock;
 static unsigned longest_nap;
 static uint64_t sleep_deadline;
@@ -118,7 +125,7 @@ static void radv_ps5_sleep_us(unsigned us)
 }
 static int u_cnd_monotonic_timedwait(int *cond, int *lock, const struct timespec *until)
 {
-    assert(cond == &q.sync_cond && *lock);
+    assert(cond == &q.sync_cond && *lock && q.sync_waiters == 1);
     if (fail_wait)
         return thrd_error;
     uint64_t wake = (uint64_t)until->tv_sec * 1000 * MS + until->tv_nsec;
@@ -137,7 +144,21 @@ static VkResult vk_device_set_lost(struct vk_device *d, const char *message)
 static void radv_ps5_cpu_flush(const void *p, size_t length)
 {
     if (p != &marker) {
-        assert(length == 16);
+        const uintptr_t address = (uintptr_t)p;
+        assert(address >= (uintptr_t)timestamps && length <= sizeof(timestamps));
+        assert(address - (uintptr_t)timestamps <= sizeof(timestamps) - length);
+        if (length == sizeof(timestamps)) {
+            assert(p == timestamps);
+            ++init_flushes;
+        } else if (preparing) {
+            assert(length == 64 && !(address & 63));
+            for (size_t i = 0; i < length / 8; ++i)
+                assert(!((const uint64_t *)p)[i]);
+            ++prepare_flushes;
+        } else {
+            assert(length == 16);
+            ++stamp_reads;
+        }
         return;
     }
     assert(length == 4 && ++polls < 1000000);
@@ -151,15 +172,19 @@ static void radv_ps5_cpu_flush(const void *p, size_t length)
         marker = finish_marker;
 }
 static uint32_t ring_words[RADV_PS5_RING_WORDS];
+static uint32_t large_words[RADV_PS5_RING_WORDS];
 static bool radv_ps5_memory_alloc(uint64_t size, unsigned alignment, bool gpu, struct radv_ps5_memory *memory)
 {
     assert(size > sizeof(ring_words) / 2 && alignment == RADV_PS5_LARGE_BYTES && gpu);
-    memory->cpu = ring_words;
+    if (fail_dedicated) return false;
+    memory->cpu = large_words;
     return true;
 }
 static void radv_ps5_memory_free(struct radv_ps5_memory *memory)
 {
-    if (memory->cpu) releases++;
+    assert(memory->cpu == large_words);
+    memory->cpu = NULL;
+    releases++;
 }
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -194,8 +219,9 @@ static void stamp(uint64_t seq, unsigned words, uint64_t start, uint64_t end)
     const unsigned index = seq % RADV_PS5_MAX_IN_FLIGHT;
     q.trace[index].seq = seq;
     q.trace[index].words = words;
-    timestamps[2 * index] = start;
-    timestamps[2 * index + 1] = end;
+    volatile uint64_t *slot = radv_ps5_stamp_slot(&q, seq);
+    slot[0] = start;
+    slot[1] = end;
     radv_ps5_stamp_count(&q, seq);
 }
 
@@ -342,6 +368,119 @@ static void test_ring_claims(void)
     assert(q.in_flight_count == 1 && q.ring_head == 0 && q.in_flight[0].seq == 2);
 }
 
+static void test_dedicated_claims(void)
+{
+    const unsigned last = RADV_PS5_MAX_IN_FLIGHT - 1;
+    reset(6, 6);
+    q.in_flight_first = last;
+    q.ring.cpu = ring_words;
+    fail_dedicated = true;
+    assert(!radv_ps5_queue_claim(&q, 65, 7));
+    assert(!q.in_flight_count && !q.ring_head && !releases);
+    fail_dedicated = false;
+    assert(radv_ps5_queue_claim(&q, 65, 7) == large_words);
+    q.submitted_seq = 7;
+    assert(q.in_flight[last].seq == 7 && !q.in_flight[last].end && q.dedicated[last].cpu == large_words);
+    assert(radv_ps5_queue_claim(&q, 64, 8) == ring_words);
+    q.submitted_seq = 8;
+    assert(q.in_flight[0].end == 64 && q.in_flight_count == 2 && !releases && !naps);
+    marker = 7;
+    radv_ps5_queue_retire(&q);
+    assert(releases == 1 && !q.dedicated[last].cpu && q.in_flight_first == 0 && q.in_flight_count == 1);
+    marker = 8;
+    radv_ps5_queue_retire(&q);
+    assert(!q.in_flight_count && releases == 1);
+}
+
+static void init_stamps(struct radv_ps5_queue *queue)
+{
+    queue->stamps.cpu = (uint8_t *)timestamps;
+    queue->stamps.bytes = sizeof(timestamps);
+#include "stamp_init.inc"
+}
+
+static void test_stamp_groups(void)
+{
+    const unsigned count = RADV_PS5_MAX_IN_FLIGHT;
+    reset(0, 0);
+    prepare_flushes = stamp_reads = init_flushes = 0;
+    memset(timestamps, 0xff, sizeof(timestamps));
+    init_stamps(&q);
+    assert(init_flushes == 1);
+    const unsigned slots = RADV_PS5_STAMP_SLOTS;
+    q.ring.cpu = ring_words;
+    /* Two complete reuses after the initial clear. Every retiring record
+     * still invalidates its own slot and accounts the GPU timestamps. */
+    for (uint64_t seq = 1; seq < 3 * slots; ++seq) {
+        assert(radv_ps5_queue_claim(&q, 16, seq));
+        volatile uint64_t *slot = radv_ps5_stamp_slot(&q, seq);
+        preparing = true;
+        radv_ps5_stamp_prepare(seq, slot);
+        preparing = false;
+        assert(!slot[0] && !slot[1]);
+        if (seq < slots) assert(!prepare_flushes);
+        slot[0] = seq * 4;
+        slot[1] = seq * 4 + 3;
+        q.submitted_seq = marker = (uint32_t)seq;
+        radv_ps5_queue_retire(&q);
+        assert(!q.in_flight_count && stamp_reads == seq && q.busy_ticks == seq * 3);
+    }
+    assert(prepare_flushes == slots / 2 && !releases);
+
+    /* With the record ring full the next claim waits for the oldest
+     * marker. A spare line covers the other three slots on reuse. */
+    reset(0, 0);
+    init_stamps(&q);
+    prepare_flushes = stamp_reads = 0;
+    for (unsigned seq = 1; seq <= count + 4; ++seq) {
+        if (seq > count) {
+            finish_marker = seq - count;
+            finish_at = now + MS;
+        }
+        assert(radv_ps5_queue_claim(&q, 65, seq) == large_words);
+        volatile uint64_t *slot = radv_ps5_stamp_slot(&q, seq);
+        preparing = true;
+        radv_ps5_stamp_prepare(seq, slot);
+        preparing = false;
+        assert(!slot[0] && !slot[1]);
+        slot[0] = seq * 4;
+        slot[1] = seq * 4 + 3;
+        q.submitted_seq = seq;
+        if (seq >= count) {
+            assert(q.in_flight_count == count);
+            assert(releases == seq - count && stamp_reads == releases);
+            assert(timestamps[2 * (seq - count + 1)] == (seq - count + 1) * 4);
+        }
+    }
+    assert(prepare_flushes == 1 && naps);
+    finish_at = 0;
+    marker = count + 4;
+    radv_ps5_queue_retire(&q);
+    assert(!q.in_flight_count && releases == count + 4 && stamp_reads == releases);
+    assert(q.busy_ticks == (count + 4) * 3);
+
+    /* Every line cleared after wrap is disjoint from every live slot
+     * even when 4095 older markers are still outstanding. */
+    for (uint64_t seq = (UINT64_C(1) << 32) - slots; seq < (UINT64_C(1) << 32) + slots; ++seq) {
+        unsigned index = seq % slots;
+        memset(timestamps, 0xff, sizeof(timestamps));
+        const unsigned before = prepare_flushes;
+        preparing = true;
+        radv_ps5_stamp_prepare(seq, radv_ps5_stamp_slot(&q, seq));
+        preparing = false;
+        assert(prepare_flushes == before + !(seq & 3));
+        if (seq & 3) continue;
+        for (unsigned old = 1; old < count; ++old)
+            assert(((seq - old) % slots) / 4 != index / 4);
+        for (unsigned i = 0; i < slots; ++i) {
+            uint64_t want = i >= index && i - index < 4 ? 0 : UINT64_MAX;
+            assert(timestamps[2 * i] == want && timestamps[2 * i + 1] == want);
+        }
+    }
+    memset(timestamps, 0, sizeof(timestamps));
+    puts("16-byte claims, dedicated retirement and one stamp preparation per four free slots passed");
+}
+
 static void test_poll_generation(void)
 {
     const uint64_t next = 1 + RADV_PS5_MAX_IN_FLIGHT;
@@ -394,7 +533,7 @@ static void test_pending_snapshot(void)
     reset(10, 12);
     fail_wait = true;
     assert(radv_ps5_sync_wait_submitted(2, waits, &seq) == VK_ERROR_UNKNOWN);
-    assert(!seq && !q.sync_lock);
+    assert(!seq && !q.sync_lock && !q.sync_waiters);
     fail_wait = false;
     q.lost = true;
     assert(radv_ps5_sync_wait_submitted(2, waits, &seq) == VK_ERROR_DEVICE_LOST);
@@ -428,9 +567,25 @@ int main(void)
     test_pending_snapshot();
     test_poll_generation();
     test_ring_claims();
+    test_dedicated_claims();
     test_feed_window();
     test_earlier_recording();
     test_gpu_spans();
+    test_stamp_groups();
+    reset(0, 0);
+    struct vk_sync_signal signal = { &syncs[0] };
+    for (unsigned n = 0; n <= 4; ++n) {
+        q.sync_waiters = n;
+        broadcasts = 0;
+        radv_ps5_sync_set(&syncs[0], true, 3);
+        assert(radv_ps5_sync_move(&device, &syncs[1], &syncs[0]) == VK_SUCCESS);
+        assert(syncs[1].seq == 3 && !syncs[0].pending);
+        radv_ps5_sync_signal_seq(1, &signal, 6);
+        assert(syncs[0].pending && syncs[0].seq == 6);
+        radv_ps5_sync_set(&syncs[1], false, 0);
+        assert(broadcasts == (n ? 3u : 0u) && !q.sync_lock);
+    }
+    q.sync_waiters = 0;
     reset(8, 8);
     assert(wait_for(1, 0, 0) == VK_SUCCESS && !polls);
     assert(radv_ps5_queue_wait_seq(&q, 8, 0) && !polls);
@@ -485,6 +640,7 @@ int main(void)
     reset(10, 10);
     fail_wait = true;
     assert(wait_for(2, 0, UINT64_MAX) == VK_ERROR_UNKNOWN && !q.lost);
+    assert(!q.sync_waiters);
     fail_wait = false;
     signal_at = now + 11000 * MS;
     assert(wait_for(2, 0, now + 12000 * MS) == VK_SUCCESS && !q.lost);
@@ -495,10 +651,11 @@ int main(void)
     for (unsigned mode = 0; mode < 3; mode++) {
         reset(299696, 299697);
         q.stamps.cpu = (uint8_t *)timestamps;
-        timestamps[2 * (299697 % RADV_PS5_MAX_IN_FLIGHT)] = 1;
+        timestamps[2 * (299697 % RADV_PS5_STAMP_SLOTS)] = 1;
         q.in_flight_count = 2;
-        q.in_flight[0] = (struct radv_ps5_in_flight){ .seq = 299696, .dedicated.cpu = ring_words };
-        q.in_flight[1] = (struct radv_ps5_in_flight){ .seq = 299697, .dedicated.cpu = ring_words };
+        q.in_flight[0] = (struct radv_ps5_in_flight){ .seq = 299696 };
+        q.in_flight[1] = (struct radv_ps5_in_flight){ .seq = 299697 };
+        q.dedicated[0].cpu = q.dedicated[1].cpu = large_words;
         if (mode == 1)
             syncs[1] = syncs[0];
         assert(wait_for(mode ? 2 : 1, mode ? VK_SYNC_WAIT_ANY : 0, UINT64_MAX) == VK_ERROR_DEVICE_LOST);

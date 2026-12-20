@@ -1,0 +1,63 @@
+Subject: [PATCH] radv/ps5: only broadcast when a CPU sync waiter is registered
+
+Count the sleepers while holding the existing predicate lock. Keep
+broadcast semantics for any number of waiters, including mixed waits.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -129,5 +129,6 @@
+    uint64_t window_idle_bytes;
+ 
+    /* Waiters for a sync object to be submitted for signalling. */
+    mtx_t sync_lock;
++   unsigned sync_waiters;
+    struct u_cnd_monotonic sync_cond;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -63,7 +63,7 @@
+    mtx_lock(&queue->sync_lock);
+    sync->pending = pending;
+    sync->seq = seq;
+-   if (pending)
++   if (pending && queue->sync_waiters)
+       u_cnd_monotonic_broadcast(&queue->sync_cond);
+    mtx_unlock(&queue->sync_lock);
+ }
+@@ -96,7 +96,7 @@
+    d->seq = s->seq;
+    s->pending = false;
+    s->seq = 0;
+-   if (d->pending)
++   if (d->pending && queue->sync_waiters)
+       u_cnd_monotonic_broadcast(&queue->sync_cond);
+    mtx_unlock(&queue->sync_lock);
+    return VK_SUCCESS;
+@@ -187,7 +187,13 @@
+       const uint64_t wake = MIN2(abs_timeout_ns, now + 1000000);
+       until.tv_sec = wake / 1000000000;
+       until.tv_nsec = wake % 1000000000;
+-      if (u_cnd_monotonic_timedwait(&queue->sync_cond, &queue->sync_lock, &until) == thrd_error) {
++      /* Both registration and publication use sync_lock. A signal cannot
++       * pass the predicate check until the wait atomically drops the lock.
++       * On return, including timeout and error, the lock is held again. */
++      ++queue->sync_waiters;
++      const int status = u_cnd_monotonic_timedwait(&queue->sync_cond, &queue->sync_lock, &until);
++      --queue->sync_waiters;
++      if (status == thrd_error) {
+          mtx_unlock(&queue->sync_lock);
+          return VK_ERROR_UNKNOWN;
+       }
+@@ -252,8 +258,9 @@
+       sync->pending = true;
+       sync->seq = seq;
+    }
+-   u_cnd_monotonic_broadcast(&queue->sync_cond);
++   if (queue->sync_waiters)
++      u_cnd_monotonic_broadcast(&queue->sync_cond);
+    mtx_unlock(&queue->sync_lock);
+ }
+ 
+ VkResult

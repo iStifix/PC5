@@ -276,6 +276,7 @@ check_steam_online() {
 }
 
 check_pc5_tools() {
+    python3 -B tests/test_pc5_hud_cpu.py "$PW"
     python3 tests/test_pc5_perf.py
     python3 tests/test_pc5_probe.py
     python3 -B tests/test_build_pair.py
@@ -402,8 +403,10 @@ fi
 amd_work=$B/PS5_Vulkan/.deps/work
 if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
       -f $amd_work/radv-build-ps5-release/src/amd/common/amdgfxregs.h ]]; then
+    python3 -B tests/test_radv_ps5_ring.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_wait.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_submit.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_agc.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_draw.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_lifetime.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_cache.py "$amd_work/radv-src"
