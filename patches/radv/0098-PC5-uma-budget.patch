@@ -1,0 +1,234 @@
+Subject: [PATCH] radv/ps5: separate live heap usage and sample disjoint UMA extents
+
+Reuse the counters of all live winsys instances. Retired BOs, unused
+slab capacity and imported host pages already reduce the shared pool.
+Do not charge that backing a second time as live device-local usage.
+Refine small free-extent samples only for the Vulkan budget query.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -157,6 +157,7 @@
+ 
+    uint64_t allocated_vram;
+    uint64_t allocated_gtt;
++   struct radv_ps5_winsys *budget_next;
+ };
+ 
+ static inline struct radv_ps5_winsys *
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
+@@ -31,6 +31,8 @@
+-/* The direct-memory pool, what it has left, and what this driver holds of it,
+- * for VK_EXT_memory_budget. */
++/* Diagnostic snapshot: one available extent and all backing held by RADV. */
+ void radv_ps5_winsys_heap_usage(uint64_t *pool_bytes, uint64_t *available_bytes, uint64_t *driver_bytes);
+ 
++/* Vulkan budget: live per-domain usage and one shared physical estimate. */
++void radv_ps5_winsys_budget(uint64_t *pool, uint64_t *available, uint64_t *vram, uint64_t *gtt);
++
+ /* The caller reserves the cache-flush sequence with radeon_check_space. */
+ void radv_ps5_emit_barrier(struct ac_cmdbuf *base, unsigned event, uint32_t actions);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -107,6 +107,7 @@
+ /* The direct-memory pool, which the CPU draws on too, and what it has left. */
+ uint64_t radv_ps5_memory_pool_bytes(void);
+ uint64_t radv_ps5_memory_available_bytes(void);
++uint64_t radv_ps5_memory_budget_bytes(uint64_t pool, uint64_t driver);
+ 
+ /* Writes back and invalidates the CPU cache lines of a range, and orders the
+  * evictions before what follows. */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1632,4 +1632,84 @@
+ {
+    call_once(&radv_ps5_once, radv_ps5_platform_once);
+    return radv_ps5_ready;
+ }
++
++/* This is an advisory snapshot, never an allocation guarantee. No call
++ * from buffer creation, cache trimming, submission or failure reporting.
++ * A kernel query yields just one extent. Split around each answer, visit
++ * disjoint ranges breadth first, and count no unexamined pages. */
++uint64_t
++radv_ps5_memory_budget_bytes(uint64_t pool, uint64_t driver)
++{
++#ifdef __PROSPERO__
++   enum { queries = 32 };
++   const uint64_t page = RADV_PS5_PAGE_BYTES;
++   int64_t first = -1;
++   size_t bytes = 0;
++   if (!pool || pool > INT64_MAX ||
++       sceKernelAvailableDirectMemorySize(0, pool, page, &first, &bytes) ||
++       first < 0 || (uint64_t)first >= pool || !bytes || bytes > pool - first || ((first | bytes) % page))
++      return 0;
++   if (bytes >= pool / 8)
++      return bytes;
++
++   /* Other callers keep the single extent if a scan is in progress.
++    * Reuse an observation briefly only while the first run still matches.
++    * Charge any net growth of RADV backing against the cached surplus;
++    * releases cannot earn extra headroom until observed in the pool. */
++   static unsigned char busy;
++   static uint64_t sampled, capacity, origin, extent, backing, measured;
++   if (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE))
++      return bytes;
++   const uint64_t now = radv_ps5_now_ns();
++   uint64_t total = bytes;
++   if (now && sampled && now >= sampled && now - sampled < UINT64_C(100000000)) {
++      if (capacity == pool && origin == (uint64_t)first && extent == bytes) {
++         const uint64_t growth = driver > backing ? driver - backing : 0;
++         total += measured - bytes - MIN2(growth, measured - bytes);
++      }
++   } else if (now) {
++      struct span { int64_t low, high; } ranges[2 * queries];
++      unsigned head = 0, tail = 0, calls = 1;
++      struct span range = {0, (int64_t)pool};
++      int64_t start = first;
++      size_t length = bytes;
++      for (;;) {
++         if (length && start >= range.low && start < range.high &&
++             length <= (uint64_t)(range.high - start) && !((start | length) % page)) {
++            if (calls != 1)
++               total += length;
++            const int64_t end = start + (int64_t)length;
++            if ((uint64_t)(start - range.low) >= page)
++               ranges[tail++] = (struct span){range.low, start};
++            if ((uint64_t)(range.high - end) >= page)
++               ranges[tail++] = (struct span){end, range.high};
++         }
++         if (head == tail || calls == queries || radv_ps5_now_ns() - now >= UINT64_C(250000))
++            break;
++         range = ranges[head++];
++         ++calls;
++         if (sceKernelAvailableDirectMemorySize(range.low, range.high, page, &start, &length))
++            length = 0;
++      }
++      sampled = now;
++      capacity = pool;
++      origin = first;
++      extent = bytes;
++      backing = driver;
++      measured = total;
++      static unsigned reports;
++      if (bytes < (UINT64_C(64) << 20) && reports < 12) {
++         ++reports;
++         fprintf(stderr, "radv/ps5: budget extent=%zu measured=%" PRIu64 " calls=%u us=%" PRIu64 "\n",
++                 bytes, total, calls, (radv_ps5_now_ns() - now) / 1000);
++      }
++   }
++   __atomic_clear(&busy, __ATOMIC_RELEASE);
++   return total;
++#else
++   (void)pool;
++   (void)driver;
++   return radv_ps5_memory_available_bytes();
++#endif
++}
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -665,6 +665,47 @@
+    *driver_bytes = p_atomic_read(&radv_ps5_allocated_bytes);
+ }
+ 
++/* One winsys per VkDevice, one pool for the process. The lock protects
++ * list membership and object lifetime only. Never query the kernel or
++ * change BO allocation or retirement under this lock. */
++static simple_mtx_t radv_ps5_budget_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_ps5_winsys *radv_ps5_budget_list;
++
++static void
++radv_ps5_budget_register(struct radv_ps5_winsys *ws)
++{
++   simple_mtx_lock(&radv_ps5_budget_lock);
++   ws->budget_next = radv_ps5_budget_list;
++   radv_ps5_budget_list = ws;
++   simple_mtx_unlock(&radv_ps5_budget_lock);
++}
++
++static void
++radv_ps5_budget_unregister(struct radv_ps5_winsys *ws)
++{
++   simple_mtx_lock(&radv_ps5_budget_lock);
++   struct radv_ps5_winsys **p = &radv_ps5_budget_list;
++   while (*p && *p != ws)
++      p = &(*p)->budget_next;
++   if (*p)
++      *p = ws->budget_next;
++   simple_mtx_unlock(&radv_ps5_budget_lock);
++}
++
++void
++radv_ps5_winsys_budget(uint64_t *pool, uint64_t *available, uint64_t *vram, uint64_t *gtt)
++{
++   *pool = radv_ps5_memory_pool_bytes();
++   *available = radv_ps5_memory_budget_bytes(*pool, p_atomic_read(&radv_ps5_allocated_bytes));
++   *vram = *gtt = 0;
++   simple_mtx_lock(&radv_ps5_budget_lock);
++   for (struct radv_ps5_winsys *ws = radv_ps5_budget_list; ws; ws = ws->budget_next) {
++      *vram += p_atomic_read(&ws->allocated_vram);
++      *gtt += p_atomic_read(&ws->allocated_gtt);
++   }
++   simple_mtx_unlock(&radv_ps5_budget_lock);
++}
++
+ VkResult
+ radv_ps5_winsys_query_info(uint64_t debug_flags, struct radeon_winsys_info *info)
+ {
+@@ -764,6 +805,7 @@
+ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+ {
+    struct radv_ps5_queue *queue = radv_ps5_winsys(rws)->queue;
++   radv_ps5_budget_unregister(radv_ps5_winsys(rws));
+    radv_ps5_queue_poll(queue);
+    radv_ps5_collect_buffers(queue);
+    radv_ps5_trim_buffers(queue);
+@@ -828,6 +870,7 @@
+    radv_ps5_bo_init_functions(ws);
+    radv_ps5_cs_init_functions(ws);
+ 
++   radv_ps5_budget_register(ws);
+    *winsys = &ws->base;
+    return VK_SUCCESS;
+ }
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3308,7 +3308,7 @@
+ /* Both heaps draw from this pool. Keep room for concurrent CPU commits,
+  * uploads and temporary render targets. This is an advisory budget only.
+- * The kernel returns one extent, a conservative lower bound under
+- * fragmentation. Never add driver bytes to free physical memory here. */
++ * The measured disjoint extents can be a subset of all free pages.
++ * Never add driver bytes to free physical memory here. */
+ static uint64_t
+ radv_ps5_budget_usage(uint64_t heap_bytes, uint64_t pool, uint64_t available)
+ {
+@@ -3323,16 +3323,11 @@
+ {
+    memset(heap_info, 0, sizeof(*heap_info));
+ #ifdef RADV_PS5
+-   /* One pool, which the CPU draws on too: the driver's own allocations and
+-    * what the pool has handed out to anyone. The driver's are all in the
+-    * visible heap, the only one with device-local memory: the budget adds
+-    * allocated_vram and allocated_vram_vis for an APU, so the first stays 0,
+-    * or every allocation counted twice (a game with 5 GiB of video memory
+-    * read 10, and Unreal warned that video memory was exhausted). */
+-   uint64_t pool = 0, available = 0, driver = 0;
+-   radv_ps5_winsys_heap_usage(&pool, &available, &driver);
+-   heap_info->allocated_vram = 0;
+-   heap_info->allocated_vram_vis = driver;
++   /* Report live BOs by domain. The APU code sums both domains and
++    * charges the shared physical estimate once. Keep allocated_vram
++    * zero because allocated_vram_vis already includes the local BOs. */
++   uint64_t pool, available;
++   radv_ps5_winsys_budget(&pool, &available, &heap_info->allocated_vram_vis, &heap_info->allocated_gtt);
+    uint64_t heap_bytes = 0;
+    for (unsigned i = 0; i < pdev->memory_properties.memoryHeapCount; ++i)
+       heap_bytes += pdev->memory_properties.memoryHeaps[i].size;

@@ -31,6 +31,21 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_driver_growth_and_heap_failures(self):
+        r = summarize("radv/ps5: bo_failure stage=window bytes=131072 flags=0x143 priority=30 result=-2",
+                      "radv/ps5: upload growth=131072 requested=16388 retry=32768 result=0",
+                      "radv/ps5: budget extent=65536 measured=1048576 calls=19 us=27",
+                      "wine-ps5: UMA demand small_kib=40123 burst_kib=12345 clean_kib=256 checks=4",
+                      "wine-ps5: vk_memory_failure bytes=16 result=-2 imported=0",
+                      "WINE: PC5 memory_failure bytes=64 align=32 mask=0x252 pooled=1 status=0x8007000e")
+        a, b, c, d = r["memory_events"]
+        self.assertEqual((a["flags"], a["stage"], a["priority"]), (0x143, "window", 30))
+        self.assertEqual((b["growth"], b["retry"], b["result"]), (131072, 32768, 0))
+        self.assertEqual((c["kind"], d["status"]), ("vk_memory_failure", 0x8007000e))
+        self.assertEqual(r["last"]["budget"]["measured"], 1048576)
+        self.assertEqual(r["last"]["UMA demand"]["checks"], 4)
+        self.assertNotIn("device_loss_reports", r)
+
     def test_fault_replacement(self):
         result = summarize("wine-ps5: fault_bank reserve_kib=1024 drawn_zero=0 drawn_load=0 empty=0 flex_zero=0",
                            "wine-ps5: fault_bank reserve_kib=48 drawn_zero=65 drawn_load=1 empty=2 flex_zero=7",

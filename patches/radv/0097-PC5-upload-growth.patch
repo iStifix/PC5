@@ -1,0 +1,155 @@
+Subject: [PATCH] radv/ps5: keep command uploads live when speculative growth fails
+
+A command upload needs room for the next write. If a doubled window
+allocation runs out of device memory, allow one strictly smaller request
+for the necessary pages. Keep old GPU addresses valid through reset,
+including preliminary failures before the new BO becomes active.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index d6ca50e..917180a 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1403,31 +1403,70 @@ const struct vk_command_buffer_ops radv_cmd_buffer_ops = {
+    .destroy = radv_destroy_cmd_buffer,
+ };
+
++#ifdef RADV_PS5
++__attribute__((cold, noinline))
++#endif
+ static bool
+-radv_cmd_buffer_resize_upload_buf(struct radv_cmd_buffer *cmd_buffer, uint64_t min_needed)
++radv_cmd_buffer_resize_upload_buf(struct radv_cmd_buffer *cmd_buffer, unsigned min_needed, unsigned *out_offset, void **ptr)
+ {
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+-   uint64_t new_size;
+    struct radeon_winsys_bo *bo = NULL;
+-   struct radv_cmd_buffer_upload *upload;
++   const enum radeon_bo_flag flags =
++      RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT | RADEON_FLAG_GTT_WC;
++   const enum radeon_bo_domain domain = device->ws->cs_domain(device->ws);
++   uint64_t new_size = MAX2(min_needed, 16u * 1024);
+
+-   new_size = MAX2(min_needed, 16 * 1024);
++#ifdef RADV_PS5
++   /* The PS5 maps whole pages even when the request ends in a page.
++    * Make all bytes of the new mapping available to subsequent uploads.
++    * The offset and the address window both have 32 bits. */
++   const uint64_t required = align64(new_size, RADV_PS5_PAGE_BYTES);
++   if (required > UINT32_MAX) {
++      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return false;
++   }
++   new_size = required;
++   if (cmd_buffer->upload.size <= UINT32_MAX / 2)
++      new_size = MAX2(required, 2 * cmd_buffer->upload.size);
++#else
+    new_size = MAX2(new_size, 2 * cmd_buffer->upload.size);
++#endif
+
+-   VkResult result = radv_bo_create(
+-      device, &cmd_buffer->vk.base, new_size, 4096, device->ws->cs_domain(device->ws),
+-      RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT | RADEON_FLAG_GTT_WC,
+-      RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &bo);
+-
++   VkResult result = radv_bo_create(device, &cmd_buffer->vk.base, new_size, 4096, domain, flags,
++                                    RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &bo);
++#ifdef RADV_PS5
++   /* A growth target is speculative. Only retry a strictly smaller request
++    * after the winsys has released any partial backing. A command buffer
++    * error is sticky, so publish only the final result. */
++   if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && new_size > required) {
++      bo = NULL;
++      result = radv_bo_create(device, &cmd_buffer->vk.base, required, 4096, domain, flags,
++                              RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &bo);
++      static unsigned reports[2];
++      const unsigned failed = result != VK_SUCCESS;
++      if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) < 8 &&
++          __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) < 8)
++         fprintf(stderr, "radv/ps5: upload growth=%llu requested=%llu retry=%llu result=%d\n",
++                 (unsigned long long)new_size, (unsigned long long)min_needed, (unsigned long long)required, (int)result);
++      new_size = required;
++   }
++#endif
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmd_buffer->vk, result);
+       return false;
+    }
+
+-   radv_cs_add_buffer(device->ws, cs->b, bo);
++   /* Keep the active BO and all earlier mappings intact until both the
++    * new map and the previous BO's lifetime record are ready. */
++   uint8_t *map = radv_buffer_map(device->ws, bo);
++   if (!map) {
++      radv_bo_destroy(device, &cmd_buffer->vk.base, bo);
++      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return false;
++   }
+    if (cmd_buffer->upload.upload_bo) {
+-      upload = malloc(sizeof(*upload));
++      struct radv_cmd_buffer_upload *upload = malloc(sizeof(*upload));
+
+       if (!upload) {
+          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -1439,15 +1478,14 @@ radv_cmd_buffer_resize_upload_buf(struct radv_cmd_buffer *cmd_buffer, uint64_t m
+       list_add(&upload->list, &cmd_buffer->upload.list);
+    }
+
++   radv_cs_add_buffer(device->ws, cs->b, bo);
+    cmd_buffer->upload.upload_bo = bo;
+    cmd_buffer->upload.size = new_size;
+-   cmd_buffer->upload.offset = 0;
+-   cmd_buffer->upload.map = radv_buffer_map(device->ws, cmd_buffer->upload.upload_bo);
+-
+-   if (!cmd_buffer->upload.map) {
+-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-      return false;
+-   }
++   cmd_buffer->upload.offset = min_needed;
++   cmd_buffer->upload.map = map;
++   *out_offset = 0;
++   if (ptr)
++      *ptr = map;
+
+    radv_rmv_log_command_buffer_bo_create(device, cmd_buffer->upload.upload_bo, 0, cmd_buffer->upload.size, 0);
+
+@@ -1460,26 +1498,29 @@ radv_cmd_buffer_upload_alloc_aligned(struct radv_cmd_buffer *cmd_buffer, unsigne
+ {
+    assert(size % 4 == 0);
+
++#ifndef RADV_PS5
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    const struct radeon_info *gpu_info = &pdev->info;
++#endif
+
+    /* Align to the scalar cache line size if it results in this allocation
+     * being placed in less of them.
+     */
+-   unsigned offset = cmd_buffer->upload.offset;
++   uint64_t offset = cmd_buffer->upload.offset;
++#ifdef RADV_PS5
++   const unsigned line_size = 64; /* Both PS5 shader models use GFX10 cache-line alignment. */
++#else
+    unsigned line_size = gpu_info->gfx_level >= GFX10 ? 64 : 32;
+-   unsigned gap = align(offset, line_size) - offset;
++#endif
++   unsigned gap = align64(offset, line_size) - offset;
+    if ((size & (line_size - 1)) > gap)
+-      offset = align(offset, line_size);
++      offset = align64(offset, line_size);
+
+    if (alignment)
+-      offset = align(offset, alignment);
+-   if (offset + size > cmd_buffer->upload.size) {
+-      if (!radv_cmd_buffer_resize_upload_buf(cmd_buffer, size))
+-         return false;
+-      offset = 0;
+-   }
++      offset = align64(offset, alignment);
++   if (offset + size > cmd_buffer->upload.size)
++      return radv_cmd_buffer_resize_upload_buf(cmd_buffer, size, out_offset, ptr);
+
+    *out_offset = offset;
+    if (ptr)

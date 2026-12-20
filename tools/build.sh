@@ -585,6 +585,9 @@ radv_cache_revision() {
                 5518737e81d2a5b1dddef43a7c24f6ad873db9e398ec068898385a3b2b54390c) ;; # 0093, single-part command assembly
                 1be8115b3ae6e9016c2258fb93035acc9aa9bfd0e3b810f196818fe3ded86856) ;; # 0094, AGC CPU sampling
                 daf9f9567bdd0d0a5cf6a2afa8d7b18a16dbbe8618469bbb289214084682592f) ;; # 0095, FIFO free interval and queue publication
+                5eb0ff65415b2f8941830aebd5519a53cf28101f85c592db1c9775fb9738d58a) ;; # 0096, private 32-bit window backing
+                644195c9d8f6f4bc53102528c1692f45ee511f2f6eb768e1464c6e50ef3effea) ;; # 0097, upload storage sizing
+                588db23e64a75a9376c9bc7d2bac3481ffa79ec9c71675c97412609fb1d852bb) ;; # 0098, physical budget accounting
                 *) continue ;;
             esac
         fi

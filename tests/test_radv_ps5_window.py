@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise the actual coherent 32-bit window fallback with host aliases."""
+"""Exercise the 32-bit PS5 window allocator, admission and BO error quotas."""
 import os
 from pathlib import Path
 import shlex
@@ -20,23 +20,37 @@ def main():
     platform = (ps5 / "radv_ps5_platform.c").read_text()
     bo = (ps5 / "radv_ps5_bo.c").read_text()
     flags = (vk / "radv_radeon_winsys.h").read_text()
+    assert "const bool reusable = ordinary && !window32" in bo
+    assert "bo->reusable = reusable && bo->memory.physical >= 0 && !bo->memory.blocks;" in bo
+    for stage in ("object", "sparse_object", "sparse_va", "import_object"):
+        assert f'return radv_ps5_bo_failure("{stage}"' in bo
+    assert 'return radv_ps5_bo_failure(replayable ? "replay" : window32 ? "window" : "backing"' in bo
     with tempfile.TemporaryDirectory(prefix="pc5-window-") as tmp:
         out = Path(tmp)
-        mask = ("RADEON_FLAG_CPU_ACCESS", "RADEON_FLAG_NO_INTERPROCESS_SHARING",
-                "RADEON_FLAG_32BIT", "RADEON_FLAG_PREFER_LOCAL_BO", "RADEON_FLAG_ZERO_VRAM")
         (out / "window.inc").write_text(
-            "enum {\n" + "\n".join(line for line in flags.splitlines()
-                                    if any(key + " =" in line for key in mask)) + "\n};\n" +
+            section(flags, "enum radeon_bo_domain {", "enum radeon_ctx_priority {") +
+            section(flags, "enum {\n   RADV_BO_PRIORITY_APPLICATION_MAX", "\n};") + "\n};\n" +
             section(platform, "static bool\nradv_ps5_window_contains(", "\n}") + "\n}\n" +
             section(platform, "static bool\nradv_ps5_blocks_give(", "\n}") + "\n}\n" +
             section(platform, "static inline bool\nradv_ps5_extent_shortage(", "\n#endif") + "\n" +
-            section(platform, "bool\nradv_ps5_memory_alloc_window_blocks(", "\n}") + "\n}\n")
-        (out / "gate.inc").write_text(section(bo, "   /* Only coherent private CPU uploads", "#endif"))
+            section(platform, "bool\nradv_ps5_memory_alloc_window_blocks(", "\n}") + "\n}\n" +
+            section(platform, "void\nradv_ps5_memory_free(", "\n}") + "\n}\n" +
+            section(bo, "static bool\nradv_ps5_window_private(", "\n}") + "\n}\n" +
+            section(bo, "static __attribute__((cold, noinline)) VkResult\nradv_ps5_bo_failure(", "\n}") + "\n}\n")
+        (out / "gate.inc").write_text(section(bo, "   /* A request larger than one hardware page", "#endif"))
         exe = out / "window"
         subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                         *shlex.split(os.getenv("CFLAGS", "-O2")), "-UNDEBUG", "-I", out, "-I", ps5,
                         Path(__file__).with_suffix(".c"), "-o", exe], check=True)
-        subprocess.run([exe], timeout=15, check=True)
+        result = subprocess.run([exe], timeout=25, capture_output=True, text=True)
+        if result.returncode:
+            sys.exit(result.stderr or f"window test exited with {result.returncode}")
+        records = [line for line in result.stderr.splitlines() if "bo_failure stage=" in line]
+        assert len(records) == 64
+        for stage in ("object", "sparse_va", "window", "backing"):
+            assert sum(f"stage={stage} " in line for line in records) == 16
+        assert any("flags=0x143 priority=30 reclaim=2" in line for line in records)
+        print(result.stdout.strip())
 
 
 if __name__ == "__main__":

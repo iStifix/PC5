@@ -1,0 +1,138 @@
+Subject: [PATCH] radv/ps5: admit private window uploads, descriptors and shader code
+
+After bounded normal recovery, reserve the required shader VA once and
+map owned type-12 direct extents at that address. Keep capture/replay,
+imports, protected storage and unknown layouts out of this path. Report
+final BO failures, including requests made outside vkAllocateMemory.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -518,9 +518,51 @@
+    const unsigned local = RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO;
+    return layout == (local | RADEON_FLAG_CPU_ACCESS) ||
+           layout == (local | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC) ||
+           layout == (local | RADEON_FLAG_NO_CPU_ACCESS);
+ }
+-#endif
++
++/* Only layouts actually requested by the respective RADV callers. Several
++ * priorities have the same numeric value, so also match domain and flags.
++ * The PS5 window path maps type-12 direct pages with the same protections
++ * as contiguous storage, preserving the original VA alignment and flags. */
++static bool
++radv_ps5_window_private(unsigned flags, unsigned priority, unsigned domain)
++{
++   const unsigned layout = flags & ~RADEON_FLAG_ZERO_VRAM;
++   const unsigned window = RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT;
++   /* Keep every existing coherent private window request eligible. */
++   if (layout == (window | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_PREFER_LOCAL_BO))
++      return true;
++   if (domain == RADEON_DOMAIN_GTT)
++      return priority == RADV_BO_PRIORITY_UPLOAD_BUFFER &&
++             layout == (window | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC);
++   if (domain != RADEON_DOMAIN_VRAM)
++      return false;
++   if (priority == RADV_BO_PRIORITY_DESCRIPTOR)
++      return layout == (window | RADEON_FLAG_READ_ONLY);
++   return priority == RADV_BO_PRIORITY_SHADER && (layout == window || layout == (window | RADEON_FLAG_READ_ONLY));
++}
++#endif
++
++/* Internal RADV requests can fail without going through vkAllocateMemory.
++ * Keep independent quotas for metadata, sparse VA, window and ordinary BOs.
++ * Sample the current largest extent only on a reported final failure. */
++static __attribute__((cold, noinline)) VkResult
++radv_ps5_bo_failure(const char *stage, VkResult result, uint64_t bytes, unsigned alignment,
++                    unsigned domain, unsigned flags, unsigned priority, unsigned reclaim)
++{
++   static unsigned reports[4];
++   const unsigned kind = result == VK_ERROR_OUT_OF_HOST_MEMORY ? 0 :
++                         (flags & RADEON_FLAG_VIRTUAL) ? 1 : (flags & RADEON_FLAG_32BIT) ? 2 : 3;
++   if (__atomic_load_n(&reports[kind], __ATOMIC_RELAXED) < 16 &&
++       __atomic_fetch_add(&reports[kind], 1, __ATOMIC_RELAXED) < 16)
++      fprintf(stderr, "radv/ps5: bo_failure stage=%s bytes=%llu align=%u domain=%#x flags=%#x priority=%u"
++                      " reclaim=%u driver=%llu extent=%llu result=%d\n",
++              stage, (unsigned long long)bytes, alignment, domain, flags, priority, reclaim,
++              (unsigned long long)p_atomic_read(&radv_ps5_allocated_bytes),
++              (unsigned long long)radv_ps5_memory_available_bytes(), (int)result);
++   return result;
++}
+ 
+ static VkResult
+ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
+@@ -537,14 +579,16 @@
+    if (flags & RADEON_FLAG_VIRTUAL) {
+       struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
+       if (!bo)
+-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+-      const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
+-      const bool window32 = flags & RADEON_FLAG_32BIT;
+-      while (!radv_ps5_vrange_reserve(size, window32, replayable, replay_address, &bo->memory)) {
+-         if (radv_ps5_reclaim_for_allocation(ws->queue, size, flags, replay_address, &reclaim_stage))
+-            continue;
+-         free(bo);
+-         return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         return radv_ps5_bo_failure("sparse_object", VK_ERROR_OUT_OF_HOST_MEMORY, size, alignment,
++                                    domain, flags, priority, reclaim_stage);
++      const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
++      const bool window32 = flags & RADEON_FLAG_32BIT;
++      while (!radv_ps5_vrange_reserve(size, window32, replayable, replay_address, &bo->memory)) {
++         if (radv_ps5_reclaim_for_allocation(ws->queue, size, flags, replay_address, &reclaim_stage))
++            continue;
++         free(bo);
++         return radv_ps5_bo_failure("sparse_va", replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS :
++                                    VK_ERROR_OUT_OF_DEVICE_MEMORY, size, alignment, domain, flags, priority, reclaim_stage);
+       }
+       bo->ws = ws;
+       bo->flags = flags;
+@@ -583,7 +627,8 @@
+    if (!bo)
+       bo = calloc(1, sizeof(*bo));
+    if (!bo)
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
++      return radv_ps5_bo_failure("object", VK_ERROR_OUT_OF_HOST_MEMORY, size, alignment,
++                                 domain, flags, priority, reclaim_stage);
+    bool allocated = reused;
+    while (!allocated) {
+       if (replayable)
+@@ -600,17 +645,17 @@
+          break;
+    }
+ #ifdef __PROSPERO__
+-   /* Only coherent private CPU uploads after bounded ordinary recovery.
+-    * Whitelist exact flags. Never change WC, bypass, replay, sparse,
+-    * import, sharing or protected allocation semantics. */
+-   if (!allocated && ordinary && !p_atomic_read(&ws->queue->lost) && size >= RADV_PS5_PAGE_BYTES * 2 &&
+-       (flags & ~RADEON_FLAG_ZERO_VRAM) == (RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
+-                                            RADEON_FLAG_32BIT | RADEON_FLAG_PREFER_LOCAL_BO))
+-      allocated = radv_ps5_memory_alloc_window_blocks(size, alignment, &bo->memory);
+-#endif
+-   if (!allocated) {
+-      free(bo);
+-      return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   /* A request larger than one hardware page can benefit from fragmented
++    * backing. No window BO enters the ordinary ready cache. */
++   if (!allocated && ordinary && size > RADV_PS5_PAGE_BYTES && !p_atomic_read(&ws->queue->lost) &&
++       radv_ps5_window_private(flags, priority, domain))
++      allocated = radv_ps5_memory_alloc_window_blocks(size, alignment, &bo->memory);
++#endif
++   if (!allocated) {
++      free(bo);
++      return radv_ps5_bo_failure(replayable ? "replay" : window32 ? "window" : "backing",
++                                 replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                                 size, alignment, domain, flags, priority, reclaim_stage);
+    }
+    bo->reusable = reusable && bo->memory.physical >= 0 && !bo->memory.blocks;
+    bo->ws = ws;
+@@ -721,7 +766,8 @@
+ 
+    struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
+    if (!bo)
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
++      return radv_ps5_bo_failure("import_object", VK_ERROR_OUT_OF_HOST_MEMORY, size, 0,
++                                 RADEON_DOMAIN_GTT, 0, priority, 0);
+    bo->ws = ws;
+    bo->imported = true;
+    bo->memory = (struct radv_ps5_memory){.cpu = pointer, .bytes = size, .physical = -1};

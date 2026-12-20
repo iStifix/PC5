@@ -19,6 +19,15 @@
 #define simple_mtx_unlock(p) abort()
 #define p_atomic_read(p) (*(p))
 static uint64_t radv_ps5_flex_bytes;
+static uint64_t radv_ps5_allocated_bytes;
+static unsigned extent_reads;
+uint64_t radv_ps5_memory_available_bytes(void) { ++extent_reads; return 65536; }
+typedef enum { VK_ERROR_OUT_OF_HOST_MEMORY = -1, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2 } VkResult;
+static int radv_ps5_region, radv_ps5_window_replay;
+static void radv_ps5_granules_give(int *region, unsigned index, unsigned count)
+{
+    assert(region == &radv_ps5_region && !index && !count);
+}
 static uint64_t util_next_power_of_two64(uint64_t x) { assert(x && !(x & (x-1))); return x; }
 enum { REQUEST = 16777344, BYTES = 16793600, EXTENT = 4833280 };
 enum mode { NORMAL, METADATA, RESERVE, OUTSIDE, UNALIGNED, EXHAUSTED, ALLOC, MAP, MOVED, TIMEOUT,
@@ -26,6 +35,7 @@ enum mode { NORMAL, METADATA, RESERVE, OUTSIDE, UNALIGNED, EXHAUSTED, ALLOC, MAP
 static enum mode mode;
 static unsigned n, live, mapped, reserves, queries, native;
 static size_t bound, largest;
+static size_t span, required_alignment;
 static uint64_t start;
 static int fd;
 static uint8_t *cpu;
@@ -35,10 +45,10 @@ uint64_t radv_ps5_now_ns(void) { return mode == TIMEOUT && n >= 32 ? UINT64_C(12
 static int64_t sceKernelGetDirectMemorySize(void) { return 12288LL << 20; }
 static int sceKernelReserveVirtualRange(void **at, size_t size, int flags, size_t alignment)
 {
-    assert(!*at && !flags && size == BYTES && alignment == RADV_PS5_LARGE_BYTES);
+    assert(!*at && !flags && size == span && alignment == required_alignment);
     if (mode == RESERVE) return -1;
     start = RADV_PS5_WINDOW_BASE + (mode == UNALIGNED ? RADV_PS5_PAGE_BYTES : 0);
-    if (mode == OUTSIDE) start += RADV_PS5_WINDOW_BYTES - RADV_PS5_LARGE_BYTES;
+    if (mode == OUTSIDE) start += RADV_PS5_WINDOW_BYTES - (span > required_alignment ? required_alignment : 0);
     *at = (void *)(uintptr_t)start;
     ++reserves;
     return 0;
@@ -47,7 +57,7 @@ static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t ali
                                               int64_t *at, size_t *bytes)
 {
     ++queries;
-    if (bound == BYTES) {
+    if (bound == span) {
         assert(alignment == RADV_PS5_PAGE_BYTES && !reserves);
         if (lo || hi != sceKernelGetDirectMemorySize()) return -1;
         *at = 0;
@@ -92,7 +102,7 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t size, si
 static int sceKernelMapDirectMemory(void **at, size_t size, int prot, int flags,
                                    int64_t phys, size_t alignment)
 {
-    assert(reserves && (uintptr_t)*at == start + bound && bound + size <= BYTES);
+    assert(reserves && (uintptr_t)*at == start + bound && bound + size <= span);
     assert(prot == 0x33 && flags == PS5_KERNEL_MAP_FIXED && alignment == RADV_PS5_PAGE_BYTES);
     assert(blocks[n-1].phys == phys && blocks[n-1].bytes == size);
     if (mode == MAP && n == 2) return -1;
@@ -103,7 +113,7 @@ static int sceKernelMapDirectMemory(void **at, size_t size, int prot, int flags,
          * use an arbitrary owned host arena, outside ASan shadow memory. */
         assert(mmap(cpu + bound, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED, fd, phys) == cpu + bound);
         bound += size;
-        if (bound == BYTES) --reserves;
+        if (bound == span) --reserves;
     }
     blocks[n-1].va = *at;
     ++mapped;
@@ -112,7 +122,7 @@ static int sceKernelMapDirectMemory(void **at, size_t size, int prot, int flags,
 static int sceKernelMunmap(void *at, size_t bytes)
 {
     if (reserves && (uintptr_t)at == start + bound) {
-        assert(bytes == BYTES - bound);
+        assert(bytes == span - bound);
         --reserves;
         return 0;
     }
@@ -139,35 +149,44 @@ static int sceKernelReleaseDirectMemory(int64_t phys, size_t bytes)
 #include "window.inc"
 #undef malloc
 
-static bool request(unsigned flags, bool ordinary, bool lost, struct radv_ps5_memory *result)
+static bool request(unsigned flags, unsigned priority, unsigned domain, uint64_t size, uint64_t alignment,
+                    bool ordinary, bool lost, struct radv_ps5_memory *result)
 {
     struct queue { bool lost; } queue = {lost};
     struct ws { struct queue *queue; } state = {&queue}, *ws = &state;
     struct wrapper { struct radv_ps5_memory memory; } object = {0}, *bo = &object;
     bool allocated = false;
-    uint64_t size = REQUEST, alignment = 65536;
 #include "gate.inc"
     *result = bo->memory;
     return allocated;
 }
 
-static void check(enum mode m, unsigned flags, bool success)
+static void check_request(enum mode m, unsigned flags, unsigned priority, unsigned domain,
+                          size_t size, size_t alignment, bool success)
 {
     mode = m;
     n = bound = queries = native = 0;
-    largest = m == TIMEOUT ? 65536 : EXTENT;
+    span = align64(size, RADV_PS5_PAGE_BYTES);
+    if (size == REQUEST) assert(span == BYTES);
+    required_alignment = MAX2(alignment, span >= RADV_PS5_LARGE_BYTES ?
+                                         RADV_PS5_LARGE_BYTES : PS5_KERNEL_DIRECT_ALIGNMENT);
+    largest = m == TIMEOUT ? 65536 : size == REQUEST ? EXTENT :
+              m == EXHAUSTED ? 2 * RADV_PS5_PAGE_BYTES : RADV_PS5_PAGE_BYTES;
     struct radv_ps5_memory mem;
-    cpu = mmap(NULL, BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    cpu = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(cpu != MAP_FAILED);
-    assert(request(flags, true, false, &mem) == success);
+    assert(request(flags, priority, domain, size, alignment, true, false, &mem) == success);
     if (success) {
-        assert((uintptr_t)mem.cpu >> 32 == 2 && bound == BYTES && mem.bytes == BYTES);
+        assert((uintptr_t)mem.cpu >> 32 == 2 && bound == span && mem.bytes == span);
+        assert(!((uintptr_t)mem.cpu % required_alignment));
         assert(mem.physical < 0 && mem.block_count == n && !mem.granules);
         if (mode == R90_START) assert(n == 1025 && native == n && queries < 40);
         else if (mode >= R90_SPLIT) assert(n == 733 && native == 628 && queries < 140);
-        else assert(n == 4);
-        for (size_t i = 0; i < REQUEST; ++i) cpu[i] = (uint8_t)(i ^ (i >> 8));
+        else if (size == REQUEST) assert(n == 4);
+        else assert(n == span / RADV_PS5_PAGE_BYTES);
+        for (size_t i = 0; i < size; ++i) cpu[i] = (uint8_t)(i ^ (i >> 8));
         for (size_t at = 0, i = 0; i < n; ++i) {
+            assert(mem.blocks[i].physical == blocks[i].phys && mem.blocks[i].end == at + blocks[i].bytes);
             uint8_t *alias = mmap(NULL, blocks[i].bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, blocks[i].phys);
             assert(alias != MAP_FAILED);
             assert(alias[0] == cpu[at] && alias[31] == cpu[at + 31]);
@@ -176,11 +195,71 @@ static void check(enum mode m, unsigned flags, bool success)
             assert(!munmap(alias, blocks[i].bytes));
             at += blocks[i].bytes;
         }
-        assert(radv_ps5_blocks_give(mem.cpu, mem.blocks, mem.block_count));
-        free(mem.blocks);
+        radv_ps5_memory_free(&mem);
+        assert(!mem.cpu && !mem.blocks && mem.physical == -1 && !mem.block_count);
+        radv_ps5_memory_free(&mem); /* no second release */
     } else assert(!mem.cpu && !mem.blocks);
-    assert(!reserves && !live && !mapped);
-    assert(!munmap(cpu, BYTES));
+    assert(!reserves && !live && !mapped && !radv_ps5_flex_bytes);
+    assert(!munmap(cpu, span));
+}
+static void check(enum mode m, unsigned flags, bool success)
+{
+    check_request(m, flags, 14, RADEON_DOMAIN_VRAM, REQUEST, 65536, success);
+}
+static void private_layouts(void)
+{
+    /* Upload and descriptor priorities coincide. Shader and scratch also
+     * share a priority. The domain and exact flags must agree. */
+    for (unsigned domain = 0; domain < 9; ++domain) {
+        for (unsigned prio = 0; prio <= 32; ++prio) {
+            for (unsigned flags = 0; flags < 0x800; ++flags) {
+                unsigned f = flags & ~0x400u;
+                bool ok = f == 0x342 ||
+                          (prio == 30 && domain == 2 && f == 0x143) ||
+                          (prio == 30 && domain == 4 && f == 0x1c0) ||
+                          (prio == 31 && domain == 4 && (f == 0x140 || f == 0x1c0));
+                assert(radv_ps5_window_private(flags, prio, domain) == ok);
+                if (ok) {
+                    for (unsigned bit = 0x800; bit; bit <<= 1)
+                        assert(!radv_ps5_window_private(flags | bit, prio, domain));
+                }
+            }
+        }
+    }
+
+    const struct { unsigned flags, priority, domain, size, alignment; } cases[] = {
+        {0x143, 30, 2, 32768, 4096},
+        {0x143, 30, 2, 2u << 20, 4096},
+        {0x1c0, 30, 4, 16385, 32},
+        {0x5c0, 30, 4, 14u << 20, 32},
+        {0x140, 31, 4, 256u << 10, 256},
+        {0x1c0, 31, 4, 8u << 20, 256},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const unsigned f = cases[i].flags, p = cases[i].priority, d = cases[i].domain;
+        struct radv_ps5_memory mem;
+        assert(!request(f, p, d, RADV_PS5_PAGE_BYTES, 4096, true, false, &mem));
+        assert(!request(f, p, d, REQUEST, 4096, false, false, &mem));
+        assert(!request(f, p, d, REQUEST, 4096, true, true, &mem));
+        for (unsigned m = NORMAL; m <= MOVED; ++m) {
+            if (m == EXHAUSTED && cases[i].size <= 2 * RADV_PS5_PAGE_BYTES) continue;
+            check_request(m, f, p, d, cases[i].size, cases[i].alignment, m == NORMAL);
+        }
+    }
+}
+static void report_limits(void)
+{
+    for (unsigned i = 0; i < 20; ++i) {
+        assert(radv_ps5_bo_failure("object", VK_ERROR_OUT_OF_HOST_MEMORY, 8, 4, 4, 0x1c0, 31, 0) ==
+               VK_ERROR_OUT_OF_HOST_MEMORY);
+        assert(radv_ps5_bo_failure("sparse_va", VK_ERROR_OUT_OF_DEVICE_MEMORY, 65536, 4096, 0, 8, 0, 2) ==
+               VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(radv_ps5_bo_failure("window", VK_ERROR_OUT_OF_DEVICE_MEMORY, 32768, 4096, 2, 0x143, 30, 2) ==
+               VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(radv_ps5_bo_failure("backing", VK_ERROR_OUT_OF_DEVICE_MEMORY, 16384, 4096, 4, 0x244, 10, 2) ==
+               VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    }
+    assert(extent_reads == 64);
 }
 int main(void)
 {
@@ -189,10 +268,12 @@ int main(void)
     for (unsigned i = 0; i <= TIMEOUT; ++i) check(i, 0x342, !i);
     for (unsigned i = R90_SPLIT; i <= R90_LATE_MAP; ++i) check(i, 0x342, i <= R90_RETRY);
     check(NORMAL, 0x742, true);
+    check_request(NORMAL, 0x342, 31, RADEON_DOMAIN_VRAM, REQUEST, 65536, true);
+    check_request(NORMAL, 0x742, UINT32_MAX, RADEON_DOMAIN_GTT, REQUEST, 65536, true);
     for (unsigned bit = 1; bit <= 0x20000; bit <<= 1)
         if (!(bit & 0x400)) check(NORMAL, 0x342 ^ bit, false);
-    struct radv_ps5_memory mem;
-    assert(!request(0x342, false, false, &mem) && !request(0x342, true, true, &mem));
+    private_layouts();
+    report_limits();
     assert(!close(fd));
-    puts("RADV 32-bit window: private flags, exact VA, aliases, fragmentation and rollback passed");
+    puts("RADV window: CPU, command, descriptor and shader layouts, aliases, release and BO failure limits passed");
 }

@@ -40,6 +40,8 @@ COUNTERS = {
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
 GAUGES = {
+    "UMA demand": ("small_kib", "burst_kib", "clean_kib", "checks"),
+    "budget": ("extent", "measured", "calls", "us"),
     "fault_bank": ("reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
     "exchange": ("zero", "restore", "failed", "saved"),
     "flexible_gap": ("mapped", "total_kib", "failed"),
@@ -56,9 +58,9 @@ GAUGES = {
     "swap_io": ("pread_max_us", "pwrite_max_us"),
     "cache": ("resident_kib", "worst_us"),
 }
-MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused)"
-                     rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|pthread_failure|pthread)"
-                     rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=))")
+MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget )"
+                     rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA demand|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=|memory_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
 BLOCKED = re.compile(rb"wait timed out in thread ([0-9a-fA-F]{4,8}), blocked by ([0-9a-fA-F]{4,8})\b")
@@ -257,6 +259,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     counters = {k: [base[k]] if k in base else [] for k in COUNTERS}
     last, failed, descriptors, windows, probes = {}, [], [], [], []
     recovery, retries, tails, refused = [], [], [], []
+    memory_events = []
     hw = base.get("pending_hw", {})
     elapsed = frames = zero = longest = samples = 0
     streak = base.get("streak", 0)
@@ -402,7 +405,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         m = MESSAGE.search(line)
         if not m:
             continue
-        tag = m[m.lastindex].decode("ascii")
+        tag = m[m.lastindex].decode("ascii").rstrip()
         tag = {"file cache": "cache", "UMA pulse": "pulse", "UMA pace": "pace"}.get(tag, tag)
         data = {x[1].decode("ascii"): int(x[2], 0 if x[2].startswith(b"0x") else 10)
                 for x in NUMBER.finditer(line, m.start())}
@@ -423,6 +426,18 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             if stage:
                 row["stage"] = stage[1].decode("ascii")
             descriptors.append(row)
+        if tag in ("bo_failure", "upload growth=", "vk_memory_failure", "memory_failure"):
+            # A refused speculative growth may be recovered on the next line.
+            # Keep each layer distinct and never infer a device loss from it.
+            keys = ("bytes", "align", "domain", "flags", "priority", "reclaim", "driver", "extent",
+                    "result", "type", "mapped", "pointer", "imported", "exported", "mask", "pooled",
+                    "status", "growth", "requested", "retry")
+            event = dict(seq=n, t=round(tick / NS, 6), kind=tag.split()[0],
+                         **{k: data[k] for k in keys if k in data})
+            stage = re.search(rb"\bstage=(sparse_object|sparse_va|object|replay|window|backing|import_object)\b", line)
+            if stage:
+                event["stage"] = stage[1].decode("ascii")
+            memory_events.append(event)
         if tag == "window32=1":
             stage = re.search(rb"\bstage=(metadata|reserve|window|deadline|limit|available|allocate|map|misplaced|headroom|success)\b", line)
             keys = ("bytes", "direct", "blocks", "align", "phys_align", "pool", "first", "last", "rc", "unmap", "us")
@@ -472,6 +487,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                   oom_text=oom, failed_reports=len(failed), wait_timeouts=waits)
     if failed:
         report.update(failures=failed[-6:])
+    if memory_events:
+        report.update(memory_events=memory_events[-16:])
     if exhaustion:
         report.update(pthread_warnings=exhaustion[-6:])
     if blocked:

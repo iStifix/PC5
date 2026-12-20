@@ -381,13 +381,13 @@ fi
 check_pc5_graphics() {
     local check amd_work
 if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
-    for check in chunk lifetime scratch descriptor_init submission sparse; do
+    for check in chunk chunk_fit lifetime scratch descriptor_init submission sparse; do
         python3 "tests/test_vkd3d_$check.py" "$B/vkd3d-proton-source"
     done
 fi
 if [[ -f $B/PS5_Vulkan/.deps/work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c ]]; then
     python3 tests/test_radv_ps5_tail.py "$B/PS5_Vulkan/.deps/work/radv-src"
-    for check in window hw timeline page_extents sparse types; do
+    for check in window hw timeline page_extents sparse types budget upload; do
         CFLAGS="-O2 -fsanitize=address,undefined -fno-sanitize-recover=all" \
             python3 "tests/test_radv_ps5_$check.py" "$B/PS5_Vulkan/.deps/work/radv-src"
     done
