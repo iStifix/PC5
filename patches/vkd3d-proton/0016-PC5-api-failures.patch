@@ -1,0 +1,489 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 10:00:00 +0100
+Subject: [PATCH] vkd3d: attribute final D3D12 failures and distinguish host and GPU OOM
+
+Record failed API returns after fallback and cleanup. Keep forwarding
+methods transparent and distinguish errors returned by QueryInterface.
+Use separate quotas for device failures, OOM, generic failures and the
+original VkResult conversions. No addresses, application data or names.
+---
+diff --git a/libs/vkd3d/pc5_api.h b/libs/vkd3d/pc5_api.h
+new file mode 100644
+--- /dev/null
++++ b/libs/vkd3d/pc5_api.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef VKD3D_PC5_API_H
++#define VKD3D_PC5_API_H
++
++struct pc5_api_args
++{
++    const D3D12_RESOURCE_DESC1 *resource;
++    uint64_t size;
++    unsigned int flags, type, count;
++    int vr;
++};
++
++bool vkd3d_pc5_api_allow(HRESULT hr);
++void vkd3d_pc5_api_failure(const char *method, const char *stage, HRESULT hr, const struct pc5_api_args *args);
++
++/* Evaluate the return expression once. Arguments live in the cold branch
++ * so successful calls, including S_FALSE probes, never touch a descriptor
++ * or reserve a report. A forwarding method leaves reporting to its callee. */
++#define PC5_API_RETURN(value, stage, ...) do { \
++    HRESULT pc5_hr = (value); \
++    if (FAILED(pc5_hr) && vkd3d_pc5_api_allow(pc5_hr)) \
++        vkd3d_pc5_api_failure(__func__, #stage, pc5_hr, &(const struct pc5_api_args){__VA_ARGS__}); \
++    return pc5_hr; \
++} while (0)
++
++#endif
+diff --git a/libs/vkd3d/utils.c b/libs/vkd3d/utils.c
+--- a/libs/vkd3d/utils.c
++++ b/libs/vkd3d/utils.c
+@@ -19,6 +19,7 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+ 
+ #include "vkd3d_private.h"
++#include "pc5_api.h"
+ 
+ #include <errno.h>
+ 
+@@ -1457,8 +1458,64 @@
+     }
+ }
+ 
++/* A speculative PSO failure must not consume the OOM or device-loss quota. */
++static bool pc5_api_reserve(uint32_t *reports)
++{
++    return vkd3d_atomic_uint32_load_explicit(reports, vkd3d_memory_order_relaxed) < 8 &&
++            vkd3d_atomic_uint32_increment(reports, vkd3d_memory_order_relaxed) <= 8;
++}
++
++bool vkd3d_pc5_api_allow(HRESULT hr)
++{
++    static uint32_t oom, lost, other;
++
++    switch (hr)
++    {
++        case E_OUTOFMEMORY:
++            return pc5_api_reserve(&oom);
++        case DXGI_ERROR_DEVICE_REMOVED:
++        case (HRESULT)0x887a0006: /* DXGI_ERROR_DEVICE_HUNG */
++        case (HRESULT)0x887a0007: /* DXGI_ERROR_DEVICE_RESET */
++        case (HRESULT)0x887a0020: /* DXGI_ERROR_DRIVER_INTERNAL_ERROR */
++            return pc5_api_reserve(&lost);
++        case E_FAIL: /* Also returned for VK_ERROR_DEVICE_LOST. */
++            return pc5_api_reserve(&other);
++        default:
++            return false;
++    }
++}
++
++void vkd3d_pc5_api_failure(const char *method, const char *stage, HRESULT hr, const struct pc5_api_args *args)
++{
++    const D3D12_RESOURCE_DESC1 *r = args->resource;
++
++    if (r)
++        INFO("PC5 api_failure method=%s stage=%s hr=%#x dim=%u width=%"PRIu64" height=%u depth=%u "
++                "format=%u flags=%#x heap_flags=%#x\n", method, stage, (unsigned int)hr,
++                (unsigned int)r->Dimension, (uint64_t)r->Width, (unsigned int)r->Height,
++                (unsigned int)r->DepthOrArraySize, (unsigned int)r->Format, (unsigned int)r->Flags, args->flags);
++    else
++        INFO("PC5 api_failure method=%s stage=%s hr=%#x size=%"PRIu64" flags=%#x type=%u count=%u vr=%d\n",
++                method, stage, (unsigned int)hr, args->size, args->flags, args->type, args->count, args->vr);
++}
++
++/* Both host and device OOM collapse into E_OUTOFMEMORY. This marker is a
++ * conversion, not necessarily a failure returned to the application. */
++static void pc5_api_vk_failure(VkResult vr)
++{
++    static uint32_t host, device, lost;
++    uint32_t *reports = vr == VK_ERROR_DEVICE_LOST ? &lost :
++            vr == VK_ERROR_OUT_OF_HOST_MEMORY ? &host : &device;
++
++    if (pc5_api_reserve(reports))
++        INFO("PC5 vk_failure vr=%d\n", (int)vr);
++}
++
+ HRESULT hresult_from_vk_result(VkResult vr)
+ {
++    if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || vr == VK_ERROR_DEVICE_LOST)
++        pc5_api_vk_failure(vr);
++
+     /* Wine tends to dispatch Vulkan calls to their own syscall stack.
+      * Crashes are captured and return this magic VkResult.
+      * Report it explicitly here so it's easier to debug when it happens. */
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -19,6 +19,7 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+ 
+ #include "vkd3d_private.h"
++#include "pc5_api.h"
+ #include "vkd3d_sonames.h"
+ #include "vkd3d_descriptor_debug.h"
+ #include "vkd3d_timestamp_profiler.h"
+@@ -4825,18 +4826,19 @@
+     {
+         struct d3d12_bundle_allocator *object;
+         if (FAILED(hr = d3d12_bundle_allocator_create(device, &object)))
+-            return hr;
++            PC5_API_RETURN(hr, bundle, .type = type);
+         allocator_iface = &object->ID3D12CommandAllocator_iface;
+     }
+     else
+     {
+         struct d3d12_command_allocator *object;
+         if (FAILED(hr = d3d12_command_allocator_create(device, type, VK_QUEUE_FAMILY_IGNORED, &object)))
+-            return hr;
++            PC5_API_RETURN(hr, create, .type = type);
+         allocator_iface = &object->ID3D12CommandAllocator_iface;
+     }
+ 
+-    return return_interface(allocator_iface, &IID_ID3D12CommandAllocator, riid, command_allocator);
++    PC5_API_RETURN(return_interface(allocator_iface, &IID_ID3D12CommandAllocator, riid, command_allocator), query,
++            .type = type);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateGraphicsPipelineState(d3d12_device_iface *iface,
+@@ -4851,14 +4853,15 @@
+             iface, desc, debugstr_guid(riid), pipeline_state);
+ 
+     if (FAILED(hr = vkd3d_pipeline_state_desc_from_d3d12_graphics_desc(&pipeline_desc, desc)))
+-        return hr;
++        PC5_API_RETURN(hr, parse, .flags = desc ? desc->Flags : 0);
+ 
+     if (FAILED(hr = d3d12_pipeline_state_create(device,
+             VK_PIPELINE_BIND_POINT_GRAPHICS, &pipeline_desc, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12PipelineState_iface,
+-            &IID_ID3D12PipelineState, riid, pipeline_state);
++        PC5_API_RETURN(hr, create, .flags = desc ? desc->Flags : 0);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12PipelineState_iface,
++            &IID_ID3D12PipelineState, riid, pipeline_state), query,
++            .flags = desc ? desc->Flags : 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateComputePipelineState(d3d12_device_iface *iface,
+@@ -4873,14 +4876,15 @@
+             iface, desc, debugstr_guid(riid), pipeline_state);
+ 
+     if (FAILED(hr = vkd3d_pipeline_state_desc_from_d3d12_compute_desc(&pipeline_desc, desc)))
+-        return hr;
++        PC5_API_RETURN(hr, parse, .flags = desc ? desc->Flags : 0);
+ 
+     if (FAILED(hr = d3d12_pipeline_state_create(device,
+             VK_PIPELINE_BIND_POINT_COMPUTE, &pipeline_desc, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12PipelineState_iface,
+-            &IID_ID3D12PipelineState, riid, pipeline_state);
++        PC5_API_RETURN(hr, create, .flags = desc ? desc->Flags : 0);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12PipelineState_iface,
++            &IID_ID3D12PipelineState, riid, pipeline_state), query,
++            .flags = desc ? desc->Flags : 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateCommandList1(d3d12_device_iface *iface,
+@@ -4906,10 +4910,11 @@
+     if (FAILED(hr = ID3D12GraphicsCommandList_Reset(object, command_allocator, initial_pipeline_state)))
+     {
+         ID3D12GraphicsCommandList_Release(object);
+-        return hr;
+-    }
+-
+-    return return_interface(object, &IID_ID3D12GraphicsCommandList, riid, command_list);
++        PC5_API_RETURN(hr, reset, .type = type);
++    }
++
++    PC5_API_RETURN(return_interface(object, &IID_ID3D12GraphicsCommandList, riid, command_list), query,
++            .type = type);
+ }
+ 
+ static void vkd3d_determine_format_support_for_feature_level(const struct d3d12_device *device,
+@@ -6127,10 +6132,12 @@
+             iface, desc, debugstr_guid(riid), descriptor_heap);
+ 
+     if (FAILED(hr = d3d12_descriptor_heap_create(device, desc, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12DescriptorHeap_iface,
+-            &IID_ID3D12DescriptorHeap, riid, descriptor_heap);
++        PC5_API_RETURN(hr, create,
++                .count = desc ? desc->NumDescriptors : 0, .flags = desc ? desc->Flags : 0, .type = desc ? desc->Type : 0);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12DescriptorHeap_iface,
++            &IID_ID3D12DescriptorHeap, riid, descriptor_heap), query,
++            .count = desc ? desc->NumDescriptors : 0, .flags = desc ? desc->Flags : 0, .type = desc ? desc->Type : 0);
+ }
+ 
+ static UINT STDMETHODCALLTYPE d3d12_device_GetDescriptorHandleIncrementSize(d3d12_device_iface *iface,
+@@ -6156,10 +6163,11 @@
+     debug_ignored_node_mask(node_mask);
+ 
+     if (FAILED(hr = d3d12_root_signature_create(device, bytecode, bytecode_length, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12RootSignature_iface,
+-            &IID_ID3D12RootSignature, riid, root_signature);
++        PC5_API_RETURN(hr, create, .size = bytecode_length);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12RootSignature_iface,
++            &IID_ID3D12RootSignature, riid, root_signature), query,
++            .size = bytecode_length);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d12_device_CreateConstantBufferView_embedded(d3d12_device_iface *iface,
+@@ -7525,18 +7533,20 @@
+     if (flags & D3D12_FENCE_FLAG_SHARED)
+     {
+         if (SUCCEEDED(hr = d3d12_shared_fence_create(device, initial_value, flags, &shared_object)))
+-            return return_interface(&shared_object->ID3D12Fence_iface, &IID_ID3D12Fence, riid, fence);
++            PC5_API_RETURN(return_interface(&shared_object->ID3D12Fence_iface, &IID_ID3D12Fence, riid, fence), shared_query,
++                    .flags = flags);
+ 
+         if (hr != E_NOTIMPL)
+-            return hr;
++            PC5_API_RETURN(hr, shared_create, .flags = flags);
+ 
+         FIXME("Shared fences not supported by Vulkan host, returning regular fence.\n");
+     }
+ 
+     if (FAILED(hr = d3d12_fence_create(device, initial_value, flags, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12Fence_iface, &IID_ID3D12Fence, riid, fence);
++        PC5_API_RETURN(hr, create, .flags = flags);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12Fence_iface, &IID_ID3D12Fence, riid, fence), query,
++            .flags = flags);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_GetDeviceRemovedReason(d3d12_device_iface *iface)
+@@ -7545,7 +7555,7 @@
+ 
+     TRACE("iface %p.\n", iface);
+ 
+-    return d3d12_device_removed_reason(device);
++    PC5_API_RETURN(d3d12_device_removed_reason(device), reason, 0);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d12_device_GetCopyableFootprints1(d3d12_device_iface *iface,
+@@ -7582,9 +7592,10 @@
+             iface, desc, debugstr_guid(iid), heap);
+ 
+     if (FAILED(hr = d3d12_query_heap_create(device, desc, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12QueryHeap_iface, &IID_ID3D12QueryHeap, iid, heap);
++        PC5_API_RETURN(hr, create, .count = desc ? desc->Count : 0, .type = desc ? desc->Type : 0);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12QueryHeap_iface, &IID_ID3D12QueryHeap, iid, heap), query,
++            .count = desc ? desc->Count : 0, .type = desc ? desc->Type : 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_SetStablePowerState(d3d12_device_iface *iface, BOOL enable)
+@@ -7867,13 +7878,14 @@
+             iface, desc, debugstr_guid(riid), pipeline_state);
+ 
+     if (FAILED(hr = vkd3d_pipeline_state_desc_from_d3d12_stream_desc(&pipeline_desc, desc, &pipeline_type)))
+-        return hr;
++        PC5_API_RETURN(hr, parse, .size = desc ? desc->SizeInBytes : 0);
+ 
+     if (FAILED(hr = d3d12_pipeline_state_create(device, pipeline_type, &pipeline_desc, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12PipelineState_iface,
+-            &IID_ID3D12PipelineState, riid, pipeline_state);
++        PC5_API_RETURN(hr, create, .size = desc ? desc->SizeInBytes : 0);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12PipelineState_iface,
++            &IID_ID3D12PipelineState, riid, pipeline_state), query,
++            .size = desc ? desc->SizeInBytes : 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenExistingHeapFromAddress(d3d12_device_iface *iface,
+@@ -7980,18 +7992,19 @@
+     {
+         struct d3d12_bundle *object;
+         if (FAILED(hr = d3d12_bundle_create(device, node_mask, type, &object)))
+-            return hr;
++            PC5_API_RETURN(hr, bundle, .type = type, .flags = flags);
+         command_list_iface = &object->ID3D12GraphicsCommandList_iface;
+     }
+     else
+     {
+         struct d3d12_command_list *object;
+         if (FAILED(hr = d3d12_command_list_create(device, node_mask, type, &object)))
+-            return hr;
++            PC5_API_RETURN(hr, create, .type = type, .flags = flags);
+         command_list_iface = &object->ID3D12GraphicsCommandList_iface;
+     }
+ 
+-    return return_interface(command_list_iface, &IID_ID3D12GraphicsCommandList, riid, command_list);
++    PC5_API_RETURN(return_interface(command_list_iface, &IID_ID3D12GraphicsCommandList, riid, command_list), query,
++            .type = type, .flags = flags);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateProtectedResourceSession(d3d12_device_iface *iface,
+@@ -8045,10 +8058,11 @@
+     if (FAILED(hr = d3d12_heap_create(device, desc, NULL, &object)))
+     {
+         *heap = NULL;
+-        return hr;
+-    }
+-
+-    return return_interface(&object->ID3D12Heap_iface, &IID_ID3D12Heap, iid, heap);
++        PC5_API_RETURN(hr, create, .size = desc ? desc->SizeInBytes : 0, .flags = desc ? desc->Flags : 0);
++    }
++
++    PC5_API_RETURN(return_interface(&object->ID3D12Heap_iface, &IID_ID3D12Heap, iid, heap), query,
++            .size = desc ? desc->SizeInBytes : 0, .flags = desc ? desc->Flags : 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateReservedResource1(d3d12_device_iface *iface,
+@@ -8070,9 +8084,10 @@
+ 
+     if (FAILED(hr = d3d12_resource_create_reserved(device, &desc1,
+             initial_state, optimized_clear_value, 0, NULL, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
++        PC5_API_RETURN(hr, create, .resource = &desc1);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource), query,
++            .resource = &desc1);
+ }
+ 
+ static D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE d3d12_device_GetResourceAllocationInfo2(d3d12_device_iface *iface,
+@@ -8205,15 +8220,17 @@
+     {
+         struct d3d12_wg_state_object *state;
+         if (FAILED(hr = d3d12_wg_state_object_create(device, desc, &state)))
+-            return hr;
+-        return return_interface(&state->ID3D12StateObject_iface, &IID_ID3D12StateObject, iid, state_object);
++            PC5_API_RETURN(hr, workgraph, .count = desc->NumSubobjects, .type = desc->Type);
++        PC5_API_RETURN(return_interface(&state->ID3D12StateObject_iface, &IID_ID3D12StateObject, iid, state_object), query,
++                .count = desc->NumSubobjects, .type = desc->Type);
+     }
+     else
+     {
+         struct d3d12_rt_state_object *state;
+         if (FAILED(hr = d3d12_rt_state_object_create(device, desc, NULL, &state)))
+-            return hr;
+-        return return_interface(&state->ID3D12StateObject_iface, &IID_ID3D12StateObject, iid, state_object);
++            PC5_API_RETURN(hr, raytracing, .count = desc->NumSubobjects, .type = desc->Type);
++        PC5_API_RETURN(return_interface(&state->ID3D12StateObject_iface, &IID_ID3D12StateObject, iid, state_object), query,
++                .count = desc->NumSubobjects, .type = desc->Type);
+     }
+ }
+ 
+@@ -8530,10 +8547,11 @@
+     {
+         if (resource)
+             *resource = NULL;
+-        return hr;
+-    }
+-
+-    return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
++        PC5_API_RETURN(hr, create, .resource = desc, .flags = heap_flags);
++    }
++
++    PC5_API_RETURN(return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource), query,
++            .resource = desc, .flags = heap_flags);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreatePlacedResource1(d3d12_device_iface *iface,
+@@ -8553,9 +8571,10 @@
+ 
+     if (FAILED(hr = d3d12_resource_create_placed(device, resource_desc, heap_object,
+             heap_offset, initial_state, optimized_clear_value, 0, NULL, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
++        PC5_API_RETURN(hr, create, .resource = resource_desc);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource), query,
++            .resource = resource_desc);
+ }
+ 
+ static void d3d12_device_create_sampler_feedback_desc(D3D12_UNORDERED_ACCESS_VIEW_DESC *uav_desc,
+@@ -8842,10 +8861,11 @@
+     {
+         if (resource)
+             *resource = NULL;
+-        return hr;
+-    }
+-
+-    return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
++        PC5_API_RETURN(hr, create, .resource = desc, .flags = heap_flags);
++    }
++
++    PC5_API_RETURN(return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource), query,
++            .resource = desc, .flags = heap_flags);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreatePlacedResource2(d3d12_device_iface *iface,
+@@ -8872,9 +8892,10 @@
+     if (FAILED(hr = d3d12_resource_create_placed(device, desc, heap_object,
+             heap_offset, vkd3d_barrier_layout_to_resource_state(initial_layout, desc->Flags),
+             optimized_clear_value, num_castable_formats, castable_formats, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
++        PC5_API_RETURN(hr, create, .resource = desc);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource), query,
++            .resource = desc);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateReservedResource2(d3d12_device_iface *iface,
+@@ -8900,9 +8921,10 @@
+     if (FAILED(hr = d3d12_resource_create_reserved(device, &desc1,
+             vkd3d_barrier_layout_to_resource_state(initial_layout, desc1.Flags), optimized_clear_value,
+             num_castable_formats, castable_formats, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
++        PC5_API_RETURN(hr, create, .resource = &desc1);
++
++    PC5_API_RETURN(return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource), query,
++            .resource = &desc1);
+ }
+ 
+ /* Gotta love C sometimes ... :') */
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -20,6 +20,7 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+ 
+ #include "vkd3d_private.h"
++#include "pc5_api.h"
+ #include "vkd3d_d3dkmt.h"
+ #include "vkd3d_swapchain_factory.h"
+ #include "vkd3d_descriptor_debug.h"
+@@ -6872,7 +6873,7 @@
+ #endif
+ 
+     if (FAILED(hr = d3d12_command_list_build_init_commands(list)))
+-        return hr;
++        PC5_API_RETURN(hr, init, .type = list->type);
+ 
+     if (list->cmd.vk_cleanup_commands)
+         d3d12_command_list_debug_mark_end_region(list);
+@@ -6880,7 +6881,7 @@
+     if ((vr = VK_CALL(vkEndCommandBuffer(list->cmd.vk_command_buffer))) < 0)
+     {
+         WARN("Failed to end command buffer, vr %d.\n", vr);
+-        return hresult_from_vk_result(vr);
++        PC5_API_RETURN(hresult_from_vk_result(vr), end, .type = list->type, .vr = vr);
+     }
+ 
+     assert(list->cmd.iteration_count);
