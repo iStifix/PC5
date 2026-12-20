@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify PS5 thread attributes, startup errors and signal-mask restoration."""
+"""Verify PS5 thread startup, join ownership, aborts and reporting."""
 from pathlib import Path
 import os
 import subprocess
@@ -15,12 +15,36 @@ PRE = r"""
 typedef int pthread_t, pthread_attr_t, sigset_t, LONG, NTSTATUS;
 enum { STATUS_SUCCESS, STATUS_NO_MEMORY, SIG_BLOCK, SIG_SETMASK, PTHREAD_SCOPE_SYSTEM };
 static int server_block_set, masked, fail, attrs, starts;
-struct thread_data { int ps5_spawn_us; };
+struct thread_data { int ps5_spawn_us, pthread_id; };
+static struct thread_data *current;
+static int mock_join_rc, joined, released;
+#define DECLSPEC_NORETURN
+#define get_thread_data() current
+static void *InterlockedExchangePointer(void **ptr, void *val)
+{
+    void *old = *ptr;
+    *ptr = val;
+    return old;
+}
+static void abort_process(int status) { (void)status; assert(0); }
+static void exit_process(int status) { (void)status; assert(0); }
+static void pthread_exit_wrapper(int status) { (void)status; assert(masked); masked = 0; }
+static int pthread_join(int id, void *result)
+{
+    assert(masked && !result && id == 42 + joined && id != current->pthread_id);
+    ++joined;
+    return mock_join_rc;
+}
+static void virtual_free_thread_data(struct thread_data *data)
+{
+    assert(masked && joined == 2 && !mock_join_rc && data->pthread_id == 43);
+    ++released;
+}
 static void pthread_sigmask(int how, int *set, int *old)
 {
     if (how == SIG_BLOCK) {
         assert(!masked && set == &server_block_set);
-        *old = 42;
+        if (old) *old = 42;
         masked = 1;
     } else {
         assert(masked && how == SIG_SETMASK && *set == 42 && !old);
@@ -71,6 +95,27 @@ int main(void)
     assert(nb_threads == 2 && !masked && !attrs && starts == 2);
     pc5_pthread_report();
     pc5_pthread_report();
+    struct thread_data one = {0, 42}, two = {0, 43}, three = {0, 44}, four = {0, 45};
+    nb_threads = 7;
+    current = &one;
+    exit_thread(0);
+    assert(nb_threads == 6 && !joined && !released);
+    pc5_pthread_report();
+    current = &two;
+    mock_join_rc = 22;
+    exit_thread(0);
+    assert(nb_threads == 5 && joined == 1 && !released);
+    pc5_pthread_report();
+    current = &three;
+    mock_join_rc = 0;
+    exit_thread(0);
+    assert(nb_threads == 4 && joined == 2 && released == 1);
+    pc5_pthread_report();
+    current = &four;
+    abort_thread(3);
+    assert(nb_threads == 3 && joined == 2 && released == 1);
+    pc5_pthread_report();
+    pc5_pthread_report();
 }
 """
 
@@ -81,15 +126,24 @@ def main():
     b = src.index("static inline int get_unix_exit_code", a)
     c = src.index("static NTSTATUS spawn_thread(")
     d = src.index("\n}", c) + 2
+    e = src.index("void abort_thread( int status )")
+    f = src.index("\n}", e) + 2
+    g = src.index("static DECLSPEC_NORETURN void exit_thread( int status )")
+    h = src.index("\n}", g) + 2
     with tempfile.TemporaryDirectory(prefix="pc5-spawn-") as tmp:
         exe = Path(tmp) / "test"
         subprocess.run([os.environ.get("CC", "cc"), "-Wall", "-Wextra", "-Werror", "-std=c11", "-O2",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-x", "c", "-", "-o", exe],
-                       input=PRE + src[a:b] + src[c:d] + POST, text=True, timeout=30, check=True)
+                       input="\n".join([PRE, src[a:b], src[c:d], src[e:f], src[g:h], POST]),
+                       text=True, timeout=30, check=True)
         result = subprocess.run([exe], capture_output=True, text=True, timeout=5, check=True)
         assert result.stderr.count("pthread_failure") == 3
         assert result.stderr.count("attempts=4 active=2 attr_bad=2 create_bad=1") == 1
-        print("Wine pthread startup passed attribute, stack, spawn failure, counters and signal masks")
+        assert result.stderr.count("wine-ps5: pthread attempts=") == 5
+        assert "attempts=4 active=6 attr_bad=2 create_bad=1 joins=0 join_bad=0" in result.stderr
+        assert "joins=0 join_bad=1 join_rc=22 aborts=0" in result.stderr
+        assert "joins=1 join_bad=1 join_rc=22 aborts=1 abort_status=0x3" in result.stderr
+        print("Wine pthread passed startup, signal masks, failed join ownership, cleanup and abort reporting")
 
 
 if __name__ == "__main__":

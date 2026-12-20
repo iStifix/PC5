@@ -66,6 +66,7 @@ static SIZE_T clean_credit;
 void __wine_ps5_fault_drain(void) { ++drained; }
 static unsigned refill_calls, recycling;
 static void ps5_report_page_loss(void) {}
+void pc5_pthread_report(void) {}
 void __wine_ps5_fault_report(void) {}
 void __wine_ps5_fault_refill(void) { ++refill_calls; }
 void __wine_ps5_fault_recycle(int enable)

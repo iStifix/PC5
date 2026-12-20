@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 02:28:00 +0700
+Subject: [PATCH] PC5: park Wine thread alerts directly on the per-TID word
+
+Remove the pthread mutex and condition variable retained by every historical
+sleeping TID in release builds. Preserve coalescing, pre-signals, timeout
+arbitration, the adaptive pause budget and the trace sampling protocol.
+---
+diff --git a/wine/patches/1245-pc5-alert-umtx.patch b/wine/patches/1245-pc5-alert-umtx.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1245-pc5-alert-umtx.patch
+@@ -0,0 +1,228 @@
++Subject: [PATCH] ntdll: park PS5 release thread alerts on an atomic word
++
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -56,6 +56,9 @@
++ #include <stdio.h>
++ #include <stdlib.h>
++ #include <time.h>
+++#if defined(__PROSPERO__) && !PC5_TRACE
+++# include <sys/umtx.h>
+++#endif
++ #ifdef __APPLE__
++ # include <mach/mach_time.h>
++ #endif
++@@ -1368,7 +1371,7 @@
++     if (!--ps5_link_users[s - ps5_fast_sems][stripe]) s->linked &= ~bit;
++ }
++ 
++-static int ps5_fast_sem_to_timespec( const LARGE_INTEGER *timeout, struct timespec *ts )
+++static inline int ps5_wait_deadline( const LARGE_INTEGER *timeout, struct timespec *ts, int relative_clock )
++ {
++     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE) return 0;
++     if (timeout->QuadPart == 0) return -1;
++@@ -1376,7 +1379,7 @@
++     {
++         ULONGLONG ticks = 0 - (ULONGLONG)timeout->QuadPart;
++         ULONGLONG ns = (ticks % TICKSPERSEC) * 100;
++-        clock_gettime( CLOCK_REALTIME, ts );
+++        clock_gettime( relative_clock, ts );
++         ts->tv_sec += ticks / TICKSPERSEC;
++         ns += (unsigned long long)ts->tv_nsec;
++         ts->tv_sec += (time_t)(ns / 1000000000ULL);
++@@ -1391,6 +1394,11 @@
++         ts->tv_nsec = (long)((unix_100ns % 10000000LL) * 100LL);
++         return 1;
++     }
+++}
+++
+++static int ps5_fast_sem_to_timespec( const LARGE_INTEGER *timeout, struct timespec *ts )
+++{
+++    return ps5_wait_deadline( timeout, ts, CLOCK_REALTIME );
++ }
++ 
++ /* Preserve a relative wait across publication to the server. Measure
++@@ -4585,16 +4593,15 @@
++ union tid_alert_entry
++ {
++ #ifdef __PROSPERO__
++-    /* A kqueue per thread id, held for the life of the process, spent the console's descriptors: a process
++-     * can hold about 256 files and kqueues together (ps5platform/fdv.h), every thread id that ever waited
++-     * kept one, and Direct3D's tests ran out of them at the 264th thread id (the thread's kevent failed with
++-     * EMFILE), as did Java's files for lack of the slots. A mutex, a condition variable and a flag cost
++-     * no descriptor, and the zeroed blocks they live in are what PTHREAD_MUTEX_INITIALIZER and
++-     * PTHREAD_COND_INITIALIZER are on this libc. */
+++    /* The block is permanent. Release waits directly on a per-TID word
+++     * so historical thread IDs retain no native synchronization objects.
+++     * Trace keeps its lock to protect the sender and timestamp sample. */
++     struct
++     {
+++#if PC5_TRACE
++         pthread_mutex_t lock;
++         pthread_cond_t cond;
+++#endif
++         LONG alerted;
++         int spin; /* Budget/cooldown hint, accessed only by the waiting thread. */
++ #if PC5_TRACE
++@@ -4759,6 +4766,23 @@
++     {
++         LONG previous = __atomic_load_n( &entry->p.alerted, __ATOMIC_ACQUIRE );
++ 
+++#if !PC5_TRACE
+++        /* Publish before waking. If registration won the race the CAS
+++         * reports SLEEPING. If cancellation won, leave a fresh alert.
+++         * Concurrent alerts coalesce until the target consumes PENDING. */
+++        while (previous != PS5_PENDING)
+++        {
+++            if (!__atomic_compare_exchange_n( &entry->p.alerted, &previous, PS5_PENDING, 0,
+++                                              __ATOMIC_RELEASE, __ATOMIC_RELAXED ))
+++                continue;
+++            if (previous == PS5_SLEEPING)
+++            {
+++                while (_umtx_op( &entry->p.alerted, UMTX_OP_WAKE, 1, NULL, NULL ) == -1)
+++                    if (errno != EINTR) return STATUS_INTERNAL_ERROR;
+++            }
+++            break;
+++        }
+++#else
++         /* Avoid taking exclusive cache-line ownership to discover a sleeper
++          * or an already pending alert. A clear entry still races registration. */
++         if (previous == PS5_CLEAR)
++@@ -4773,14 +4797,12 @@
++                 /* Only lock holders can leave SLEEPING. Preserve the first
++                  * wake timestamp and signal before releasing the mutex. */
++                 __atomic_store_n( &entry->p.alerted, PS5_PENDING, __ATOMIC_RELEASE );
++-#if PC5_TRACE
++                 entry->p.signal_us = ps5_wait_start( PS5_WAKE, &entry->p.bucket );
++                 if (entry->p.note.stamp == 1)
++                 {
++                     entry->p.note.sender = get_thread_data()->tid;
++                     entry->p.note.stamp = entry->p.signal_us ? entry->p.signal_us : ps5_now_us();
++                 }
++-#endif
++                 pthread_cond_signal( &entry->p.cond );
++             }
++             else
++@@ -4791,7 +4813,6 @@
++             }
++             pthread_mutex_unlock( &entry->p.lock );
++         }
++-#if PC5_TRACE
++         if (previous != PS5_SLEEPING && __atomic_load_n( &ps5_wait_enabled, __ATOMIC_RELAXED ))
++         {
++             enum ps5_wait_kind kind = previous == PS5_PENDING ? PS5_COALESCED : PS5_PRESIGNAL;
++@@ -4830,7 +4851,7 @@
++ }
++ 
++ 
++-#if defined(__PROSPERO__) || defined(USE_FUTEX) || defined(HAVE_KQUEUE)
+++#if (defined(__PROSPERO__) && PC5_TRACE) || (!defined(__PROSPERO__) && (defined(USE_FUTEX) || defined(HAVE_KQUEUE)))
++ static LONGLONG get_absolute_timeout( const LARGE_INTEGER *timeout )
++ {
++     LARGE_INTEGER now;
++@@ -4867,9 +4888,13 @@
++ 
++ #ifdef __PROSPERO__
++     {
+++#if PC5_TRACE
++         ULONGLONG end = 0;
++         NTSTATUS status = STATUS_ALERTED;
++-
+++#else
+++        struct _umtx_time limit;
+++        int timed;
+++#endif
++         LONG expected = PS5_CLEAR;
++ 
++         if (__atomic_load_n( &entry->p.alerted, __ATOMIC_ACQUIRE ) == PS5_PENDING)
++@@ -4877,6 +4902,7 @@
++             __atomic_store_n( &entry->p.alerted, PS5_CLEAR, __ATOMIC_RELEASE );
++             return STATUS_ALERTED;
++         }
+++#if PC5_TRACE
++         if (timeout && !timeout->QuadPart) return STATUS_TIMEOUT;
++         if (timeout)
++         {
++@@ -4885,6 +4911,18 @@
++             else
++                 end = get_absolute_timeout( timeout );
++         }
+++#else
+++        /* Reuse one absolute deadline across interruptions and stale wakes.
+++         * Absolute Windows times use wall time, durations use monotonic time. */
+++        timed = ps5_wait_deadline( timeout, &limit._timeout, CLOCK_MONOTONIC );
+++        if (timed < 0) return STATUS_TIMEOUT;
+++        if (timed)
+++        {
+++            limit._flags = UMTX_ABSTIME;
+++            limit._clockid = timeout->QuadPart < 0 ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+++        }
+++        else timeout = NULL;
+++#endif
++ 
++         /* Probe only unbounded waits. The target remains CLEAR until the
++          * usual registration CAS, so a sender can always leave a pending
++@@ -4916,19 +4954,40 @@
++             }
++         }
++ 
+++#if PC5_TRACE
++         pthread_mutex_lock( &entry->p.lock );
++-        /* A sender may have published an alert while we acquired the lock. */
+++#endif
+++        /* A sender may have published an alert before registration. */
++         if (!__atomic_compare_exchange_n( &entry->p.alerted, &expected, PS5_SLEEPING, 0,
++                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
++         {
++             __atomic_store_n( &entry->p.alerted, PS5_CLEAR, __ATOMIC_RELEASE );
+++#if PC5_TRACE
++             pthread_mutex_unlock( &entry->p.lock );
+++#endif
++             return STATUS_ALERTED;
++         }
++         while (__atomic_load_n( &entry->p.alerted, __ATOMIC_ACQUIRE ) == PS5_SLEEPING)
++         {
++             int ret;
++ 
+++#if !PC5_TRACE
+++            /* The kernel tests the same word before blocking. A sender
+++             * racing this call cannot leave a pending alert asleep. */
+++            PS5_TIME_WAIT_NOTE( PS5_ALERT, ret = _umtx_op( &entry->p.alerted, UMTX_OP_WAIT_UINT, PS5_SLEEPING,
+++                                timed ? (void *)(uintptr_t)sizeof(limit) : NULL, timed ? &limit : NULL ), NULL );
+++            if (ret != -1) continue;
+++            ret = errno;
+++            if (ret == EINTR || ret == EAGAIN || ret == EBUSY) continue;
+++            /* Timeout and delivery compete for SLEEPING. A lost CAS
+++             * acquired PENDING, which belongs to this wait. A later
+++             * sender after a successful cancellation sees CLEAR. */
+++            expected = PS5_SLEEPING;
+++            if (__atomic_compare_exchange_n( &entry->p.alerted, &expected, PS5_CLEAR, 0,
+++                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+++                return ret == ETIMEDOUT ? STATUS_TIMEOUT : STATUS_INTERNAL_ERROR;
+++            break;
+++#else
++             if (timeout)
++             {
++                 LONGLONG timeleft = update_timeout( end );
++@@ -4951,6 +5010,7 @@
++                 }
++             }
++             else PS5_TIME_WAIT_NOTE( PS5_ALERT, pthread_cond_wait( &entry->p.cond, &entry->p.lock ), &entry->p.note );
+++#endif
++         }
++ #if PC5_TRACE
++         if (entry->p.signal_us)
++@@ -4960,8 +5020,12 @@
++         }
++ #endif
++         __atomic_store_n( &entry->p.alerted, PS5_CLEAR, __ATOMIC_RELEASE );
+++#if PC5_TRACE
++         pthread_mutex_unlock( &entry->p.lock );
++         return status;
+++#else
+++        return STATUS_ALERTED;
+++#endif
++     }
++ #elif defined(USE_FUTEX)
++     {

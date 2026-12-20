@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 10:00:00 +0700
+Subject: [PATCH] PC5: trace Wine thread lifetime and guard join cleanup
+
+Report changed counts from the title loop and preserve the stack if the
+previous Wine thread could not be joined. Leave signal exit ownership intact.
+---
+diff --git a/wine/patches/1246-pc5-thread-lifetime.patch b/wine/patches/1246-pc5-thread-lifetime.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1246-pc5-thread-lifetime.patch
+@@ -0,0 +1,142 @@
++Subject: [PATCH] ntdll: keep live stacks after failed joins and sample thread lifetime
++
++diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
++--- a/dlls/ntdll/unix/thread.c
+++++ b/dlls/ntdll/unix/thread.c
++@@ -85,17 +85,44 @@
++ static LONG nb_threads = 1;
++ #ifdef __PROSPERO__
++ static unsigned int pc5_starts, pc5_create_errors, pc5_attr_errors;
+++static unsigned int pc5_joins, pc5_join_errors, pc5_aborts;
+++static int pc5_join_rc, pc5_abort_status;
+++
+++/* The title pulse, shutdown and trace-only memory sampler can coincide.
+++ * Serialize just the comparison with the previous sample. Never wait here
+++ * or log from a signal handler. A concurrent change can surface next time. */
++ void pc5_pthread_report(void);
++ void pc5_pthread_report(void)
++ {
++-    static unsigned int last;
++-    unsigned int attempts = __atomic_load_n( &pc5_starts, __ATOMIC_RELAXED );
++-    if (__atomic_load_n( &last, __ATOMIC_RELAXED ) == attempts) return;
++-    __atomic_store_n( &last, attempts, __ATOMIC_RELAXED );
++-    fprintf( stderr, "wine-ps5: pthread attempts=%u active=%d attr_bad=%u create_bad=%u\n", attempts,
++-             (int)__atomic_load_n( &nb_threads, __ATOMIC_RELAXED ),
++-             __atomic_load_n( &pc5_attr_errors, __ATOMIC_RELAXED ),
++-             __atomic_load_n( &pc5_create_errors, __ATOMIC_RELAXED ) );
+++    static unsigned char sampling;
+++    static struct pc5_counts
+++    {
+++        unsigned int attempts, attr_bad, create_bad, joins, join_bad, aborts;
+++        int active, join_rc, abort_status;
+++    } last;
+++    struct pc5_counts now;
+++    int changed;
+++
+++    if (__atomic_test_and_set( &sampling, __ATOMIC_ACQUIRE )) return;
+++    now.attempts = __atomic_load_n( &pc5_starts, __ATOMIC_RELAXED );
+++    now.active = __atomic_load_n( &nb_threads, __ATOMIC_RELAXED );
+++    now.attr_bad = __atomic_load_n( &pc5_attr_errors, __ATOMIC_RELAXED );
+++    now.create_bad = __atomic_load_n( &pc5_create_errors, __ATOMIC_RELAXED );
+++    now.joins = __atomic_load_n( &pc5_joins, __ATOMIC_RELAXED );
+++    now.join_bad = __atomic_load_n( &pc5_join_errors, __ATOMIC_ACQUIRE );
+++    now.join_rc = __atomic_load_n( &pc5_join_rc, __ATOMIC_RELAXED );
+++    now.aborts = __atomic_load_n( &pc5_aborts, __ATOMIC_ACQUIRE );
+++    now.abort_status = __atomic_load_n( &pc5_abort_status, __ATOMIC_RELAXED );
+++    changed = now.attempts != last.attempts || now.active != last.active ||
+++              now.attr_bad != last.attr_bad || now.create_bad != last.create_bad ||
+++              now.joins != last.joins || now.join_bad != last.join_bad || now.aborts != last.aborts;
+++    if (changed) last = now;
+++    __atomic_clear( &sampling, __ATOMIC_RELEASE );
+++    if (changed)
+++        fprintf( stderr, "wine-ps5: pthread attempts=%u active=%d attr_bad=%u create_bad=%u"
+++                 " joins=%u join_bad=%u join_rc=%d aborts=%u abort_status=%#x\n",
+++                 now.attempts, now.active, now.attr_bad, now.create_bad, now.joins, now.join_bad,
+++                 now.join_rc, now.aborts, (unsigned int)now.abort_status );
++ }
++ #endif
++ 
++@@ -1584,6 +1611,11 @@
++ void abort_thread( int status )
++ {
++     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+++#ifdef __PROSPERO__
+++    /* This path can run under SIGQUIT with VM or server locks held. */
+++    __atomic_store_n( &pc5_abort_status, status, __ATOMIC_RELAXED );
+++    __atomic_fetch_add( &pc5_aborts, 1, __ATOMIC_RELEASE );
+++#endif
++     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
++     pthread_exit_wrapper( status );
++ }
++@@ -1614,8 +1646,24 @@
++     {
++         if (data->pthread_id)
++         {
+++#ifdef __PROSPERO__
+++            /* A failed join does not establish that the previous thread
+++             * has stopped using its stack or TEB. Keep the mapping intact. */
+++            int rc = pthread_join( data->pthread_id, NULL );
+++            if (rc)
+++            {
+++                __atomic_store_n( &pc5_join_rc, rc, __ATOMIC_RELAXED );
+++                __atomic_fetch_add( &pc5_join_errors, 1, __ATOMIC_RELEASE );
+++            }
+++            else
+++            {
+++                __atomic_fetch_add( &pc5_joins, 1, __ATOMIC_RELAXED );
+++                virtual_free_thread_data( data );
+++            }
+++#else
++             pthread_join( data->pthread_id, NULL );
++             virtual_free_thread_data( data );
+++#endif
++         }
++     }
++     pthread_exit_wrapper( status );
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3821,12 +3821,14 @@
++ /* Written by the VM owner. Report outside fault handling, also at exit. */
++ static unsigned int ps5_exchange_zero, ps5_exchange_restore, ps5_exchange_failed, ps5_exchange_pages;
+++extern void pc5_pthread_report(void);
++ 
++ static void ps5_report_exchange(void)
++ {
++     extern void __wine_ps5_fault_report(void);
++     unsigned int zero = __atomic_load_n( &ps5_exchange_zero, __ATOMIC_RELAXED );
++     unsigned int restore = __atomic_load_n( &ps5_exchange_restore, __ATOMIC_RELAXED );
++     unsigned int failed = __atomic_load_n( &ps5_exchange_failed, __ATOMIC_RELAXED );
+++    pc5_pthread_report();
++     __wine_ps5_fault_report();
++     if (zero || restore || failed)
++         fprintf( stderr, "wine-ps5: exchange zero=%u restore=%u failed=%u saved=%u\n", zero, restore,
++@@ -4091,5 +4093,7 @@
++ DECLSPEC_EXPORT void __wine_ps5_private_pulse(void)
++ {
+++    static ULONG64 thread_report_at;
+++    int report_threads = 0;
++     ULONG64 start, now, elapsed, errors, available, goal, depth;
++     SIZE_T pool, moved;
++     unsigned int scanned;
++@@ -4110,6 +4114,12 @@
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || ps5_walking || ps5_foreground ||
++         start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED )) goto unlock;
++     __atomic_store_n( &ps5_deadline_ns, start + 16000000, __ATOMIC_RELAXED );
+++    /* Keep snapshots available in Release even when no pages need eviction. */
+++    if (start >= thread_report_at)
+++    {
+++        thread_report_at = start + 1000000000ULL;
+++        report_threads = 1;
+++    }
++     if (ps5_small_pressure( start )) ps5_check_ns = 0;
++     /* Even when private pages just refaulted we can still return clean
++      * file blocks. Never perform a speculative write during backoff. */
++@@ -4220,6 +4230,7 @@
++ unlock:
++     pthread_mutex_unlock( &virtual_mutex );
++     pthread_mutex_unlock( &ps5_pulse_gate );
+++    if (report_threads && !log) pc5_pthread_report();
++     if (log)
++     {
++         ps5_report_exchange();

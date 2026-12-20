@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise the Wine PS5 event and semaphore paths with an isolated server."""
+"""Exercise Wine PS5 events, semaphores and thread alerts on Linux."""
 import os
 from pathlib import Path
 import shlex
@@ -13,6 +13,7 @@ def main():
     root = Path(sys.argv[1]) / "dlls/ntdll/unix"
     sync = (root / "sync.c").read_text()
     server = (root / "server.c").read_text()
+    assert "# include <sys/umtx.h>" in sync
     start = sync.index("enum ps5_wait_kind {")
     end = sync.index("\n}", sync.index("NTSTATUS ps5_fast_sem_demote(", start)) + 2
     code = [sync[start:end] + "\n"]
@@ -24,7 +25,10 @@ def main():
         end = sync.index("#elif defined(USE_FUTEX)", start)
         body = sync[start:end]
         if name == "NtWaitForAlertByThreadId":
+            assert "UMTX_OP_WAIT_UINT" in body
             body = body.replace("TRACE(", "(void)address; TRACE(")
+        else:
+            assert "UMTX_OP_WAKE" in body
         code.append(body + "#endif\n}")
     pos = server.index("static void server_clear_shared_sync_slot(")
     code.append(server[pos:server.index("\n}", pos) + 2])

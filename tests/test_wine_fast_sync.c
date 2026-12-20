@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <sched.h>
 #include <signal.h>
@@ -8,6 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !PC5_TRACE
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 typedef void *HANDLE;
 typedef uintptr_t ULONG_PTR;
@@ -89,24 +97,34 @@ static int count_broadcast(pthread_cond_t *cond)
 #define TICKSPERSEC 10000000
 #define STATUS_INVALID_CID 100
 #define STATUS_ALERTED 101
+#define STATUS_INTERNAL_ERROR 102
 static LONGLONG monotonic_ticks(void)
 {
     struct timespec now;
     assert(!clock_gettime(CLOCK_MONOTONIC, &now));
     return (LONGLONG)now.tv_sec * TICKSPERSEC + now.tv_nsec / 100;
 }
+static unsigned signals;
+#if PC5_TRACE
 static ULONGLONG get_absolute_timeout(const LARGE_INTEGER *timeout)
 {
     assert(timeout->QuadPart <= 0);
     return monotonic_ticks() - timeout->QuadPart;
 }
 static LONGLONG update_timeout(ULONGLONG end) { return (LONGLONG)end - monotonic_ticks(); }
-static unsigned signals;
 static int count_signal(pthread_cond_t *cond)
 {
     __atomic_fetch_add(&signals, 1, __ATOMIC_RELAXED);
     return pthread_cond_signal(cond);
 }
+#else
+enum { UMTX_ABSTIME = 1, UMTX_OP_WAKE = 3, UMTX_OP_WAIT_UINT = 11 };
+struct _umtx_time {
+    struct timespec _timeout;
+    uint32_t _flags, _clockid;
+};
+static int _umtx_op(void *word, int op, unsigned long value, void *size, void *timeout);
+#endif
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define FIXME(...) ((void)0)
 #define MAP_FAILED ((void *)-1)
@@ -148,6 +166,104 @@ static int observe_slot_lock(pthread_mutex_t *lock)
 #undef pthread_cond_broadcast
 
 #define H(x) ((HANDLE)(uintptr_t)(x))
+#if !PC5_TRACE
+/* Map the PS5 wait ABI to the host kernel's compare-and-sleep operation.
+ * The hooks inject failures and a sender between publication and sleep. */
+enum umtx_script { REAL, RETRY, TIMED_RACE, EARLY_WAKE, HARD_ERROR };
+static _Thread_local enum umtx_script script;
+static _Thread_local struct _umtx_time saved;
+static _Thread_local unsigned steps, interrupt_wake;
+static int _umtx_op(void *word, int op, unsigned long value, void *size, void *timeout)
+{
+    const struct _umtx_time *limit = timeout;
+    assert(!((uintptr_t)word & 3));
+    if (op == UMTX_OP_WAKE) {
+        assert(value == 1 && !size && !limit);
+        if (interrupt_wake) {
+            interrupt_wake = 0;
+            errno = EINTR;
+            return -1;
+        }
+        __atomic_fetch_add(&signals, 1, __ATOMIC_RELAXED);
+        return syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0) < 0 ? -1 : 0;
+    }
+    assert(op == UMTX_OP_WAIT_UINT && value == PS5_SLEEPING);
+    assert((uintptr_t)size == (limit ? sizeof(*limit) : 0));
+    assert(word == &get_tid_alert_entry(H(test_thread.tid))->p.alerted);
+    unsigned *slot = ps5_park_slot(test_thread.tid);
+    if (slot) assert((__atomic_load_n(slot, __ATOMIC_RELAXED) & 7) == PS5_ALERT + 1);
+    int flags = FUTEX_WAIT_BITSET_PRIVATE;
+    if (limit) {
+        assert(limit->_flags == UMTX_ABSTIME);
+        assert(limit->_timeout.tv_nsec >= 0 && limit->_timeout.tv_nsec < 1000000000);
+        if (limit->_clockid == CLOCK_REALTIME) flags |= FUTEX_CLOCK_REALTIME;
+        else assert(limit->_clockid == CLOCK_MONOTONIC);
+    }
+    if (script == RETRY) {
+        static const int errors[] = {EINTR, EAGAIN, EBUSY, 0, ETIMEDOUT};
+        assert(limit && steps < ARRAY_SIZE(errors));
+        if (!steps) saved = *limit;
+        assert(limit->_clockid == saved._clockid && limit->_timeout.tv_sec == saved._timeout.tv_sec &&
+               limit->_timeout.tv_nsec == saved._timeout.tv_nsec);
+        errno = errors[steps++];
+        return errno ? -1 : 0;
+    }
+    if (script == HARD_ERROR) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (script == TIMED_RACE || script == EARLY_WAKE) {
+        assert(!steps++);
+        assert(!NtAlertThreadByThreadId(H(test_thread.tid)));
+        assert(!NtAlertThreadByThreadId(H(test_thread.tid)));
+        if (script == TIMED_RACE) {
+            assert(limit);
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        assert(!limit);
+    }
+    return syscall(SYS_futex, word, flags, value, limit ? &limit->_timeout : NULL, NULL, FUTEX_BITSET_MATCH_ANY);
+}
+
+static void test_umtx_alerts(void)
+{
+    LARGE_INTEGER poll = {0}, relative = {-100000}, absolute = {SECS_1601_TO_1970 * TICKSPERSEC + 1};
+    LARGE_INTEGER infinite = {TIMEOUT_INFINITE}, huge = {INT64_MIN};
+    union tid_alert_entry *entry = get_tid_alert_entry(H(4));
+    assert(sizeof(*entry) == 64 && sizeof(entry->p.alerted) == 4);
+    const unsigned before = signals, locks = stripe_locks;
+    script = RETRY;
+    steps = 0;
+    assert(NtWaitForAlertByThreadId(NULL, &relative) == STATUS_TIMEOUT);
+    assert(steps == 5 && saved._clockid == CLOCK_MONOTONIC && entry->p.alerted == PS5_CLEAR);
+    steps = 0;
+    assert(NtWaitForAlertByThreadId(NULL, &huge) == STATUS_TIMEOUT);
+    assert(steps == 5 && saved._clockid == CLOCK_MONOTONIC && saved._timeout.tv_sec > INT32_MAX);
+    steps = 0;
+    assert(NtWaitForAlertByThreadId(NULL, &absolute) == STATUS_TIMEOUT);
+    assert(steps == 5 && saved._clockid == CLOCK_REALTIME && !saved._timeout.tv_sec && saved._timeout.tv_nsec == 100);
+    assert(!NtAlertThreadByThreadId(H(4)));
+    assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_ALERTED && signals == before);
+    script = EARLY_WAKE;
+    steps = 0;
+    interrupt_wake = 1;
+    assert(NtWaitForAlertByThreadId(NULL, &infinite) == STATUS_ALERTED);
+    assert(steps == 1 && !interrupt_wake && signals == before + 1 && entry->p.alerted == PS5_CLEAR);
+    script = TIMED_RACE;
+    steps = 0;
+    assert(NtWaitForAlertByThreadId(NULL, &relative) == STATUS_ALERTED);
+    assert(steps == 1 && signals == before + 2 && entry->p.alerted == PS5_CLEAR);
+    assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_TIMEOUT);
+    script = HARD_ERROR;
+    assert(NtWaitForAlertByThreadId(NULL, NULL) == STATUS_INTERNAL_ERROR);
+    assert(entry->p.alerted == PS5_CLEAR && locks == stripe_locks);
+    assert(!(__atomic_load_n(ps5_park_slot(4), __ATOMIC_RELAXED) & 7));
+    script = REAL;
+    assert(NtWaitForAlertByThreadId(NULL, &absolute) == STATUS_TIMEOUT);
+    puts("PS5 alert word, absolute deadlines, interruption, spurious wake, timeout race and release diagnostics passed");
+}
+#endif
 #define ACCESS (SYNCHRONIZE | EVENT_MODIFY_STATE)
 static uintptr_t next_handle = 4;
 static unsigned int server_count, transfers;
@@ -356,8 +472,10 @@ static void test_alert_handoff(void)
     union tid_alert_entry *peer = get_tid_alert_entry(H(8));
     pthread_t worker;
     LARGE_INTEGER poll = {0}, brief = {-100}, deadline = {-30000000};
+#if PC5_TRACE
     assert(!pthread_mutex_init(&peer->p.lock, NULL));
     assert(!pthread_cond_init(&peer->p.cond, NULL));
+#endif
     assert(!pthread_create(&worker, NULL, alert_peer, NULL));
     for (unsigned i = 0; i < HANDOFF_ROUNDS; ++i) {
         assert(!NtAlertThreadByThreadId(H(8)));
@@ -371,8 +489,10 @@ static void test_alert_handoff(void)
     }
     assert(!pthread_join(worker, NULL));
     assert(!peer->p.alerted);
+#if PC5_TRACE
     assert(!pthread_cond_destroy(&peer->p.cond));
     assert(!pthread_mutex_destroy(&peer->p.lock));
+#endif
 }
 
 static void *alert_burst(void *arg)
@@ -583,27 +703,26 @@ static void test_alerts(void)
     union tid_alert_entry *target = get_tid_alert_entry(H(4));
     LARGE_INTEGER poll = {0}, brief = {-10000};
     pthread_t thread;
+#if PC5_TRACE
     assert(!pthread_mutex_init(&target->p.lock, NULL));
     assert(!pthread_cond_init(&target->p.cond, NULL));
     /* Early alerts and zero-time polls must work even with the mutex held. */
     pthread_mutex_lock(&target->p.lock);
+#endif
     assert(!NtAlertThreadByThreadId(H(4)));
     assert(!NtAlertThreadByThreadId(H(4)));
     assert(!signals);
     assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_ALERTED);
     assert(NtWaitForAlertByThreadId(NULL, &poll) == STATUS_TIMEOUT);
+#if PC5_TRACE
     pthread_mutex_unlock(&target->p.lock);
+#endif
     assert(NtWaitForAlertByThreadId(NULL, &brief) == STATUS_TIMEOUT);
     assert(target->p.alerted == PS5_CLEAR);
     for (unsigned i = 0; i < 64; ++i) {
         assert(!pthread_create(&thread, NULL, alert_waiter, NULL));
-        for (;;) {
-            pthread_mutex_lock(&target->p.lock);
-            int ready = __atomic_load_n(&target->p.alerted, __ATOMIC_ACQUIRE) == PS5_SLEEPING;
-            pthread_mutex_unlock(&target->p.lock);
-            if (ready) break;
+        while (__atomic_load_n(&target->p.alerted, __ATOMIC_ACQUIRE) != PS5_SLEEPING)
             sched_yield();
-        }
         assert(!NtAlertThreadByThreadId(H(4)));
         assert(!pthread_join(thread, NULL));
         assert(!target->p.alerted);
@@ -624,8 +743,12 @@ static void test_alerts(void)
     test_concurrent_alerts();
     test_sleeping_senders();
     test_running_sender();
+#if PC5_TRACE
     pthread_cond_destroy(&target->p.cond);
     pthread_mutex_destroy(&target->p.lock);
+#else
+    test_umtx_alerts();
+#endif
 }
 
 static void test_local_query(void)
