@@ -42,6 +42,7 @@ COUNTERS = {
 }
 GAUGES = {
     "UMA demand": ("small_kib", "burst_kib", "clean_kib", "checks"),
+    "UMA skip": ("bytes", "reason"),
     "budget": ("extent", "measured", "calls", "us"),
     "fault_bank": ("reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
     "exchange": ("zero", "restore", "failed", "saved"),
@@ -62,7 +63,7 @@ GAUGES = {
     "cache": ("resident_kib", "worst_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
-                     rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA demand|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (file cache|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -481,6 +482,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             }[tag]
             if all(k in data for k in keys):
                 entry = dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys})
+                if tag == "UMA recover":
+                    entry.update({k: data[k] for k in ("checks", "valid") if k in data})
                 if tag == "split refused":
                     entry["shortfall"] = max(0, data["bytes"] - data["direct"])
                 if tag == "page_tail" and "first_align" in data:

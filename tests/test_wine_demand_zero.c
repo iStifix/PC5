@@ -41,7 +41,7 @@ static int subpage_guard = -1, saved_page = -1, io_error;
 static unsigned char was_saved[MODEL_PAGES], stored[MODEL_PAGES];
 static SIZE_T free_pool = 10ull << 30;
 static SIZE_T largest_extent = ~(SIZE_T)0;
-static SIZE_T clean_pool, recount_base, reclaim_spent;
+static SIZE_T clean_pool, recount_base, reclaim_spent, stolen_clean;
 static unsigned int recount_calls, recovery_budget;
 static int competing, force_recount;
 SIZE_T __wine_ps5_file_emergency(SIZE_T n)
@@ -51,15 +51,22 @@ SIZE_T __wine_ps5_file_emergency(SIZE_T n)
     reclaim_spent += amount;
     return amount;
 }
-SIZE_T __wine_ps5_pool_recount(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
+static SIZE_T physical_free(void)
 {
-    *pool = 12ull << 30;
-    *extent = 65536;
-    ++recount_calls;
-    assert(n > 0);
     if (!force_recount) return free_pool;
     if (competing) return recount_base;
-    return recount_base + reclaim_spent + (budget - recovery_budget) * (SIZE_T)host_page_size;
+    assert(budget >= recovery_budget);
+    SIZE_T clean = reclaim_spent > stolen_clean ? reclaim_spent - stolen_clean : 0;
+    return recount_base + clean + (budget - recovery_budget) * (SIZE_T)host_page_size;
+}
+SIZE_T __wine_ps5_pool_recount(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
+{
+    SIZE_T left = physical_free();
+    *pool = 12ull << 30;
+    *extent = left < 65536 ? left : 65536;
+    ++recount_calls;
+    assert(n > 0);
+    return left;
 }
 static unsigned pressure_callbacks, drained;
 static SIZE_T clean_credit;
@@ -636,6 +643,79 @@ static void test_recovery_after_stale_hints(void)
     puts("Wine R93 post-refusal budget recovered beyond 40000 stale hints and admitted a different request");
 }
 
+/* Between recovery rounds another thread refaults saved pages, each
+ * replacing a resident page. These restores cost zero net physical pages.
+ * A separate allocator takes up to eight pages of the actual release. */
+static unsigned refault_cursor;
+static void exchange_at_handoff(void)
+{
+    if (!ps5_foreground || budget == recovery_budget) return;
+    unsigned before = budget;
+    for (unsigned i = 0; i < 32; ++i) {
+        while (refault_cursor < MODEL_PAGES && !was_saved[refault_cursor]) ++refault_cursor;
+        assert(refault_cursor < MODEL_PAGES);
+        assert(!ps5_fault_replace(start + refault_cursor++ * (SIZE_T)host_page_size));
+    }
+    assert(budget == before && !batch_open && !recycling);
+    if (budget - recovery_budget >= 8) recovery_budget += 8;
+}
+
+static void test_empty_pool_recovery(void)
+{
+    enum { ready = 16384, hints = 770174 };
+    const SIZE_T p = host_page_size, mib = 1u << 20;
+    const SIZE_T requests[] = {2 * mib, 2 * mib, 4 * mib, 2359296 + 1, 7340032 + 128};
+    model_clock = 21000000000ULL;
+    ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+    ps5_fault_errors = ps5_urgent_out = ps5_cooldown = 0;
+    ps5_out = ps5_next_feedback = ps5_in = ps5_next_restore = 15000;
+    force_recount = 1;
+    free_pool = clean_pool = recount_base = reclaim_spent = 0;
+    host_prot_record(start, p, PS5_ZERO_PINNED);
+    host_prot_record(start + p, ready * p, PS5_ZERO_READY);
+    for (unsigned i = 0; i < hints - ready; ++i) ps5_queue_page(start);
+    for (unsigned i = 1; i <= ready; ++i) ps5_queue_page(start + i * p);
+    assert(ps5_depth == hints);
+    refault_cursor = 1;
+    on_release = exchange_at_handoff;
+    unsigned failures = 0, exchanges = ps5_exchange_restore;
+    for (unsigned i = 0; i < sizeof(requests) / sizeof(*requests); ++i) {
+        /* Each new allocation sees the same empty shared pool, including
+         * both heap attempts for the image and the subsequent buffer. */
+        recovery_budget = budget;
+        recount_calls = 0;
+        int retry = __wine_ps5_gpu_recover(requests[i]);
+        assert(!ps5_foreground && !batch_open && !ps5_fault_errors && live[0]);
+        assert(recount_calls <= 16);
+        assert(!retry || (recount_calls >= 2 && physical_free() >= requests[i]));
+        if (!retry) ++failures;
+    }
+    on_release = NULL;
+    assert(ps5_exchange_restore > exchanges && !failures);
+    /* A clean pass can look sufficient until another thread uses it.
+     * Compare actual progress against the previous native sample. */
+    for (unsigned lost = 2; lost <= 3; ++lost) {
+        clean_pool = 3 * mib;
+        reclaim_spent = 0;
+        recovery_budget = budget;
+        recount_calls = 0;
+        stolen_clean = lost * mib;
+        assert(__wine_ps5_gpu_recover(2 * mib));
+        assert(recount_calls == 3 && budget > recovery_budget && physical_free() >= 2 * mib);
+    }
+    stolen_clean = reclaim_spent = 0;
+    /* No usable release when another allocator takes every page. */
+    competing = 1;
+    recount_calls = 0;
+    assert(!__wine_ps5_gpu_recover(3 * mib) && !physical_free());
+    assert(recount_calls >= 2 && recount_calls <= 16 && !ps5_foreground && !batch_open);
+    competing = force_recount = 0;
+    recovery_budget = 0;
+    assert(ps5_zero_prepare(start, (ready + 1) * p) && ps5_in == ps5_out && live[0]);
+    model_clock = 0;
+    puts("Wine empty pool recovered both image attempts, buffer and odd sizes during concurrent replacement");
+}
+
 static void test_vm_service_time(void)
 {
     const SIZE_T mib = 1u << 20, pool = 12288 * mib;
@@ -963,6 +1043,7 @@ int main(void)
     test_verified_recovery();
     test_uma_accounting();
     test_recovery_after_stale_hints();
+    test_empty_pool_recovery();
     test_vm_service_time();
     test_small_burst();
     test_quiet_interval(&view);

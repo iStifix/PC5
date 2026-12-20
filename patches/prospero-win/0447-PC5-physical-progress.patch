@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 10:53:00 +0700
+Subject: [PATCH] PC5: recover by physical progress under competing private faults
+
+Page-in traffic includes page-for-page exchanges. Recheck actual capacity
+when the estimate disagrees, reset the accounting baseline, and stop if
+the pool does not improve. Keep the deadline and a finite scan budget.
+---
+diff --git a/wine/patches/1247-pc5-physical-progress.patch b/wine/patches/1247-pc5-physical-progress.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1247-pc5-physical-progress.patch
+@@ -0,0 +1,155 @@
++Subject: [PATCH] ntdll: use physical progress while recovering under concurrent page faults
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4468,21 +4468,28 @@
++     static SIZE_T retry_bytes;
++     ULONG64 start, now, deadline, hot, errors, restored, filled, consumed = 0;
++     SIZE_T pool, extent = 0, before, after, clean = 0, moved = 0, target, margin;
++-    unsigned int scanned = 0, reports_left, scan_limit;
+++    SIZE_T base, checkpoint = 0, probe_stride;
+++    unsigned int scanned = 0, reports_left, scan_limit, checks = 0, skipped = 0;
+++    unsigned int blocked = 0;
+++    static unsigned int skips;
++     int saved = errno, retry = 0;
++     if (!bytes || bytes > ((ULONG64)1 << 36) || !server_private_ready() ||
++         __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return 0;
++     start = ps5_uma_now();
++     if (!start) goto done;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-    if (ps5_walking || ps5_foreground ||
++-        (start < retry_after && retry_bytes == bytes && retry_out == ps5_out)) goto unlock;
+++    if (ps5_walking || ps5_foreground) { blocked = 1; goto unlock; }
+++    if (start < retry_after && retry_bytes == bytes && retry_out == ps5_out)
+++    {
+++        blocked = 2;
+++        goto unlock;
+++    }
++     margin = bytes / 8;
++     if (margin < (2u << 20)) margin = 2u << 20;
++     if (margin > (16u << 20)) margin = 16u << 20;
++     target = bytes + margin;
++     before = __wine_ps5_pool_recount( target, &pool, &extent );
++-    if (!pool || bytes >= pool) goto unlock;
+++    if (!pool || bytes >= pool) { blocked = 3; goto unlock; }
++     ps5_foreground = 1;
++     deadline = start + 192000000;
++     hot = ps5_urgent_out;
++@@ -4501,37 +4508,71 @@
++      * Never chase newly produced hints or loop on a failed save. */
++     scan_limit = (ps5_depth > 512 ? ps5_depth - 512 : 0) +
++                  (ps5_recent_count > PS5_HOT_KEEP ? ps5_recent_count - PS5_HOT_KEEP : 0);
++-    /* Releasing clean cache alone can satisfy the shortfall with a
++-     * healthy margin. Do not start an SSD batch for the last fraction. */
++-    while ((moved || before + clean < target - margin / 2) &&
++-           before + clean + moved < target + consumed && scanned < scan_limit &&
++-           (ps5_depth > 512 || ps5_recent_count > PS5_HOT_KEEP))
++-    {
++-        unsigned int count, n;
++-        SIZE_T left = target + consumed - before - clean - moved;
++-        unsigned int pages = (left + host_page_size - 1) / host_page_size;
+++    /* The VM may exchange one private page for another while we
+++     * release the mutex. A publication counts a logical page-in even
+++     * when no physical page was consumed. Use it as a reason to check
+++     * the pool, never as proof that reclaim made no progress. */
+++    base = before + clean;
+++    probe_stride = bytes / 8;
+++    if (probe_stride < PS5_CLUSTER * host_page_size) probe_stride = PS5_CLUSTER * host_page_size;
+++    for (;;)
+++    {
+++        while ((moved || base < target - margin / 2) &&
+++               base + (moved - checkpoint) < target + consumed && scanned < scan_limit &&
+++               (ps5_depth > 512 || ps5_recent_count > PS5_HOT_KEEP))
+++        {
+++            unsigned int count, n;
+++            SIZE_T left = target + consumed - base - (moved - checkpoint);
+++            unsigned int pages = (left + host_page_size - 1) / host_page_size;
+++            now = ps5_uma_now();
+++            if (!now || now < start || now >= deadline || ps5_fault_errors != errors ||
+++                __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
+++            n = ps5_take_batch( pages < PS5_CLUSTER ? pages : PS5_CLUSTER, 512, &count, TRUE );
+++            scanned += count;
+++            moved += n * host_page_size;
+++            if (!count || ps5_fault_errors != errors ||
+++                base + (moved - checkpoint) >= target + consumed) break;
+++            /* No I/O or publication during a stale hint run. Bound
+++             * uninterrupted scans to eight groups, checking time per
+++             * group. Always yield the VM after an actual save. */
+++            if (!n && ++skipped < 8) continue;
+++            skipped = 0;
+++            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++            consumed = zero_filled - filled + (ps5_in - restored) * host_page_size;
+++            if (moved > checkpoint && consumed > (moved - checkpoint) / 2 + probe_stride) break;
+++            if (consumed > margin) consumed = margin;
+++        }
+++
+++        /* The same measurement decides both admission and whether it
+++         * is useful to do more work. Never count the clean/dirty bytes
+++         * again after rebasing. A stationary pool ends this attempt. */
+++        after = __wine_ps5_pool_recount( target, &pool, &extent );
++         now = ps5_uma_now();
++-        if (!now || now < start || now >= deadline || ps5_fault_errors != errors ||
++-            __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
++-        n = ps5_take_batch( pages < PS5_CLUSTER ? pages : PS5_CLUSTER, 512, &count, TRUE );
++-        scanned += count;
++-        moved += n * host_page_size;
++-        if (!count) break;
++-        if (ps5_fault_errors != errors || before + clean + moved >= target + consumed) break;
++-        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++-        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-        consumed = zero_filled - filled + (ps5_in - restored) * host_page_size;
++-        if (consumed > moved / 2 + PS5_CLUSTER * host_page_size) break;
++-        if (consumed > margin) consumed = margin;
+++        ++checks;
+++        if (!pool || ps5_fault_errors != errors || __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
+++        if (after >= bytes)
+++        {
+++            retry = clean || moved || before < bytes;
+++            break;
+++        }
+++        /* Compare samples, never a sample to promised clean credit.
+++         * A peer may consume all clean credit before any private pass. */
+++        if (!(checks == 1 && clean && !moved) &&
+++            (after <= (checks == 1 ? before : base) || moved == checkpoint)) break;
+++        if (checks >= 12 ||
+++            !now || now < start || now >= deadline || scanned >= scan_limit ||
+++            (ps5_depth <= 512 && ps5_recent_count <= PS5_HOT_KEEP)) break;
+++        base = after;
+++        checkpoint = moved;
+++        filled = zero_filled;
+++        restored = ps5_in;
+++        consumed = 0;
++     }
++     hot = ps5_urgent_out - hot;
++     ps5_foreground = 0;
++     ps5_check_ns = ps5_idle_debt = 0;
++     ps5_refault_feedback();
++-    after = __wine_ps5_pool_recount( target, &pool, &extent );
++-    now = ps5_uma_now();
++-    retry = pool && after >= bytes && (clean || moved || before < bytes) &&
++-            ps5_fault_errors == errors && !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE );
++     if (now && (clean || moved)) ps5_pressure_next = now + 32000000;
++     if (!retry && now)
++     {
++@@ -4543,12 +4584,17 @@
++     if (reports_left) ++reports;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (reports_left)
++-        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu\n",
+++        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u\n",
++                  (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
++-                 (size_t)after, (size_t)extent, scanned, retry, (unsigned long long)(now >= start ? (now - start) / 1000 : 0) );
+++                 (size_t)after, (size_t)extent, scanned, retry,
+++                 (unsigned long long)(now >= start ? (now - start) / 1000 : 0), checks, !!pool );
++     goto done;
++ unlock:
+++    reports_left = skips < 16;
+++    if (reports_left) ++skips;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++    if (reports_left)
+++        fprintf( stderr, "wine-ps5: UMA skip bytes=%zu reason=%u\n", (size_t)bytes, blocked );
++ done:
++     errno = saved;
++     return retry;
