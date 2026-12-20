@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 10:58:00 +0700
+Subject: [PATCH] PC5: capture private RW pages directly into validated batch slots
+
+Preflush before revoking access, and use the reserved slot itself as
+the source for packing and checksumming. Publish its bit only once raw
+contents are authoritative. Failed publication keeps a HELD copy and
+short disk writes continue to retain every affected bit.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -231,7 +231,9 @@
+            ((uint32_t)encoded[2] << 16) | ((uint32_t)encoded[3] << 24);
+ }
+ 
+-static void pc5_store_finish(uintptr_t addr)
++/* A BUSY capture may be in an unpublished staging slot. A HELD record
++ * always owns the permanent capture buffer, including on a failed retry. */
++static void pc5_store_finish(uintptr_t addr, const unsigned char *captured)
+ {
+     if (!pc5_store.pending) return;
+     struct pc5_page_record *r = &pc5_store.records[pc5_store.pending - 1];
+@@ -239,7 +241,7 @@
+     if (r->length == PC5_STORE_BUSY) {
+         size_t cap = (PC5_STORE_CELLS - pc5_store.ram.used) * PC5_STORE_CELL;
+         if (cap > PC5_CODEC_BYTES - PC5_STORE_CELL) cap = PC5_CODEC_BYTES - PC5_STORE_CELL;
+-        size_t len = cap ? pc5_pack_page(pc5_store.capture, pc5_store.encoded, cap) : 0;
++        size_t len = cap ? pc5_pack_page(captured, pc5_store.encoded, cap) : 0;
+         if (len) {
+             /* cap guaranteed space for the complete chain before the
+              * first cell was acquired. No fragmentation or compaction. */
+@@ -258,13 +260,19 @@
+             pc5_store.pending = 0;
+             return;
+         }
+-        r->crc = pc5_page_checksum(pc5_store.capture);
++        r->crc = pc5_page_checksum(captured);
+         r->length = PC5_STORE_HELD;
+-    } else if (r->length != PC5_STORE_HELD || pc5_page_checksum(pc5_store.capture) != r->crc)
+-        return;
+-    if (!pc5_disk_write(r->first - 1, pc5_store.capture)) {
++    } else {
++        captured = pc5_store.capture;
++        if (r->length != PC5_STORE_HELD || pc5_page_checksum(captured) != r->crc) return;
++    }
++    if (!pc5_disk_write(r->first - 1, captured)) {
+         r->length = PC5_CODEC_BYTES;
+         pc5_store.pending = 0;
++    } else if (captured != pc5_store.capture) {
++        /* Publication failed after the guest mapping was revoked. An
++         * unpublished staging slot is reusable once this function returns. */
++        pc5_store_copy(pc5_store.capture, captured, PC5_CODEC_BYTES);
+     }
+ }
+ 
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -266,7 +266,9 @@
+     if (!pc5_batch.active) return pc5_write_run(slot, page, 1);
+     unsigned i = slot - pc5_batch.base;
+     if (i >= PC5_BATCH_PAGES || (pc5_batch.mask & (UINT32_C(1) << i))) return -1;
+-    memcpy(pc5_batch.pages[i], page, PC5_CODEC_BYTES);
++    /* Fresh captures are already in place. Only retrying a HELD
++     * record could supply the separate permanent capture buffer. */
++    if (page != pc5_batch.pages[i]) memcpy(pc5_batch.pages[i], page, PC5_CODEC_BYTES);
+     pc5_batch.mask |= UINT32_C(1) << i;
+     return 0;
+ }
+@@ -349,6 +351,16 @@
+             return -1;
+         }
+         if (!pc5_batch.mask) pc5_batch.base = slot & ~(PC5_BATCH_PAGES - 1u);
++        /* Reserve the destination before revoking the guest mapping.
++         * The VM owner keeps the batch stable. The bit stays clear until
++         * a successful raw capture, or permanently clear after packing. */
++        unsigned i = slot - pc5_batch.base;
++        if (i >= PC5_BATCH_PAGES || (pc5_batch.mask & (UINT32_C(1) << i))) {
++            pc5_store_cancel((uintptr_t)addr);
++            errno = saved;
++            return -1;
++        }
++        buf = pc5_batch.pages[i];
+     }
+     if (kind == PC5_KIND_RW ? __wine_ps5_spill_commit(addr, buf) : __wine_ps5_closed_spill(addr, buf)) {
+         pc5_store_cancel((uintptr_t)addr);
+@@ -356,9 +368,9 @@
+         PRIVATE_TICK(private_errors);
+         return -1;
+     }
+-    /* From this point the capture buffer is authoritative, even on a
+-     * short write. A HELD record prevents another eviction until recovery. */
+-    pc5_store_finish((uintptr_t)addr);
++    /* The selected buffer now owns the only live copy. Finish publishes
++     * a packed record, a raw slot or a recoverable HELD record. */
++    pc5_store_finish((uintptr_t)addr, buf);
+     if (pc5_store.pending) PRIVATE_TICK(private_errors);
+     PRIVATE_TICK(private_saves);
+     errno = saved;

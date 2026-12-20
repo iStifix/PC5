@@ -53,7 +53,7 @@ static void capture(unsigned i, const unsigned char *src)
     unsigned char *p = pc5_store_begin(va(i));
     assert(p);
     memcpy(p, src, PAGE_BYTES);
-    pc5_store_finish(va(i));
+    pc5_store_finish(va(i), p);
 }
 static void check(unsigned i, const unsigned char *src)
 {
@@ -71,7 +71,7 @@ static void transaction(void)
     assert(pc5_store_begin(va(0)) && !pc5_store_begin(va(1)));
     assert(!pc5_store_load(va(0)));
     pc5_store_cancel(va(1));
-    pc5_store_finish(va(1));
+    pc5_store_finish(va(1), pc5_store.capture);
     pc5_store_drop(va(0));
     assert(pc5_store_active() == 1 && !pc5_store_begin(va(1)));
     pc5_store_cancel(va(0));
@@ -116,10 +116,10 @@ static void recovery(void)
     check(4, raw);
     check(5, another);
     assert(!pc5_store_begin(va(6)));
-    pc5_store_finish(va(5));
+    pc5_store_finish(va(5), pc5_store.capture);
     assert(writes == 3 && !pc5_store_begin(va(6)));
     fail_write = 0;
-    pc5_store_finish(va(5));
+    pc5_store_finish(va(5), pc5_store.capture);
     assert(writes == 4 && pc5_store_begin(va(6)));
     pc5_store_cancel(va(6));
     check(5, another);

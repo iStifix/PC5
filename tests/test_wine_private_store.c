@@ -92,8 +92,10 @@ int __wine_ps5_closed_restore(void *addr, const void *contents)
 }
 
 static unsigned rw_spills, rw_restores;
+static void check_destination(void *contents);
 int __wine_ps5_spill_commit(void *addr, void *contents)
 {
+    check_destination(contents);
     ++rw_spills;
     return __wine_ps5_closed_spill(addr, contents);
 }
@@ -148,6 +150,8 @@ static int capture_report(FILE *stream, const char *fmt, ...)
     return n;
 }
 
+static void *track_copy(void *dst, const void *src, size_t bytes);
+#define memcpy track_copy
 #define pwrite write_record
 #define pread read_record
 #define clock_gettime test_clock
@@ -157,6 +161,28 @@ static int capture_report(FILE *stream, const char *fmt, ...)
 #undef clock_gettime
 #undef pwrite
 #undef pread
+#undef memcpy
+
+static unsigned staged, duplicate_copies;
+static void *track_copy(void *dst, const void *src, size_t bytes)
+{
+    if ((uintptr_t)dst - (uintptr_t)pc5_batch.pages < sizeof(pc5_batch.pages)) ++duplicate_copies;
+    return memcpy(dst, src, bytes);
+}
+static void check_destination(void *contents)
+{
+    assert(!((uintptr_t)contents % LEN));
+    assert(pc5_store.pending && pc5_store.records[pc5_store.pending - 1].length == PC5_STORE_BUSY);
+    if (!pc5_batch.active) {
+        assert(contents == pc5_store.capture);
+        return;
+    }
+    unsigned slot = pc5_store.records[pc5_store.pending - 1].first - 1;
+    unsigned i = slot - pc5_batch.base;
+    assert(i < PC5_BATCH_PAGES && !(pc5_batch.mask & (UINT32_C(1) << i)));
+    assert(contents == pc5_batch.pages[i]);
+    ++staged;
+}
 
 static int visit(uintptr_t at, size_t size, int op)
 {
@@ -339,6 +365,46 @@ static void load_rw(unsigned i)
     assert(!__wine_ps5_load_rw((void *)address[i]) && errno == EDOM);
     assert(!closed[i] && !memcmp(source[i], restored[i], LEN));
 }
+static void direct_staging(void)
+{
+    fresh_batch();
+    memset(pc5_store.capture, 0x5a, LEN);
+    save_rw(3);
+    assert(pc5_batch.mask == 1 && !memcmp(pc5_batch.pages[0], source[3], LEN));
+    save_rw(1); /* Packed in RAM. The second raw slot stays free. */
+    assert(pc5_batch.mask == 1 && pc5_store.disk.used == 1);
+    fail_spill = 4;
+    assert(__wine_ps5_save_rw((void *)address[4]) == -1 && errno == EDOM);
+    assert(!closed[4] && !pc5_store.pending && pc5_batch.mask == 1 && pc5_store.disk.used == 1);
+    fail_spill = -1;
+    save_rw(4);
+    assert(pc5_batch.mask == 3 && !memcmp(pc5_batch.pages[1], source[4], LEN));
+    for (unsigned i = 0; i < LEN; ++i) assert(pc5_store.capture[i] == 0x5a);
+    assert(!__wine_ps5_batch_end() && write_calls == 1 && last_write == 2 * LEN);
+    load_rw(4);
+    load_rw(1);
+    load_rw(3);
+    empty();
+
+    /* A rejected publication must leave a durable HELD copy even if
+     * the staging address is immediately clobbered. Simulate an invalid
+     * batch base after capture, which a real VM writer cannot race. */
+    fresh_batch();
+    assert(pc5_store_begin(address[3], PC5_KIND_RW));
+    unsigned char *slot = pc5_batch.pages[0];
+    pc5_batch.base = 0;
+    assert(!__wine_ps5_spill_commit((void *)address[3], slot));
+    pc5_batch.base = PC5_BATCH_PAGES;
+    pc5_store_finish(address[3], slot);
+    assert(pc5_store.pending && !pc5_batch.mask && !write_calls);
+    assert(pc5_store.records[pc5_store.pending - 1].length == PC5_STORE_HELD);
+    memset(slot, 0xcc, LEN);
+    assert(!__wine_ps5_batch_end() && !write_calls);
+    assert(__wine_ps5_save_rw((void *)address[4]) == -1 && !closed[4]);
+    load_rw(3);
+    empty();
+}
+
 static void batched_io(void)
 {
     fresh_batch();
@@ -640,6 +706,7 @@ int main(void)
     large_range();
     assert(private_errors && private_saves == private_restores + 1 && unlinks + 1 == closes);
     read_write();
+    direct_staging();
     batched_io();
     disk_index_pressure();
     fragmented_slots();
@@ -657,6 +724,8 @@ int main(void)
     assert(private_write_time.bad == errors + 2 && private_clock_bad == clocks + 2);
     assert(private_write_time.ns == ns + 200 && private_write_time.max_ns >= 200 && !(private_io_seq & 1));
     batch_cost();
+    assert(staged > 256 && !duplicate_copies);
+    printf("Private staging: %u direct captures, no secondary page copy\n", staged);
     assert(!rmdir(directory));
     puts("Wine private store: real unlinked I/O, CRC, short reads/writes, range retry and reuse passed");
 }
