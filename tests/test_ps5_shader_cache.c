@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <pthread.h>
@@ -16,6 +17,9 @@
 #include "u_debug.h"
 
 static atomic_uint probes, writes;
+static atomic_uint seeks, tells;
+static atomic_uint searches;
+static FILE *fail_seek, *fail_write;
 static atomic_uint compressions;
 static atomic_bool fail_flush, fail_stat;
 static bool exclusive = true;
@@ -24,6 +28,15 @@ static int parts = 50;
 int __real_stat(const char *path, struct stat *info);
 size_t __real_fwrite(const void *buf, size_t size, size_t n, FILE *f);
 int __real_fflush(FILE *f);
+int __real_fseek(FILE *f, long offset, int whence);
+long __real_ftell(FILE *f);
+
+void *__real__mesa_hash_table_u64_search(struct hash_table_u64 *ht, uint64_t key);
+void *__wrap__mesa_hash_table_u64_search(struct hash_table_u64 *ht, uint64_t key)
+{
+    atomic_fetch_add(&searches, 1);
+    return __real__mesa_hash_table_u64_search(ht, key);
+}
 
 size_t __real_util_compress_deflate(const uint8_t *, size_t, uint8_t *, size_t);
 size_t __wrap_util_compress_deflate(const uint8_t *data, size_t n, uint8_t *out, size_t capacity)
@@ -45,7 +58,29 @@ int __wrap_stat(const char *path, struct stat *info)
 size_t __wrap_fwrite(const void *buf, size_t size, size_t n, FILE *f)
 {
     atomic_fetch_add(&writes, 1);
+    if (f == fail_write) {
+        fail_write = NULL;
+        errno = ENOSPC;
+        return 0;
+    }
     return __real_fwrite(buf, size, n, f);
+}
+
+int __wrap_fseek(FILE *f, long offset, int whence)
+{
+    atomic_fetch_add(&seeks, 1);
+    if (f == fail_seek) {
+        fail_seek = NULL;
+        errno = EIO;
+        return -1;
+    }
+    return __real_fseek(f, offset, whence);
+}
+
+long __wrap_ftell(FILE *f)
+{
+    atomic_fetch_add(&tells, 1);
+    return __real_ftell(f);
 }
 
 int __wrap_fflush(FILE *f)
@@ -151,14 +186,52 @@ static void test_misses(void)
     exclusive = true;
 }
 
+/* A permutation keeps the hit and miss sets disjoint while spreading
+ * the low bits of synthetic keys across the filter. */
+static unsigned spread(unsigned n)
+{
+    n *= 0x9e3779b1u;
+    n ^= n >> 16;
+    return n * 0x85ebca6bu;
+}
+
+static void test_populated_misses(void)
+{
+    Cache db = {0};
+    enum { entries = 5000, rounds = 1000 };
+    parts = 4;
+    unsigned limit = entries * (mesa_cache_db_file_entry_size() + sizeof(unsigned));
+    open_cache(&db, "populated", limit);
+    for (unsigned i = 1; i <= parts * entries; i++)
+        assert(put(&db, spread(i)));
+    for (unsigned run = 0; run < 2; run++) {
+        for (unsigned i = 1; i <= parts * entries; i++)
+            expect(&db, spread(i), true);
+        searches = 0;
+        for (unsigned i = 1; i <= rounds; i++)
+            expect(&db, spread(parts * entries + i), false);
+        printf("Populated misses (%u x %u, %s): %u index probes\n",
+               rounds, parts, run ? "reopened" : "live", atomic_load(&searches));
+        assert(searches < rounds * parts / 4);
+        mesa_cache_db_multipart_close(&db);
+        if (!run)
+            open_cache(&db, "populated", limit);
+    }
+    parts = 50;
+}
+
 static void test_persistence(void)
 {
     const char *data = "persist/part0/mesa_cache.db";
     const char *index = "persist/part0/mesa_cache.idx";
     Cache db = {0};
     open_cache(&db, "persist", 65536);
-    for (unsigned n = 1; n <= 512; n++)
+    assert(put(&db, 1)); /* Exclude lazy opening and validation. */
+    seeks = tells = 0;
+    for (unsigned n = 2; n <= 512; n++)
         assert(put(&db, n));
+    printf("Owned appends (511): %u fseek, %u ftell calls\n", atomic_load(&seeks), atomic_load(&tells));
+    assert(seeks <= 511 && !tells);
     mesa_cache_db_multipart_close(&db);
 
     open_cache(&db, "persist", 65536);
@@ -223,6 +296,51 @@ static void test_persistence(void)
     assert(put(&db, 513));
     expect(&db, 513, true);
     mesa_cache_db_multipart_close(&db);
+}
+
+static void test_append_errors(void)
+{
+    cache_key first, next;
+    key_for(first, 1);
+    key_for(next, 2);
+    unsigned value = 42;
+    assert(!mkdir("append", 0700));
+    for (int pass = 0; pass < 3; pass++) {
+        struct mesa_cache_db db = {0};
+        assert(mesa_cache_db_open_exclusive(&db, "append"));
+        mesa_cache_db_set_size_limit(&db, UINT64_MAX);
+        if (!pass)
+            assert(mesa_cache_db_entry_write(&db, first, &value, sizeof(value), false) == MESA_DB_WRITE_OK);
+        size_t size;
+        unsigned *saved = mesa_cache_db_read_entry(&db, first, &size);
+        assert(saved && size == sizeof(value) && *saved == value);
+        free(saved);
+        assert(!mesa_cache_db_read_entry(&db, next, &size));
+        off_t data_end = db.cache.offset, index_end = db.index.offset;
+        assert(file_size("append/mesa_cache.db") == data_end);
+        assert(file_size("append/mesa_cache.idx") == index_end);
+        if (pass == 2) {
+            assert(mesa_cache_db_entry_write(&db, next, &value, sizeof(value), false) == MESA_DB_WRITE_OK);
+            assert(db.cache.offset == file_size("append/mesa_cache.db"));
+            assert(db.index.offset == file_size("append/mesa_cache.idx"));
+        } else {
+            /* Reject unrepresentable ends before touching either file. */
+            off_t *offset = pass ? &db.index.offset : &db.cache.offset;
+            *offset = LONG_MAX - 1;
+            writes = seeks = 0;
+            assert(mesa_cache_db_entry_write(&db, next, &value, sizeof(value), false) == MESA_DB_WRITE_FAILED);
+            assert(db.alive && !writes && !seeks);
+            *offset = pass ? index_end : data_end;
+
+            /* Seek failure, then an orphan payload after an index write failure. */
+            if (pass) fail_write = db.index.file;
+            else fail_seek = db.cache.file;
+            assert(mesa_cache_db_entry_write(&db, next, &value, sizeof(value), false) == MESA_DB_WRITE_FAILED);
+            assert(!fail_write && !fail_seek && !db.alive);
+            assert(db.cache.offset == data_end && db.index.offset == index_end);
+        }
+        mesa_cache_db_close(&db);
+    }
 }
 
 static void check_exclusive(const char *path, bool held)
@@ -468,7 +586,9 @@ static void test_disk_jobs(void)
 int main(void)
 {
     test_misses();
+    test_populated_misses();
     test_persistence();
+    test_append_errors();
     test_file_slots();
     test_lru();
     test_contention();

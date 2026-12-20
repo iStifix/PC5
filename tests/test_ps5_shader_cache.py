@@ -28,6 +28,8 @@ def main():
         subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Werror", "-Wno-unused-function",
                         *flags, "-UNDEBUG", "-ffunction-sections", "-Wl,--gc-sections", "-pthread",
                         "-Wl,--wrap=malloc", "-Wl,--wrap=stat", "-Wl,--wrap=fwrite", "-Wl,--wrap=fflush",
+                        "-Wl,--wrap=fseek", "-Wl,--wrap=ftell",
+                        "-Wl,--wrap=_mesa_hash_table_u64_search",
                         "-Wl,--wrap=util_compress_deflate",
                         *(f"-D{macro}" for macro in defines),
                         "-I", mesa / "include", "-I", mesa / "src", "-I", util,

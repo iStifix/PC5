@@ -49,18 +49,25 @@ upstream=("$PW/src/pw_game_profile.c" "$PW/src/pw_app_profile.c" "$PW/src/pw_pro
 common=(-std=c11 -Wall -Wextra -Wpedantic -Werror -D_DEFAULT_SOURCE -Ititle -I"$PW/src" -I"$PW/native" -I"$PW/include"
         -I"$PW/wine/ps5" -DFRIBIDI_LIB_STATIC -Ithird_party/fribidi-1.0.18/lib -Ithird_party/fribidi-1.0.18/pc5-config)
 bash tools/build-fribidi.sh "$out/fribidi" cc ar
+# Exercise the actual Wine stderr sink without linking the PS5 launcher.
+sed -n '/^static char sink_line\[/,/^static volatile unsigned long sink_calls;/p
+        /^static int quiet_traces = -1;/,/^\/\* ---- frames and input/p' \
+    "$PW/native/wine64_main.c" > "$out/wine_output_sink.inc"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -pthread tests/test_wine_output_sink.c -o "$out/test_wine_output_sink"
+"$out/test_wine_output_sink"
 for case_name in test_wine_file_cache test_wine_growing_file test_wine_dmem_compact test_pc5_pacing; do
     cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-        -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
+        -pthread -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
     "$out/$case_name"
 done
 for trace in 0 1; do
     cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-        -DPC5_TRACE="$trace" -I"$PW/wine/ps5" tests/test_wine_file_cache.c -o "$out/test_wine_file_cache_trace"
+        -pthread -DPC5_TRACE="$trace" -I"$PW/wine/ps5" tests/test_wine_file_cache.c -o "$out/test_wine_file_cache_trace"
     "$out/test_wine_file_cache_trace"
 done
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -I"$PW/wine/ps5" tests/test_wine_fd_pressure.c -o "$out/test_wine_fd_pressure"
+    -pthread -I"$PW/wine/ps5" tests/test_wine_fd_pressure.c -o "$out/test_wine_fd_pressure"
 (
     ulimit -n 64
     "$out/test_wine_fd_pressure"
@@ -138,8 +145,14 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
     python3 tests/test_radv_ps5_draw.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_lifetime.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_cache.py "$amd_work/radv-src"
+    python3 tests/test_radv_ps5_blocks.py "$amd_work/radv-src"
+    python3 tests/test_radv_ps5_rt.py "$amd_work/radv-src"
+    python3 tests/test_radv_shader_alias.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_geometry.py "$amd_work/radv-src"
     python3 tests/test_ps5_shader_cache.py "$amd_work/radv-src"
+fi
+if [[ -f $B/vkd3d-proton-source/libs/vkd3d/raytracing_pipeline.c ]]; then
+    python3 tests/test_vkd3d_deferred.py "$B/vkd3d-proton-source"
 fi
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     sed -n '/^static void ps5_set_file_cacheable( struct fd \*fd )$/,/^}/p' \
@@ -150,6 +163,8 @@ if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_private.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_page_edges.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_fast_sync.py "$PW/.deps/wine-ps5/source"
+    python3 tests/test_wine_vk_draw.py "$PW/.deps/wine-ps5/source"
+    python3 tests/test_wine_present.py "$PW/.deps/wine-ps5/source"
 fi
 if [[ -f $PW/.deps/wine-host/source/dlls/kernelbase/debug.c ]]; then
     python3 tests/test_wine_counters.py "$PW/.deps/wine-host/source"

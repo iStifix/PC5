@@ -1,0 +1,87 @@
+From 92b2e8a7873c90c82f8b92efafd33f375b827328 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 15 Dec 2026 03:11:37 +0700
+Subject: [PATCH] vkd3d: match deferred DXR exports by the requested export
+ index
+
+Each deferred shader, hit group or subobject must be matched against
+the requested export list. Use the inner index for this search and for
+the selected descriptor. A subset can have fewer elements than the
+deferred collection, and its order need not match the collection.
+
+Report unsupported renames only for the matching object.
+---
+ libs/vkd3d/raytracing_pipeline.c | 22 ++++++++++------------
+ 1 file changed, 10 insertions(+), 12 deletions(-)
+
+diff --git a/libs/vkd3d/raytracing_pipeline.c b/libs/vkd3d/raytracing_pipeline.c
+index 353a5d6..4eac2e5 100644
+--- a/libs/vkd3d/raytracing_pipeline.c
++++ b/libs/vkd3d/raytracing_pipeline.c
+@@ -712,12 +712,12 @@ static HRESULT d3d12_state_object_add_collection_deferred(
+         else
+         {
+             for (j = 0; j < num_exports; j++)
+-                if (vkd3d_export_equal(exports[i].ExportToRename ? exports[i].ExportToRename : exports[i].Name, entry))
++                if (vkd3d_export_equal(exports[j].ExportToRename ? exports[j].ExportToRename : exports[j].Name, entry))
+                     break;
+
+             if (j < num_exports)
+             {
+-                export_desc = &exports[i];
++                export_desc = &exports[j];
+                 accept_entry_point = true;
+             }
+         }
+@@ -779,13 +779,12 @@ static HRESULT d3d12_state_object_add_collection_deferred(
+         {
+             for (j = 0; j < num_exports; j++)
+             {
+-                if (exports[i].ExportToRename)
+-                    FIXME("Cannot rename deferred COLLECTION hit group export name.\n");
+-
+                 if (vkd3d_export_strequal(
+-                        exports[i].ExportToRename ? exports[i].ExportToRename : exports[i].Name,
++                        exports[j].ExportToRename ? exports[j].ExportToRename : exports[j].Name,
+                         deferred->hit_groups[i]->HitGroupExport))
+                 {
++                    if (exports[j].ExportToRename)
++                        FIXME("Cannot rename deferred COLLECTION hit group export name.\n");
+                     break;
+                 }
+             }
+@@ -800,7 +799,7 @@ static HRESULT d3d12_state_object_add_collection_deferred(
+                     data->hit_groups_count + 1, sizeof(*data->hit_groups)))
+                 return E_OUTOFMEMORY;
+
+-            /* If exports[i].ExportToRename is used, we need a way to partially dup hit group desc.
++            /* If the hit group is renamed, we need a way to partially dup hit group desc.
+              * This is esoteric enough that we'll defer until needed. */
+             data->hit_groups[data->hit_groups_count++] = deferred->hit_groups[i];
+         }
+@@ -819,13 +818,12 @@ static HRESULT d3d12_state_object_add_collection_deferred(
+         {
+             for (j = 0; j < num_exports; j++)
+             {
+-                if (exports[i].ExportToRename)
+-                    FIXME("Cannot rename deferred COLLECTION subobject export name.\n");
+-
+                 if (vkd3d_export_strequal(
+-                        exports[i].ExportToRename ? exports[i].ExportToRename : exports[i].Name,
++                        exports[j].ExportToRename ? exports[j].ExportToRename : exports[j].Name,
+                         deferred->subobjects[i].name))
+                 {
++                    if (exports[j].ExportToRename)
++                        FIXME("Cannot rename deferred COLLECTION subobject export name.\n");
+                     break;
+                 }
+             }
+@@ -833,7 +831,7 @@ static HRESULT d3d12_state_object_add_collection_deferred(
+             if (j < num_exports)
+             {
+                 accept_subobject = true;
+-                export_desc = &exports[i];
++                export_desc = &exports[j];
+             }
+         }
+
