@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 enum { LEN = 16384, N = 160 };
@@ -116,9 +117,44 @@ static ssize_t read_record(int fd, void *p, size_t size, off_t offset)
     return got;
 }
 
+/* Keep real I/O. Script only the monotonic timestamps in the cost test. */
+static int fault_recycling;
+static uint64_t ticks[8];
+static unsigned tick_count, tick, reports;
+static char summary[1024];
+static int test_clock(clockid_t id, struct timespec *ts)
+{
+    assert(id == CLOCK_MONOTONIC);
+    if (!tick_count) return clock_gettime(id, ts);
+    assert(tick < tick_count);
+    uint64_t us = ticks[tick++];
+    errno = EAGAIN;
+    if (!us) return -1;
+    ts->tv_sec = us / 1000000;
+    ts->tv_nsec = (us % 1000000) * 1000;
+    return 0;
+}
+static int capture_report(FILE *stream, const char *fmt, ...)
+{
+    assert(stream == stderr);
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(summary, sizeof(summary), fmt, args);
+    va_end(args);
+    assert(n > 0 && n < (int)sizeof(summary) && summary[n - 1] == '\n');
+    assert(!strncmp(summary, "wine-ps5: swap_io pread_calls=", strlen("wine-ps5: swap_io pread_calls=")));
+    ++reports;
+    errno = EIO;
+    return n;
+}
+
 #define pwrite write_record
 #define pread read_record
+#define clock_gettime test_clock
+#define fprintf capture_report
 #include "pw_wine_private_store.h"
+#undef fprintf
+#undef clock_gettime
 #undef pwrite
 #undef pread
 
@@ -512,8 +548,84 @@ static void read_window(void)
     puts("Private read window: 32 pages in 6 preads in both directions, 32 random reads without extra bytes");
 }
 
+static void report_at(uint64_t us, unsigned expected)
+{
+    tick = 0;
+    tick_count = 1;
+    ticks[0] = us;
+    errno = EDOM;
+    pc5_swap_report();
+    assert(errno == EDOM && reports == expected);
+    tick_count = 0;
+}
+
+static void batch_cost(void)
+{
+    memset(&pc5_batch_cost, 0, sizeof(pc5_batch_cost));
+    /* Two pwrite intervals in one deliberately slow batch, 72 ms out
+     * of 84 ms. Include the intermediate flush before the last page. */
+    const uint64_t slow[] = {1000, 3000, 73000, 80000, 82000, 85000};
+    memcpy(ticks, slow, sizeof(slow));
+    tick_count = 6;
+    tick = 0;
+    fresh_batch();
+    assert(errno == EDOM);
+    for (unsigned i = 3; i <= 35; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_end() && errno == EDOM && tick == tick_count);
+    tick_count = 0;
+    for (unsigned i = 3; i <= 35; ++i) load_rw(i);
+    assert(pc5_batch_cost.count == 1 && pc5_batch_cost.max_ns == 84000000);
+    assert(pc5_batch_cost.max_write_ns == 72000000 && pc5_batch_cost.max_calls == 2);
+    assert(pc5_batch_cost.max_pages == 33);
+    report_at(0, 0);
+    ++private_io_seq;
+    report_at(1000000, 0);
+    assert(!tick);
+    ++private_io_seq;
+    report_at(1000000, 1);
+    assert(strstr(summary, " batch_count=1 batch_us=84000 batch_pwrite_us=72000"));
+    report_at(6000000, 1);
+    assert(!tick); /* No change, no clock request. */
+
+    /* A compressed page still costs CPU time but generates no I/O. */
+    ticks[0] = 2050000;
+    ticks[1] = 2052000;
+    tick = 0;
+    tick_count = 2;
+    fresh_batch();
+    save_rw(1);
+    assert(!__wine_ps5_batch_end() && !write_calls && tick == tick_count);
+    tick_count = 0;
+    load_rw(1);
+    report_at(5999999, 1);
+    report_at(6000000, 2);
+    assert(strstr(summary, " batch_count=2 batch_us=86000 batch_pwrite_us=72000"));
+    assert(strstr(summary, " batch_max_us=84000 batch_max_write_us=72000 batch_max_pages=33 batch_max_calls=2"));
+    assert(strstr(summary, " batch_last_us=2000 batch_last_write_us=0\n"));
+
+    /* Required faults retain the existing timestamps of the write
+     * itself, with no new per-page or batch clocks. */
+    fault_recycling = 1;
+    ticks[0] = 7050000;
+    ticks[1] = 7052000;
+    tick = 0;
+    tick_count = 2;
+    fresh_batch();
+    save_rw(3);
+    assert(!__wine_ps5_batch_end() && write_calls == 1 && tick == tick_count);
+    assert(pc5_batch_cost.count == 2);
+    tick_count = 0;
+    fault_recycling = 0;
+    load_rw(3);
+    empty();
+    report_at(11000000, 3);
+    assert(strstr(summary, " batch_count=2 "));
+}
+
 int main(void)
 {
+    report_at(1, 0);
+    assert(!tick);
     char directory[] = "/tmp/pc5-store-XXXXXX";
     assert(mkdtemp(directory));
     int n = snprintf(name, sizeof(name), "%s/pages", directory);
@@ -544,6 +656,7 @@ int main(void)
     assert(private_write_calls == calls + 3 && private_write_bytes == bytes + 24);
     assert(private_write_time.bad == errors + 2 && private_clock_bad == clocks + 2);
     assert(private_write_time.ns == ns + 200 && private_write_time.max_ns >= 200 && !(private_io_seq & 1));
+    batch_cost();
     assert(!rmdir(directory));
     puts("Wine private store: real unlinked I/O, CRC, short reads/writes, range retry and reuse passed");
 }

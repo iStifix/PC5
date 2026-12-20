@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 10:50:00 +0700
+Subject: [PATCH] PC5: report private pager cost outside VM locks in release
+
+Share a throttled sampler with the trace path. Time complete non-fault
+batches, pairing elapsed time with the pwrite intervals already measured
+inside each batch, including intermediate flushes. Preserve raw counters
+and keep the signal path free of additional clocks, output and waiting.
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -674,6 +674,8 @@
+     return status ? -1 : 0;
+ }
+ 
++/* VM owner only. Mandatory fault recycling skips batch timing. */
++static int fault_recycling;
+ #include "pw_wine_private_store.h"
+ 
+ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
+@@ -807,7 +809,6 @@
+ /* Set and cleared only by the VM owner during a replacement pass.
+  * Only that owner calls spill_page. Offsets and credit are protected
+  * by the DMEM lock, including during concurrent reserve servicing. */
+-static int fault_recycling;
+ void __wine_ps5_fault_recycle(int enable);
+ void __wine_ps5_fault_recycle(int enable)
+ {
+@@ -820,6 +821,7 @@
+ void __wine_ps5_fault_report(void);
+ void __wine_ps5_fault_report(void)
+ {
++    pc5_swap_report();
+     zero_report();
+     fprintf(stderr, "wine-ps5: fault_bank reserve_kib=%u drawn_zero=%u drawn_load=%u empty=%u flex_zero=%u\n",
+             CACHE_GET(fault_bank.count) * (PAGE >> 10), CACHE_GET(fault_bank.used_zero),
+@@ -904,27 +906,7 @@
+     extern void pc5_pthread_report(void);
+     pc5_pthread_report();
+ #endif
+-    unsigned seq = CACHE_GET(private_io_seq);
+-    if (!(seq & 1)) {
+-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+-        uint64_t reads = CACHE_GET(private_read_calls), writes = CACHE_GET(private_write_calls);
+-        uint64_t in = CACHE_GET(private_read_bytes), out = CACHE_GET(private_write_bytes);
+-        uint64_t r_ns = CACHE_GET(private_read_time.ns), w_ns = CACHE_GET(private_write_time.ns);
+-        uint64_t r_max = CACHE_GET(private_read_time.max_ns), w_max = CACHE_GET(private_write_time.max_ns);
+-        uint64_t r_bad = CACHE_GET(private_read_time.bad), w_bad = CACHE_GET(private_write_time.bad);
+-        uint64_t clock_bad = CACHE_GET(private_clock_bad), hits = CACHE_GET(private_read_hits);
+-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+-        if (seq == CACHE_GET(private_io_seq) && (reads || writes)) {
+-#define PC5_U64(v) ((unsigned long long)(v))
+-            fprintf(stderr, "wine-ps5: swap_io pread_calls=%llu pread_bytes=%llu pread_us=%llu pread_max_us=%llu"
+-                    " pread_bad=%llu pwrite_calls=%llu pwrite_bytes=%llu pwrite_us=%llu pwrite_max_us=%llu"
+-                    " pwrite_bad=%llu window_hits=%llu clock_bad=%llu\n",
+-                    PC5_U64(reads), PC5_U64(in), PC5_U64(r_ns / 1000), PC5_U64(r_max / 1000), PC5_U64(r_bad),
+-                    PC5_U64(writes), PC5_U64(out), PC5_U64(w_ns / 1000), PC5_U64(w_max / 1000), PC5_U64(w_bad),
+-                    PC5_U64(hits), PC5_U64(clock_bad));
+-#undef PC5_U64
+-        }
+-    }
++    pc5_swap_report();
+ #ifdef __PROSPERO__
+     extern int sceKernelAvailableFlexibleMemorySize(size_t *);
+     size_t pool = sceKernelGetDirectMemorySize(), largest = 0, flex = 0;
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -140,16 +140,122 @@
+     return 0;
+ }
+ 
++/* The VM owner serializes batches. Start at the first viable candidate,
++ * not at the start of the title pulse. Count every pwrite in a batch,
++ * including those caused by a slot discontinuity before the final flush.
++ * Do not add clocks to mandatory page fault recovery. */
++static struct {
++    uint64_t start, saves, calls, write_ns, clock_bad;
++} pc5_batch_start;
++static struct {
++    uint64_t count, ns, write_ns, max_ns, max_write_ns, max_pages, max_calls;
++    uint64_t last_ns, last_write_ns;
++} pc5_batch_cost;
++
++#define PC5_GET(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
++#define PC5_SET(x, value) __atomic_store_n(&(x), (value), __ATOMIC_RELAXED)
++
++static void pc5_batch_complete(uint64_t end)
++{
++    uint64_t pages = PC5_GET(private_saves) - pc5_batch_start.saves;
++    uint64_t calls = PC5_GET(private_write_calls) - pc5_batch_start.calls;
++    uint64_t writes = PC5_GET(private_write_time.ns) - pc5_batch_start.write_ns;
++    uint64_t elapsed = end - pc5_batch_start.start;
++
++    if ((!pages && !calls) || !pc5_batch_start.start || end < pc5_batch_start.start ||
++        writes > elapsed || PC5_GET(private_clock_bad) != pc5_batch_start.clock_bad) return;
++    unsigned seq = PC5_GET(private_io_seq);
++    PC5_SET(private_io_seq, seq + 1);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    PRIVATE_TICK(pc5_batch_cost.count);
++    PC5_SET(pc5_batch_cost.ns, PC5_GET(pc5_batch_cost.ns) + elapsed);
++    PC5_SET(pc5_batch_cost.write_ns, PC5_GET(pc5_batch_cost.write_ns) + writes);
++    PC5_SET(pc5_batch_cost.last_ns, elapsed);
++    PC5_SET(pc5_batch_cost.last_write_ns, writes);
++    if (elapsed > PC5_GET(pc5_batch_cost.max_ns)) {
++        PC5_SET(pc5_batch_cost.max_ns, elapsed);
++        PC5_SET(pc5_batch_cost.max_write_ns, writes);
++        PC5_SET(pc5_batch_cost.max_pages, pages);
++        PC5_SET(pc5_batch_cost.max_calls, calls);
++    }
++    __atomic_store_n(&private_io_seq, seq + 2, __ATOMIC_RELEASE);
++}
++
++/* Both the release pulse and the trace sampler call after unlocking.
++ * Only readers arbitrate with each other, never with the VM owner.
++ * Skip a changing sample and retry from the next title callback. */
++static void pc5_swap_report(void)
++{
++    static unsigned char sampling;
++    static uint64_t last, last_reads, last_writes, last_hits, last_batches;
++    if (__atomic_test_and_set(&sampling, __ATOMIC_ACQUIRE)) return;
++    int saved = errno;
++    unsigned seq = PC5_GET(private_io_seq);
++    if (!(seq & 1)) {
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        uint64_t reads = PC5_GET(private_read_calls), writes = PC5_GET(private_write_calls);
++        uint64_t hits = PC5_GET(private_read_hits), batches = PC5_GET(pc5_batch_cost.count);
++        if (reads == last_reads && writes == last_writes && hits == last_hits && batches == last_batches)
++            goto done;
++        uint64_t now = pc5_io_stamp();
++        if (!now || (last && (now < last || now - last < UINT64_C(5000000000)))) goto done;
++        uint64_t in = PC5_GET(private_read_bytes), out = PC5_GET(private_write_bytes);
++        uint64_t r_ns = PC5_GET(private_read_time.ns), w_ns = PC5_GET(private_write_time.ns);
++        uint64_t r_max = PC5_GET(private_read_time.max_ns), w_max = PC5_GET(private_write_time.max_ns);
++        uint64_t r_bad = PC5_GET(private_read_time.bad), w_bad = PC5_GET(private_write_time.bad);
++        uint64_t clock_bad = PC5_GET(private_clock_bad);
++        uint64_t ns = PC5_GET(pc5_batch_cost.ns), write_ns = PC5_GET(pc5_batch_cost.write_ns);
++        uint64_t max_ns = PC5_GET(pc5_batch_cost.max_ns), max_write_ns = PC5_GET(pc5_batch_cost.max_write_ns);
++        uint64_t pages = PC5_GET(pc5_batch_cost.max_pages), calls = PC5_GET(pc5_batch_cost.max_calls);
++        uint64_t last_ns = PC5_GET(pc5_batch_cost.last_ns), last_write_ns = PC5_GET(pc5_batch_cost.last_write_ns);
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        if (seq == PC5_GET(private_io_seq)) {
++            last = now;
++            last_reads = reads;
++            last_writes = writes;
++            last_hits = hits;
++            last_batches = batches;
++#define PC5_U64(v) ((unsigned long long)(v))
++            fprintf(stderr, "wine-ps5: swap_io pread_calls=%llu pread_bytes=%llu pread_us=%llu pread_max_us=%llu"
++                    " pread_bad=%llu pwrite_calls=%llu pwrite_bytes=%llu pwrite_us=%llu pwrite_max_us=%llu"
++                    " pwrite_bad=%llu window_hits=%llu clock_bad=%llu"
++                    " batch_count=%llu batch_us=%llu batch_pwrite_us=%llu batch_max_us=%llu batch_max_write_us=%llu"
++                    " batch_max_pages=%llu batch_max_calls=%llu batch_last_us=%llu batch_last_write_us=%llu\n",
++                    PC5_U64(reads), PC5_U64(in), PC5_U64(r_ns / 1000), PC5_U64(r_max / 1000), PC5_U64(r_bad),
++                    PC5_U64(writes), PC5_U64(out), PC5_U64(w_ns / 1000), PC5_U64(w_max / 1000), PC5_U64(w_bad),
++                    PC5_U64(hits), PC5_U64(clock_bad), PC5_U64(batches), PC5_U64(ns / 1000), PC5_U64(write_ns / 1000),
++                    PC5_U64(max_ns / 1000), PC5_U64(max_write_ns / 1000), PC5_U64(pages), PC5_U64(calls),
++                    PC5_U64(last_ns / 1000), PC5_U64(last_write_ns / 1000));
++#undef PC5_U64
++        }
++    }
++done:
++    errno = saved;
++    __atomic_clear(&sampling, __ATOMIC_RELEASE);
++}
++
+ void __wine_ps5_batch_begin(void)
+ {
++    if (!fault_recycling) {
++        int saved = errno;
++        pc5_batch_start.saves = PC5_GET(private_saves);
++        pc5_batch_start.calls = PC5_GET(private_write_calls);
++        pc5_batch_start.write_ns = PC5_GET(private_write_time.ns);
++        pc5_batch_start.clock_bad = PC5_GET(private_clock_bad);
++        pc5_batch_start.start = pc5_io_stamp();
++        errno = saved;
++    }
+     pc5_batch.active = 1;
+ }
++#undef PC5_SET
++#undef PC5_GET
+ 
+ int __wine_ps5_batch_end(void)
+ {
+     int saved = errno;
+     pc5_batch.active = 0;
+     int status = pc5_batch_flush();
++    if (!fault_recycling) pc5_batch_complete(pc5_io_stamp());
+     errno = saved;
+     return status;
+ }

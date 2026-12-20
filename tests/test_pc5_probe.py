@@ -248,6 +248,17 @@ class Probe(unittest.TestCase):
         self.assertEqual(result["last"]["pool"]["largest_kib"], 444)
         self.assertNotIn("hwq", summarize(first, second)["deltas"])
         self.assertTrue(summarize(io.format(3), io.format(2))["deltas"]["swap_io"]["reset"])
+        self.assertNotIn("swap_batches", result["deltas"])
+        cost = (" batch_count={} batch_us={} batch_pwrite_us={} batch_max_us=84000 batch_max_write_us=72000"
+                " batch_max_calls=2 batch_max_pages=4 batch_last_us=2000 batch_last_write_us=0")
+        first = io.format(3) + cost.format(10, 3000, 1000)
+        second = io.format(4) + cost.format(12, 89000, 73000)
+        result = summarize(first, second)
+        self.assertEqual(result["last"]["swap_io"]["batch_max_write_us"], 72000)
+        self.assertEqual(result["last"]["swap_io"]["batch_last_write_us"], 0)
+        self.assertEqual(result["deltas"]["swap_batches"]["other_us"], 14000)
+        self.assertEqual(result["deltas"]["swap_batches"]["mean_us"], 43000)
+        self.assertTrue(summarize(second, first)["deltas"]["swap_batches"]["reset"])
 
     def test_system_pool(self):
         report = summarize("radv/ps5: timeline created=2467 freed=27 errors=0",

@@ -36,6 +36,7 @@ COUNTERS = {
     "pace": ("commit_kib", "closed_kib", "service_us", "skipped"),
     "swap_io": ("pread_calls", "pread_bytes", "pread_us", "pread_bad", "pwrite_calls", "pwrite_bytes",
                 "pwrite_us", "pwrite_bad", "window_hits", "clock_bad"),
+    "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
     "cache": ("reads", "refaults", "evictions", "errors"),
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
@@ -56,7 +57,8 @@ GAUGES = {
                "runs_full", "dmem_failures", "heap", "heap_dmem", "heap_spill"),
     "pulse": ("available_kib", "goal_kib", "hints", "hot_hints", "hot_out", "saved_kib", "worst_us"),
     "direct": ("direct_free_mib", "largest_free_mib"),
-    "swap_io": ("pread_max_us", "pwrite_max_us"),
+    "swap_io": ("pread_max_us", "pwrite_max_us", "batch_max_us", "batch_max_write_us", "batch_max_pages",
+                "batch_max_calls", "batch_last_us", "batch_last_write_us"),
     "cache": ("resident_kib", "worst_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
@@ -240,6 +242,12 @@ def delta(name, rows):
             if calls:
                 result[op + "_mean_us"] = round(result[op + "_us"] / calls, 2)
                 result[op + "_mean_kib"] = round(result[op + "_bytes"] / (1024 * calls), 2)
+    elif name == "swap_batches" and result["batch_count"]:
+        # Duration counters are independently truncated to microseconds.
+        other = result["batch_us"] - result["batch_pwrite_us"]
+        if other >= -1:
+            result["other_us"] = max(0, other)
+            result["mean_us"] = round(result["batch_us"] / result["batch_count"], 2)
     return result
 
 
@@ -414,6 +422,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             row = {k: data[k] for k in GAUGES[tag] if k in data}
             if row:
                 last["memory_kib" if tag == "memory" else tag] = row
+        if tag == "swap_io" and all(data.get(k, -1) >= 0 for k in COUNTERS["swap_batches"]):
+            counters["swap_batches"].append((tick, data))
         if tag in COUNTERS and all(data.get(k, -1) >= 0 for k in COUNTERS[tag]):
             if tag in ("hwq", "hwcpu"):
                 if data.get("ns", 0) > 0:
