@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Mon, 21 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: prefer reconstructible pages before writing private data
+
+If a measured allocation deficit persists in a refault-heavy process,
+use a bounded emergency clean pass before spilling modified pages.
+Do not pay the cost on a fit or for a historical peak.
+---
+diff --git a/wine/patches/1251-pc5-clean-before-write.patch b/wine/patches/1251-pc5-clean-before-write.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1251-pc5-clean-before-write.patch
+@@ -0,0 +1,45 @@
++Subject: [PATCH] ntdll: prefer reconstructible pages before writing private data
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3809,6 +3809,7 @@
++ static ULONG64 ps5_urgent_out, ps5_next_feedback, ps5_next_restore;
++ static unsigned int ps5_slow_streak;
++ extern SIZE_T __wine_ps5_file_gpu_pressure( SIZE_T request, SIZE_T available );
+++extern SIZE_T __wine_ps5_file_emergency( SIZE_T requested );
++ 
++ static void ps5_protect_refault( const char *page )
++ {
++@@ -4412,6 +4413,22 @@
++     initial = free_bytes;
++     clean = __wine_ps5_file_gpu_pressure( bytes, free_bytes );
++     if (free_bytes < pool && clean <= pool - free_bytes) free_bytes += clean;
+++    /* A large aggregate deficit with recent page-ins made us write
+++     * private pages only to throw away clean cache moments later on
+++     * the exact same request. Give the already bounded, pin-aware
+++     * emergency pass the current deficit plus at most four clusters.
+++     * Never borrow to cover a historical allocation or a mere fit. */
+++    if (free_bytes < bytes && ps5_in >= 512)
+++    {
+++        SIZE_T reserve = 4 * PS5_CLUSTER * host_page_size;
+++        SIZE_T spare = pool - bytes;
+++        SIZE_T extra = __wine_ps5_file_emergency( bytes - free_bytes + (reserve < spare ? reserve : spare) );
+++        if (extra <= pool - free_bytes)
+++        {
+++            clean += extra;
+++            free_bytes += extra;
+++        }
+++    }
++     tight = free_bytes >= bytes && extent < bytes && free_bytes - bytes < pool / 768;
++     if (bytes > free_bytes) deficit = bytes - free_bytes;
++     if (!deficit) { urgent = FALSE; keep = 4096; }
++@@ -4498,8 +4515,6 @@
++                  (size_t)scanned, (size_t)(reclaimed >> 10), (unsigned long long)hot_before );
++     errno = saved;
++ }
++-
++-extern SIZE_T __wine_ps5_file_emergency( SIZE_T requested );
++ 
++ /* Rate-based interval for the next native sample. A healthy slope
++  * near the goal needs only a short pass. An optimistic estimate is
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -671,7 +671,7 @@
+     return (size_t)(initial - budget) * FILE_BLOCK;
+ }
+ 
+-/* Only after an actual allocation refusal. The VM owner asks for the
++/* A physical shortage or allocation refusal. The VM owner asks for the
+  * shortfall, not the full allocation. Count successful kernel releases,
+  * keep at least 32 slots in the active CLOCK and prevent immediate refill.
+  * Normal pressure and hot-set admission never enter this path. */

@@ -494,6 +494,21 @@ static void test_refault_isolation(void)
     ps5_backoff_ns = 0;
     __wine_ps5_gpu_budget(16 * mib + 128);
     assert(!ps5_out && !ps5_urgent_out && live[0]);
+    /* An observed 32 MiB direct request fell below the physical
+     * minimum. A bounded clean release can make it fit with no write. */
+    ULONG64 saved_in = ps5_in;
+    ps5_in = 1024;
+    reclaim_spent = 0;
+    clean_pool = 16 * mib;
+    free_pool = 33554432;
+    __wine_ps5_gpu_budget(32 * mib);
+    assert(!reclaim_spent);
+    free_pool = 19922944;
+    __wine_ps5_gpu_budget(32 * mib);
+    assert(reclaim_spent == 34 * mib - free_pool && !ps5_out);
+    assert(!ps5_urgent_out && live[0]);
+    ps5_in = saved_in;
+    clean_pool = reclaim_spent = 0;
     /* The observed 304 KiB shortage previously paid for a 892 MiB peak. */
     ULONG64 prior = ps5_out;
     free_pool = 33243136;
