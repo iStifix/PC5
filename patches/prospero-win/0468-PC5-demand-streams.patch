@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: back isolated first touches with one native page
+
+Keep whole user and driver access ranges pinned. Learn sequential first
+touches from actual published bytes and report demand separately from
+explicit preparation and resident backing.
+---
+diff --git a/wine/patches/1258-pc5-demand-streams.patch b/wine/patches/1258-pc5-demand-streams.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1258-pc5-demand-streams.patch
+@@ -0,0 +1,116 @@
++Subject: [PATCH] ntdll: back isolated first touches with one native page
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3705,6 +3705,10 @@
++ extern int __wine_ps5_private_pressure( size_t bytes );
++ static ULONG64 zero_deferred, zero_filled, zero_small;
++ static int ps5_zero_level;
+++/* A direct-mapped hint is not ownership. A stale match can at most
+++ * enable the former speculative cluster after full protection checks. */
+++static UINT_PTR ps5_stream_next[1024];
+++static ULONG64 ps5_single_faults, ps5_stream_faults, ps5_fault_backed;
++ enum { PS5_PRIVATE_MIN = 64 * 1024, PS5_PRIVATE_NORMAL = 256 * 1024 };
++ 
++ /* Only admit smaller fresh ranges under high pressure. Do not infer
++@@ -3727,7 +3731,10 @@
++ #endif
++     ps5_zero_level = __wine_ps5_private_pressure( bytes );
++ #ifdef __PROSPERO__
++-    if (ps5_demand_mode == 1 && !ps5_zero_level && bytes >= (1u << 20)) ps5_zero_level = 1;
+++    /* Large fresh x64 commits can be sparse long before the largest
+++     * free range crosses the pressure threshold. Keep the loader gate,
+++     * opt-out, WoW64 default and explicit host pinning unchanged. */
+++    if (!ps5_zero_level && bytes >= (1u << 20)) ps5_zero_level = 1;
++ #endif
++     return ps5_zero_level && ps5_private_size( bytes );
++ }
++@@ -4210,6 +4217,11 @@
++     ULONG64 small_kib = 0, clean_kib = 0, burst_kib = 0;
++     unsigned int checks = 0;
++     ULONG64 slices = 0;
+++#ifdef __PROSPERO__
+++    ULONG64 singles = 0, streams = 0, backed = 0, committed = 0, filled = 0;
+++    static ULONG64 stream_report_at;
+++    BOOL report_streams = FALSE;
+++#endif
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || !server_private_ready()) return;
++     start = ps5_uma_now();
++     if (!start || start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED ) ||
++@@ -4227,6 +4239,22 @@
++     {
++         thread_report_at = start + 1000000000ULL;
++         report_threads = 1;
+++#ifdef __PROSPERO__
+++        {
+++            extern void __wine_ps5_usage_sample(void);
+++            __wine_ps5_usage_sample();
+++        }
+++        if (start >= stream_report_at && zero_deferred)
+++        {
+++            stream_report_at = start + 5000000000ULL;
+++            report_streams = TRUE;
+++            singles = ps5_single_faults;
+++            streams = ps5_stream_faults;
+++            backed = ps5_fault_backed;
+++            committed = zero_deferred;
+++            filled = zero_filled;
+++        }
+++#endif
++     }
++     if (ps5_small_pressure( start )) ps5_check_ns = 0;
++     /* Even when private pages just refaulted we can still return clean
++@@ -4339,6 +4367,17 @@
++ unlock:
++     pthread_mutex_unlock( &virtual_mutex );
++     pthread_mutex_unlock( &ps5_pulse_gate );
+++#ifdef __PROSPERO__
+++    if (report_threads)
+++    {
+++        extern void __wine_ps5_usage_report(void);
+++        __wine_ps5_usage_report();
+++    }
+++    if (report_streams)
+++        fprintf( stderr, "wine-ps5: first_touch single=%llu stream=%llu demand_kib=%llu filled_kib=%llu issued_kib=%llu\n",
+++                 (unsigned long long)singles, (unsigned long long)streams, (unsigned long long)(backed >> 10),
+++                 (unsigned long long)(filled >> 10), (unsigned long long)(committed >> 10) );
+++#endif
++     if (report_threads && !log) pc5_pthread_report();
++     if (log)
++     {
++@@ -4970,8 +5009,32 @@
++     BOOL restoring = !ps5_walking && !ps5_zero_pending( page );
++     if (restoring) __wine_ps5_fault_scope( page );
++ #endif
++-    rc = ps5_zero_fill( page, ps5_foreground ? host_page_size : limit );
++-    if (rc == -ENOMEM) rc = ps5_fault_replace( page );
+++    /* First access to a sparse region claims exactly one physical page.
+++     * A consecutive fault opens the sequential fast path, still bounded
+++     * by the current native fragmentation signal. Never train on a
+++     * restore, a competing publication or a forced host range. */
+++    if (ps5_zero_pending( page ))
+++    {
+++        UINT_PTR va = (UINT_PTR)page;
+++        UINT_PTR *next = &ps5_stream_next[((va >> 21) ^ (va >> 31)) & 1023];
+++        ULONG64 before = zero_filled;
+++        BOOL stream = *next == va && !ps5_foreground;
+++        rc = ps5_zero_fill( page, stream ? limit : host_page_size );
+++        if (rc == -ENOMEM) rc = ps5_fault_replace( page );
+++        if (!rc && zero_filled != before)
+++        {
+++            UINT_PTR end = va + (zero_filled - before);
+++            ps5_stream_next[((end >> 21) ^ (end >> 31)) & 1023] = end;
+++            ps5_fault_backed += zero_filled - before;
+++            if (stream) ++ps5_stream_faults;
+++            else ++ps5_single_faults;
+++        }
+++    }
+++    else
+++    {
+++        rc = ps5_zero_fill( page, host_page_size );
+++        if (rc == -ENOMEM) rc = ps5_fault_replace( page );
+++    }
++ #ifdef __PROSPERO__
++     if (restoring) __wine_ps5_fault_scope( NULL );
++ #endif

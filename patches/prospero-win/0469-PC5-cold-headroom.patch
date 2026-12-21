@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: size voluntary cold capture from recent physical demand
+
+Track early physical commit velocity outside faults. Raise the idle target
+only during observed growth and back off on recent restore traffic.
+Keep the protected FIFO separate. Limit the frequency and size of I/O.
+---
+diff --git a/wine/patches/1259-pc5-cold-headroom.patch b/wine/patches/1259-pc5-cold-headroom.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1259-pc5-cold-headroom.patch
+@@ -0,0 +1,146 @@
++Subject: [PATCH] ntdll: size voluntary cold capture from recent physical demand
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4117,6 +4117,73 @@
++ static SIZE_T ps5_small_peak, ps5_small_clean;
++ static unsigned int ps5_small_checks;
++ 
+++/* First touches count physical pages. Old FIFO entries are only hints.
+++ * A short observation period and a finite expiry bound the influence of
+++ * old traffic. A high recent refault ratio cancels speculative expansion. */
+++static struct
+++{
+++    ULONG64 sample, filled, until, out, in, backoff;
+++    SIZE_T extra;
+++    unsigned int fast, width, keep;
+++} ps5_cold;
+++
+++static void ps5_cold_sample( ULONG64 now )
+++{
+++    ULONG64 delta;
+++    if (!ps5_cold.sample || now < ps5_cold.sample || zero_filled < ps5_cold.filled ||
+++        ps5_out < ps5_cold.out || ps5_in < ps5_cold.in)
+++    {
+++        ps5_cold.sample = now;
+++        ps5_cold.filled = zero_filled;
+++        ps5_cold.out = ps5_out;
+++        ps5_cold.in = ps5_in;
+++        ps5_cold.width = 16;
+++        ps5_cold.fast = ps5_cold.keep = 0;
+++        ps5_cold.until = ps5_cold.backoff = ps5_cold.extra = 0;
+++        return;
+++    }
+++    if (ps5_cold.until <= now) ps5_cold.extra = 0;
+++    if (now - ps5_cold.sample < 250000000) return;
+++    delta = zero_filled - ps5_cold.filled;
+++    if (now - ps5_cold.sample <= 1000000000 && delta >= (8u << 20))
+++    {
+++        if (delta > (256u << 20)) delta = 256u << 20;
+++        if (ps5_cold.extra < delta * 8) ps5_cold.extra = delta * 8;
+++        ps5_cold.until = now + 4000000000ULL;
+++    }
+++    ps5_cold.sample = now;
+++    ps5_cold.filled = zero_filled;
+++    if (ps5_out - ps5_cold.out >= 1024 || ps5_in - ps5_cold.in >= 128)
+++    {
+++        if (ps5_in - ps5_cold.in > (ps5_out - ps5_cold.out) / 8)
+++        {
+++            ps5_cold.backoff = now + 2000000000ULL;
+++            ps5_cold.width = 16;
+++            ps5_cold.fast = 0;
+++        }
+++        ps5_cold.out = ps5_out;
+++        ps5_cold.in = ps5_in;
+++    }
+++}
+++
+++static SIZE_T ps5_cold_target( SIZE_T pool, SIZE_T normal, ULONG64 now )
+++{
+++    SIZE_T goal, budget, window;
+++    ps5_cold.keep = 0;
+++    /* Protect the newest 256 MiB of hints in addition to HOT pages.
+++     * Never use depth as physical progress. Only a pool sample counts. */
+++    if (ps5_depth < 65536 || now < ps5_cold.backoff || ps5_slow_streak ||
+++        now < ps5_backoff_ns || (!ps5_cold.extra && !ps5_small_peak)) return normal;
+++    window = ps5_cold.extra;
+++    if (window < ps5_small_peak * 4) window = ps5_small_peak * 4;
+++    goal = pool / 16 + window;
+++    if (goal > pool / 6) goal = pool / 6;
+++    budget = (SIZE_T)(ps5_depth - 16384) * host_page_size / 2;
+++    if (goal > budget) goal = budget;
+++    ps5_cold.keep = 16384;
+++    return goal > normal ? goal : normal;
+++}
+++
++ /* Coalesce independent producers. A full volume window can request an
++  * early physical sample, never an allocation-thread VM scan. Age out
++  * historical traffic including time spent unable to enter the VM. */
++@@ -4256,10 +4323,11 @@
++         }
++ #endif
++     }
++-    if (ps5_small_pressure( start )) ps5_check_ns = 0;
+++    ps5_cold_sample( start );
+++    if (ps5_small_pressure( start ) || (ps5_cold.extra && ps5_cold.sample == start)) ps5_check_ns = 0;
++     /* Even when private pages just refaulted we can still return clean
++      * file blocks. Never perform a speculative write during backoff. */
++-    if ((!ps5_peak_gpu && !ps5_small_peak) || !ps5_pressure_due( start )) goto unlock;
+++    if ((!ps5_peak_gpu && !ps5_small_peak && !ps5_cold.extra) || !ps5_pressure_due( start )) goto unlock;
++     if (!ps5_small_peak && (ps5_depth <= 4096 || start < ps5_backoff_ns)) goto unlock;
++     ps5_refault_feedback();
++     if (!ps5_small_peak && start < ps5_backoff_ns) goto unlock;
++@@ -4310,6 +4378,7 @@
++                 }
++             }
++         }
+++        ps5_idle_target = ps5_cold_target( pool, ps5_idle_target, start );
++         if (ps5_idle_available < ps5_idle_target)
++             ps5_idle_debt = ps5_idle_target - ps5_idle_available;
++         now = ps5_uma_now();
++@@ -4319,9 +4388,29 @@
++     errors = ps5_fault_errors;
++     /* Keep a slow I/O batch off the next heartbeat. A scan can skip
++      * stale or pinned hints without counting them as physical progress. */
++-    moved = ps5_idle_batch( ps5_slow_streak ? 4 :
++-                           (ps5_idle_available < (96u << 20) && ps5_idle_debt >= 16 * host_page_size ? 16 : 8),
++-                           4096, start ) * host_page_size;
+++    if (ps5_cold.keep && !ps5_slow_streak && start >= ps5_cold.backoff &&
+++        ps5_idle_debt >= 16 * host_page_size && (ps5_cold.extra || ps5_small_peak))
+++    {
+++        unsigned int width = ps5_cold.width, n;
+++        if (width > ps5_idle_debt / host_page_size) width = ps5_idle_debt / host_page_size;
+++        n = ps5_idle_batch( width, ps5_cold.keep, start );
+++        moved = n * host_page_size;
+++        now = ps5_uma_now();
+++        if (now <= start || now - start > 12000000 || n < width || ps5_fault_errors != errors)
+++        {
+++            ps5_cold.fast = 0;
+++            if (ps5_cold.width > 16) ps5_cold.width /= 2;
+++        }
+++        else if (ps5_cold.width < 64 && ++ps5_cold.fast >= 2)
+++        {
+++            ps5_cold.fast = 0;
+++            ps5_cold.width *= 2;
+++        }
+++    }
+++    else
+++        moved = ps5_idle_batch( ps5_slow_streak ? 4 :
+++                               (ps5_idle_available < (96u << 20) && ps5_idle_debt >= 16 * host_page_size ? 16 : 8),
+++                               4096, start ) * host_page_size;
++     ps5_idle_debt -= moved < ps5_idle_debt ? moved : ps5_idle_debt;
++     ps5_idle_saved += moved;
++     ++ps5_idle_calls;
++@@ -4335,6 +4424,11 @@
++     now = ps5_uma_now();
++     elapsed = now >= start ? now - start : 0;
++     ps5_pressure_charge( start, now, ps5_idle_available );
+++    /* Keep one batch per heartbeat. Only fast cold batches may use
+++     * the next pulse. Slow I/O and errors retain the full backoff. */
+++    if (ps5_cold.keep && moved >= 16 * host_page_size && now > start &&
+++        elapsed <= 12000000 && !ps5_slow_streak && ps5_fault_errors == errors &&
+++        ps5_pressure_next > now + 4000000) ps5_pressure_next = now + 4000000;
++     if (elapsed > ps5_idle_worst) ps5_idle_worst = elapsed;
++     if (elapsed > 4000000)
++         __atomic_store_n( &ps5_deadline_ns, now + (elapsed > 12000000 ? 64000000 : 32000000),

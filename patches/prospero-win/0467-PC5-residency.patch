@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 04:00:00 +0700
+Subject: [PATCH] PC5: sample live Wine backing and retained private data
+
+Count live records rather than traffic or file length. Capture only from
+the native title callback under VM ownership with a single try of the
+DMEM lock. Report from a one-slot handoff after releasing both locks.
+No mapping scans, I/O, timers or blocking operations in page faults.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -407,6 +407,10 @@
+ }
+ #endif
+ 
++/* VM-owned count. Only completed records have zero length. A failed
++ * spill, a cancelled slot and a failed publication cannot add a zero. */
++static unsigned pc5_live_zeros;
++
+ static int pc5_save_private(void *addr, unsigned kind)
+ {
+     int saved = errno;
+@@ -416,7 +420,8 @@
+ #endif
+     unsigned char *buf = pc5_store_begin((uintptr_t)addr, kind);
+     if (!buf) return -1;
+-    unsigned slot = pc5_record(pc5_store.pending)->first - 1;
++    const struct pc5_page_record *captured = pc5_record(pc5_store.pending);
++    unsigned slot = captured->first - 1;
+     pc5_invalidate_read(slot);
+     if (pc5_batch.active) {
+         /* Anchor at the first actual slot, including partial file tails.
+@@ -447,6 +452,7 @@
+     /* The selected buffer now owns the only live copy. Finish publishes
+      * a packed record, a raw slot or a recoverable HELD record. */
+     pc5_store_finish((uintptr_t)addr, buf);
++    if (!captured->length) ++pc5_live_zeros;
+     if (pc5_store.pending) PRIVATE_TICK(private_errors);
+     PRIVATE_TICK(private_saves);
+     errno = saved;
+@@ -474,8 +480,10 @@
+ 
+ /* Remove a buffered copy only after restoration, or an explicit VM
+  * discard. Never let a slot reused by another page see stale bytes. */
+-static void pc5_drop_private(uintptr_t addr)
+-{
++static void pc5_drop_private(const struct pc5_page_record *record)
++{
++    uintptr_t addr = record->addr;
++    if (!record->length) --pc5_live_zeros;
+     if (pc5_batch.mask || pc5_window.valid) {
+         uint32_t *link = pc5_store_find(addr);
+         if (link && *link) {
+@@ -598,7 +606,7 @@
+         return -1;
+     }
+     PRIVATE_TICK(private_restores);
+-    pc5_drop_private(addr);
++    pc5_drop_private(r);
+     return 0;
+ }
+ 
+@@ -612,7 +620,7 @@
+     }
+     int saved = errno, status = 0;
+     if (restore) status = pc5_restore_private(*link);
+-    else pc5_drop_private(addr);
++    else pc5_drop_private(r);
+     pc5_close_if_idle();
+     errno = saved;
+     return status;
+@@ -634,7 +642,7 @@
+     if (op == 3) return 1;
+     if (op == 4) return r->kind == PC5_KIND_RW;
+     if (op == 2) {
+-        pc5_drop_private(r->addr);
++        pc5_drop_private(r);
+         return 0;
+     }
+     if (r->kind != PC5_KIND_CLOSED) return 0;
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -317,7 +317,12 @@
+ } HeapIndex;
+ static HeapIndex *heap_index;
+ static unsigned heap_block_count, heap_free_id;
++/* The heap has a single writer under its lock. Readers in the VM must
++ * never acquire that lock. Relaxed loads and stores need no locked RMW. */
+ static uint64_t heap_direct_bytes, heap_spilled_bytes;
++static size_t heap_index_bytes;
++#define HEAP_READ(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
++#define HEAP_PUBLISH(x, value) __atomic_store_n(&(x), (value), __ATOMIC_RELAXED)
+ static size_t heap_headroom, heap_spill_cap, heap_free_estimate;
+ static int64_t heap_growth = HEAP_RESYNC;  /* net, since the last reading */
+ 
+@@ -333,7 +338,7 @@
+ 
+ static void *heap_spill(size_t span)
+ {
+-    heap_spilled_bytes += span;
++    HEAP_PUBLISH(heap_spilled_bytes, HEAP_READ(heap_spilled_bytes) + span);
+     return NULL;
+ }
+ 
+@@ -350,7 +355,7 @@
+     }
+     heap_growth += (int64_t)span;
+     if (heap_block_count >= HEAP_SLOTS / 2) return heap_spill(span);
+-    if (heap_free_estimate < span + heap_headroom && heap_spilled_bytes + span <= heap_spill_cap)
++    if (heap_free_estimate < span + heap_headroom && HEAP_READ(heap_spilled_bytes) + span <= heap_spill_cap)
+         return heap_spill(span);
+     if (span / PAGE > UINT32_MAX || allocate(NULL, span, &offset)) return heap_spill(span);
+     if (offset < 0 || (offset & (PAGE - 1)) || (uint64_t)offset / PAGE > UINT32_MAX ||
+@@ -367,7 +372,7 @@
+     for (slot = heap_slot((uintptr_t)at); heap_index->slots[slot]; slot = (slot + 1) & (HEAP_SLOTS - 1)) {}
+     heap_index->slots[slot] = (uint16_t)id;
+     heap_block_count++;
+-    heap_direct_bytes += span;
++    HEAP_PUBLISH(heap_direct_bytes, HEAP_READ(heap_direct_bytes) + span);
+     if (heap_free_estimate != SIZE_MAX) heap_free_estimate = heap_free_estimate > span ? heap_free_estimate - span : 0;
+     return at;
+ }
+@@ -385,7 +390,7 @@
+         unmap(NULL, block->address, span);
+         release(NULL, (int64_t)block->first * PAGE, span);
+         heap_block_count--;
+-        heap_direct_bytes -= span;
++        HEAP_PUBLISH(heap_direct_bytes, HEAP_READ(heap_direct_bytes) - span);
+         if (heap_free_estimate != SIZE_MAX) heap_free_estimate += span;
+         block->pages = heap_free_id;
+         heap_free_id = id;
+@@ -404,7 +409,8 @@
+         return 0;
+     }
+     /* Not ours: spilled, or an anonymous mapping from before direct memory. */
+-    heap_spilled_bytes = heap_spilled_bytes > bytes ? heap_spilled_bytes - bytes : 0;
++    uint64_t spilled = HEAP_READ(heap_spilled_bytes);
++    HEAP_PUBLISH(heap_spilled_bytes, spilled > bytes ? spilled - bytes : 0);
+     return 1;
+ }
+ 
+@@ -441,6 +447,7 @@
+     }
+     heap_index = at;
+     memset(heap_index->slots, 0, sizeof(heap_index->slots));
++    HEAP_PUBLISH(heap_index_bytes, table);
+     heap_headroom = heap_megabytes("WINE_PS5_HEAP_HEADROOM_MB", 256);
+     heap_spill_cap = heap_megabytes("WINE_PS5_HEAP_SPILL_MB", 128);
+     pw_wine_heap_set_backing(&backing);
+@@ -1016,8 +1023,8 @@
+     values[8] = dmem_stats.peak_runs;
+     values[9] = RUNS;
+     values[10] = dmem_stats.table_full;
+-    values[11] = heap_direct_bytes;
+-    values[12] = heap_spilled_bytes;
++    values[11] = HEAP_READ(heap_direct_bytes);
++    values[12] = HEAP_READ(heap_spilled_bytes);
+     values[13] = CACHE_GET(cache_bytes);
+     values[14] = CACHE_GET(cache_misses);
+     values[15] = CACHE_GET(cache_refaults);
+@@ -1061,6 +1068,109 @@
+     uintptr_t address;
+     int protection;
+ } zero_pending;
++
++/* Page ownership at a single VM sampling point. Caller-backed aliases
++ * and flexible allocations are not included in the direct total. The
++ * heap's direct count comes from its independent owner. Heap spill is
++ * the old best-effort estimate and is intentionally not summed. */
++struct pc5_residency {
++    uint64_t direct, file, inflight, heap, index, spill, reserve, pending;
++    uint64_t cells, store;
++    unsigned saved, disk, packed, zero, staged, held;
++};
++static struct pc5_residency pc5_usage;
++static unsigned pc5_usage_ready;
++
++static void pc5_usage_dmem(PwWineDmemStats *stats)
++{
++    pc5_usage.direct = stats->backed_bytes;
++    pc5_usage.reserve = (uint64_t)CACHE_GET(fault_bank.count) * PAGE;
++    pc5_usage.pending = zero_pending.bytes;
++}
++
++/* The native pulse owns virtual_mutex. The private store is already
++ * quiescent or has a sealed writer. The DMEM lock is never waited on.
++ * A busy consumer simply skips a sample. */
++static void pc5_usage_sample_at(uint64_t now)
++{
++    static uint64_t last;
++    if (!now || (last && (now < last || now - last < UINT64_C(5000000000))) ||
++        state <= 0 || __atomic_load_n(&pc5_usage_ready, __ATOMIC_ACQUIRE)) return;
++    if (pc5_store.pending && pc5_record(pc5_store.pending)->length != PC5_STORE_HELD) return;
++    if (!pw_wine_dmem_try_service(&dmem, pc5_usage_dmem)) return;
++
++    struct pc5_residency *u = &pc5_usage;
++    u->inflight = 0;
++    /* cache_bytes includes parked and retired file blocks. A single
++     * pending read may have several waiters, all sharing one alias. */
++    if (file_inflight) {
++        for (unsigned i = 0; i < file_gates; ++i) {
++            const struct file_request *r = &file_requests[i];
++            if (r->refs && !r->published) u->inflight += r->load.bytes;
++        }
++    }
++    u->file = CACHE_GET(cache_bytes) + u->inflight;
++    u->heap = HEAP_READ(heap_direct_bytes);
++    u->index = HEAP_READ(heap_index_bytes);
++    u->spill = HEAP_READ(heap_spilled_bytes);
++    u->saved = pc5_store.active;
++    u->zero = pc5_live_zeros;
++    u->held = !!pc5_store.pending;
++    u->staged = __builtin_popcountll(pc5_batch.mask);
++    /* Slots retired during an unlocked write are still reserved but
++     * no longer represent a live page. A short write leaves the live
++     * mask authoritative in RAM, including its successfully written prefix. */
++    unsigned pinned = __builtin_popcountll(pc5_batch.writing & ~pc5_batch.mask);
++    if (pc5_store.disk.used < pinned + u->held + u->staged) return;
++    unsigned raw = pc5_store.disk.used - pinned;
++    if (u->saved < raw + u->zero) return;
++    u->disk = raw - u->held - u->staged;
++    u->packed = u->saved - raw - u->zero;
++    u->cells = (uint64_t)pc5_store.ram.used * PC5_STORE_CELL;
++    u->store = sizeof(pc5_store) + sizeof(pc5_batch) + sizeof(pc5_read_pages) +
++               (uint64_t)pc5_store.bank_count * PC5_STORE_BANK * sizeof(struct pc5_page_record);
++    last = now;
++    __atomic_store_n(&pc5_usage_ready, 1, __ATOMIC_RELEASE);
++}
++
++void __wine_ps5_usage_sample(void);
++void __wine_ps5_usage_sample(void)
++{
++    int saved = errno;
++    pc5_usage_sample_at(pc5_io_stamp());
++    errno = saved;
++}
++
++/* One reader copies the completed snapshot. Do not call stdio under
++ * virtual_mutex or retain a reference into the mutable page tables.
++ * Relief subtracts the live payload. Net charges all reserved store
++ * memory instead, including the cells, staging and dynamic record banks.
++ * This is an accounting estimate, independent of SSD filesystem caching. */
++void __wine_ps5_usage_report(void);
++void __wine_ps5_usage_report(void)
++{
++    unsigned ready = 1;
++    if (!__atomic_compare_exchange_n(&pc5_usage_ready, &ready, 2, 0,
++                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
++    struct pc5_residency u = pc5_usage;
++    __atomic_store_n(&pc5_usage_ready, 0, __ATOMIC_RELEASE);
++    uint64_t owned = u.direct + u.file + u.heap + u.index + u.reserve + u.pending;
++    uint64_t saved = (uint64_t)u.saved * PAGE;
++    uint64_t payload = u.cells + (uint64_t)(u.staged + u.held) * PAGE;
++    int64_t net = (int64_t)saved - (int64_t)u.store;
++    int saved_errno = errno;
++#define PC5_KIB(x) ((unsigned long long)((x) >> 10))
++    fprintf(stderr, "wine-ps5: residency direct_kib=%llu file_kib=%llu inflight_kib=%llu heap_kib=%llu"
++            " heap_index_kib=%llu heap_spill_kib=%llu reserve_kib=%llu pending_kib=%llu owned_kib=%llu"
++            " saved_pages=%u disk_pages=%u packed_pages=%u zero_pages=%u staged_pages=%u held_pages=%u"
++            " cells_kib=%llu store_kib=%llu relief_kib=%llu net_kib=%lld\n",
++            PC5_KIB(u.direct), PC5_KIB(u.file), PC5_KIB(u.inflight), PC5_KIB(u.heap),
++            PC5_KIB(u.index), PC5_KIB(u.spill), PC5_KIB(u.reserve), PC5_KIB(u.pending), PC5_KIB(owned),
++            u.saved, u.disk, u.packed, u.zero, u.staged, u.held, PC5_KIB(u.cells), PC5_KIB(u.store),
++            PC5_KIB(saved - payload), (long long)(net / 1024));
++#undef PC5_KIB
++    errno = saved_errno;
++}
+ 
+ static int zero_cleanup(PwWineDmemStats *stats)
+ {

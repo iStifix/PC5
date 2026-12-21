@@ -325,6 +325,7 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-s
 "$out/test_wine_zero_commit"
 python3 -B tests/test_wine_empty_pool.py "$PW"
 python3 -B tests/test_wine_heap_index.py "$PW"
+python3 -B tests/test_wine_residency.py "$PW"
 if [[ -f "$B/PS5_PayloadSDK/platform/tests/host_kernel.c" ]]; then
     python3 -B tests/test_vulkan_heap_step.py "$PW" "$B/PS5_PayloadSDK"
 fi

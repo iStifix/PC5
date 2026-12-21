@@ -17,7 +17,7 @@ typedef uint64_t ULONG64;
 typedef unsigned char BYTE;
 enum { FALSE, TRUE, VPROT_READ = 1, VPROT_WRITE = 2, VPROT_GUARD = 16, VPROT_COMMITTED = 32,
        host_page_size = 16384, host_page_mask = 16383, PAGES = 128, LENGTH = PAGES * host_page_size,
-       MODEL_PAGES = 112 * 1024 };
+       MODEL_PAGES = 176 * 1024 };
 #define DECLSPEC_EXPORT
 #define ROUND_ADDR(p,mask) ((char *)((uintptr_t)(p) & ~(uintptr_t)(mask)))
 /* Span a real protection-cache leaf boundary (one GiB at 16 KiB/page).
@@ -217,9 +217,26 @@ int __wine_ps5_batch_end(void)
     }
     return batch_error ? -1 : 0;
 }
+static unsigned sleeps, finish_after;
+static int model_sleep(unsigned us);
+#define usleep model_sleep
 #define clock_gettime test_clock
 #include "zero.inc"
 #undef clock_gettime
+#undef usleep
+
+static int model_sleep(unsigned us)
+{
+    assert(!pthread_mutex_trylock(&virtual_mutex));
+    assert(ps5_joiner && ps5_foreground && ps5_owner && us == 1000);
+    model_clock += 1000ull * us;
+    if (++sleeps == finish_after) {
+        ps5_owner = 0;
+        ps5_foreground = 0;
+    }
+    assert(!pthread_mutex_unlock(&virtual_mutex));
+    return 0;
+}
 
 static unsigned unlocked_batches, idle_batches;
 int __wine_ps5_batch_gpu(void (*release)(void), void (*acquire)(void))
@@ -239,7 +256,7 @@ int __wine_ps5_batch_gpu(void (*release)(void), void (*acquire)(void))
 int __wine_ps5_zero_commit(void *p, size_t n)
 {
     unsigned i = index_for(p), pages = n / host_page_size;
-    assert(pages && pages <= 16 && i + pages <= PAGES && !(n & host_page_mask));
+    assert(pages && pages <= 16 && i + pages <= model_len / host_page_size && !(n & host_page_mask));
     ++attempts;
     if (!budget && pages == 1 && flex_pages) {
         --flex_pages;
@@ -381,6 +398,111 @@ static void test_shared_pool_bursts(struct file_view *view)
         assert(ps5_out == ps5_in && !budget);
     }
     puts("Wine shared pool model: 892, 1024, 1280 and 1536 MiB requests, pinned spans and reverse refaults passed");
+}
+
+/* Compare the former fixed 16-page fault path and actual adaptive
+ * publisher under identical access patterns. Payloads are modeled. */
+static void test_sparse_commit_streams(void)
+{
+    const SIZE_T p = host_page_size;
+    unsigned old_budget = budget, initial = attempts;
+    assert(model_len == MODEL_PAGES * p);
+    memset(live, 0, sizeof(live));
+    memset(ps5_stream_next, 0, sizeof(ps5_stream_next));
+    host_prot_record(start, model_len, PS5_ZERO_PENDING);
+    set_page_vprot(start, model_len, PS5_ZERO_RW);
+    ps5_zero_level = 1;
+    ps5_touch_pages = max_pages = 16;
+    ps5_touch_left = 0;
+    ps5_head = ps5_depth = 0;
+    budget = MODEL_PAGES;
+    for (unsigned i = 0; i < MODEL_PAGES; i += 16)
+        assert(!ps5_zero_fill(start + i * p, 16 * p));
+    assert(!budget && attempts - initial == MODEL_PAGES / 16);
+    memset(live, 0, sizeof(live));
+    host_prot_record(start, model_len, PS5_ZERO_PENDING);
+    ps5_head = ps5_depth = 0;
+    budget = MODEL_PAGES;
+    initial = attempts;
+    for (unsigned i = 0; i < MODEL_PAGES; i += 16) {
+        assert(!ps5_fault_fill(start + i * p, 16 * p));
+        assert(live[i] && !live[i+1]);
+        contents[i] = 83;
+    }
+    assert(attempts - initial == MODEL_PAGES / 16);
+    assert(budget == MODEL_PAGES * 15 / 16 && budget * p == (2640ull << 20));
+    /* Pin all requested pages. Existing data survives. */
+    assert(ps5_prepare_io(start, 32 * p));
+    assert(contents[0] == 83 && contents[16] == 83 && live[31]);
+    memset(live, 0, sizeof(live));
+    memset(ps5_stream_next, 0, sizeof(ps5_stream_next));
+    host_prot_record(start, model_len, PS5_ZERO_PENDING);
+    budget = MODEL_PAGES;
+    initial = attempts;
+    for (unsigned i = 0; i < MODEL_PAGES; ++i)
+        if (!live[i]) assert(!ps5_fault_fill(start + i * p, (MODEL_PAGES - i) * p));
+    assert(!budget && attempts - initial == MODEL_PAGES / 16 + 1);
+    printf("Sparse first touch: 176 MiB backed of 2816 MiB, dense %u publications for %u pages\n",
+           attempts - initial, MODEL_PAGES);
+    ps5_head = ps5_depth = 0;
+    budget = old_budget;
+}
+
+static void test_cold_controller(void)
+{
+    const SIZE_T mib = 1u << 20, p = host_page_size;
+    const ULONG64 old_fill = zero_filled;
+    const unsigned old_budget = budget;
+    ps5_out = ps5_in = ps5_next_feedback = ps5_next_restore = 0;
+    ps5_head = ps5_depth = ps5_recent_count = ps5_recent_head = 0;
+    ps5_deadline_ns = ps5_pressure_next = ps5_check_ns = ps5_idle_debt = 0;
+    ps5_backoff_ns = ps5_fault_errors = ps5_peak_gpu = ps5_slow_streak = 0;
+    ps5_idle_misses = 0;
+    budget = 0;
+    model_clock = 2000000000000ULL;
+    batch_ns = 3000000;
+    memset(&ps5_cold, 0, sizeof(ps5_cold));
+    memset(ps5_private_regions, 0xff, sizeof(ps5_private_regions));
+    for (unsigned i = 0; i < MODEL_PAGES; ++i) {
+        assert(live[i] && !was_saved[i]);
+        contents[i] = (unsigned char)(i ^ 91);
+        ps5_queue_page(start + i * p);
+    }
+    assert(ps5_prepare_io(start + 12 * p, 1024 * p));
+    __wine_ps5_private_pulse();
+    /* Only the model clock advances. CPU traffic replaces an equally
+     * sized old allocation. GPU growth consumes half of each release. */
+    for (unsigned i = 0; i < 1800; ++i) {
+        ULONG64 before = ps5_out;
+        model_clock += 17000000;
+        free_pool = 32 * mib + budget * p / 2;
+        if (!(i % 12)) zero_filled += 24 * mib;
+        __wine_ps5_private_pulse();
+        assert(ps5_out - before <= 64 && !ps5_fault_errors && !ps5_urgent_out);
+    }
+    assert(ps5_out == budget && ps5_out * p >= 1024 * mib && ps5_cold.width == 64);
+    printf("Cold controller: %llu MiB in model, %zu MiB physical free after competing growth\n",
+           (unsigned long long)(ps5_out * p / mib), free_pool / mib);
+    for (unsigned i = 12; i < 1036; ++i) assert(live[i] && !was_saved[i]);
+    for (unsigned i = MODEL_PAGES - 16384; i < MODEL_PAGES; ++i) assert(live[i]);
+    assert(ps5_zero_prepare(start, model_len) && ps5_in == ps5_out && !budget);
+    for (unsigned i = 0; i < MODEL_PAGES; ++i)
+        assert(live[i] && contents[i] == (unsigned char)(i ^ 91));
+    model_clock += 300000000;
+    ps5_cold_sample(model_clock);
+    assert(ps5_cold_target(12ull << 30, 16 * mib, model_clock) == 16 * mib && !ps5_cold.keep);
+    assert(ps5_cold.backoff > model_clock);
+    model_clock += 5000000000ULL;
+    ps5_cold_sample(model_clock);
+    assert(!ps5_cold.extra);
+    memset(&ps5_cold, 0, sizeof(ps5_cold));
+    zero_filled = old_fill;
+    budget = old_budget;
+    ps5_out = ps5_in = ps5_next_feedback = ps5_next_restore = 0;
+    ps5_head = ps5_depth = ps5_recent_count = ps5_recent_head = 0;
+    ps5_deadline_ns = ps5_pressure_next = ps5_check_ns = ps5_idle_debt = 0;
+    model_clock = batch_ns = ps5_gpu_seen = 0;
+    free_pool = 10ull << 30;
 }
 
 /* Replay the R84 quiet interval without explicit CPU commit calls.
@@ -673,6 +795,30 @@ static void test_uma_accounting(void)
     largest_extent = ~(SIZE_T)0;
     model_clock = 0;
     puts("Wine shared pool counted clean releases, 50 spare pages and concurrent CPU publications");
+}
+
+static void test_concurrent_leader(void)
+{
+    const SIZE_T mib = 1u << 20;
+    model_clock = 19800000000ULL;
+    ps5_owner = model_clock - 40000000;
+    ps5_foreground = 1;
+    finish_after = 122;
+    sleeps = 0;
+    free_pool = 72 * mib;
+    assert(__wine_ps5_gpu_recover(64 * mib));
+    assert(sleeps == finish_after && !ps5_joiner && !ps5_foreground && !ps5_owner);
+    ps5_owner = model_clock;
+    ps5_foreground = 1;
+    finish_after = sleeps = 0;
+    unsigned old = recount_calls;
+    assert(!__wine_ps5_gpu_recover(48 * mib) && sleeps == 192);
+    assert(recount_calls == old && !ps5_joiner && ps5_foreground && ps5_owner);
+    ps5_joiner = 1;
+    assert(!__wine_ps5_gpu_recover(64 * mib) && sleeps == 192 && ps5_joiner);
+    ps5_foreground = ps5_joiner = ps5_owner = model_clock = 0;
+    free_pool = 10ull << 30;
+    puts("Wine concurrent leader: 48/64 MiB handoff, unlocked waiting and stopped producer passed");
 }
 
 static void test_recovery_after_stale_hints(void)
@@ -1342,9 +1488,12 @@ int main(void)
     assert(ps5_cooldown == cool - page);
     test_fault_replacement();
     test_shared_pool_bursts(&view);
+    test_sparse_commit_streams();
+    test_cold_controller();
     test_refault_isolation();
     test_verified_recovery();
     test_uma_accounting();
+    test_concurrent_leader();
     test_recovery_after_stale_hints();
     test_empty_pool_recovery();
     test_recovery_progress_deadline();

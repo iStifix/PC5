@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: give a competing GPU refusal one bounded handoff
+
+Let one competing refusal remeasure after an active writer completes.
+Keep the original absolute recovery ceiling. Never follow a second writer,
+wait from a page fault, or count another request as physical headroom.
+---
+diff --git a/wine/patches/1260-pc5-recovery-handoff.patch b/wine/patches/1260-pc5-recovery-handoff.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1260-pc5-recovery-handoff.patch
+@@ -0,0 +1,141 @@
++Subject: [PATCH] ntdll: give a competing GPU refusal one bounded handoff
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3911,6 +3911,11 @@
++ static ULONG64 ps5_uma_now(void);
++ static ULONG64 ps5_age_yields;
++ static int ps5_closing, ps5_foreground, ps5_pulse_io;
+++/* Only a GPU budget or recovery publishes this generation. Faults
+++ * never join. A refusal may follow one active producer, without any
+++ * VM, allocator or graphics driver lock held by the waiting caller. */
+++static ULONG64 ps5_owner;
+++static unsigned int ps5_joiner;
++ static unsigned int ps5_touch_pages = 16, ps5_touch_left;
++ enum { PS5_CAPTURE_LOCKED, PS5_CAPTURE_GPU, PS5_CAPTURE_IDLE };
++ static pthread_mutex_t ps5_pulse_gate = PTHREAD_MUTEX_INITIALIZER;
++@@ -4655,6 +4660,7 @@
++     if (free_bytes >= bytes && (ps5_cooldown || ps5_uma_now() < ps5_backoff_ns)) goto done;
++     if (ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns) goto done;
++     ps5_foreground = 1;
+++    __atomic_store_n( &ps5_owner, (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec, __ATOMIC_RELEASE );
++     goal = target - free_bytes;
++     hot_before = ps5_urgent_out;
++     restored = ps5_in;
++@@ -4688,6 +4694,7 @@
++     }
++     hot_before = ps5_urgent_out - hot_before;
++     ps5_foreground = 0;
+++    __atomic_store_n( &ps5_owner, 0, __ATOMIC_RELEASE );
++     ps5_goal = 0;
++     ps5_refault_feedback();
++     if (reclaimed) ps5_pressure_next = ps5_uma_now() + 32000000;
++@@ -4732,7 +4739,7 @@
++  * The normal 512-query sample is a lower bound on a heavily fragmented
++  * pool. Do not add it to the bytes from a failed allocation.
++  *
++- * One leader, no waits for a competing recovery, no GPU calls under
+++ * One leader, one bounded handoff on an actual refusal, no GPU calls under
++  * virtual_mutex. Advance by actual clean releases and eligible private
++  * pages only. A final native query decides whether to retry. */
++ DECLSPEC_EXPORT int __wine_ps5_gpu_recover( SIZE_T bytes )
++@@ -4752,6 +4759,7 @@
++     SIZE_T base, checkpoint = 0, probe_stride;
++     unsigned int scanned = 0, reports_left, scan_limit, checks = 0, skipped = 0;
++     unsigned int blocked = 0;
+++    ULONG64 joined = 0;
++     static unsigned int skips;
++     int saved = errno, retry = 0;
++     if (!bytes || bytes > ((ULONG64)1 << 36) || !server_private_ready() ||
++@@ -4759,6 +4767,34 @@
++     start = ps5_uma_now();
++     if (!start) goto done;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++    if (ps5_foreground && !ps5_walking && !ps5_joiner)
+++    {
+++        ULONG64 owner = __atomic_load_n( &ps5_owner, __ATOMIC_ACQUIRE );
+++        if (owner && owner <= start && start - owner < 1500000000)
+++        {
+++            unsigned int polls;
+++            ps5_joiner = 1;
+++            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++            /* No scheduling or waiter object in the success path.
+++             * Do not follow a second owner, or extend a stalled producer. */
+++            for (polls = 0; polls < 192; ++polls)
+++            {
+++                if (__atomic_load_n( &ps5_owner, __ATOMIC_ACQUIRE ) != owner ||
+++                    __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
+++                now = ps5_uma_now();
+++                if (now < start || now - start >= 192000000) break;
+++                usleep( 1000 );
+++            }
+++            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+++            ps5_joiner = 0;
+++            now = ps5_uma_now();
+++            if (now < start || now - start >= 1500000000 || ps5_foreground || ps5_walking ||
+++                __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) { blocked = 4; goto unlock; }
+++            joined = now - start;
+++            allowance += joined;
+++            if (allowance > 1500000000) allowance = 1500000000;
+++        }
+++    }
++     if (ps5_walking || ps5_foreground) { blocked = 1; goto unlock; }
++     if (start < retry_after && retry_bytes == bytes && retry_out == ps5_out)
++     {
++@@ -4772,11 +4808,12 @@
++     before = __wine_ps5_pool_recount( target, &pool, &extent );
++     if (!pool || bytes >= pool) { blocked = 3; goto unlock; }
++     ps5_foreground = 1;
+++    __atomic_store_n( &ps5_owner, start + joined, __ATOMIC_RELEASE );
++     high = before;
++     first_zero = zero_filled;
++     first_in = ps5_in;
++     first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED );
++-    measured = start;
+++    measured = start + joined;
++     hot = ps5_urgent_out;
++     errors = ps5_fault_errors;
++     restored = ps5_in;
++@@ -4785,7 +4822,7 @@
++      * extent exists. After a refusal with sufficient aggregate space,
++      * make a small amount of fresh backing available in useful ranges.
++      * Avoid charging the full request or repeating unchanged placement. */
++-    if (before >= bytes && extent < bytes) target = before + margin;
+++    if (!joined && before >= bytes && extent < bytes) target = before + margin;
++     if (before < target) clean = __wine_ps5_file_emergency( target - before );
++     /* These FIFOs contain hints, not a count of eligible pages. A single
++      * abandoned range can occupy tens of thousands of consecutive slots.
++@@ -4864,7 +4901,7 @@
++             ps5_depth > 512 && scanned < scan_limit && now >= measured &&
++             now - start < 1500000000))
++         {
++-            retry = clean || moved || before < bytes;
+++            retry = clean || moved || before < bytes || joined;
++             if (!retry) stop = 4;
++             break;
++         }
++@@ -4929,6 +4966,7 @@
++         ps5_touch_left = 32;
++     }
++     ps5_foreground = 0;
+++    __atomic_store_n( &ps5_owner, 0, __ATOMIC_RELEASE );
++     ps5_check_ns = ps5_idle_debt = 0;
++     ps5_refault_feedback();
++     if (now && (clean || moved)) ps5_pressure_next = now + 32000000;
++@@ -4945,13 +4983,13 @@
++     first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) - first_exchange;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (reports_left)
++-        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u\n",
+++        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu\n",
++                  (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
++                  (size_t)after, (size_t)extent, scanned, retry,
++                  (unsigned long long)(now >= start ? (now - start) / 1000 : 0), checks, !!pool,
++                  extensions, wide, (unsigned long long)(allowance / 1000), dips, stop,
++                  (size_t)high, (size_t)target, (unsigned long long)first_zero,
++-                 (unsigned long long)first_in, first_exchange );
+++                 (unsigned long long)first_in, first_exchange, (unsigned long long)(joined / 1000) );
++     goto done;
++ unlock:
++     reports_left = skips < 16;
