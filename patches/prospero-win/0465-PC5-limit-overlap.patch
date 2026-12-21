@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: bound direct writes while the idle writer owns staging
+
+Skip speculative growth during an active write. Limit a competing
+mandatory save to a single page before returning the VM lock.
+---
+diff --git a/wine/patches/1256-pc5-limit-overlap.patch b/wine/patches/1256-pc5-limit-overlap.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1256-pc5-limit-overlap.patch
+@@ -0,0 +1,26 @@
++Subject: [PATCH] ntdll: bound direct writes while the idle writer owns staging
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3927,6 +3927,11 @@
++     BOOL opened = FALSE;
++     *examined = 0;
++     if (ps5_walking) return 0;
+++    /* Only one immutable bank exists. If the idle writer is still
+++     * outside the VM, a competing mandatory save goes directly to disk.
+++     * Yield after one page so the owner can rejoin and retire its bank
+++     * before the next group. Never issue a whole unbatched cluster. */
+++    if (ps5_pulse_io && pages > 1) pages = 1;
++     ps5_walking = 1;
++     while (taken < pages && *examined < 8 * PS5_CLUSTER &&
++            (ps5_depth > keep || (urgent && ps5_recent_count > PS5_HOT_KEEP)))
++@@ -4437,7 +4442,7 @@
++     target = ps5_working_target( pool, bytes );
++     ps5_check_ns = 0;
++     ps5_idle_debt = 0;
++-    if (ps5_foreground) goto done;
+++    if (ps5_foreground || (ps5_pulse_io && free_bytes >= bytes)) goto done;
++     /* Small allocations that fit must not pay for a historical peak.
++      * Budget surplus in the title loop, separate from the allocation. */
++     if (free_bytes >= bytes + pool / 192) goto done;

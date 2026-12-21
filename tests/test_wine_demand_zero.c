@@ -994,6 +994,14 @@ static void test_capture_budget(void)
     assert(!pthread_mutex_unlock(&virtual_mutex));
     assert(!pthread_mutex_unlock(&ps5_pulse_gate));
     assert(ps5_zero_prepare(start, 2 * (SIZE_T)host_page_size));
+    ps5_head = ps5_depth = 0;
+    host_prot_record(start, 8 * (SIZE_T)host_page_size, PS5_ZERO_READY);
+    for (unsigned i = 0; i < 8; ++i) ps5_queue_page(start + i * (SIZE_T)host_page_size);
+    ps5_pulse_io = 1;
+    assert(ps5_take_batch(8, 0, &scanned, TRUE) == 1 && scanned == 1);
+    ps5_pulse_io = 0;
+    assert(ps5_take_batch(8, 0, &scanned, TRUE) == 7);
+    assert(ps5_zero_prepare(start, 8 * (SIZE_T)host_page_size));
     model_clock = 0;
     puts("Wine slow batch stopped between captures and preserved mandatory progress");
 }
