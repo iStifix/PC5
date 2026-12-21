@@ -54,7 +54,8 @@ GAUGES = {
     "timeline": ("created", "freed", "errors"),
     "pthread": ("attempts", "active", "attr_bad", "create_bad", "joins", "join_bad", "join_rc", "aborts", "abort_status"),
     "host_heap": ("mapped_kib", "peak_kib", "segments", "fallbacks", "extent", "pressure", "trims", "retries",
-                  "upload_retired_kib", "gs_retired_kib"),
+                  "upload_retired_kib", "gs_retired_kib", "arenas", "cmd_drop", "cmd_trim",
+                  "shader_fit", "shader_fit_kib", "shader_grow"),
     "pthread_failure": ("stage", "rc", "active"),
     "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib",
              "reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
@@ -64,7 +65,7 @@ GAUGES = {
     "direct": ("direct_free_mib", "largest_free_mib"),
     "swap_io": ("pread_max_us", "pwrite_max_us", "batch_max_us", "batch_max_write_us", "batch_max_pages",
                 "batch_max_calls", "batch_last_us", "batch_last_write_us", "unlocked_runs",
-                "unlocked_pages", "unlocked_retired"),
+                "unlocked_pages", "unlocked_retired", "batch_split", "disk_high", "disk_holes"),
     "cache": ("resident_kib", "worst_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
@@ -491,7 +492,11 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                     entry.update({k: data[k] for k in ("checks", "valid", "extensions", "wide", "limit_us", "dips",
                                                         "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages")
                                   if k in data})
+                if tag in ("page_tail", "split refused"):
+                    entry.update({k: data[k] for k in ("races", "reprobes", "shrinks", "stale") if k in data})
                 if tag == "split refused":
+                    entry.update({k: data[k] for k in ("stage", "last_align", "last_extent", "last_request", "last_skip")
+                                  if k in data})
                     # The old driver reported only the direct part. A flexible tail
                     # may already have completed the mapping before the reserve check.
                     entry["direct_gap"] = max(0, data["bytes"] - data["direct"])

@@ -251,13 +251,16 @@ class Probe(unittest.TestCase):
         self.assertNotIn("swap_batches", result["deltas"])
         cost = (" batch_count={} batch_us={} batch_pwrite_us={} batch_max_us=84000 batch_max_write_us=72000"
                 " batch_max_calls=2 batch_max_pages=4 batch_last_us=2000 batch_last_write_us=0"
-                " unlocked_runs=20 unlocked_pages=349 unlocked_retired=11")
+                " unlocked_runs=20 unlocked_pages=349 unlocked_retired=11 batch_split=12 disk_high=2097152 disk_holes=4589")
         first = io.format(3) + cost.format(10, 3000, 1000)
         second = io.format(4) + cost.format(12, 89000, 73000)
         result = summarize(first, second)
         self.assertEqual(result["last"]["swap_io"]["batch_max_write_us"], 72000)
         self.assertEqual(result["last"]["swap_io"]["batch_last_write_us"], 0)
         self.assertEqual(result["last"]["swap_io"]["unlocked_retired"], 11)
+        self.assertEqual(result["last"]["swap_io"]["batch_split"], 12)
+        self.assertEqual(result["last"]["swap_io"]["disk_high"], 2097152)
+        self.assertEqual(result["last"]["swap_io"]["disk_holes"], 4589)
         self.assertEqual(result["deltas"]["swap_batches"]["other_us"], 14000)
         self.assertEqual(result["deltas"]["swap_batches"]["mean_us"], 43000)
         self.assertTrue(summarize(second, first)["deltas"]["swap_batches"]["reset"])
@@ -306,22 +309,32 @@ class Probe(unittest.TestCase):
 
     def test_mixed_reserve(self):
         report = summarize(
-            "radv/ps5: host_heap mapped_kib=524288 upload_retired_kib=1024 gs_retired_kib=65536",
+            "radv/ps5: host_heap mapped_kib=524288 upload_retired_kib=1024 gs_retired_kib=65536 "
+            "arenas=8 cmd_drop=77 cmd_trim=22 shader_fit=7 shader_fit_kib=64 shader_grow=8",
             "radv/ps5: page_tail bytes=8388608 blocks=2 page_level=0 skipped=0 reserve_failed=1 failed=1 "
-            "rc=0x8002000c us=1364 first_align=65536 plan=2 fit=7372800 direct=1015808 flex=7372800 reserve_need=524288",
+            "rc=0x8002000c us=1364 first_align=65536 plan=2 fit=7372800 direct=1015808 flex=7372800 reserve_need=524288 "
+            "races=9 reprobes=8 shrinks=3 stale=2",
             "radv/ps5: split refused bytes=8388608 direct=1015808 blocks=2 map_failed=0 align=2097152 "
-            "first=360448 rc=0x8002000c metadata=0 small=1015808 timeout=0 capacity=32 require_direct=0 flex=7372800",
+            "first=360448 rc=0x8002000c metadata=0 small=1015808 timeout=0 capacity=32 require_direct=0 flex=7372800 "
+            "stage=6 last_align=16384 last_extent=65536 last_request=65536 last_skip=1 races=9 reprobes=8 shrinks=3 stale=2",
             "wine-ps5: UMA placement bytes=8388608 direct=1540096 type=3",
             "wine-ps5: UMA recover bytes=1540096 before=1409024 clean=0 private=2097152 hot=0 "
             "after=2473984 largest=753664 scanned=1679 retry=1 us=43384 checks=2 valid=1 dips=1 "
             "stop=0 peak=2473984 goal=3637248 cpu_zero=212992 cpu_restore=81 exchange_pages=80")
         self.assertEqual(report["page_tails"][0]["reserve_need"], 524288)
+        self.assertEqual(report["page_tails"][0]["reprobes"], 8)
+        self.assertEqual(report["refused"][0]["stage"], 6)
+        self.assertEqual(report["refused"][0]["last_request"], 65536)
+        self.assertEqual(report["refused"][0]["shrinks"], 3)
         self.assertEqual(report["refused"][0]["shortfall"], 0)
         self.assertEqual(report["refused"][0]["direct_gap"], 7372800)
         self.assertEqual(report["last"]["UMA placement"]["direct"], 1540096)
         self.assertEqual(report["recovery"][0]["dips"], 1)
         self.assertEqual(report["recovery"][0]["exchange_pages"], 80)
         self.assertEqual(report["last"]["host_heap"]["gs_retired_kib"], 65536)
+        self.assertEqual(report["last"]["host_heap"]["arenas"], 8)
+        self.assertEqual(report["last"]["host_heap"]["shader_fit_kib"], 64)
+        self.assertEqual(report["last"]["host_heap"]["cmd_drop"], 77)
 
     def test_window(self):
         line = "radv/ps5: window32=1 stage={} bytes=16793600 direct={} blocks=5 align=2097152 " \
