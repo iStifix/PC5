@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 00:30:00 +0700
+Subject: [PATCH] PC5: keep batch writes contiguous as the swap store fragments
+
+Index unaligned free runs across group boundaries. Use a bounded
+working-set allowance for skipping isolated holes, even after the
+old fixed limit is reached. Preserve the 4 GiB limit, pinning,
+single-page reuse, cancellation and failed I/O ownership.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -42,6 +42,7 @@
+     struct pc5_disk_index any, full;
+ #ifdef PC5_BATCHED_DISK
+     struct pc5_disk_index pair; /* Start of two adjacent empty groups. */
++    struct pc5_disk_index runs[5]; /* Unaligned runs of 2, 4, 8, 16 and 32. */
+ #endif
+ };
+ _Static_assert(PC5_STORE_DISK == 32 * 64 * 128, "disk index capacity");
+@@ -81,24 +82,77 @@
+ #endif
+ }
+ 
++#ifdef PC5_BATCHED_DISK
++/* A bit in level k denotes a group with a free run of 2^(k+1)
++ * starting in that group. Only this group and its left neighbour
++ * can change. Slots never issued are absent from free[], and so are
++ * retired slots pinned by an unlocked write. */
++static inline uint64_t pc5_disk_window(const struct pc5_disk_list *list, unsigned group)
++{
++    uint64_t mask = list->free[group];
++    if (group + 1 < PC5_STORE_DISK / 32) mask |= (uint64_t)list->free[group + 1] << 32;
++    return mask;
++}
++
++static inline void pc5_disk_runs(struct pc5_disk_list *list, unsigned group)
++{
++    uint64_t mask = pc5_disk_window(list, group);
++    for (unsigned i = 0; i < 5; ++i) {
++        struct pc5_disk_index *map = &list->runs[i];
++        mask &= mask >> (1u << i);
++        int before = (map->bits[group >> 6] >> (group & 63)) & 1;
++        int after = (uint32_t)mask != 0;
++        if (before == after) {
++            if (!after) break;
++        } else pc5_disk_mark(map, group, after);
++    }
++}
++
++static inline void pc5_disk_refresh(struct pc5_disk_list *list, unsigned group)
++{
++    pc5_disk_runs(list, group);
++    if (group && (list->free[group - 1] & (UINT32_C(1) << 31))) pc5_disk_runs(list, group - 1);
++}
++
++static inline unsigned pc5_disk_run(const struct pc5_disk_list *list, unsigned first, uint32_t *bit)
++{
++    for (unsigned level = first; level; --level) {
++        unsigned group = pc5_disk_pick(&list->runs[level - 1]);
++        if (group == PC5_STORE_DISK / 32) continue;
++        uint64_t mask = pc5_disk_window(list, group);
++        for (unsigned i = 0; i < level; ++i) mask &= mask >> (1u << i);
++        *bit = (uint32_t)mask & (0u - (uint32_t)mask);
++        return group;
++    }
++    return PC5_STORE_DISK / 32;
++}
++#endif
++
+ static inline void pc5_disk_put(struct pc5_disk_list *list, unsigned id)
+ {
+     unsigned group = (id - 1) >> 5;
+     if (!list->free[group]) pc5_disk_mark(&list->any, group, 1);
+     list->free[group] |= UINT32_C(1) << ((id - 1) & 31);
+     if (list->free[group] == UINT32_MAX) pc5_disk_full(list, group, 1);
++#ifdef PC5_BATCHED_DISK
++    pc5_disk_refresh(list, group);
++#endif
+     list->hint = id;
+     --list->used;
+ }
+ 
+ #ifdef PC5_BATCHED_DISK
+-/* Stop growing when scattered holes reach 1/64 of the 4 GiB store.
+- * Ordinary releases may create more holes, but cannot grow the file. */
+-enum { PC5_DISK_GAP_LIMIT = PC5_STORE_DISK / 64 };
++/* Scattered slots are available to ordinary writes immediately. Permit
++ * a batch to bypass up to 64 MiB plus one quarter of the live set,
++ * capped at 512 MiB. Releases may create more holes but never grow the
++ * file. A contiguous group takes priority over any such extension. */
++enum { PC5_DISK_GAP_LIMIT = PC5_STORE_DISK / 64, PC5_DISK_GAP_MAX = PC5_STORE_DISK / 8 };
+ 
+ static inline int pc5_disk_can_extend(const struct pc5_disk_list *list)
+ {
+-    return list->high < PC5_STORE_DISK && list->high - list->used < PC5_DISK_GAP_LIMIT;
++    unsigned budget = PC5_DISK_GAP_LIMIT + list->used / 4;
++    if (budget > PC5_DISK_GAP_MAX) budget = PC5_DISK_GAP_MAX;
++    return list->high < PC5_STORE_DISK && list->high - list->used < budget;
+ }
+ 
+ static inline int pc5_disk_is_free(const struct pc5_disk_list *list, unsigned slot)
+@@ -123,7 +177,7 @@
+     unsigned group = limit;
+     uint32_t bit = 0;
+ #ifdef PC5_BATCHED_DISK
+-    if (pc5_batch.active) {
++    if (pc5_batch.active && (!fault_recycling || pc5_batch.mask)) {
+         uint64_t mask = pc5_batch.mask;
+         if (mask && mask != UINT64_MAX) {
+             /* Prefer an interior slot freed while staging. Otherwise
+@@ -136,14 +190,16 @@
+         }
+         if (group == limit) group = pc5_disk_pick(&list->pair);
+         if (group == limit) group = pc5_disk_pick(&list->full);
++        if (group == limit && (list->runs[4].top[0] || list->runs[4].top[1]))
++            group = pc5_disk_run(list, 5, &bit);
+         if (group == limit) {
+             unsigned tail = pc5_disk_tail(list);
+             if (tail < list->high) {
+                 group = tail >> 5;
+                 bit = UINT32_C(1) << (tail & 31);
+             } else if (pc5_disk_can_extend(list)) goto extend;
+-            /* At the extent or gap limit consume even isolated holes
+-             * in ascending order. No scan of the file or slot table. */
++            else group = pc5_disk_run(list, 4, &bit);
++            /* Isolated holes remain usable even in a full store. */
+         }
+     } else
+ #endif
+@@ -157,6 +213,9 @@
+         if (mask == UINT32_MAX) pc5_disk_full(list, group, 0);
+         if (!bit) bit = mask & (0u - mask);
+         list->free[group] = mask ^ bit;
++#ifdef PC5_BATCHED_DISK
++        pc5_disk_refresh(list, group);
++#endif
+         if (!list->free[group]) pc5_disk_mark(&list->any, group, 0);
+         unsigned id = group * 32 + __builtin_ctz(bit) + 1;
+         if (id == list->hint) list->hint = 0;
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -154,8 +154,11 @@
+ } pc5_batch_start;
+ static struct {
+     uint64_t count, ns, write_ns, max_ns, max_write_ns, max_pages, max_calls;
+-    uint64_t last_ns, last_write_ns;
++    uint64_t last_ns, last_write_ns, split;
++    unsigned disk_high, disk_holes;
+ } pc5_batch_cost;
++
++static void pc5_batch_disk_snapshot(void);
+ 
+ #define PC5_GET(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+ #define PC5_SET(x, value) __atomic_store_n(&(x), (value), __ATOMIC_RELAXED)
+@@ -173,6 +176,8 @@
+     PC5_SET(private_io_seq, seq + 1);
+     __atomic_thread_fence(__ATOMIC_RELEASE);
+     PRIVATE_TICK(pc5_batch_cost.count);
++    if (calls > 1) PRIVATE_TICK(pc5_batch_cost.split);
++    pc5_batch_disk_snapshot();
+     PC5_SET(pc5_batch_cost.ns, PC5_GET(pc5_batch_cost.ns) + elapsed);
+     PC5_SET(pc5_batch_cost.write_ns, PC5_GET(pc5_batch_cost.write_ns) + writes);
+     PC5_SET(pc5_batch_cost.last_ns, elapsed);
+@@ -214,7 +219,8 @@
+         uint64_t pages = PC5_GET(pc5_batch_cost.max_pages), calls = PC5_GET(pc5_batch_cost.max_calls);
+         uint64_t last_ns = PC5_GET(pc5_batch_cost.last_ns), last_write_ns = PC5_GET(pc5_batch_cost.last_write_ns);
+         uint64_t unlocked = PC5_GET(pc5_unlocked_runs), pages_out = PC5_GET(pc5_unlocked_pages);
+-        uint64_t reused = PC5_GET(pc5_unlocked_reused);
++        uint64_t reused = PC5_GET(pc5_unlocked_reused), split = PC5_GET(pc5_batch_cost.split);
++        unsigned high = PC5_GET(pc5_batch_cost.disk_high), holes = PC5_GET(pc5_batch_cost.disk_holes);
+         __atomic_thread_fence(__ATOMIC_ACQUIRE);
+         if (seq == PC5_GET(private_io_seq)) {
+             last = now;
+@@ -228,13 +234,14 @@
+                     " pwrite_bad=%llu window_hits=%llu clock_bad=%llu"
+                     " batch_count=%llu batch_us=%llu batch_pwrite_us=%llu batch_max_us=%llu batch_max_write_us=%llu"
+                     " batch_max_pages=%llu batch_max_calls=%llu batch_last_us=%llu batch_last_write_us=%llu"
+-                    " unlocked_runs=%llu unlocked_pages=%llu unlocked_retired=%llu\n",
++                    " unlocked_runs=%llu unlocked_pages=%llu unlocked_retired=%llu"
++                    " batch_split=%llu disk_high=%u disk_holes=%u\n",
+                     PC5_U64(reads), PC5_U64(in), PC5_U64(r_ns / 1000), PC5_U64(r_max / 1000), PC5_U64(r_bad),
+                     PC5_U64(writes), PC5_U64(out), PC5_U64(w_ns / 1000), PC5_U64(w_max / 1000), PC5_U64(w_bad),
+                     PC5_U64(hits), PC5_U64(clock_bad), PC5_U64(batches), PC5_U64(ns / 1000), PC5_U64(write_ns / 1000),
+                     PC5_U64(max_ns / 1000), PC5_U64(max_write_ns / 1000), PC5_U64(pages), PC5_U64(calls),
+                     PC5_U64(last_ns / 1000), PC5_U64(last_write_ns / 1000),
+-                    PC5_U64(unlocked), PC5_U64(pages_out), PC5_U64(reused));
++                    PC5_U64(unlocked), PC5_U64(pages_out), PC5_U64(reused), PC5_U64(split), high, holes);
+ #undef PC5_U64
+         }
+     }
+@@ -346,6 +353,15 @@
+ #define PC5_BATCHED_DISK
+ #include "pw_page_store.h"
+ #undef PC5_BATCHED_DISK
++
++/* Under the VM lock at batch completion. Both quantities count slots
++ * in the logical index, not allocated filesystem blocks. */
++static void pc5_batch_disk_snapshot(void)
++{
++    unsigned high = pc5_store.disk.high;
++    __atomic_store_n(&pc5_batch_cost.disk_high, high, __ATOMIC_RELAXED);
++    __atomic_store_n(&pc5_batch_cost.disk_holes, high - pc5_store.disk.used, __ATOMIC_RELAXED);
++}
+ 
+ static int pc5_save_private(void *addr, unsigned kind)
+ {

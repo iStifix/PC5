@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 09:25:00 +0700
+Subject: [PATCH] PC5: reuse verified readback within a single mandatory fault
+
+A direct-memory shortage can require two more publication attempts
+after dropping clean pages or exchanging a victim. Keep the verified
+decoded page under the same VM lock. A record removal, another load or
+an invalid checksum revokes reuse. Leave ordinary range preparation alone.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -300,9 +300,22 @@
+     return pc5_store.capture;
+ }
+ 
++/* An address scopes the mandatory fault. Only a failed publication
++ * with ENOMEM can grant a single-use ticket for decoded[]. A victim
++ * capture uses separate capture[] and encoded[] buffers. */
++static struct {
++    uintptr_t addr;
++    uint32_t id, first, crc;
++    uint16_t length;
++} pc5_fault_payload;
++
+ static void pc5_store_unlink(uint32_t *link)
+ {
+     uint32_t id = *link;
++    if (pc5_fault_payload.addr == pc5_store.records[id - 1].addr) {
++        pc5_fault_payload.id = 0;
++        pc5_fault_payload.addr = 0;
++    }
+     *link = pc5_store.records[id - 1].next;
+     pc5_store.records[id - 1].next = pc5_store.records_free;
+     pc5_store.records_free = id;
+@@ -417,9 +430,18 @@
+ static const unsigned char *pc5_store_load(uintptr_t addr)
+ {
++    uint32_t retry = pc5_fault_payload.id;
++    if (retry) pc5_fault_payload.id = 0;
++    if (pc5_fault_payload.addr && pc5_fault_payload.addr != addr) pc5_fault_payload.addr = 0;
+     uint32_t *link = pc5_store_find(addr);
+     if (!link || !*link) return NULL;
+     const struct pc5_page_record *r = &pc5_store.records[*link - 1];
+     uint32_t id = r->first;
++    if (retry && pc5_fault_payload.addr == addr) {
++        if (retry != *link || r->kind != PC5_KIND_RW || pc5_fault_payload.first != id ||
++            pc5_fault_payload.length != r->length || pc5_fault_payload.crc != r->crc)
++            return NULL;
++        return pc5_page_checksum(pc5_store.decoded) == r->crc ? pc5_store.decoded : NULL;
++    }
+     if (!r->length) {
+         if (id) return NULL;
+         for (size_t pos = 0; pos < PC5_CODEC_BYTES; pos += 8)
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -518,14 +518,35 @@
+     return status;
+ }
+ 
++/* virtual_mutex spans this whole fault, including clean release and
++ * mandatory replacement. Never carry a ticket into a later VM call. */
++void __wine_ps5_fault_scope(void *addr);
++void __wine_ps5_fault_scope(void *addr)
++{
++    pc5_fault_payload.id = 0;
++    pc5_fault_payload.addr = (uintptr_t)addr;
++}
++
+-static int pc5_restore_private(uintptr_t addr, unsigned kind)
++static int pc5_restore_private(uint32_t id)
+ {
++    const struct pc5_page_record *r = &pc5_store.records[id - 1];
++    uintptr_t addr = r->addr;
++    unsigned kind = r->kind;
+     const unsigned char *buf = pc5_store_load(addr);
+     int rc = !buf ? -1 : kind == PC5_KIND_RW ? __wine_ps5_restore_commit((void *)addr, buf, PC5_CODEC_BYTES)
+                                              : __wine_ps5_closed_restore((void *)addr, buf);
+     if (rc) {
+         /* A failed publication has not consumed the saved record. */
+-        if (rc == -ENOMEM) return rc;
++        if (rc == -ENOMEM) {
++            if (kind == PC5_KIND_RW && buf == pc5_store.decoded && pc5_fault_payload.addr == addr &&
++                r->first && r->length && r->length <= PC5_CODEC_BYTES) {
++                pc5_fault_payload.first = r->first;
++                pc5_fault_payload.crc = r->crc;
++                pc5_fault_payload.length = r->length;
++                pc5_fault_payload.id = id;
++            }
++            return rc;
++        }
+         PRIVATE_TICK(private_errors);
+         return -1;
+     }
+@@ -537,11 +558,13 @@
+ static int pc5_visit_rw(uintptr_t addr, int restore)
+ {
+     uint32_t *link = pc5_store_find(addr);
+-    if (!link || !*link) return -1;
+-    const struct pc5_page_record *r = &pc5_store.records[*link - 1];
+-    if (r->kind != PC5_KIND_RW || r->length == PC5_STORE_BUSY) return -1;
++    const struct pc5_page_record *r = link && *link ? &pc5_store.records[*link - 1] : NULL;
++    if (!r || r->kind != PC5_KIND_RW || r->length == PC5_STORE_BUSY) {
++        pc5_fault_payload.id = 0;
++        return -1;
++    }
+     int saved = errno, status = 0;
+-    if (restore) status = pc5_restore_private(addr, PC5_KIND_RW);
++    if (restore) status = pc5_restore_private(*link);
+     else pc5_drop_private(addr);
+     pc5_close_if_idle();
+     errno = saved;
+@@ -569,7 +592,7 @@
+     }
+     if (r->kind != PC5_KIND_CLOSED) return 0;
+     if (!op) return 1;
+-    return pc5_restore_private(r->addr, PC5_KIND_CLOSED);
++    return pc5_restore_private(id);
+ }
+ 
+ /* 0 queries closed pages, 1 restores only closed pages, 2 discards both
+diff --git a/wine/patches/1254-pc5-fault-scope.patch b/wine/patches/1254-pc5-fault-scope.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1254-pc5-fault-scope.patch
+@@ -0,0 +1,26 @@
++Subject: [PATCH] ntdll: scope verified readback to a mandatory restore
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4897,8 +4897,18 @@
++     /* The allocating thread already relinquished the VM. Only a
++      * demand fault may narrow its speculative run. I/O ranges and
++      * pinned mappings still prepare every byte the caller requested. */
++-    int rc = ps5_zero_fill( page, ps5_foreground ? host_page_size : limit );
++-    return rc == -ENOMEM ? ps5_fault_replace( page ) : rc;
+++    int rc;
+++#ifdef __PROSPERO__
+++    extern void __wine_ps5_fault_scope( void *addr );
+++    BOOL restoring = !ps5_walking && !ps5_zero_pending( page );
+++    if (restoring) __wine_ps5_fault_scope( page );
+++#endif
+++    rc = ps5_zero_fill( page, ps5_foreground ? host_page_size : limit );
+++    if (rc == -ENOMEM) rc = ps5_fault_replace( page );
+++#ifdef __PROSPERO__
+++    if (restoring) __wine_ps5_fault_scope( NULL );
+++#endif
+++    return rc;
++ }
++ 
++ /* A peer can publish before this fault obtains virtual_mutex. Retry

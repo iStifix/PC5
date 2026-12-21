@@ -13,7 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { LEN = 16384, N = 160 };
+enum { LEN = 16384, N = 160, DISK_SLOTS = 2097152 };
 static unsigned char source[N][LEN], restored[N][LEN], closed[N];
 static uintptr_t address[N];
 static unsigned opens, closes, unlinks, spills, restores;
@@ -69,7 +69,7 @@ static ssize_t write_record(int fd, const void *p, size_t size, off_t offset)
     struct stat st;
     assert(!fstat(fd, &st) && !st.st_nlink && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
     assert(size && size <= 64 * LEN && !(size % LEN));
-    assert(offset >= 0 && offset + (off_t)size <= (off_t)LEN * 262144 && !(offset % LEN));
+    assert(offset >= 0 && offset + (off_t)size <= (off_t)LEN * DISK_SLOTS && !(offset % LEN));
     ++write_calls;
     last_write = size;
     if (fail_write) { errno = ENOSPC; return -1; }
@@ -121,7 +121,7 @@ int __wine_ps5_restore_commit(void *addr, const void *contents, size_t bytes)
 static ssize_t read_record(int fd, void *p, size_t size, off_t offset)
 {
     assert(size && size <= 8 * LEN && !(size % LEN));
-    assert(offset >= 0 && offset + (off_t)size <= (off_t)LEN * 262144 && !(offset % LEN));
+    assert(offset >= 0 && offset + (off_t)size <= (off_t)LEN * DISK_SLOTS && !(offset % LEN));
     ++read_calls;
     if (size > LEN) ++read_ranges;
     if (deny_read) { errno = EIO; return -1; }
@@ -174,6 +174,7 @@ static void *track_copy(void *dst, const void *src, size_t bytes);
 #undef pwrite
 #undef pread
 #undef memcpy
+_Static_assert((int)PC5_STORE_DISK == DISK_SLOTS, "32 GiB logical swap limit");
 
 static unsigned staged, duplicate_copies;
 static void *track_copy(void *dst, const void *src, size_t bytes)
@@ -344,8 +345,7 @@ static void read_write(void)
     assert(!visit(address[1], address[7]-address[1], 2));
     closed[1] = closed[3] = 0;
     empty();
-    /* A single high slot addresses the last 16 KiB without reserving
-     * or writing a four-GiB file. The test filesystem stays sparse. */
+    /* Address the last slot without allocating a 32 GiB file. */
     memset(&pc5_store.disk, 0, sizeof(pc5_store.disk));
     pc5_store.disk.high = PC5_STORE_DISK - 1;
     assert(!__wine_ps5_save_rw(c));
@@ -497,7 +497,10 @@ static void disk_index_pressure(void)
     }
     assert(!pc5_disk_take(&disk));
     for (unsigned round = 0; round < 5; ++round) {
-        for (unsigned i = 0; i < PC5_STORE_DISK; ++i) {
+        /* Cover the whole index once and rotate smaller windows across
+         * upper rows on the remaining rounds to bound sanitizer time. */
+        unsigned span = round ? PC5_STORE_DISK_BASE : PC5_STORE_DISK;
+        for (unsigned i = 0; i < span; ++i) {
             unsigned slot = (i * 65537u + round) % PC5_STORE_DISK;
             if (slot % 3 && slot / 32 % 13) continue;
             assert(occupied[slot]);
@@ -511,9 +514,9 @@ static void disk_index_pressure(void)
             pc5_batch.base = id - 1;
             pc5_batch.mask = 1;
         }
-        assert(!pc5_disk_take(&disk) && !disk.hint && !disk.any.top[0] && !disk.any.top[1]);
-        assert(!disk.full.top[0] && !disk.full.top[1]);
-        assert(!disk.pair.top[0] && !disk.pair.top[1]);
+        assert(!pc5_disk_take(&disk) && !disk.hint && !disk.any.root);
+        assert(!disk.full.root && !disk.pair.root);
+        for (unsigned i = 0; i < 5; ++i) assert(!disk.runs[i].root);
     }
     pc5_batch.active = pc5_batch.mask = pc5_batch.base = 0;
 }
@@ -592,20 +595,47 @@ static void moving_batch(void)
     assert(read_calls > calls);
     empty();
 
-    /* Write the last available MiB in one syscall up to exactly 4 GiB. */
-    fresh_batch();
-    pc5_store.disk.high = PC5_STORE_DISK - 64;
-    for (unsigned i = 3; i < 67; ++i) save_rw(i);
-    assert(!__wine_ps5_batch_end() && write_calls == 1 && last_write == 64 * LEN);
-    struct stat st;
-    assert(!fstat(pc5_swap_fd, &st) && st.st_size == (off_t)PC5_STORE_DISK * LEN);
-    for (unsigned i = 3; i < 67; ++i) load_rw(i);
-    empty();
-    puts("Private staging: 62 unaligned 32/64-page runs in 62 writes, high bit and 4 GiB boundary passed");
+    /* Cross 4 GiB and write the final MiB below the 32 GiB limit.
+     * Check 64-bit offsets on both directions, including read-ahead. */
+    const unsigned ends[] = {PC5_STORE_DISK_BASE + 32, PC5_STORE_DISK};
+    for (unsigned k = 0; k < 2; ++k) {
+        fresh_batch();
+        pc5_store.disk.high = pc5_store.disk.used = ends[k] - 64;
+        for (unsigned i = 3; i < 67; ++i) save_rw(i);
+        assert(!__wine_ps5_batch_end() && write_calls == 1 && last_write == 64 * LEN);
+        struct stat st;
+        assert(!fstat(pc5_swap_fd, &st) && st.st_size == (off_t)ends[k] * LEN);
+        assert(st.st_blocks * 512 < (off_t)16 * 1024 * 1024);
+        if (k) assert(!pc5_store_begin(address[67], PC5_KIND_RW) && !pc5_store.pending);
+        for (unsigned i = 3; i < 67; ++i) load_rw(i);
+        assert(pc5_store.disk.used == ends[k] - 64);
+        pc5_store.disk.used = 0;
+        pc5_close_if_idle();
+        empty();
+    }
+    puts("Private staging: 62 unaligned runs in 62 writes, 4 GiB crossing and 32 GiB endpoint passed");
 }
 
 static void indexed_runs(void)
 {
+    struct pc5_disk_index map = {0};
+    unsigned per_row = 64 * 64;
+    /* First and last bit of every directory row, crossing both old
+     * top words, including the highest legal disk group. */
+    for (unsigned row = 16; row-- > 0;) {
+        pc5_disk_mark(&map, (row + 1) * per_row - 1, 1);
+        pc5_disk_mark(&map, row * per_row, 1);
+        assert(pc5_disk_pick(&map) == row * per_row);
+    }
+    assert(map.root == 65535);
+    for (unsigned row = 0; row < 16; ++row) {
+        assert(pc5_disk_pick(&map) == row * per_row);
+        pc5_disk_mark(&map, row * per_row, 0);
+        assert(pc5_disk_pick(&map) == (row + 1) * per_row - 1);
+        pc5_disk_mark(&map, (row + 1) * per_row - 1, 0);
+        assert(!map.top[row] && !(map.root & (UINT64_C(1) << row)));
+    }
+    assert(!map.root && pc5_disk_pick(&map) == PC5_STORE_DISK / 32);
     static struct pc5_disk_list slots;
     pc5_batch.active = 1;
     pc5_batch.mask = 0;
@@ -633,13 +663,182 @@ static void indexed_runs(void)
         pc5_disk_put(&slots, 32);
     }
     memset(&slots, 0, sizeof(slots));
-    slots.high = slots.used = 2 * PC5_DISK_GAP_LIMIT;
-    for (unsigned i = 1; i < slots.high; i += 2) pc5_disk_put(&slots, i);
+    slots.high = slots.used = 4096 + 16384 + 16384 / 4;
+    for (unsigned i = 1; i < 2 * (4096 + 16384 / 4); i += 2) pc5_disk_put(&slots, i);
     unsigned high = slots.high;
-    assert(slots.high - slots.used == PC5_DISK_GAP_LIMIT && !pc5_disk_can_extend(&slots));
-    assert(pc5_disk_take(&slots) == 1 && slots.high == high);
-    assert(pc5_disk_can_extend(&slots));
+    assert(slots.used == 16384 && !pc5_disk_can_extend(&slots));
+    assert(pc5_disk_take(&slots) == high + 1 && slots.high == high + 1);
     pc5_batch.active = 0;
+    assert(pc5_disk_take(&slots) <= high && pc5_disk_can_extend(&slots));
+    pc5_batch.active = 1;
+    memset(&slots, 0, sizeof(slots));
+    slots.high = slots.used = PC5_STORE_DISK - 1;
+    for (unsigned i = 0; i < PC5_DISK_GAP_MAX; ++i) pc5_disk_put(&slots, 1 + 2 * i);
+    assert(!pc5_disk_can_extend(&slots) && pc5_disk_take(&slots) == PC5_STORE_DISK);
+    assert(pc5_disk_take(&slots) == 1);
+    /* Above the soft budget, use an eight-page run before extension.
+     * The run crosses two directory rows near the top of the store. */
+    memset(&slots, 0, sizeof(slots));
+    slots.high = slots.used = PC5_STORE_DISK - 64;
+    for (unsigned i = 0; i < PC5_DISK_GAP_MAX; ++i) pc5_disk_put(&slots, 1 + 2 * i);
+    pc5_batch.base = 15 * per_row * 32 - 4;
+    for (unsigned i = 0; i < 8; ++i) pc5_disk_put(&slots, pc5_batch.base + i + 1);
+    for (unsigned i = 0; i < 8; ++i) {
+        pc5_batch.mask = (UINT64_C(1) << i) - 1;
+        assert(pc5_disk_take(&slots) == pc5_batch.base + i + 1);
+    }
+    pc5_batch.mask = 0;
+    assert(pc5_disk_take(&slots) == PC5_STORE_DISK - 63);
+    pc5_batch.active = 0;
+}
+
+static unsigned frag_unlocks, frag_locks;
+static void frag_unlock(void)
+{
+    assert(pc5_batch.writing && !pc5_batch.active);
+    ++frag_unlocks;
+}
+static void frag_lock(void)
+{
+    assert(frag_unlocks > frag_locks);
+    ++frag_locks;
+}
+
+/* Model a file with 4128 holes. The first 32 choices in ascending
+ * position are 23 isolated slots and one run of nine. Remaining holes
+ * are isolated. Keep live sentinels both before and between these runs. */
+static void split_write_pressure(void)
+{
+    fresh_batch();
+    save_rw(3);
+    assert(!__wine_ps5_batch_end());
+    struct pc5_disk_list *d = &pc5_store.disk;
+    const unsigned high = 16384;
+    d->high = d->used = high;
+    for (unsigned i = 0; i < 23; ++i) pc5_disk_put(d, 2 + 2 * i);
+    for (unsigned i = 0; i < 9; ++i) pc5_disk_put(d, 48 + i);
+    for (unsigned i = 0; i < 4096; ++i) pc5_disk_put(d, 128 + 2 * i);
+    assert(pwrite(pc5_swap_fd, source[77], LEN, 2 * LEN) == LEN);
+    unsigned before = d->used;
+    uint64_t split = pc5_batch_cost.split;
+    write_calls = 0;
+    __wine_ps5_batch_begin();
+    fail_spill = 4;
+    assert(__wine_ps5_save_rw((void *)address[4]) == -1 && !pc5_store.pending && !pc5_batch.mask);
+    assert(!closed[4] && d->used == before && pc5_disk_is_free(d, high));
+    fail_spill = -1;
+    for (unsigned i = 4; i < 36; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_gpu(frag_unlock, frag_lock));
+    printf("Fragmented store: pages=32 holes=%u writes=%u unlocked=%u growth=%u\n",
+           high - before, write_calls, frag_unlocks, d->high - high);
+    assert(write_calls == 1 && frag_unlocks == 1 && frag_locks == 1);
+    assert(d->used == before + 32 && d->high == high + 32);
+    assert(pc5_batch_cost.split == split && pc5_batch_cost.disk_high == d->high);
+    assert(pc5_batch_cost.disk_holes == high - before);
+    assert(pread(pc5_swap_fd, restored[77], LEN, 2 * LEN) == LEN);
+    assert(!memcmp(restored[77], source[77], LEN));
+    for (unsigned i = 4; i < 36; ++i) load_rw(i);
+    assert(d->used == before);
+    d->used = 1; /* Remove the synthetic live neighbours. */
+    load_rw(3);
+    empty();
+}
+
+static void fragmented_run_index(void)
+{
+    static struct pc5_disk_list slots;
+    slots.high = slots.used = PC5_STORE_DISK;
+    pc5_batch.active = 1;
+    pc5_batch.mask = 0;
+    /* At full extent even a run straddling the 64-group index boundary
+     * must win over earlier isolated slots. No stale longer run bits. */
+    for (unsigned i = 0; i < 45; ++i) pc5_disk_put(&slots, 1 + 2 * i);
+    for (unsigned n = 2; n <= 32; n *= 2) {
+        unsigned start = 64 * 32 * (n / 2) - n / 2;
+        for (unsigned i = 0; i < n; ++i) pc5_disk_put(&slots, start + i + 1);
+    }
+    for (unsigned n = 32; n >= 2; n /= 2) {
+        unsigned start = 64 * 32 * (n / 2) - n / 2;
+        pc5_batch.base = start;
+        for (unsigned i = 0; i < n; ++i) {
+            pc5_batch.mask = (UINT64_C(1) << i) - 1;
+            assert(pc5_disk_take(&slots) == start + i + 1);
+        }
+    }
+    pc5_batch.mask = 0;
+    for (unsigned i = 0; i < 45; ++i) assert(pc5_disk_take(&slots) == 1 + 2 * i);
+    assert(!pc5_disk_take(&slots));
+    for (unsigned i = 0; i < 5; ++i) assert(!slots.runs[i].root);
+
+    /* Reuse an unaligned batch before extension, even above the former
+     * hole threshold. Limit the high-water mark across churn. */
+    memset(&slots, 0, sizeof(slots));
+    slots.high = slots.used = 16397;
+    for (unsigned i = 0; i < 4128; ++i) pc5_disk_put(&slots, 1 + 2 * i);
+    for (unsigned pass = 0; pass < 4096; ++pass) {
+        pc5_batch.base = 16397;
+        for (unsigned i = 0; i < 32; ++i) {
+            pc5_batch.mask = (UINT64_C(1) << i) - 1;
+            assert(pc5_disk_take(&slots) == 16398 + i);
+        }
+        pc5_batch.mask = 0;
+        for (unsigned i = 0; i < 32; ++i) pc5_disk_put(&slots, 16398 + (i * 13 % 32));
+        assert(slots.high == 16429 && slots.used == 16397 - 4128);
+    }
+    /* A mandatory single-page exchange must consume a hole, not extend
+     * the file. A later non-batched write retains its usual hint. */
+    pc5_disk_put(&slots, 12001);
+    fault_recycling = 1;
+    assert(pc5_disk_take(&slots) == 12001);
+    fault_recycling = 0;
+    pc5_batch.active = 0;
+    pc5_disk_put(&slots, 14001);
+    assert(pc5_disk_take(&slots) == 14001);
+    puts("Fragmented reuse: 131072 pages in 4096 batches, index grew by 32 slots");
+}
+
+static void scattered_churn(void)
+{
+    static struct pc5_disk_list slots;
+    static unsigned live[16384];
+    static unsigned char occupied[PC5_STORE_DISK];
+    slots.high = slots.used = 16384;
+    for (unsigned i = 0; i < slots.high; ++i) {
+        live[i] = i + 1;
+        occupied[i] = 1;
+    }
+    pc5_batch.active = 1;
+    unsigned runs = 0;
+    for (unsigned pass = 0; pass < 8192; ++pass) {
+        unsigned prev = 0;
+        pc5_batch.mask = 0;
+        for (unsigned i = 0; i < 32; ++i) {
+            unsigned index = (pass * 521 + i * 239) & 16383;
+            unsigned old = live[index];
+            assert(occupied[old - 1]);
+            occupied[old - 1] = 0;
+            pc5_disk_put(&slots, old);
+        }
+        for (unsigned i = 0; i < 32; ++i) {
+            unsigned index = (pass * 521 + i * 239) & 16383;
+            unsigned id = pc5_disk_take(&slots);
+            assert(id && id <= PC5_STORE_DISK && !occupied[id - 1]);
+            occupied[id - 1] = 1;
+            live[index] = id;
+            if (!prev || id != prev + 1) {
+                ++runs;
+                pc5_batch.mask = 0;
+                pc5_batch.base = id - 1;
+            }
+            pc5_batch.mask |= UINT64_C(1) << (id - 1 - pc5_batch.base);
+            prev = id;
+        }
+        assert(slots.used == 16384 && slots.high <= 4 * slots.used + PC5_BATCH_PAGES);
+    }
+    pc5_batch.mask = pc5_batch.active = 0;
+    assert(runs < 32768);
+    printf("Scattered churn: 262144 captures, %u runs, %u slots of growth with %u live\n",
+           runs, slots.high - slots.used, slots.used);
 }
 
 static void setup_window(void)
@@ -1006,6 +1205,7 @@ static void batch_cost(void)
     assert(strstr(summary, " batch_max_us=84000 batch_max_write_us=72000 batch_max_pages=65 batch_max_calls=2"));
     assert(strstr(summary, " batch_last_us=2000 batch_last_write_us=0 unlocked_runs="));
     assert(strstr(summary, " unlocked_pages=") && strstr(summary, " unlocked_retired="));
+    assert(strstr(summary, " batch_split=1 disk_high=1 disk_holes=1\n"));
 
     /* Required faults retain the existing timestamps of the write
      * itself, with no new per-page or batch clocks. */
@@ -1049,6 +1249,9 @@ int main(void)
     disk_index_pressure();
     fragmented_slots();
     indexed_runs();
+    split_write_pressure();
+    fragmented_run_index();
+    scattered_churn();
     moving_batch();
     read_window();
     for (unsigned mode = 0; mode < 3; ++mode)

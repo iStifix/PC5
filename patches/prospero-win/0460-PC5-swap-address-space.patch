@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 00:38:00 +0700
+Subject: [PATCH] PC5: address 32 GiB of swap with a bounded three-level free index
+
+Keep the original static record pool. Extend the logical slot range
+without preallocating the file or walking the free space. Above the
+usual fragmentation budget, reuse shorter runs and extend only when
+the useful run classes are exhausted. All holes remain usable at capacity.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -9,7 +9,8 @@
+ 
+ enum {
+     PC5_STORE_CELL = 256, PC5_STORE_CELLS = (4 << 20) / PC5_STORE_CELL,
+-    PC5_STORE_DISK = 262144, PC5_STORE_RECORDS = PC5_STORE_CELLS + PC5_STORE_DISK,
++    PC5_STORE_DISK_BASE = 262144, PC5_STORE_DISK = 2097152,
++    PC5_STORE_RECORDS = PC5_STORE_CELLS + PC5_STORE_DISK_BASE,
+     PC5_STORE_BUCKETS = 32768, PC5_STORE_DEPTH = 32,
+     PC5_STORE_BUSY = 65534, PC5_STORE_HELD = 65535,
+     PC5_KIND_CLOSED = 0, PC5_KIND_RW = 1
+@@ -34,7 +35,7 @@
+  * holes to extend a run. Fragmented slots remain available when
+  * there is no space for a new run. All arrays are initially zero. */
+ struct pc5_disk_index {
+-    uint64_t top[2], bits[128];
++    uint64_t root, top[16], bits[1024];
+ };
+ struct pc5_disk_list {
+     uint32_t high, used, hint;
+@@ -45,32 +46,39 @@
+     struct pc5_disk_index runs[5]; /* Unaligned runs of 2, 4, 8, 16 and 32. */
+ #endif
+ };
+-_Static_assert(PC5_STORE_DISK == 32 * 64 * 128, "disk index capacity");
++_Static_assert(PC5_STORE_DISK == 32 * 64 * 64 * 16, "disk index capacity");
++_Static_assert((uint64_t)PC5_STORE_DISK * PC5_CODEC_BYTES == (UINT64_C(32) << 30), "swap address space");
+ 
+ static inline void pc5_disk_mark(struct pc5_disk_index *map, unsigned group, int set)
+ {
+-    unsigned word = group >> 6;
++    unsigned word = group >> 6, row = word >> 6;
+     uint64_t mask = UINT64_C(1) << (group & 63);
+     uint64_t top = UINT64_C(1) << (word & 63);
+     if (set) {
++        if (!map->bits[word]) {
++            if (!map->top[row]) map->root |= UINT64_C(1) << row;
++            map->top[row] |= top;
++        }
+         map->bits[word] |= mask;
+-        map->top[word >> 6] |= top;
+     } else {
+         map->bits[word] &= ~mask;
+-        if (!map->bits[word]) map->top[word >> 6] &= ~top;
++        if (!map->bits[word]) {
++            map->top[row] &= ~top;
++            if (!map->top[row]) map->root &= ~(UINT64_C(1) << row);
++        }
+     }
+ }
+ 
+ static inline unsigned pc5_disk_pick(const struct pc5_disk_index *map)
+ {
+-    unsigned top = !map->top[0];
+-    if (!map->top[top]) return PC5_STORE_DISK / 32;
+-    unsigned word = top * 64 + __builtin_ctzll(map->top[top]);
++    if (!map->root) return PC5_STORE_DISK / 32;
++    unsigned row = __builtin_ctzll(map->root);
++    unsigned word = row * 64 + __builtin_ctzll(map->top[row]);
+     return word * 64 + __builtin_ctzll(map->bits[word]);
+ }
+ 
+ /* A group can complete up to two overlapping pairs. Each update and
+- * lookup touches a bounded number of words, even at the 4 GiB limit. */
++ * lookup touches a bounded number of words, even at the 32 GiB limit. */
+ static inline void pc5_disk_full(struct pc5_disk_list *list, unsigned group, int set)
+ {
+     pc5_disk_mark(&list->full, group, set);
+@@ -114,9 +122,10 @@
+     if (group && (list->free[group - 1] & (UINT32_C(1) << 31))) pc5_disk_runs(list, group - 1);
+ }
+ 
+-static inline unsigned pc5_disk_run(const struct pc5_disk_list *list, unsigned first, uint32_t *bit)
+-{
+-    for (unsigned level = first; level; --level) {
++static inline unsigned pc5_disk_run(const struct pc5_disk_list *list, unsigned first, unsigned stop,
++                                     uint32_t *bit)
++{
++    for (unsigned level = first; level > stop; --level) {
+         unsigned group = pc5_disk_pick(&list->runs[level - 1]);
+         if (group == PC5_STORE_DISK / 32) continue;
+         uint64_t mask = pc5_disk_window(list, group);
+@@ -142,11 +151,10 @@
+ }
+ 
+ #ifdef PC5_BATCHED_DISK
+-/* Scattered slots are available to ordinary writes immediately. Permit
+- * a batch to bypass up to 64 MiB plus one quarter of the live set,
+- * capped at 512 MiB. Releases may create more holes but never grow the
+- * file. A contiguous group takes priority over any such extension. */
+-enum { PC5_DISK_GAP_LIMIT = PC5_STORE_DISK / 64, PC5_DISK_GAP_MAX = PC5_STORE_DISK / 8 };
++/* A soft budget, independent of the logical file limit. Above it
++ * prefer progressively shorter reusable runs. Direct single-page I/O
++ * still consumes any hole first, including during GPU writeback. */
++enum { PC5_DISK_GAP_LIMIT = PC5_STORE_DISK_BASE / 64, PC5_DISK_GAP_MAX = PC5_STORE_DISK_BASE / 8 };
+ 
+ static inline int pc5_disk_can_extend(const struct pc5_disk_list *list)
+ {
+@@ -186,20 +194,29 @@
+             if (pc5_disk_is_free(list, gap)) {
+                 group = gap >> 5;
+                 bit = UINT32_C(1) << (gap & 31);
+-            } else if (gap == list->high && pc5_disk_can_extend(list)) goto extend;
++            } else if (gap == list->high && list->high < PC5_STORE_DISK) goto extend;
+         }
+         if (group == limit) group = pc5_disk_pick(&list->pair);
+         if (group == limit) group = pc5_disk_pick(&list->full);
+-        if (group == limit && (list->runs[4].top[0] || list->runs[4].top[1]))
+-            group = pc5_disk_run(list, 5, &bit);
++        if (group == limit && list->runs[4].root)
++            group = pc5_disk_run(list, 5, 4, &bit);
+         if (group == limit) {
+             unsigned tail = pc5_disk_tail(list);
+             if (tail < list->high) {
+                 group = tail >> 5;
+                 bit = UINT32_C(1) << (tail & 31);
+             } else if (pc5_disk_can_extend(list)) goto extend;
+-            else group = pc5_disk_run(list, 4, &bit);
+-            /* Isolated holes remain usable even in a full store. */
++            else {
++                /* A fixed hole quota used to degenerate to one syscall
++                 * per page. Above budget prefer 16 or 8 free slots, then
++                 * also 4 when holes outnumber live slots. If there is no
++                 * such run, a new contiguous tail is cheaper. At the
++                 * actual limit every slot, even a singleton, is usable. */
++                unsigned stop = list->high == PC5_STORE_DISK ? 0 :
++                                list->high - list->used > list->used ? 1 : 2;
++                group = pc5_disk_run(list, 4, stop, &bit);
++                if (group == limit && stop) goto extend;
++            }
+         }
+     } else
+ #endif

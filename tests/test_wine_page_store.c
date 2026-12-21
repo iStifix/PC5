@@ -43,7 +43,8 @@ static int pc5_disk_read(unsigned slot, void *page)
 #include "pw_page_store.h"
 #define pc5_store_begin(addr) pc5_store_begin((addr), PC5_KIND_CLOSED)
 #define BASE UINT64_C(0x240000000)
-_Static_assert(PC5_STORE_DISK * (uint64_t)PAGE_BYTES == UINT64_C(1) << 32, "4 GiB store");
+_Static_assert(PC5_STORE_DISK * (uint64_t)PAGE_BYTES == UINT64_C(1) << 35, "32 GiB swap address space");
+_Static_assert(PC5_STORE_DISK_BASE == (int)DISK_PAGES, "static metadata pool");
 _Static_assert(sizeof(pc5_store) <= 12u * 1024 * 1024, "bounded static pool");
 
 static uintptr_t va(unsigned i) { return BASE + (uintptr_t)i * PAGE_BYTES; }
