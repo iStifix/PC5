@@ -44,6 +44,7 @@ GAUGES = {
     "scratch": ("growth", "available", "returned", "count"),
     "pace": ("slices",),
     "UMA demand": ("small_kib", "burst_kib", "clean_kib", "checks"),
+    "UMA placement": ("bytes", "direct", "type"),
     "UMA skip": ("bytes", "reason"),
     "budget": ("extent", "measured", "calls", "us"),
     "fault_bank": ("reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
@@ -52,7 +53,8 @@ GAUGES = {
     "iocp exhausted": ("count",),
     "timeline": ("created", "freed", "errors"),
     "pthread": ("attempts", "active", "attr_bad", "create_bad", "joins", "join_bad", "join_rc", "aborts", "abort_status"),
-    "host_heap": ("mapped_kib", "peak_kib", "segments", "fallbacks", "extent", "pressure", "trims", "retries"),
+    "host_heap": ("mapped_kib", "peak_kib", "segments", "fallbacks", "extent", "pressure", "trims", "retries",
+                  "upload_retired_kib", "gs_retired_kib"),
     "pthread_failure": ("stage", "rc", "active"),
     "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib",
              "reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
@@ -66,7 +68,7 @@ GAUGES = {
     "cache": ("resident_kib", "worst_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
-                     rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -486,12 +488,22 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             if all(k in data for k in keys):
                 entry = dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys})
                 if tag == "UMA recover":
-                    entry.update({k: data[k] for k in ("checks", "valid", "extensions", "wide", "limit_us")
+                    entry.update({k: data[k] for k in ("checks", "valid", "extensions", "wide", "limit_us", "dips",
+                                                        "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages")
                                   if k in data})
                 if tag == "split refused":
-                    entry["shortfall"] = max(0, data["bytes"] - data["direct"])
-                if tag == "page_tail" and "first_align" in data:
-                    entry["first_align"] = data["first_align"]
+                    # The old driver reported only the direct part. A flexible tail
+                    # may already have completed the mapping before the reserve check.
+                    entry["direct_gap"] = max(0, data["bytes"] - data["direct"])
+                    if 0 <= data.get("flex", -1) <= entry["direct_gap"]:
+                        entry["flex"] = data["flex"]
+                        entry["shortfall"] = entry["direct_gap"] - data["flex"]
+                    elif "flex" not in data:
+                        entry["shortfall"] = entry["direct_gap"]
+                        entry["upper_bound"] = True
+                if tag == "page_tail":
+                    entry.update({k: data[k] for k in ("first_align", "direct", "flex", "plan", "fit", "reserve_need")
+                                  if k in data})
                 dest.append(entry)
         if (tag == "allocation" and data.get("result") in (-2, -1)) or (
                 tag in ("descriptor", "memory kind=") and data.get("status") in (0x8007000e, -2147024882)):

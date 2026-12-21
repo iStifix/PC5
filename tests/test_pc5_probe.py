@@ -288,6 +288,7 @@ class Probe(unittest.TestCase):
             "wine-ps5: UMA retry bytes=33554432 type=2 result=-2")
         self.assertEqual(report["last"]["small_commit"]["small_kib"], 64)
         self.assertEqual(report["refused"][0]["shortfall"], 12910592)
+        self.assertTrue(report["refused"][0]["upper_bound"])
         self.assertEqual(report["skipped_queries"], 1457)
         self.assertEqual(report["page_tails"][0]["first_align"], 16384)
         self.assertEqual(report["deltas"]["pace"]["service_us"], 2200)
@@ -302,6 +303,25 @@ class Probe(unittest.TestCase):
         self.assertEqual(report["last"]["UMA skip"], {"bytes": 4194304, "reason": 1})
         self.assertEqual((report["recovery"][0]["valid"], report["recovery"][0]["checks"]), (1, 2))
         self.assertEqual(report["recovery"][0]["limit_us"], 192000)
+
+    def test_mixed_reserve(self):
+        report = summarize(
+            "radv/ps5: host_heap mapped_kib=524288 upload_retired_kib=1024 gs_retired_kib=65536",
+            "radv/ps5: page_tail bytes=8388608 blocks=2 page_level=0 skipped=0 reserve_failed=1 failed=1 "
+            "rc=0x8002000c us=1364 first_align=65536 plan=2 fit=7372800 direct=1015808 flex=7372800 reserve_need=524288",
+            "radv/ps5: split refused bytes=8388608 direct=1015808 blocks=2 map_failed=0 align=2097152 "
+            "first=360448 rc=0x8002000c metadata=0 small=1015808 timeout=0 capacity=32 require_direct=0 flex=7372800",
+            "wine-ps5: UMA placement bytes=8388608 direct=1540096 type=3",
+            "wine-ps5: UMA recover bytes=1540096 before=1409024 clean=0 private=2097152 hot=0 "
+            "after=2473984 largest=753664 scanned=1679 retry=1 us=43384 checks=2 valid=1 dips=1 "
+            "stop=0 peak=2473984 goal=3637248 cpu_zero=212992 cpu_restore=81 exchange_pages=80")
+        self.assertEqual(report["page_tails"][0]["reserve_need"], 524288)
+        self.assertEqual(report["refused"][0]["shortfall"], 0)
+        self.assertEqual(report["refused"][0]["direct_gap"], 7372800)
+        self.assertEqual(report["last"]["UMA placement"]["direct"], 1540096)
+        self.assertEqual(report["recovery"][0]["dips"], 1)
+        self.assertEqual(report["recovery"][0]["exchange_pages"], 80)
+        self.assertEqual(report["last"]["host_heap"]["gs_retired_kib"], 65536)
 
     def test_window(self):
         line = "radv/ps5: window32=1 stage={} bytes=16793600 direct={} blocks=5 align=2097152 " \
