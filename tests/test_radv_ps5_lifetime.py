@@ -17,6 +17,8 @@ def section(src, start, stop):
 def main():
     amd = Path(sys.argv[1]) / "src/amd"
     bo = (amd / "vulkan/winsys/ps5/radv_ps5_bo.c").read_text()
+    cs = (amd / "vulkan/winsys/ps5/radv_ps5_cs.c").read_text()
+    assert "radv_ps5_bo_report(ns);" in section(cs, "static void\nradv_ps5_hw_report(", "\n}")
     compiler = amd / "compiler"
     epilog = (compiler / "instruction_selection/aco_select_ps_epilog.cpp").read_text()
     ir = (compiler / "aco_ir.cpp").read_text()
@@ -38,7 +40,16 @@ def main():
         subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                         *flags, "-UNDEBUG", "-pthread", "-I", out, Path(__file__).with_suffix(".c"),
                         "-o", exe], check=True)
-        subprocess.run([exe], timeout=20, check=True)
+        result = subprocess.run([exe], timeout=20, stderr=subprocess.PIPE, text=True)
+        if result.returncode:
+            sys.exit(result.stderr or f"lifetime test exited with {result.returncode}")
+        records = [line for line in result.stderr.splitlines() if "bo_usage ns=" in line]
+        assert records == [
+            "radv/ps5: bo_usage ns=1 driver=2162688 direct=2080768 flex=81920 "
+            "live_direct_only=16384 live_window=32768 live_other=1081344 retained=1032192",
+            "radv/ps5: bo_usage ns=2000000001 driver=2162688 direct=2080768 flex=81920 "
+            "live_direct_only=0 live_window=0 live_other=0 retained=2162688",
+        ], records
 
 
 if __name__ == "__main__":

@@ -1,0 +1,200 @@
+Subject: [PATCH] radv/ps5: separate unique BO backing from live consumers in the release HUD sample
+
+Account backing at the driver charge, active clients at BO publication
+and retirement. Keep cached storage, FIFO entries and unused slab pages
+in the residual, never charge sparse aliases or imported pointers. Read
+only the last split descriptor to identify a flexible suffix.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -57,6 +57,103 @@
+    radv_ps5_cpu_flush(cpu, size);
+ }
+ 
++#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++/* All charges are multiples of 16 KiB. One atomic word for direct and
++ * flexible backing (32 bits each), one for three disjoint live classes
++ * (21 bits each, 32 GiB per class, exceeding the whole console). The
++ * owner word changes only on real mappings and frees. The live word
++ * follows client lifetimes even on cache hits and individual slab pages.
++ * No updates on binds, draws or submits. */
++enum { PS5_BO_BITS = 21 };
++static uint64_t radv_ps5_backing_pages, radv_ps5_live_pages;
++struct radv_ps5_usage {
++   uint64_t driver, direct, flex, required, window, other, retained;
++};
++
++static inline uint64_t
++radv_ps5_backing_units(const struct radv_ps5_memory *m)
++{
++   uint64_t direct = m->bytes;
++   const uint32_t n = m->block_count;
++   if (n && m->blocks[n - 1].physical < 0)
++      direct = n == 1 ? 0 : m->blocks[n - 2].end;
++   return direct / RADV_PS5_PAGE_BYTES | (((m->bytes - direct) / RADV_PS5_PAGE_BYTES) << 32);
++}
++
++static inline void
++radv_ps5_live_change(const struct radv_ps5_bo *bo, bool add)
++{
++   const unsigned shift = bo->flags & RADEON_FLAG_32BIT ? PS5_BO_BITS :
++                          bo->flags & RADEON_FLAG_PS5_REQUIRE_DIRECT ? 0 : 2 * PS5_BO_BITS;
++   const uint64_t units = (bo->memory.bytes / RADV_PS5_PAGE_BYTES) << shift;
++   __atomic_fetch_add(&radv_ps5_live_pages, add ? units : -units, __ATOMIC_RELAXED);
++}
++
++/* Never wait for an allocator or publish a negative residual. Observe
++ * backing around the client sample and cross-check the existing driver
++ * counter, which can be between its charge and the ownership update. */
++static bool
++radv_ps5_usage_read(struct radv_ps5_usage *out)
++{
++   const uint64_t mask = (UINT64_C(1) << PS5_BO_BITS) - 1;
++   for (unsigned i = 0; i < 3; ++i) {
++      const uint64_t held = __atomic_load_n(&radv_ps5_backing_pages, __ATOMIC_ACQUIRE);
++      const uint64_t live = __atomic_load_n(&radv_ps5_live_pages, __ATOMIC_ACQUIRE);
++      const uint64_t driver = p_atomic_read(&radv_ps5_allocated_bytes);
++      if (held != __atomic_load_n(&radv_ps5_backing_pages, __ATOMIC_ACQUIRE))
++         continue;
++      const uint64_t direct = (held & UINT32_MAX) * RADV_PS5_PAGE_BYTES;
++      const uint64_t flex = (held >> 32) * RADV_PS5_PAGE_BYTES;
++      const uint64_t required = (live & mask) * RADV_PS5_PAGE_BYTES;
++      const uint64_t window = ((live >> PS5_BO_BITS) & mask) * RADV_PS5_PAGE_BYTES;
++      const uint64_t other = (live >> (2 * PS5_BO_BITS)) * RADV_PS5_PAGE_BYTES;
++      if (driver != direct + flex || required + window > direct || required + window + other > driver)
++         continue;
++      *out = (struct radv_ps5_usage){driver, direct, flex, required, window, other,
++                                    driver - required - window - other};
++      return true;
++   }
++   return false;
++}
++
++void
++radv_ps5_bo_report(uint64_t ns)
++{
++   static uint64_t next;
++   uint64_t at = __atomic_load_n(&next, __ATOMIC_RELAXED);
++   struct radv_ps5_usage u;
++   if (ns < at || !radv_ps5_usage_read(&u) ||
++       !__atomic_compare_exchange_n(&next, &at, ns + UINT64_C(2000000000), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++      return;
++   fprintf(stderr, "radv/ps5: bo_usage ns=%" PRIu64 " driver=%" PRIu64 " direct=%" PRIu64 " flex=%" PRIu64
++                   " live_direct_only=%" PRIu64 " live_window=%" PRIu64 " live_other=%" PRIu64 " retained=%" PRIu64 "\n",
++           ns, u.driver, u.direct, u.flex, u.required, u.window, u.other, u.retained);
++}
++#endif
++
++static inline void
++radv_ps5_charge_backing(const struct radv_ps5_memory *m)
++{
++   p_atomic_add(&radv_ps5_allocated_bytes, m->bytes);
++#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++   __atomic_fetch_add(&radv_ps5_backing_pages, radv_ps5_backing_units(m), __ATOMIC_RELAXED);
++#endif
++}
++
++static inline void
++radv_ps5_discharge_backing(struct radv_ps5_memory *m)
++{
++   const uint64_t bytes = m->bytes;
++#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++   const uint64_t units = radv_ps5_backing_units(m);
++#endif
++   radv_ps5_memory_free(m);
++#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++   __atomic_fetch_sub(&radv_ps5_backing_pages, units, __ATOMIC_RELAXED);
++#endif
++   p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bytes);
++}
++
+ static uint64_t backing_ns, clearing_ns;
+ 
+ void
+@@ -98,9 +195,7 @@
+    if (bo->sparse) {
+       radv_ps5_vrange_release(&bo->memory);
+    } else {
+-      const uint64_t bytes = bo->memory.bytes;
+-      radv_ps5_memory_free(&bo->memory);
+-      p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bytes);
++      radv_ps5_discharge_backing(&bo->memory);
+    }
+    free(bo);
+ }
+@@ -129,8 +224,7 @@
+ static void
+ radv_ps5_free_slab(struct radv_ps5_slab *slab)
+ {
+-   radv_ps5_memory_free(&slab->backing);
+-   p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)RADV_PS5_SLAB_BYTES);
++   radv_ps5_discharge_backing(&slab->backing);
+    free(slab);
+ }
+ 
+@@ -283,7 +377,7 @@
+          return NULL;
+       }
+       slab->available = UINT64_MAX;
+-      p_atomic_add(&radv_ps5_allocated_bytes, RADV_PS5_SLAB_BYTES);
++      radv_ps5_charge_backing(&slab->backing);
+       simple_mtx_lock(&queue->reclaim_lock);
+       radv_ps5_link_partial(queue, slab);
+       if (PC5_TRACE) p_atomic_inc(&queue->window_maps);
+@@ -680,7 +774,10 @@
+    if (PC5_TRACE) p_atomic_add(&backing_ns, backed - begin);
+ 
+    if (!reused)
+-      p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
++      radv_ps5_charge_backing(&bo->memory);
++#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++   radv_ps5_live_change(bo, true);
++#endif
+    if (domain & RADEON_DOMAIN_VRAM)
+       p_atomic_add(&ws->allocated_vram, bo->memory.bytes);
+    else
+@@ -706,6 +803,9 @@
+       free(bo);
+       return;
+    }
++#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++   radv_ps5_live_change(bo, false);
++#endif
+    if (bo->base.initial_domain & RADEON_DOMAIN_VRAM)
+       p_atomic_add(&ws->allocated_vram, -(int64_t)bo->memory.bytes);
+    else
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -291,7 +291,7 @@
+ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
+                                      uint32_t signal_count, const struct vk_sync_signal *signals);
+ 
+-/* Direct memory held by every winsys in the process. */
++/* BO backing (direct and flexible) held by every winsys in the process. */
+ #include "radv_ps5_latency.h"
+ extern uint64_t radv_ps5_allocated_bytes;
+ #if PC5_TRACE
+@@ -305,6 +305,9 @@
+ extern struct radv_ps5_rt_counts radv_ps5_rt;
+ extern uint64_t radv_ps5_buffer_transfers;
+ #endif
++#if defined(__PROSPERO__) && !PC5_TRACE
++void radv_ps5_bo_report(uint64_t ns);
++#endif
+ void radv_ps5_buffer_times(uint64_t *backing_us, uint64_t *clear_us);
+ bool radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
+                             uint64_t *other, uint64_t *submits);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1439,6 +1439,7 @@
+               (unsigned long long)(__atomic_load_n(&radv_ps5_shader_fit_bytes, __ATOMIC_RELAXED) >> 10),
+               (unsigned long long)__atomic_load_n(&radv_ps5_shader_grow, __ATOMIC_RELAXED));
+    const unsigned long long ns = os_time_get_nano();
++   radv_ps5_bo_report(ns);
+    const unsigned long long completed = p_atomic_read(&queue->completed_seq);
+    const unsigned long long submitted = p_atomic_read(&queue->submitted_seq);
+    const unsigned long long busy = p_atomic_read(&queue->busy_ticks);

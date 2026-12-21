@@ -595,6 +595,8 @@ radv_cache_revision() {
                 23d1936ce4fde559fb3a0ffcd258a1aa83ebd47d089fd763c5526b6a0d0f7b49) ;; # 0103, native extent contention
                 46371b7091624a69918dbc5a24e0f37afd6c786d8918ee593491343d5215a4ab) ;; # 0104, shader arena placement
                 02f7085ee27f33325915381a668cd715cd29feecad90d0372e6843f0dcbc5041) ;; # 0105, command object retirement
+                3a5d5c4998d42927bb9f77334d86f3a30236c34d90fbe4c130476ba883ee32f5) ;; # 0106, private sub-granule backing
+                15e09c5a442526f432364d074225fd7e75c01b9073c7039ea47ba7739e412512) ;; # 0107, ownership counters
                 *) continue ;;
             esac
         fi

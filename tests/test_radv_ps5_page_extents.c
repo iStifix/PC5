@@ -30,13 +30,13 @@ static int radv_ps5_region, va_busy;
 static unsigned requested_mib = 32;
 static unsigned radv_ps5_granules_take(int *r, unsigned n, unsigned a)
 {
-    assert(r == &radv_ps5_region && !va_busy && n == requested_mib / 2 && a == 1);
+    assert(r == &radv_ps5_region && !va_busy && n == (requested_mib + 1) / 2 && a == 1);
     va_busy = 1;
     return 0;
 }
 static void radv_ps5_granules_give(int *r, unsigned i, unsigned n)
 {
-    assert(r == &radv_ps5_region && va_busy && !i && n == requested_mib / 2);
+    assert(r == &radv_ps5_region && va_busy && !i && n == (requested_mib + 1) / 2);
     va_busy = 0;
 }
 
@@ -145,7 +145,7 @@ static int64_t physical(unsigned index)
     /* Every extent starts between 2 MiB boundaries. The end cannot
      * extend to the next boundary except for the single-span case. */
     if (large_prefix && !index) return 2 * MiB;
-    if (requested_mib == 8 || requested_mib == 16)
+    if (requested_mib == 1 || requested_mib == 8 || requested_mib == 16)
         return 2 * MiB + PS5_KERNEL_DIRECT_ALIGNMENT + 16 * MiB * index + (index >= aligned ? PAGE : 0);
     if (index == 0) return 2 * MiB;
     return 32 * MiB + index * 4 * PAGE + (index >= aligned ? PAGE : 0);
@@ -153,7 +153,7 @@ static int64_t physical(unsigned index)
 static size_t length(unsigned index)
 {
     if (large_prefix) return (index ? first_pages_r89 - 128 : 128) * PAGE;
-    if (requested_mib == 8) return (index ? 1 : first_pages_r89) * PAGE;
+    if (requested_mib == 1 || requested_mib == 8) return (index ? 1 : first_pages_r89) * PAGE;
     if (requested_mib == 16) return (index < 23 ? 26 : index < 32 ? 25 : 1) * PAGE;
     return (index < first_pages - aligned ? 2 : 1) * PAGE;
 }
@@ -206,7 +206,7 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes, s
             return TRY_AGAIN;
         }
         if (!count) first_alignment = alignment;
-    } else if (requested_mib == 8 || requested_mib == 16) {
+    } else if (requested_mib == 1 || requested_mib == 8 || requested_mib == 16) {
         if (alignment == 2 * MiB && (!large_prefix || count)) return NO_MEMORY;
         if (alignment == PS5_KERNEL_DIRECT_ALIGNMENT && count == reject_after && reject_status) {
             ++short_attempts;
@@ -658,8 +658,84 @@ static void test_r102(void)
     puts("RADV R102 native allocation race, skipped hint, probe contention, deadline and 32-reprobe ceiling passed");
 }
 
+/* R103 reported a 999424-byte first run and 3227648 free bytes when
+ * two 1 MiB private allocations failed. Model the unseen remainder as
+ * disjoint hardware pages and cover both observed domain flag sets. */
+static void subgranule(unsigned flags, unsigned pages, unsigned first, unsigned aligned_blocks,
+                      unsigned spare, size_t flex_slack, bool success)
+{
+    struct radv_ps5_memory mem = {0};
+    const bool direct = !!(flags & RADEON_FLAG_PS5_REQUIRE_DIRECT);
+    const bool allow = radv_ps5_private_page_layout(flags);
+    assert(first && first <= pages && aligned_blocks <= pages + spare - first + 1);
+    requested_mib = 1;
+    aligned = aligned_blocks;
+    first_pages_r89 = first;
+    extra_pages = pages + spare - first + 1 - aligned;
+    count = released = unmapped = queries = page_calls = gaps = flex_calls = flex_queries = 0;
+    short_attempts = first_alignment = reject_status = 0;
+    mapped = 0;
+    flex_free = 96 * MiB + flex_slack;
+    assert(radv_ps5_memory_alloc_split(pages * PAGE, PS5_KERNEL_DIRECT_ALIGNMENT, allow, direct, &mem)
+           == success);
+    if (direct) assert(!flex_queries && !flex_va && !flex_calls);
+    if (success) {
+        assert(allow && mem.granules == 1 && mem.physical == -1 && mem.blocks);
+        assert((uintptr_t)mem.cpu == RADV_PS5_REGION_BASE && mem.bytes == pages * PAGE);
+        assert(mem.block_count == count + !!flex_va && mem.blocks[mem.block_count-1].end == mem.bytes);
+        assert(mapped + radv_ps5_flex_bytes == mem.bytes && (pages + spare) * PAGE >= mapped + 32 * PAGE);
+        for (unsigned i = 0; i < count; ++i) {
+            assert(mem.blocks[i].physical == physical(i));
+            assert(mem.blocks[i].end == (i ? mem.blocks[i-1].end : 0) + pieces[i].len);
+        }
+        if (flex_va) assert(mem.blocks[count].physical == -1 && flex_va == RADV_PS5_REGION_BASE + mapped);
+        assert(radv_ps5_blocks_give(mem.cpu, mem.blocks, mem.block_count));
+        radv_ps5_granules_give(&radv_ps5_region, mem.granule, mem.granules);
+        free(mem.blocks);
+    } else assert(!mem.cpu && !mem.blocks && !mem.block_count);
+    assert(!va_busy && !flex_va && !radv_ps5_flex_bytes && flex_free == 96 * MiB + flex_slack);
+    assert(count == released && unmapped + (count == deny_map && count != 0) == count);
+    deny_map = move_map = 0;
+}
+
+static void test_r103(void)
+{
+    subgranule(0x244, 64, 61, 1, 133, 0, true);
+    assert(count == 4 && page_calls == 3 && first_alignment == 65536);
+    subgranule(0x243, 64, 61, 1, 133, 0, true);
+    assert(count == 4 && page_calls == 3 && first_alignment == 65536);
+    subgranule(0x244, 64, 61, 4, 32, 0, true);
+    assert(count == 4 && !page_calls);
+    subgranule(0x244, 64, 61, 0, 32, 0, true);
+    assert(count == 4 && page_calls == 4 && first_alignment == PAGE);
+    subgranule(0x244, 64, 64, 1, 32, 0, true);
+    assert(count == 1 && !page_calls);
+    subgranule(0x243, 64, 61, 1, 31, 0, false);
+    assert(mapped == MiB && count == 4);
+    subgranule(0x243, 64, 61, 1, 32, 3 * PAGE, true);
+    assert(count == 1 && mapped == 999424 && flex_len == 3 * PAGE);
+    subgranule(0x243, 64, 61, 1, 32, MiB, true);
+    assert(!count && !queries && flex_len == MiB);
+    subgranule(0x243 | RADEON_FLAG_PS5_REQUIRE_DIRECT, 64, 61, 1, 32, MiB, true);
+    assert(count == 4 && mapped == MiB);
+    subgranule(0x243 | RADEON_FLAG_32BIT, 64, 61, 1, 133, 0, false);
+    assert(!count && !first_alignment);
+    subgranule(0x244, 1, 1, 1, 32, 0, false);
+    assert(!count);
+    subgranule(0x244, 17, 12, 1, 32, 0, true);
+    subgranule(0x244, 127, 61, 1, 32, 0, true);
+    deny_map = 2;
+    subgranule(0x244, 64, 61, 1, 133, 0, false);
+    assert(count == 2 && released == 2 && unmapped == 1);
+    move_map = 2;
+    subgranule(0x244, 64, 61, 1, 133, 0, false);
+    assert(count == 2 && released == 2 && unmapped == 2);
+    puts("RADV R103 private sub-granule placement, 999424-byte extent, CPU reserve and exact cleanup passed");
+}
+
 int main(void)
 {
+    test_r103();
     test_flex_plan();
     test_r102();
     requested_mib = 32;

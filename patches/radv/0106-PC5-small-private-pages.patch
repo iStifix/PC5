@@ -1,0 +1,83 @@
+Subject: [PATCH] radv/ps5: allow private sub-granule BOs to use direct extents
+
+A 1 MiB placement could not use a measured 999424-byte run because
+rounding the prefix to a 2 MiB unit left nothing, and the page loop
+required 2 MiB alignment. Keep full-flex priority and the ordinary
+contiguous fast path, then share the bounded page loop and CPU reserve.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -502,7 +502,16 @@
+ radv_ps5_memory_alloc_split(uint64_t bytes, uint64_t alignment, bool private_pages, bool require_direct,
+                             struct radv_ps5_memory *out)
+ {
+-#if !defined(__PROSPERO__) && !defined(PC5_TEST_PAGE_EXTENTS)
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++   /* A sub-granule private BO still owns a full VA granule. Splitting
++    * its backing does not change the caller's virtual alignment. Never
++    * widen the eligible layouts or relax a stricter alignment. */
++   const bool small_private = private_pages && bytes > RADV_PS5_PAGE_BYTES &&
++                              bytes < RADV_PS5_LARGE_BYTES && alignment >= PS5_KERNEL_DIRECT_ALIGNMENT &&
++                              alignment < RADV_PS5_LARGE_BYTES && !(alignment & (alignment - 1)) &&
++                              !(bytes & (RADV_PS5_PAGE_BYTES - 1));
++#else
++   const bool small_private = false;
+    (void)private_pages;
+ #endif
+    const uint64_t unit = MAX2(alignment, RADV_PS5_LARGE_BYTES);
+@@ -553,6 +562,10 @@
+       }
+    }
+ #endif
++   /* A whole 2 MiB unit cannot fit. Skip the otherwise redundant
++    * prefix query and let the page loop measure the first extent. */
++   if (small_private)
++      size = 0;
+    while (size && done < bytes && count < RADV_PS5_LARGE_BLOCKS) {
+       const uint64_t left = bytes - done;
+       int64_t start = -1, physical = -1;
+@@ -616,7 +629,8 @@
+    /* Anonymous GPU-visible pages cannot be mapped at a second VA.
+     * Keep the private-page search enabled even when flexible is forbidden. */
+    bool flex_checked = require_direct, headroom_failed = false;
+-   const bool split_start = private_pages && !prefix && (alignment == RADV_PS5_LARGE_BYTES || require_direct);
++   const bool split_start = private_pages && !prefix &&
++                            (small_private || alignment == RADV_PS5_LARGE_BYTES || require_direct);
+    uint64_t first_align = 0;
+    struct radv_ps5_extent_cursor cursor = {0};
+    /* The query is a snapshot. A CPU page-in may take the proposed run
+@@ -636,7 +650,7 @@
+ #else
+    flexible = !require_direct && !map_failed && tail && radv_ps5_flex_tail(base + done, tail, &flex_fit);
+ #endif
+-   if (!map_failed && !flexible && tail && (alignment == RADV_PS5_LARGE_BYTES || require_direct)) {
++   if (!map_failed && !flexible && tail && (small_private || alignment == RADV_PS5_LARGE_BYTES || require_direct)) {
+ #if defined(__PROSPERO__) || defined(PC5_TEST_ALLOC_CLOCK)
+       const uint64_t start_ns = radv_ps5_now_ns();
+ #endif
+@@ -708,7 +722,9 @@
+             continue;
+          }
+          retry_query = false;
+-         if (private_pages && cursor.native && !last_rc && !last_skip &&
++         if (small_private && !done && !first_extent && !last_rc)
++            first_extent = largest;
++         if (private_pages && (cursor.native || small_private) && !last_rc && !last_skip &&
+              (start < 0 || start >= pool || largest > (uint64_t)(pool - start) ||
+               (((uint64_t)start | largest) % RADV_PS5_PAGE_BYTES))) {
+             stage = SPLIT_QUERY;
+@@ -720,7 +736,11 @@
+ #endif
+          /* A complete range with looser physical alignment is a new
+           * candidate, unlike a repeated call with the original request. */
+-         if (last_rc || largest < RADV_PS5_PAGE_BYTES || (!done && physical_align == alignment && largest >= bytes)) {
++         /* A competing free can make the whole small BO fit since the
++          * first refusal. Try the newly measured run once, then fall
++          * back to native pages on a transient allocation failure. */
++         if (last_rc || largest < RADV_PS5_PAGE_BYTES ||
++             (!small_private && !done && physical_align == alignment && largest >= bytes)) {
+             stage = SPLIT_QUERY;
+             last_align = physical_align;
+             last_extent = last_rc ? 0 : largest;

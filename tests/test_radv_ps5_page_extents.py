@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise private layout admission and fragmented allocations through R102."""
+"""Exercise private layout admission and fragmented allocations through R103."""
 import os
 from pathlib import Path
 import shlex
@@ -32,6 +32,16 @@ def main():
         result = subprocess.run([folder / "test"], stderr=subprocess.PIPE, text=True, timeout=15)
         if result.returncode:
             sys.exit(result.stderr or f"page extent test exited with {result.returncode}")
+        small = [line for line in result.stderr.splitlines() if "page_tail bytes=1048576 " in line]
+        assert sum("blocks=4 page_level=1" in line and "reserve_failed=0 failed=0" in line and
+                   "first_align=65536" in line and "direct=1048576 flex=0 reserve_need=524288" in line
+                   for line in small) >= 2
+        assert any("reserve_failed=1 failed=1" in line and "direct=1048576 flex=0 reserve_need=524288" in line
+                   for line in small)
+        assert any("reserve_failed=0 failed=0" in line and "direct=999424 flex=49152 reserve_need=524288" in line
+                   for line in small)
+        assert any("split refused bytes=1048576 direct=0 blocks=0 map_failed=0 align=65536 first=999424 rc=0" in line
+                   and "stage=7 " in line for line in result.stderr.splitlines())
         tails = [line for line in result.stderr.splitlines() if "page_tail bytes=8388608 " in line]
         assert any("reserve_failed=1 failed=1 rc=0x8002000c" in line and
                    "direct=1015808 flex=7372800 reserve_need=524288" in line for line in tails)
