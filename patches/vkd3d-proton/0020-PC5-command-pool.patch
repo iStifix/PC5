@@ -1,0 +1,599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 10:00:00 +0700
+Subject: [PATCH] vkd3d: keep one command buffer owner through successful reset
+
+Reserve a handle slot before handing out a new buffer. Closing a list
+only detaches the recorder, as the submitted stream can still refer to
+every recorded handle. Reuse a sequential prefix after a successful
+reset. Remember two windows of demand before retiring an unused tail.
+Do not free the active prefix or advance the cursor on allocation
+failure. Keep the driver pool and all recording flags unchanged.
+---
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -2613,19 +2613,18 @@
+     VKD3D_SCRATCH_POOL_KIND_COUNT
+ };
+ 
+-struct d3d12_command_allocator_command_pool_list
+-{
+-    VkCommandBuffer *command_buffers;
+-    size_t command_buffers_size;
+-    size_t command_buffer_count;
+-};
+-
+ struct d3d12_command_allocator_command_pool
+ {
+     VkQueueFlags vk_queue_flags;
+     uint32_t vk_family_index;
+     VkCommandPool vk_command_pool;
+-    struct d3d12_command_allocator_command_pool_list recycled, pending;
++    /* The pool owns all handles. The issued prefix remains live until
++     * the allocator has passed the in-flight checks and reset Vulkan. */
++    VkCommandBuffer *command_buffers;
++    size_t capacity;
++    uint32_t count, issued;
++    uint16_t recent_peak, previous_peak;
++    uint8_t age;
+ };
+ 
+ /* ID3D12CommandAllocator */
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -2379,8 +2379,15 @@
+ 
+     assert(pool->vk_command_pool);
+ 
+-    if (pool->recycled.command_buffer_count)
+-        return pool->recycled.command_buffers[--pool->recycled.command_buffer_count];
++    if (pool->issued < pool->count)
++        return pool->command_buffers[pool->issued++];
++
++    /* Close can precede ExecuteCommandLists. Failing a host allocation
++     * there must never free a handle still referenced by a closed list. */
++    if (pool->count == UINT32_MAX || (pool->count == pool->capacity &&
++            !vkd3d_array_reserve((void **)&pool->command_buffers, &pool->capacity,
++                    (size_t)pool->count + 1, sizeof(*pool->command_buffers))))
++        return VK_NULL_HANDLE;
+ 
+     alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+     alloc_info.pNext = NULL;
+@@ -2390,14 +2397,28 @@
+     if (VK_CALL(vkAllocateCommandBuffers(device->vk_device, &alloc_info, &cmd)) != VK_SUCCESS)
+         return VK_NULL_HANDLE;
+ 
++    pool->command_buffers[pool->count++] = cmd;
++    ++pool->issued;
+     return cmd;
++}
++
++/* Only the most recently issued handle may fail Begin. The tail, if
++ * any, is unissued and can safely replace its slot. */
++static void vkd3d_pc5_abort_begin(struct d3d12_command_allocator_command_pool *pool,
++        struct d3d12_device *device, VkCommandBuffer *cmd)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    assert(pool->issued && pool->command_buffers[pool->issued - 1] == *cmd);
++    --pool->issued;
++    pool->command_buffers[pool->issued] = pool->command_buffers[--pool->count];
++    VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool, 1, cmd));
++    *cmd = VK_NULL_HANDLE;
+ }
+ 
+ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_command_allocator *allocator,
+         struct d3d12_command_list *list)
+ {
+     struct d3d12_device *device = allocator->device;
+-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     HRESULT hr;
+ 
+     TRACE("allocator %p, list %p.\n", allocator, list);
+@@ -2408,6 +2429,8 @@
+         return E_INVALIDARG;
+     }
+ 
++    /* No failed Reset may pair the old submit owner with an empty stream. */
++    list->submit_allocator = NULL;
+     memset(&list->cmd, 0, sizeof(list->cmd));
+     list->cmd.indirect_meta = &list->cmd.iterations[0].indirect_meta;
+ 
+@@ -2423,8 +2446,8 @@
+ 
+     if (FAILED(hr = d3d12_command_list_begin_command_buffer(list)))
+     {
+-        VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->primary_pool.vk_command_pool,
+-                1, &list->cmd.vk_command_buffer));
++        vkd3d_pc5_abort_begin(&allocator->primary_pool, device, &list->cmd.vk_command_buffer);
++        list->cmd.iterations[0].vk_command_buffer = VK_NULL_HANDLE;
+         return hr;
+     }
+ 
+@@ -2483,10 +2506,8 @@
+     begin_info.pInheritanceInfo = NULL;
+     if ((vr = VK_CALL(vkBeginCommandBuffer(iteration->vk_command_buffer, &begin_info))) < 0)
+     {
+-        VK_CALL(vkFreeCommandBuffers(list->device->vk_device,
+-                fallback ? list->allocator->fallback_pool.vk_command_pool :
+-                list->allocator->primary_pool.vk_command_pool,
+-                1, &iteration->vk_command_buffer));
++        vkd3d_pc5_abort_begin(fallback ? &list->allocator->fallback_pool : &list->allocator->primary_pool,
++                list->device, &iteration->vk_command_buffer);
+         ERR("Failed to begin Vulkan command buffer, vr %d.\n", vr);
+         return;
+     }
+@@ -2543,13 +2564,20 @@
+     }
+ }
+ 
+-static void d3d12_command_list_copy_queue_fallback(struct d3d12_command_list *list)
++static bool d3d12_command_list_copy_queue_fallback(struct d3d12_command_list *list)
+ {
+     if (!list->cmd.iterations[list->cmd.iteration_count - 1].fallback)
+     {
+         d3d12_command_list_end_transfer_batch(list);
+-        d3d12_command_list_begin_new_sequence(list, true);
+-    }
++        if (list->allocator->fallback_pool.vk_command_pool)
++            d3d12_command_list_begin_new_sequence(list, true);
++        if (!list->cmd.iterations[list->cmd.iteration_count - 1].fallback)
++        {
++            d3d12_command_list_mark_as_invalid(list, "Failed to start the required compute fallback.");
++            return false;
++        }
++    }
++    return true;
+ }
+ 
+ static void d3d12_command_list_debug_mark_begin_region_cmd(
+@@ -2588,7 +2616,7 @@
+     if ((vr = VK_CALL(vkBeginCommandBuffer(*vk_cmd_buffer, &begin_info))) < 0)
+     {
+         WARN("Failed to begin command buffer, vr %d.\n", vr);
+-        VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->primary_pool.vk_command_pool, 1, vk_cmd_buffer));
++        vkd3d_pc5_abort_begin(&allocator->primary_pool, device, vk_cmd_buffer);
+         return hresult_from_vk_result(vr);
+     }
+ 
+@@ -2636,8 +2664,7 @@
+     if ((vr = VK_CALL(vkBeginCommandBuffer(iteration->vk_post_indirect_barrier_commands, &begin_info))) < 0)
+     {
+         WARN("Failed to begin command buffer, vr %d.\n", vr);
+-        VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->primary_pool.vk_command_pool,
+-                1, &iteration->vk_post_indirect_barrier_commands));
++        vkd3d_pc5_abort_begin(&allocator->primary_pool, device, &iteration->vk_post_indirect_barrier_commands);
+         return hresult_from_vk_result(vr);
+     }
+ 
+@@ -2647,102 +2674,54 @@
+     return S_OK;
+ }
+ 
+-static void d3d12_command_allocator_free_vk_command_buffer(
+-        struct d3d12_command_allocator *allocator,
+-        struct d3d12_command_allocator_command_pool *pool,
+-        VkCommandBuffer vk_command_buffer)
+-{
+-    struct d3d12_device *device = allocator->device;
+-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+-
+-    if (!vk_command_buffer)
+-        return;
+-
+-    if (!vkd3d_array_reserve((void **)&pool->pending.command_buffers, &pool->pending.command_buffers_size,
+-            pool->pending.command_buffer_count + 1, sizeof(*pool->pending.command_buffers)))
+-    {
+-        WARN("Failed to add command buffer.\n");
+-        VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool,
+-                1, &vk_command_buffer));
+-    }
+-    else
+-        pool->pending.command_buffers[pool->pending.command_buffer_count++] = vk_command_buffer;
+-}
+-
++/* Keep the most frequently used prefix across alternating peaks. A
++ * peak survives at least 32 successful resets. Release at most eight
++ * cold handles per reset in addition to the existing hard cap. */
+ static HRESULT d3d12_command_allocator_reset_command_pool(
+         struct d3d12_device *device,
+         struct d3d12_command_allocator_command_pool *pool)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+-    const size_t recycled_command_list_limit = 256;
++    uint32_t keep, peak;
+     VkResult vr;
+ 
+     if (!pool->vk_command_pool)
+         return S_OK;
+ 
+-    /* Just keep reusing the command buffers without allocate/free pairs. */
+-    vkd3d_array_reserve((void **)&pool->recycled.command_buffers, &pool->recycled.command_buffers_size,
+-            pool->recycled.command_buffer_count + pool->pending.command_buffer_count,
+-            sizeof(*pool->recycled.command_buffers));
+-
+-    memcpy(pool->recycled.command_buffers + pool->recycled.command_buffer_count,
+-            pool->pending.command_buffers,
+-            pool->pending.command_buffer_count * sizeof(*pool->pending.command_buffers));
+-
+-    pool->recycled.command_buffer_count += pool->pending.command_buffer_count;
+-    pool->pending.command_buffer_count = 0;
+-
+-    /* Don't retain a ridiculous number of command buffer handles to avoid stressing the command pool. */
+-    if (pool->recycled.command_buffer_count > recycled_command_list_limit)
+-    {
+-        VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool,
+-                pool->recycled.command_buffer_count - recycled_command_list_limit,
+-                pool->recycled.command_buffers + recycled_command_list_limit));
+-        pool->recycled.command_buffer_count = recycled_command_list_limit;
+-    }
+-
+-    /* The intent here is to recycle memory, so do not use RELEASE_RESOURCES_BIT here. */
+     if ((vr = VK_CALL(vkResetCommandPool(device->vk_device, pool->vk_command_pool, 0))))
+     {
+         WARN("Resetting command pool failed, vr %d.\n", vr);
+         return hresult_from_vk_result(vr);
+     }
+ 
++    pool->recent_peak = max(pool->recent_peak, min(pool->issued, 256u));
++    pool->issued = 0;
++    peak = max(pool->recent_peak, pool->previous_peak);
++    if (++pool->age == 32)
++    {
++        pool->previous_peak = pool->recent_peak;
++        pool->recent_peak = 0;
++        pool->age = 0;
++    }
++
++    keep = min(pool->count, 256u);
++    if (keep > 8)
++        keep = min(keep, max(keep - 8, max(8u, peak + peak / 4)));
++    if (keep < pool->count)
++    {
++        VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool,
++                pool->count - keep, pool->command_buffers + keep));
++        pool->count = keep;
++    }
+     return S_OK;
+ }
+ 
+ static void d3d12_command_allocator_free_command_buffer(struct d3d12_command_allocator *allocator,
+         struct d3d12_command_list *list)
+ {
+-    unsigned int i;
+     TRACE("allocator %p, list %p.\n", allocator, list);
+-
+     if (allocator->current_command_list == list)
+         allocator->current_command_list = NULL;
+-
+-    d3d12_command_allocator_free_vk_command_buffer(allocator,
+-            &allocator->primary_pool,
+-            list->cmd.suspend_resume.suspend.vk_fixup_cmd_buffer);
+-    d3d12_command_allocator_free_vk_command_buffer(allocator,
+-            &allocator->primary_pool,
+-            list->cmd.suspend_resume.resume.vk_fixup_cmd_buffer);
+-    d3d12_command_allocator_free_vk_command_buffer(allocator,
+-            &allocator->primary_pool,
+-            list->cmd.vk_query_reset_commands);
+-    d3d12_command_allocator_free_vk_command_buffer(allocator,
+-            &allocator->primary_pool,
+-            list->cmd.vk_cleanup_commands);
+-
+-    for (i = 0; i < list->cmd.iteration_count; i++)
+-    {
+-        d3d12_command_allocator_free_vk_command_buffer(allocator,
+-                list->cmd.iterations[i].fallback ? &allocator->fallback_pool : &allocator->primary_pool,
+-                list->cmd.iterations[i].vk_command_buffer);
+-
+-        d3d12_command_allocator_free_vk_command_buffer(allocator,
+-                &allocator->primary_pool,
+-                list->cmd.iterations[i].vk_post_indirect_barrier_commands);
+-    }
+ }
+ 
+ static bool d3d12_command_allocator_add_view(struct d3d12_command_allocator *allocator,
+@@ -2918,8 +2897,7 @@
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     /* Command buffers are implicitly freed when destroying the pool. */
+-    vkd3d_free(pool->pending.command_buffers);
+-    vkd3d_free(pool->recycled.command_buffers);
++    vkd3d_free(pool->command_buffers);
+     VK_CALL(vkDestroyCommandPool(device->vk_device, pool->vk_command_pool, NULL));
+ }
+ 
+@@ -2957,24 +2935,19 @@
+                     /* Recycle the pool. Some games spam free/allocate pools,
+                      * even if it completely goes against the point of the API. */
+ 
+-                    /* Have to free command buffers here if we're going to recycle,
+-                     * otherwise DestroyCommandPool takes care of it. */
+-                    VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->primary_pool.vk_command_pool,
+-                            allocator->primary_pool.pending.command_buffer_count,
+-                            allocator->primary_pool.pending.command_buffers));
+-
+-                    VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->primary_pool.vk_command_pool,
+-                            allocator->primary_pool.recycled.command_buffer_count,
+-                            allocator->primary_pool.recycled.command_buffers));
+-
+-                    VK_CALL(vkResetCommandPool(device->vk_device, allocator->primary_pool.vk_command_pool, 0));
+-
+-                    device->cached_command_allocators[device->cached_command_allocator_count].vk_command_pool =
+-                            allocator->primary_pool.vk_command_pool;
+-                    device->cached_command_allocators[device->cached_command_allocator_count].vk_family_index =
+-                            allocator->primary_pool.vk_family_index;
+-                    device->cached_command_allocator_count++;
+-                    allocator->primary_pool.vk_command_pool = VK_NULL_HANDLE;
++                    if (allocator->primary_pool.count)
++                        VK_CALL(vkFreeCommandBuffers(device->vk_device, allocator->primary_pool.vk_command_pool,
++                                allocator->primary_pool.count, allocator->primary_pool.command_buffers));
++
++                    if (VK_CALL(vkResetCommandPool(device->vk_device, allocator->primary_pool.vk_command_pool, 0)) == VK_SUCCESS)
++                    {
++                        device->cached_command_allocators[device->cached_command_allocator_count].vk_command_pool =
++                                allocator->primary_pool.vk_command_pool;
++                        device->cached_command_allocators[device->cached_command_allocator_count].vk_family_index =
++                                allocator->primary_pool.vk_family_index;
++                        device->cached_command_allocator_count++;
++                        allocator->primary_pool.vk_command_pool = VK_NULL_HANDLE;
++                    }
+ 
+                     /* Don't bother recycling fallback pool, it doesn't apply to the games in question. */
+                 }
+@@ -3127,7 +3100,7 @@
+ 
+     vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
+             VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_COMMAND_ALLOCATOR_RESET,
+-            allocator->primary_pool.pending.command_buffer_count);
++            allocator->primary_pool.issued);
+ 
+     if (FAILED(hr = d3d12_command_allocator_reset_command_pool(device, &allocator->primary_pool)))
+         return hr;
+@@ -3813,8 +3786,12 @@
+         const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+         VkResult vr;
+ 
+-        d3d12_command_allocator_allocate_fixup_command_buffer(list->allocator, list,
+-                &list->cmd.vk_cleanup_commands, "Cleanup");
++        if (FAILED(d3d12_command_allocator_allocate_fixup_command_buffer(list->allocator, list,
++                &list->cmd.vk_cleanup_commands, "Cleanup")))
++        {
++            d3d12_command_list_mark_as_invalid(list, "Failed to allocate cleanup commands.");
++            return;
++        }
+ 
+         if ((vr = VK_CALL(vkEndCommandBuffer(list->cmd.vk_command_buffer))) != VK_SUCCESS)
+             ERR("Failed to end command buffer, vr %d\n", vr);
+@@ -6044,7 +6021,7 @@
+         suspend->vk_fixup_cmd_buffer = d3d12_command_allocator_allocate_vk_command_buffer(
+                 &list->allocator->primary_pool, list->device);
+         if (!suspend->vk_fixup_cmd_buffer)
+-            ERR("Failed to allocate Vulkan command buffer.\n");
++            goto inline_suspend;
+ 
+         begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+         begin_info.pNext = NULL;
+@@ -6052,7 +6029,10 @@
+                 VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT : 0;
+         begin_info.pInheritanceInfo = NULL;
+         if ((vr = VK_CALL(vkBeginCommandBuffer(suspend->vk_fixup_cmd_buffer, &begin_info))) < 0)
+-            ERR("Failed to begin Vulkan command buffer, vr %d.\n", vr);
++        {
++            vkd3d_pc5_abort_begin(&list->allocator->primary_pool, list->device, &suspend->vk_fixup_cmd_buffer);
++            goto inline_suspend;
++        }
+ 
+         list->rendering_info.info.flags |= VK_RENDERING_RESUMING_BIT;
+ 
+@@ -6084,6 +6064,7 @@
+         VkResolveModeFlagBits depth_resolve, stencil_resolve;
+         uint32_t i;
+ 
++inline_suspend:
+         /* We attempted to suspend, but we need to emit some other code, so that's not going to work.
+          * End the render pass properly. */
+         list->rendering_info.info.flags |= VK_RENDERING_RESUMING_BIT;
+@@ -6890,7 +6871,7 @@
+     if (list->allocator)
+     {
+         d3d12_command_allocator_free_command_buffer(list->allocator, list);
+-        list->submit_allocator = list->allocator;
++        list->submit_allocator = list->is_valid ? list->allocator : NULL;
+         list->allocator = NULL;
+     }
+ 
+@@ -8582,7 +8563,7 @@
+         resume->vk_fixup_cmd_buffer = d3d12_command_allocator_allocate_vk_command_buffer(
+                 &list->allocator->primary_pool, list->device);
+         if (!resume->vk_fixup_cmd_buffer)
+-            ERR("Failed to allocate Vulkan command buffer.\n");
++            goto inline_resume;
+ 
+         begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+         begin_info.pNext = NULL;
+@@ -8590,7 +8571,10 @@
+                 VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT : 0;
+         begin_info.pInheritanceInfo = NULL;
+         if ((vr = VK_CALL(vkBeginCommandBuffer(resume->vk_fixup_cmd_buffer, &begin_info))) < 0)
+-            ERR("Failed to begin Vulkan command buffer, vr %d.\n", vr);
++        {
++            vkd3d_pc5_abort_begin(&list->allocator->primary_pool, list->device, &resume->vk_fixup_cmd_buffer);
++            goto inline_resume;
++        }
+ 
+         list->rendering_info.info.flags |= VK_RENDERING_SUSPENDING_BIT;
+         d3d12_command_list_debug_mark_begin_region_cmd(list, resume->vk_fixup_cmd_buffer, "Resume Load");
+@@ -8639,6 +8623,7 @@
+     }
+     else if (suspend_resume)
+     {
++inline_resume:
+         /* If we call Close() with this renderpass still active, we speculate that we can use suspend/resume. */
+         list->rendering_info.info.flags |= VK_RENDERING_SUSPENDING_BIT;
+         VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &list->rendering_info.info));
+@@ -8783,7 +8768,11 @@
+     d3d12_command_list_end_current_render_pass(list, false);
+     d3d12_command_list_end_transfer_batch(list);
+ 
+-    d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list);
++    if (FAILED(d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list)))
++    {
++        d3d12_command_list_mark_as_invalid(list, "Failed to allocate indirect commands.");
++        return false;
++    }
+     vk_patch_cmd_buffer = list->cmd.vk_post_indirect_barrier_commands;
+ 
+     if (vk_patch_cmd_buffer == list->cmd.vk_command_buffer)
+@@ -8852,7 +8841,11 @@
+             pipeline_info.data_size, sizeof(uint32_t), ~0u, scratch))
+         return false;
+ 
+-    d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list);
++    if (FAILED(d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list)))
++    {
++        d3d12_command_list_mark_as_invalid(list, "Failed to allocate indirect commands.");
++        return false;
++    }
+     vk_patch_cmd_buffer = list->cmd.vk_post_indirect_barrier_commands;
+ 
+     if (vk_patch_cmd_buffer == list->cmd.vk_command_buffer)
+@@ -9992,7 +9985,8 @@
+         if (!(dst_resource->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE) ||
+             !(src_resource->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE))
+         {
+-            d3d12_command_list_copy_queue_fallback(list);
++            if (!d3d12_command_list_copy_queue_fallback(list))
++                return false;
+             FIXME_ONCE("Falling back to compute queue in COPY.\n");
+         }
+     }
+@@ -10128,7 +10122,8 @@
+             ((validate_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                 !list->device->device_info.stencil_aspect_copy_on_transfer))
+         {
+-            d3d12_command_list_copy_queue_fallback(list);
++            if (!d3d12_command_list_copy_queue_fallback(list))
++                return false;
+             FIXME_ONCE("Falling back to compute queue in COPY.\n");
+         }
+ 
+@@ -10187,7 +10182,8 @@
+                     (dst_offset.z + dst_extent.depth < dst_full_extent.depth &&
+                         (dst_extent.depth & (dst_align.depth - 1))))
+                 {
+-                    d3d12_command_list_copy_queue_fallback(list);
++                    if (!d3d12_command_list_copy_queue_fallback(list))
++                        return false;
+                     FIXME_ONCE("Falling back to compute queue in COPY.\n");
+                 }
+             }
+@@ -10215,7 +10211,8 @@
+                 (copy_offset.z + copy_extent.depth != full_extent.depth &&
+                     (copy_extent.depth & (align.depth - 1))))
+             {
+-                d3d12_command_list_copy_queue_fallback(list);
++                if (!d3d12_command_list_copy_queue_fallback(list))
++                    return false;
+                 FIXME_ONCE("Falling back to compute queue in COPY.\n");
+             }
+         }
+@@ -10607,7 +10604,8 @@
+         if (!(dst_resource->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE) ||
+             !(src_resource->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE))
+         {
+-            d3d12_command_list_copy_queue_fallback(list);
++            if (!d3d12_command_list_copy_queue_fallback(list))
++                return;
+             FIXME_ONCE("Falling back to compute queue in COPY.\n");
+         }
+ 
+@@ -10975,7 +10973,8 @@
+         if (!(tiled_res->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE) ||
+             !(linear_res->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE))
+         {
+-            d3d12_command_list_copy_queue_fallback(list);
++            if (!d3d12_command_list_copy_queue_fallback(list))
++                return;
+             FIXME_ONCE("Falling back to compute queue in COPY.\n");
+         }
+     }
+@@ -11027,7 +11026,8 @@
+                 ((tiled_res->format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                     !list->device->device_info.stencil_aspect_copy_on_transfer))
+             {
+-                d3d12_command_list_copy_queue_fallback(list);
++                if (!d3d12_command_list_copy_queue_fallback(list))
++                    return;
+                 FIXME_ONCE("Falling back to compute queue in COPY.\n");
+             }
+             else if (align.width != 1 || align.height != 1 || align.depth != 1)
+@@ -11042,7 +11042,8 @@
+                     (tiled_res->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
+                     (tile_shape->DepthInTexels & (align.depth - 1))))
+                 {
+-                    d3d12_command_list_copy_queue_fallback(list);
++                    if (!d3d12_command_list_copy_queue_fallback(list))
++                        return;
+                     FIXME_ONCE("Falling back to compute queue in COPY.\n");
+                 }
+             }
+@@ -13179,7 +13180,8 @@
+                 {
+                     if (!(preserve_resource->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE))
+                     {
+-                        d3d12_command_list_copy_queue_fallback(list);
++                        if (!d3d12_command_list_copy_queue_fallback(list))
++                            continue;
+                         FIXME_ONCE("resource is not COPY queue compatible.\n");
+                     }
+                 }
+@@ -16233,7 +16235,11 @@
+ 
+         /* Even if it's not super relevant for performance yet, we need to hoist this to init buffer
+          * since an ExecuteIndirect patch shader will need to read the predicate VA potentially. */
+-        d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list);
++        if (FAILED(d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list)))
++        {
++            d3d12_command_list_mark_as_invalid(list, "Failed to allocate indirect commands.");
++            return;
++        }
+         vk_patch_cmd_buffer = list->cmd.vk_post_indirect_barrier_commands;
+ 
+         /* Resolve 64-bit predicate into a 32-bit location so that this works with
+@@ -16794,7 +16800,11 @@
+                     &vkd3d_implicit_instance_count, vkd3d_memory_order_relaxed) - 1;
+         }
+ 
+-        d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list);
++        if (FAILED(d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list)))
++        {
++            d3d12_command_list_mark_as_invalid(list, "Failed to allocate indirect commands.");
++            return;
++        }
+         vk_patch_cmd_buffer = list->cmd.vk_post_indirect_barrier_commands;
+ 
+         if (vk_patch_cmd_buffer == list->cmd.vk_command_buffer)
+@@ -16935,7 +16945,11 @@
+             return;
+         }
+ 
+-        d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list);
++        if (FAILED(d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list)))
++        {
++            d3d12_command_list_mark_as_invalid(list, "Failed to allocate indirect commands.");
++            return;
++        }
+ 
+         VK_CALL(vkCmdPreprocessGeneratedCommandsEXT(list->cmd.vk_post_indirect_barrier_commands,
+                 &generated_ext, list->cmd.vk_command_buffer));
+@@ -20812,7 +20826,8 @@
+     {
+         if (!(resource->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE))
+         {
+-            d3d12_command_list_copy_queue_fallback(list);
++            if (!d3d12_command_list_copy_queue_fallback(list))
++                return;
+             FIXME_ONCE("resource is not COPY queue compatible.\n");
+         }
+     }
