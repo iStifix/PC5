@@ -20,14 +20,7 @@
 static uint64_t now, available;
 static uint64_t os_time_get_nano(void) { return now; }
 static uint64_t radv_ps5_memory_available_bytes(void) { return available; }
-enum radeon_bo_domain { RADEON_DOMAIN_VRAM = 1, RADEON_DOMAIN_GTT = 2 };
-enum radeon_bo_flag { RADEON_FLAG_VIRTUAL = 1, RADEON_FLAG_REPLAYABLE = 2,
-                      RADEON_FLAG_32BIT = 4, RADEON_FLAG_ZERO_VRAM = 8,
-                      RADEON_FLAG_ENCRYPTED = 16, RADEON_FLAG_IMPLICIT_SYNC = 32,
-                      RADEON_FLAG_VM_PAD_1PAGE = 64, RADEON_FLAG_EMULATE_SPARSE_RESIDENCY = 128,
-                      RADEON_FLAG_NO_INTERPROCESS_SHARING = 256,
-                      RADEON_FLAG_PS5_REQUIRE_DIRECT = 1 << 18 };
-enum { RADV_BO_PRIORITY_UPLOAD_BUFFER = 30, RADV_BO_PRIORITY_DESCRIPTOR = 30 };
+#include "domains.inc"
 typedef enum { VK_SUCCESS, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS } VkResult;
 struct radv_ps5_queue {
@@ -39,6 +32,9 @@ struct radv_ps5_queue {
     uint64_t window_pages, window_maps, window_fallbacks, window_other;
     struct radv_ps5_slab *window_partial, *window_idle;
     uint64_t window_idle_bytes;
+    struct radv_ps5_slab *upload_reserve;
+    uint64_t pressure_epoch, upload_hits;
+    bool upload_charging, upload_draining;
     bool lost;
 };
 struct radeon_winsys { int id; };
@@ -67,7 +63,7 @@ struct radv_ps5_bo {
     struct radv_ps5_memory memory;
     enum radeon_bo_flag flags;
     void *placed;
-    bool sparse, imported, reusable;
+    bool sparse, imported, reusable, reserve_upload;
     struct radv_ps5_slab *slab;
     struct radv_ps5_bo *reclaim_next;
     uint64_t reclaim_seq;
@@ -80,6 +76,8 @@ static struct radv_ps5_winsys ws = {.queue = &q};
 static _Thread_local unsigned locked, acquisitions;
 static _Thread_local bool submit_at_lock;
 static unsigned fail, attempts, released, sparse, waits, unmaps;
+static bool trim_at_map;
+void radv_ps5_trim_buffers(struct radv_ps5_queue *);
 static uint64_t budget, marker_limit = UINT64_MAX, waited_for;
 extern uint64_t radv_ps5_allocated_bytes;
 static void simple_mtx_lock(pthread_mutex_t *m)
@@ -118,6 +116,13 @@ static bool radv_ps5_memory_alloc(uint64_t size, unsigned align, bool window, st
     mem->bytes = (size + RADV_PS5_PAGE_BYTES - 1) & ~(RADV_PS5_PAGE_BYTES - 1);
     if (budget && mem->bytes + p_atomic_read(&radv_ps5_allocated_bytes) > budget)
         return false;
+    if (trim_at_map) {
+        assert(q.upload_charging && !q.upload_reserve);
+        trim_at_map = false;
+        const uint64_t deadline = q.ready_check;
+        radv_ps5_trim_buffers(&q);
+        assert(q.ready_check == deadline);
+    }
     mem->cpu = aligned_alloc(window ? RADV_PS5_PAGE_BYTES : 64, mem->bytes);
     mem->physical = window ? 65536 : 0;
     if (next_flex_pages) {
@@ -167,6 +172,7 @@ static void radv_ps5_memory_unmap_at(void *p, uint64_t bytes, bool keep)
 }
 #define PC5_TEST_STREAM_CLEAR
 #define PC5_TEST_BO_USAGE
+#define PC5_TEST_UPLOAD_RESERVE
 #include "buffers.inc"
 
 static void expect_usage(uint64_t held, uint64_t flex, uint64_t direct_only, uint64_t window, uint64_t other)
@@ -649,6 +655,137 @@ static void bo_usage(void)
     puts("RADV BO accounting passed for mixed, flexible, alias, slab, FIFO, class change and 12 GiB");
 }
 
+static struct radeon_winsys_bo *reserve_probe(unsigned size, unsigned align, unsigned flags,
+                                              unsigned priority, unsigned domain, uint64_t replay, bool success)
+{
+    struct radeon_winsys_bo *bo = NULL;
+    VkResult vr = radv_ps5_buffer_create(&ws.base, size, align, domain, flags, priority, replay, &bo);
+    assert((vr == VK_SUCCESS) == success && !!bo == success);
+    return bo;
+}
+
+static struct radeon_winsys_bo *emergency_upload(void)
+{
+    struct radeon_winsys_bo *obj = reserve_probe(16384, 4096, 0x143, 30, 2, 0, true);
+    struct radv_ps5_bo *bo = radv_ps5_bo(obj);
+    assert(bo->slab && bo->reserve_upload && bo->memory.physical >= 0 && !bo->reusable);
+    assert(obj->va % RADV_PS5_PAGE_BYTES == 0 && !*(uint8_t *)bo->memory.cpu);
+    *(uint8_t *)bo->memory.cpu = 123;
+    return obj;
+}
+
+static void *reserve_worker(void *unused)
+{
+    for (unsigned i = 0; i < 256; ++i)
+        radv_ps5_buffer_destroy(&ws.base, emergency_upload());
+    return unused;
+}
+
+static void reserve_slab(void)
+{
+    assert(!q.upload_reserve && !q.ready_bytes && !radv_ps5_allocated_bytes);
+    const uint64_t high = 2 * RADV_PS5_READY_RESERVE;
+    unsigned n = attempts;
+    /* No mapping when free space is low or the sample is malformed. */
+    available = high - RADV_PS5_PAGE_BYTES;
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_check_pressure(&q);
+    available = UINT64_MAX;
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_check_pressure(&q);
+    assert(!q.upload_reserve && attempts == n);
+    available = high;
+    now += RADV_PS5_READY_CHECK_NS;
+    trim_at_map = true;
+    radv_ps5_check_pressure(&q);
+    assert(!trim_at_map && !q.upload_reserve && !q.upload_charging && !radv_ps5_allocated_bytes);
+    fail = 1;
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_check_pressure(&q);
+    assert(!q.upload_reserve && !q.upload_charging && !radv_ps5_allocated_bytes && !fail);
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_check_pressure(&q);
+    assert(q.upload_reserve && !q.upload_charging && attempts == n + 3);
+    expect_usage(64, 0, 0, 0, 0);
+    /* A successful ordinary placement never draws on the reserve. */
+    struct radeon_winsys_bo *ordinary = reserve_probe(16384, 4096, 0x143, 30, 2, 0, true);
+    assert(!radv_ps5_bo(ordinary)->reserve_upload);
+    radv_ps5_buffer_destroy(&ws.base, ordinary);
+    available = 0;
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_check_pressure(&q);
+    assert(q.upload_reserve && !q.ready_limit && !q.ready_bytes && !q.upload_hits);
+    budget = RADV_PS5_SLAB_BYTES;
+    reserve_probe(16384, 4096, 0x143, 30, 4, 0, false);
+    reserve_probe(16384, 4096, 0x143, 31, 2, 0, false);
+    reserve_probe(16384, 256, 0x143, 30, 2, 0, false);
+    reserve_probe(16384, 4096, 0x143, 30, 2, 4096, false);
+    reserve_probe(16384, 4096, 0x143 | RADEON_FLAG_VIRTUAL, 30, 2, 0, false);
+    reserve_probe(16384, 4096, 0x143 | RADEON_FLAG_ENCRYPTED, 30, 2, 0, false);
+    reserve_probe(16384, 4096, 0x143 | RADEON_FLAG_PS5_REQUIRE_DIRECT, 30, 2, 0, false);
+    reserve_probe(16384, 4096, 0x1c0, 30, 4, 0, false);
+    reserve_probe(16384, 4096, 0x342, 30, 2, 0, false);
+    reserve_probe(8192, 4096, 0x143, 30, 2, 0, false);
+    assert(q.upload_reserve->available == UINT64_MAX && !q.upload_hits);
+    /* Model R104's speculative growth failure and exact one-page retry. */
+    q.completed_seq = 3529;
+    q.submitted_seq = 3530;
+    n = waits;
+    reserve_probe(32768, 4096, 0x143, 30, 2, 0, false);
+    struct radeon_winsys_bo *objects[64];
+    for (unsigned i = 0; i < 64; ++i) {
+        objects[i] = emergency_upload();
+        for (unsigned j = 0; j < i; ++j)
+            assert(objects[j]->va != objects[i]->va && objects[j]->obj_id != objects[i]->obj_id);
+    }
+    expect_usage(64, 0, 0, 64, 0);
+    assert(!q.upload_reserve->available && q.upload_hits == 64);
+    uint64_t va = objects[0]->va, id = objects[0]->obj_id;
+    for (unsigned i = 0; i < 64; ++i)
+        radv_ps5_buffer_destroy(&ws.base, objects[i]);
+    expect_usage(64, 0, 0, 0, 0);
+    assert(q.reclaim_first == 3530 && !q.upload_reserve->available);
+    reserve_probe(16384, 4096, 0x143, 30, 2, 0, false);
+    assert(waits == n && !q.upload_reserve->available);
+    assert(*(uint8_t *)(uintptr_t)va == 123);
+    q.completed_seq = 3530;
+    radv_ps5_collect_buffers(&q);
+    assert(q.upload_reserve->available == UINT64_MAX && !q.reclaim_first);
+    ordinary = emergency_upload();
+    assert(ordinary->va == va && ordinary->obj_id != id && !radv_ps5_bo(ordinary)->reclaim_seq);
+    radv_ps5_buffer_destroy(&ws.base, ordinary);
+    pthread_t workers[4];
+    for (unsigned i = 0; i < 4; ++i) assert(!pthread_create(&workers[i], NULL, reserve_worker, NULL));
+    for (unsigned i = 0; i < 4; ++i) assert(!pthread_join(workers[i], NULL));
+    assert(q.upload_reserve->available == UINT64_MAX && q.upload_hits == 65 + 4 * 256);
+    expect_usage(64, 0, 0, 0, 0);
+    /* Teardown stops lending, but cannot invalidate a lent page. */
+    ordinary = emergency_upload();
+    ++q.submitted_seq;
+    radv_ps5_buffer_destroy(&ws.base, ordinary);
+    radv_ps5_trim_buffers(&q);
+    assert(q.upload_reserve && q.upload_draining && q.upload_reserve->available == UINT64_MAX - 1);
+    reserve_probe(16384, 4096, 0x143, 30, 2, 0, false);
+    q.completed_seq = q.submitted_seq;
+    radv_ps5_collect_buffers(&q);
+    assert(!q.upload_reserve && !q.reclaim_first);
+    expect_usage(0, 0, 0, 0, 0);
+    available = high;
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_check_pressure(&q);
+    assert(q.upload_reserve && !q.upload_draining && !q.upload_hits);
+    q.lost = true;
+    radv_ps5_trim_buffers(&q);
+    assert(!q.upload_reserve);
+    now += RADV_PS5_READY_CHECK_NS;
+    radv_ps5_check_pressure(&q);
+    assert(!q.upload_reserve);
+    q.lost = false;
+    budget = 0;
+    expect_usage(0, 0, 0, 0, 0);
+    puts("RADV R104 reserve passed charge race, 64 pages, seq 3530, 4 borrowers and teardown");
+}
+
 enum { GFX9, GFX10, GFX10_3, GFX11, GFX12, MAX_DRAW_BUFFERS = 8 };
 struct program { int gfx_level; struct { bool gfx101_hazards; unsigned max_nsa_vgprs; } dev; };
 static bool select_mode(int level, int hazard, unsigned loop_num_cl, struct program *program)
@@ -681,6 +818,7 @@ int main(void)
     completed_retirement();
     pressure();
     bo_usage();
+    reserve_slab();
     colors();
     struct program p = {0};
     assert(!select_mode(GFX10_3, GFX10, 2, &p) && p.gfx_level == GFX10_3 && p.dev.max_nsa_vgprs == 5);

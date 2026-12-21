@@ -18,6 +18,7 @@ def main():
     amd = Path(sys.argv[1]) / "src/amd"
     bo = (amd / "vulkan/winsys/ps5/radv_ps5_bo.c").read_text()
     cs = (amd / "vulkan/winsys/ps5/radv_ps5_cs.c").read_text()
+    flags_src = (amd / "vulkan/radv_radeon_winsys.h").read_text()
     assert "radv_ps5_bo_report(ns);" in section(cs, "static void\nradv_ps5_hw_report(", "\n}")
     compiler = amd / "compiler"
     epilog = (compiler / "instruction_selection/aco_select_ps_epilog.cpp").read_text()
@@ -25,6 +26,9 @@ def main():
     asm = (compiler / "aco_assembler.cpp").read_text()
     with tempfile.TemporaryDirectory(prefix="pc5-life-") as folder:
         out = Path(folder)
+        (out / "domains.inc").write_text(
+            section(flags_src, "enum radeon_bo_domain {", "enum radeon_ctx_priority {") +
+            section(flags_src, "enum {\n   RADV_BO_PRIORITY_APPLICATION_MAX", "\n};") + "\n};\n")
         (out / "buffers.inc").write_text(
             section(bo, "uint64_t radv_ps5_allocated_bytes;", "static void *\nradv_ps5_buffer_map("))
         (out / "hazards.inc").write_text(
@@ -50,6 +54,11 @@ def main():
             "radv/ps5: bo_usage ns=2000000001 driver=2162688 direct=2080768 flex=81920 "
             "live_direct_only=0 live_window=0 live_other=0 retained=2162688",
         ], records
+        reserve = [line for line in result.stderr.splitlines() if "upload_reserve pages=" in line]
+        assert reserve[0] == reserve[-1] == "radv/ps5: upload_reserve pages=64 used=0 hits=0"
+        assert "radv/ps5: upload_reserve pages=64 used=64 hits=64" in reserve
+        assert [int(line.rsplit("=", 1)[1]) for line in reserve] == [
+            0, 1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 0]
 
 
 if __name__ == "__main__":

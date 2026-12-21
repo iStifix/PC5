@@ -1,0 +1,291 @@
+Subject: [PATCH] radv/ps5: reserve one native window slab for failed command uploads
+
+A speculative 32 KiB growth and the required 16 KiB retry both failed
+with no direct extent. Seed one window slab off the regular pressure
+sample when ample space exists. Only lend a page after exhaustion of
+the normal private upload path. Keep it off all other freelists and
+return it through normal GPU completion, including on command reset.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -129,6 +129,12 @@
+    uint64_t window_pages, window_maps, window_fallbacks, window_other;
+    struct radv_ps5_slab *window_partial, *window_idle;
+    uint64_t window_idle_bytes;
++
++   /* One private upload slab, never linked into the normal cache.
++    * All fields are protected by reclaim_lock. */
++   struct radv_ps5_slab *upload_reserve;
++   uint64_t pressure_epoch, upload_hits;
++   bool upload_charging, upload_draining;
+ 
+    /* Waiters for a sync object to be submitted for signalling. */
+    mtx_t sync_lock;
+@@ -181,6 +187,7 @@
+     * does not free. */
+    bool imported;
+    bool reusable;
++   bool reserve_upload;
+    struct radv_ps5_slab *slab;
+    struct radv_ps5_bo *reclaim_next;
+    uint64_t reclaim_seq;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -258,6 +258,20 @@
+    struct radv_ps5_slab *slab = bo->slab;
+    const uint64_t page = UINT64_C(1) << (bo - slab->pages);
+    simple_mtx_lock(&queue->reclaim_lock);
++   if (bo->reserve_upload) {
++      /* The slot remains owned until this completion. An outstanding
++       * page pins the slab even across teardown of another winsys. */
++      assert(slab == queue->upload_reserve && !(slab->available & page));
++      slab->available |= page;
++      const bool release = slab->available == UINT64_MAX &&
++                           (queue->upload_draining || p_atomic_read(&queue->lost));
++      if (release)
++         queue->upload_reserve = NULL;
++      simple_mtx_unlock(&queue->reclaim_lock);
++      if (release)
++         radv_ps5_free_slab(slab);
++      return;
++   }
+    if (!slab->available)
+       radv_ps5_link_partial(queue, slab);
+    slab->available |= page;
+@@ -284,7 +298,7 @@
+ }
+ 
+ static uint64_t
+-radv_ps5_trim_ready(struct radv_ps5_queue *queue)
++radv_ps5_trim_ready(struct radv_ps5_queue *queue, bool teardown)
+ {
+    struct radv_ps5_bo *lists[ARRAY_SIZE(queue->ready)];
+    simple_mtx_lock(&queue->reclaim_lock);
+@@ -292,6 +306,15 @@
+    struct radv_ps5_slab *idle = queue->window_idle;
+    queue->window_idle = NULL;
+    queue->window_idle_bytes = 0;
++   ++queue->pressure_epoch;
++   if ((teardown || p_atomic_read(&queue->lost)) && queue->upload_reserve) {
++      queue->upload_draining = true;
++      if (queue->upload_reserve->available == UINT64_MAX) {
++         queue->upload_reserve->next = idle;
++         idle = queue->upload_reserve;
++         queue->upload_reserve = NULL;
++      }
++   }
+    memcpy(lists, queue->ready, sizeof(lists));
+    memset(queue->ready, 0, sizeof(queue->ready));
+    queue->ready_bytes = queue->ready_large_bytes = queue->ready_limit = 0;
+@@ -315,7 +338,7 @@
+ void
+ radv_ps5_trim_buffers(struct radv_ps5_queue *queue)
+ {
+-   radv_ps5_trim_ready(queue);
++   radv_ps5_trim_ready(queue, true);
+ }
+ 
+ /* Probe the largest free extent at most once per interval. It is a
+@@ -333,18 +356,90 @@
+       return;
+    }
+    const uint64_t next = now + RADV_PS5_READY_CHECK_NS;
++   const uint64_t epoch = ++queue->pressure_epoch;
+    p_atomic_set(&queue->ready_check, next);
+    simple_mtx_unlock(&queue->reclaim_lock);
+ 
+    const uint64_t available = radv_ps5_memory_available_bytes();
+    if (available < RADV_PS5_READY_RESERVE) {
+-      radv_ps5_trim_buffers(queue);
++      radv_ps5_trim_ready(queue, false);
+       return;
+    }
+    simple_mtx_lock(&queue->reclaim_lock);
+-   if (p_atomic_read(&queue->ready_check) == next)
++   if (queue->pressure_epoch == epoch)
+       queue->ready_limit = MIN2(RADV_PS5_READY_CAP, queue->ready_bytes + available - RADV_PS5_READY_RESERVE);
++#if defined(__PROSPERO__) || defined(PC5_TEST_UPLOAD_RESERVE)
++   /* A single native mapping on an existing pressure sample. Only the
++    * charging thread may clear upload_charging. A trim can invalidate its
++    * epoch even when the clock and ready_check deadline are unchanged. */
++   if (available >= 2 * RADV_PS5_READY_RESERVE && available <= INT64_MAX && queue->pressure_epoch == epoch &&
++       !queue->upload_reserve && !queue->upload_charging && !p_atomic_read(&queue->lost)) {
++      queue->upload_charging = true;
++      simple_mtx_unlock(&queue->reclaim_lock);
++      struct radv_ps5_slab *slab = calloc(1, sizeof(*slab));
++      if (slab && !radv_ps5_memory_alloc(RADV_PS5_SLAB_BYTES, RADV_PS5_PAGE_BYTES, true, &slab->backing)) {
++         free(slab);
++         slab = NULL;
++      }
++      if (slab) {
++         slab->available = UINT64_MAX;
++         radv_ps5_charge_backing(&slab->backing);
++      }
++      simple_mtx_lock(&queue->reclaim_lock);
++      queue->upload_charging = false;
++      const bool publish = slab && slab->backing.physical >= 0 && !slab->backing.blocks &&
++                           slab->backing.bytes == RADV_PS5_SLAB_BYTES && queue->pressure_epoch == epoch &&
++                           !queue->upload_reserve && !p_atomic_read(&queue->lost);
++      if (publish) {
++         queue->upload_reserve = slab;
++         queue->upload_draining = false;
++         queue->upload_hits = 0;
++      }
++      simple_mtx_unlock(&queue->reclaim_lock);
++      if (publish)
++         fprintf(stderr, "radv/ps5: upload_reserve pages=64 used=0 hits=0\n");
++      else if (slab)
++         radv_ps5_free_slab(slab);
++      return;
++   }
++#endif
+    simple_mtx_unlock(&queue->reclaim_lock);
++}
++
++/* Only after a failed native placement and ordinary reclamation. A
++ * command upload has a distinct domain, flag set and alignment, even
++ * though several internal priorities have the same numeric value. */
++static __attribute__((cold, noinline)) struct radv_ps5_bo *
++radv_ps5_take_upload_reserve(struct radv_ps5_queue *queue, uint64_t size, unsigned alignment,
++                             unsigned flags, unsigned priority, unsigned domain)
++{
++   if (size != RADV_PS5_PAGE_BYTES || alignment != 4096 || priority != RADV_BO_PRIORITY_UPLOAD_BUFFER ||
++       domain != RADEON_DOMAIN_GTT || flags != (RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT |
++                                                RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC))
++      return NULL;
++   simple_mtx_lock(&queue->reclaim_lock);
++   struct radv_ps5_slab *slab = queue->upload_reserve;
++   if (!slab || !slab->available || queue->upload_draining || p_atomic_read(&queue->lost)) {
++      simple_mtx_unlock(&queue->reclaim_lock);
++      return NULL;
++   }
++   const unsigned page = __builtin_ctzll(slab->available);
++   slab->available &= slab->available - 1;
++   const uint64_t left = slab->available;
++   const uint64_t hits = ++queue->upload_hits;
++   simple_mtx_unlock(&queue->reclaim_lock);
++   const int64_t offset = page * RADV_PS5_PAGE_BYTES;
++   struct radv_ps5_bo *bo = &slab->pages[page];
++   memset(bo, 0, sizeof(*bo));
++   bo->slab = slab;
++   bo->reserve_upload = true;
++   bo->memory.cpu = (uint8_t *)slab->backing.cpu + offset;
++   bo->memory.physical = slab->backing.physical + offset;
++   bo->memory.bytes = RADV_PS5_PAGE_BYTES;
++   if (hits <= 4 || !(hits & (hits - 1)))
++      fprintf(stderr, "radv/ps5: upload_reserve pages=64 used=%u hits=%" PRIu64 "\n",
++              64u - (unsigned)__builtin_popcountll(left), hits);
++   return bo;
+ }
+ 
+ static struct radv_ps5_bo *
+@@ -544,7 +639,7 @@
+       return false;
+    if (!*stage) {
+       *stage = 1;
+-      if (radv_ps5_trim_ready(queue))
++      if (radv_ps5_trim_ready(queue, false))
+          return true;
+    }
+    *stage = 2;
+@@ -567,6 +662,8 @@
+          continue;
+ 
+       uint64_t bytes = bo->memory.bytes;
++      if (bo->reserve_upload)
++         continue; /* Completion returns a slot, never a general-purpose slab. */
+       if (bo->slab) {
+          struct radv_ps5_slab *slab = bo->slab;
+          slab->scan_pages |= UINT64_C(1) << (bo - slab->pages);
+@@ -596,7 +693,7 @@
+    const bool progress = radv_ps5_queue_wait_seq(queue, target, deadline) ||
+                          p_atomic_read(&queue->completed_seq) >= first;
+    radv_ps5_collect_buffers(queue);
+-   const uint64_t ready = radv_ps5_trim_ready(queue);
++   const uint64_t ready = radv_ps5_trim_ready(queue, false);
+    return (progress || ready) && !p_atomic_read(&queue->lost);
+ }
+ 
+@@ -717,7 +814,7 @@
+       else if (PC5_TRACE)
+          p_atomic_inc(&ws->queue->window_other);
+    }
+-   const bool reused = bo != NULL;
++   bool reused = bo != NULL;
+    if (!bo)
+       bo = calloc(1, sizeof(*bo));
+    if (!bo)
+@@ -745,6 +842,14 @@
+        radv_ps5_window_private(flags, priority, domain))
+       allocated = radv_ps5_memory_alloc_window_blocks(size, alignment, &bo->memory);
+ #endif
++   if (!allocated && ordinary && window32) {
++      struct radv_ps5_bo *page = radv_ps5_take_upload_reserve(ws->queue, size, alignment, flags, priority, domain);
++      if (page) {
++         free(bo);
++         bo = page;
++         allocated = reused = true;
++      }
++   }
+    if (!allocated) {
+       free(bo);
+       return radv_ps5_bo_failure(replayable ? "replay" : window32 ? "window" : "backing",
+diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -515,7 +515,7 @@
+ #ifdef RADV_PS5
+    /* Per-recording history in the existing 64-bit alignment gap. */
+    uint8_t ps5_upload_idle, ps5_gs_idle;
+-   bool ps5_gs_used;
++   bool ps5_gs_used, ps5_upload_reserved;
+ #endif
+    uint64_t size;
+    struct radeon_winsys_bo *upload_bo;
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1355,8 +1355,9 @@
+ {
+    struct radv_cmd_buffer_upload *u = &cmd_buffer->upload;
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+-   if (large && radv_ps5_storage_cold(&u->ps5_upload_idle,
+-                                       u->offset <= RADV_PS5_PAGE_BYTES && list_is_empty(&u->list))) {
++   if (u->ps5_upload_reserved || (large && radv_ps5_storage_cold(&u->ps5_upload_idle,
++                                       u->offset <= RADV_PS5_PAGE_BYTES && list_is_empty(&u->list)))) {
++      u->ps5_upload_reserved = false;
+       const uint64_t size = u->size;
+       radv_rmv_log_command_buffer_bo_destroy(device, u->upload_bo);
+       radv_bo_destroy(device, &cmd_buffer->vk.base, u->upload_bo);
+@@ -1388,11 +1389,17 @@
+ {
+    struct radv_cmd_buffer_upload *u = &cmd_buffer->upload;
+    const bool large = u->size >= 16 * RADV_PS5_PAGE_BYTES;
+-   if (!large && !cmd_buffer->gs_compute_heap)
++   if (!large && !cmd_buffer->gs_compute_heap && !u->ps5_upload_reserved)
+       return;
++   /* A reserve page is borrowed for one recording. If a later growth
++    * pushed it onto upload.list, the regular reset loop owns it. */
+    if (__atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED))
+       radv_ps5_trim_recording(cmd_buffer, large);
+    else {
++      if (u->ps5_upload_reserved) {
++         u->ps5_gs_idle = 0;
++         radv_ps5_trim_recording(cmd_buffer, false);
++      }
+       u->ps5_upload_idle = u->ps5_gs_idle = 0;
+       u->ps5_gs_used = false;
+    }
+@@ -1555,6 +1562,9 @@
+ 
+    radv_cs_add_buffer(device->ws, cs->b, bo);
+    cmd_buffer->upload.upload_bo = bo;
++#ifdef RADV_PS5
++   cmd_buffer->upload.ps5_upload_reserved = radv_ps5_bo(bo)->reserve_upload;
++#endif
+    cmd_buffer->upload.size = new_size;
+    cmd_buffer->upload.offset = min_needed;
+    cmd_buffer->upload.map = map;
