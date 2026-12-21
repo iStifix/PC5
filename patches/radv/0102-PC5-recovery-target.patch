@@ -1,0 +1,77 @@
+Subject: [PATCH] radv/ps5: expose the direct requirement of a private mixed retry
+
+Use the same flexible quota and native page size as the allocation path.
+Unknown layouts fall back to normal direct recovery. No device fast path
+or public Vulkan entry point changes.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -23,6 +23,66 @@
+ #include "winsys/ps5/radv_ps5_winsys_public.h"
+ #include <inttypes.h>
+ #include <stdio.h>
++
++#ifdef __PROSPERO__
++#include "winsys/ps5/radv_ps5_platform.h"
++
++uint64_t radv_ps5_flex_capacity(void);
++uint64_t radv_ps5_recovery_target(VkDevice handle, const VkMemoryAllocateInfo *info);
++
++/* The native Wine client asks only after a private allocation failed
++ * and all partial mappings have been retired. The answer is a physical
++ * recovery target, never a change to the size passed to Vulkan. */
++uint64_t
++radv_ps5_recovery_target(VkDevice handle, const VkMemoryAllocateInfo *info)
++{
++   VK_FROM_HANDLE(radv_device, device, handle);
++   if (!device || !info || info->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO ||
++       info->allocationSize < RADV_PS5_LARGE_BYTES || info->allocationSize > (UINT64_C(128) << 20) ||
++       device->overallocation_disallowed)
++      return 0;
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++   const uint32_t type = info->memoryTypeIndex;
++   if (type >= pdev->memory_properties.memoryTypeCount || pdev->info.max_alignment > RADV_PS5_LARGE_BYTES ||
++       radv_physical_device_instance(pdev)->drirc.debug.wait_for_vm_map_updates)
++      return 0;
++
++   /* Match the exact base flags accepted for private split backing.
++    * Direct-only aliases, windows, protected and unknown layouts
++    * must always recover the entire request from the direct pool. */
++   const uint32_t flags = pdev->memory_flags[type];
++   if (flags != RADEON_FLAG_CPU_ACCESS && flags != (RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC) &&
++       flags != RADEON_FLAG_NO_CPU_ACCESS)
++      return 0;
++   unsigned depth = 0;
++   for (const VkBaseInStructure *it = info->pNext; it; it = it->pNext) {
++      if (++depth > 8)
++         return 0;
++      switch (it->sType) {
++      case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: {
++         const VkMemoryAllocateFlagsInfo *f = (const VkMemoryAllocateFlagsInfo *)it;
++         if (f->flags & ~(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT))
++            return 0;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT:
++      case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
++         break;
++      default:
++         return 0;
++      }
++   }
++
++   const uint64_t page = RADV_PS5_PAGE_BYTES;
++   const uint64_t reserve = 32 * page;
++   const uint64_t fit = radv_ps5_flex_capacity();
++   if (fit <= reserve || fit > (UINT64_C(128) << 20) || (fit & (page - 1)))
++      return 0;
++   const uint64_t rounded = (info->allocationSize + page - 1) & ~(page - 1);
++   const uint64_t need = (fit >= rounded ? 0 : rounded - fit) + reserve;
++   return need < info->allocationSize ? need : 0;
++}
++#endif
+ 
+ /* Separate limits leave room for allocation failures after loading.
+  * Sample only rare large requests or errors, outside allocator locks. */

@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 09:12:00 +0700
+Subject: [PATCH] PC5: share RADV direct backing requirements with Wine on OOM
+
+The driver validates the actual memory type and the live flexible quota.
+Keep imports, replay and alien extensions on their original paths.
+---
+diff --git a/tools/link_radv_prx.sh b/tools/link_radv_prx.sh
+--- a/tools/link_radv_prx.sh
++++ b/tools/link_radv_prx.sh
+@@ -103,7 +103,7 @@
+ "$sdk/bin/prospero-clang" -fPIC -c "$work/obj/pw_mihawkgen_network.S" -o "$work/obj/pw_mihawkgen_network.o"
+ framegen_objects+=("$work/obj/pw_mihawkgen_network.o")
+ python3 "$root/tools/gen_prx_descriptor.py" "$work/obj/libvulkan_desc.c" \
+-    vkGetInstanceProcAddr vkGetDeviceProcAddr pw_videoout_set_private_pulse pw_videoout_idle pw_videoout_show_tiled pw_videoout_cursor pw_videoout_cursor_follow pw_videoout_quiesce \
++    vkGetInstanceProcAddr vkGetDeviceProcAddr radv_ps5_recovery_target pw_videoout_set_private_pulse pw_videoout_idle pw_videoout_show_tiled pw_videoout_cursor pw_videoout_cursor_follow pw_videoout_quiesce \
+     pw_vk_radv_profile_set_frame_hook pw_pc5_hud pw_pc5_hud_stats pw_pc5_hud_tick pw_pc5_screen_color \
+     pw_framegen_counts pw_pc5_flips
+ "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$root/wine/ps5" \
+diff --git a/wine/patches/1253-pc5-mixed-admission.patch b/wine/patches/1253-pc5-mixed-admission.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1253-pc5-mixed-admission.patch
+@@ -0,0 +1,51 @@
++Subject: [PATCH] win32u: ask RADV how much direct backing is needed after OOM
++
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -200,6 +200,7 @@
++ extern void __wine_ps5_gpu_budget( SIZE_T );
++ extern int __wine_ps5_gpu_recover( SIZE_T );
++ extern void __wine_ps5_private_pulse(void);
+++static uint64_t (*ps5_recovery_target)( VkDevice, const VkMemoryAllocateInfo * );
++ #endif
++ 
++ static void release_external_host_memory( void *mapping )
++@@ -1051,8 +1052,27 @@
++         host_device_memory = VK_NULL_HANDLE;
++ #ifdef __PROSPERO__
++         if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY && !mapping && !pointer_info && !import_win32 && !export_info &&
++-            alloc_info->allocationSize <= ~(SIZE_T)0 && __wine_ps5_gpu_recover( alloc_info->allocationSize ))
++-        {
+++            alloc_info->allocationSize && alloc_info->allocationSize <= ~(SIZE_T)0)
+++        {
+++            /* Consult the driver without the VM lock. Eligible backing
+++             * can use a flexible suffix while retaining a direct reserve.
+++             * Revalidate the entire original request exactly once. */
+++            SIZE_T target = alloc_info->allocationSize;
+++            if (ps5_recovery_target)
+++            {
+++                uint64_t need = ps5_recovery_target( device->host.device, alloc_info );
+++                if (need >= (512u << 10) && need < target && !(need & 16383) &&
+++                    target >= (2u << 20) && target <= (128u << 20))
+++                {
+++                    static unsigned int reports;
+++                    target = need;
+++                    if (__atomic_load_n( &reports, __ATOMIC_RELAXED ) < 32 &&
+++                        __atomic_fetch_add( &reports, 1, __ATOMIC_RELAXED ) < 32)
+++                        fprintf( stderr, "wine-ps5: UMA placement bytes=%zu direct=%zu type=%u\n",
+++                                 (size_t)alloc_info->allocationSize, (size_t)target, alloc_info->memoryTypeIndex );
+++                }
+++            }
+++            if (!__wine_ps5_gpu_recover( target )) goto failed;
++             res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory );
++             if (res) host_device_memory = VK_NULL_HANDLE;
++             fprintf( stderr, "wine-ps5: UMA retry bytes=%zu type=%u result=%d\n",
++@@ -3271,6 +3291,7 @@
++     {
++         void (*set_pulse)( void (*)(void) ) = dlsym( vulkan_handle, "pw_videoout_set_private_pulse" );
++         if (set_pulse) set_pulse( __wine_ps5_private_pulse );
+++        ps5_recovery_target = dlsym( vulkan_handle, "radv_ps5_recovery_target" );
++     }
++ #endif
++ 

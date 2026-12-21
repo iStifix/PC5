@@ -73,6 +73,16 @@ struct vulkan_device {
 static unsigned owned, grants, allocated;
 static int fault;
 static unsigned recovery, attempts;
+static unsigned queries;
+static uint64_t advisory;
+static size_t expected_need;
+static uint64_t driver_target(int d, const VkMemoryAllocateInfo *i)
+{
+    assert(!d && !owned && attempts == 1 && i->allocationSize == (32u << 20));
+    ++queries;
+    return advisory;
+}
+static uint64_t (*ps5_recovery_target)(int, const VkMemoryAllocateInfo *);
 static unsigned traffic;
 static void __wine_ps5_gpu_budget(size_t size)
 {
@@ -81,7 +91,7 @@ static void __wine_ps5_gpu_budget(size_t size)
 }
 static int __wine_ps5_gpu_recover(size_t size)
 {
-    assert(!owned && size == (32u << 20));
+    assert(!owned && size == (expected_need ? expected_need : (32u << 20)));
     ++recovery;
     return fault != 10;
 }
@@ -151,7 +161,7 @@ static int run(int failure, int explicit, uint64_t size)
     void *mapping = NULL;
     fault = failure;
     if (fault >= 9) physical.external_memory_align = 0;
-    recovery = attempts = 0;
+    recovery = attempts = queries = 0;
 #ifdef __PROSPERO__
 @SETUP@
 @ALLOC@
@@ -189,6 +199,19 @@ int main(void) {
         assert(attempts == (unsigned)(i == 9 || i == 11 || i == 12 ? 2 : 1));
         assert(!allocated && !owned);
     }
+    ps5_recovery_target = driver_target;
+    const uint64_t targets[] = {0, 1, 524287, 524288, 540672, 1540096, 1540097, 32u << 20, UINT64_MAX};
+    for (unsigned j = 0; j < sizeof(targets) / sizeof(*targets); ++j) {
+        advisory = targets[j];
+        expected_need = j >= 3 && j <= 5 ? advisory : 32u << 20;
+        for (int i = 9; i <= 16; ++i) {
+            assert(run(i, 0, 32u << 20) == results[i - 9]);
+            assert(queries == (unsigned)(i <= 12) && recovery == queries);
+            assert(attempts == (unsigned)(i == 9 || i == 11 || i == 12 ? 2 : 1));
+            assert(!allocated && !owned);
+        }
+    }
+    puts("Wine Vulkan: mixed physical target, unmodified retry size and import exclusion passed");
     puts("Wine Vulkan: import ownership, bounded OOM recovery, retry failure and device loss passed");
 }
 """

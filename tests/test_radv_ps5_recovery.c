@@ -1,0 +1,213 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <vulkan/vulkan_core.h>
+#include "radv_ps5_platform.h"
+
+#define PC5_TEST_PAGE_EXTENTS
+#define MIB (UINT64_C(1) << 20)
+#define PAGE RADV_PS5_PAGE_BYTES
+#define RESERVE (32 * PAGE)
+typedef int simple_mtx_t;
+#define SIMPLE_MTX_INITIALIZER 0
+static unsigned locks, queries, credits;
+static size_t available;
+static int result;
+static void simple_mtx_lock(int *lock) { assert(!*lock); *lock = 1; ++locks; }
+static void simple_mtx_unlock(int *lock) { assert(*lock); *lock = 0; }
+static int sceKernelAvailableFlexibleMemorySize(size_t *bytes);
+#include "quota.inc"
+static int sceKernelAvailableFlexibleMemorySize(size_t *bytes)
+{
+    assert(radv_ps5_flex_lock);
+    ++queries;
+    *bytes = available;
+    return result;
+}
+
+/* The normal path exercises the actual quota code. Inject corrupt return
+ * values separately to verify that the consumer fails closed as well. */
+static bool inject;
+static uint64_t corrupt;
+static uint64_t sample(void)
+{
+    ++credits;
+    return inject ? corrupt : radv_ps5_flex_capacity();
+}
+struct radv_physical_device {
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    uint32_t memory_flags[VK_MAX_MEMORY_TYPES];
+    struct { uint64_t max_alignment; } info;
+};
+struct radv_device {
+    bool overallocation_disallowed;
+    struct radv_physical_device physical;
+};
+static struct { struct { struct { bool wait_for_vm_map_updates; } debug; } drirc; } instance;
+#define VK_FROM_HANDLE(type, obj, h) struct type *obj = (struct type *)(void *)(h)
+#define radv_device_physical(d) (&(d)->physical)
+#define radv_physical_device_instance(p) (&instance)
+#define radv_ps5_flex_capacity sample
+#include "recovery.inc"
+#undef radv_ps5_flex_capacity
+
+static struct radv_device device;
+static VkMemoryAllocateInfo request = {
+    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+    .allocationSize = 8 * MIB,
+    .memoryTypeIndex = 3,
+};
+static void check(uint64_t expected, unsigned samples)
+{
+    unsigned before = credits;
+    const VkMemoryAllocateInfo original = request;
+    uint64_t target = radv_ps5_recovery_target((VkDevice)(void *)&device, &request);
+    assert(target == expected && credits == before + samples && !radv_ps5_flex_lock);
+    assert(!target || (target >= RESERVE && target < request.allocationSize && !(target % PAGE)));
+    assert(original.allocationSize == request.allocationSize && original.memoryTypeIndex == request.memoryTypeIndex &&
+           original.sType == request.sType && original.pNext == request.pNext);
+}
+
+static void eligibility(void)
+{
+    struct radv_physical_device *pdev = &device.physical;
+    pdev->memory_properties.memoryTypeCount = 5;
+    pdev->info.max_alignment = 2 * MIB;
+    pdev->memory_flags[3] = RADEON_FLAG_GTT_WC | RADEON_FLAG_CPU_ACCESS;
+    pdev->memory_flags[4] = pdev->memory_flags[3] | RADEON_FLAG_PS5_REQUIRE_DIRECT;
+    available = 104 * MIB;
+    assert(!radv_ps5_recovery_target(VK_NULL_HANDLE, &request));
+    assert(!radv_ps5_recovery_target((VkDevice)(void *)&device, NULL));
+    request.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    check(0, 0);
+    request.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    request.memoryTypeIndex = UINT32_MAX;
+    check(0, 0);
+    request.memoryTypeIndex = 5;
+    check(0, 0);
+    request.memoryTypeIndex = 4;
+    request.allocationSize = 64 * MIB;
+    check(0, 0);
+    request.memoryTypeIndex = 3;
+    request.allocationSize = 8 * MIB;
+    device.overallocation_disallowed = true;
+    check(0, 0);
+    device.overallocation_disallowed = false;
+    instance.drirc.debug.wait_for_vm_map_updates = true;
+    check(0, 0);
+    instance.drirc.debug.wait_for_vm_map_updates = false;
+    pdev->info.max_alignment = 4 * MIB;
+    check(0, 0);
+    pdev->info.max_alignment = 65536;
+    assert(!locks && !queries && !credits);
+    for (uint32_t flags = 0; flags < (1u << 19); ++flags) {
+        const bool ordinary = flags == 2 || flags == 3 || flags == 4;
+        pdev->memory_flags[3] = flags;
+        check(ordinary ? RESERVE : 0, ordinary);
+    }
+    for (uint32_t bit = 1u << 19; bit; bit <<= 1) {
+        pdev->memory_flags[3] = bit | 3;
+        check(0, 0);
+    }
+    pdev->memory_flags[3] = 3;
+    assert(queries == 3 && locks == 3);
+}
+
+static void extensions(void)
+{
+    VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    VkMemoryPriorityAllocateInfoEXT priority = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT, .pNext = &dedicated,
+    };
+    VkMemoryAllocateFlagsInfo flags = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &priority,
+    };
+    request.pNext = &flags;
+    for (uint32_t value = 0; value < 16; ++value) {
+        bool safe = !(value & ~(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT));
+        flags.flags = value;
+        check(safe ? RESERVE : 0, safe);
+    }
+    flags.flags = 1u << 31;
+    check(0, 0);
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
+    VkBaseInStructure foreign = {0};
+    const VkStructureType rejected[] = {
+        VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+        VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO, VK_STRUCTURE_TYPE_MAX_ENUM,
+    };
+    dedicated.pNext = &foreign;
+    for (unsigned i = 0; i < sizeof(rejected)/sizeof(*rejected); ++i) {
+        foreign.sType = rejected[i];
+        check(0, 0);
+    }
+    dedicated.pNext = &priority;
+    check(0, 0); /* Cyclic chain must be bounded. */
+    request.pNext = NULL;
+}
+
+static void capacities(void)
+{
+    const VkDeviceSize bad[] = {0, 1, PAGE, 2 * MIB - 1, 128 * MIB + 1, UINT64_MAX};
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(*bad); ++i) {
+        request.allocationSize = bad[i];
+        check(0, 0);
+    }
+    request.allocationSize = 8 * MIB;
+    /* R101 had 62 direct pages in the rejected prefix and 450 flexible
+     * pages. The initial snapshot of 86 pages misses reserve by eight.
+     * The final 151-page snapshot can fund this layout, if fit persists. */
+    available = 96 * MIB + 7372800;
+    check(1015808 + RESERVE, 1);
+    assert(1409024 < 1015808 + RESERVE && 2473984 >= 1015808 + RESERVE);
+    available += 8 * PAGE + PAGE - 1;
+    check(1409024, 1);
+    available = 104 * MIB;
+    check(RESERVE, 1);
+    radv_ps5_flex_bytes = 128 * MIB - 7372800;
+    check(1015808 + RESERVE, 1);
+    unsigned before = queries;
+    radv_ps5_flex_bytes = 128 * MIB;
+    check(0, 1);
+    radv_ps5_flex_bytes = UINT64_MAX;
+    check(0, 1);
+    assert(queries == before);
+    radv_ps5_flex_bytes = 0;
+    result = (int32_t)0x8002000c;
+    check(0, 1);
+    result = 0;
+    available = SIZE_MAX;
+    check(0, 1);
+    available = 96 * MIB + RESERVE;
+    check(0, 1);
+    inject = true;
+    const uint64_t malformed[] = {0, PAGE, RESERVE, RESERVE + 1, 8 * MIB - 1, 128 * MIB + PAGE, UINT64_MAX};
+    for (unsigned i = 0; i < sizeof(malformed)/sizeof(*malformed); ++i) {
+        corrupt = malformed[i];
+        check(0, 1);
+    }
+    inject = false;
+    /* Sweep unaligned requests and both boundaries. Derive the target
+     * from whole page counts, without changing the Vulkan request. */
+    const uint64_t sizes[] = {2 * MIB, 2 * MIB + 1, 53084160, 7340032 + 128, 38797337, 128 * MIB - 1, 128 * MIB};
+    for (unsigned i = 0; i < sizeof(sizes)/sizeof(*sizes); ++i) {
+        request.allocationSize = sizes[i];
+        uint64_t pages = 1 + (sizes[i] - 1) / PAGE;
+        for (uint64_t n = 0; n <= 8192; ++n) {
+            available = 96 * MIB + n * PAGE + PAGE - 1;
+            uint64_t direct = n >= pages ? 0 : pages - n;
+            check(n <= 32 ? 0 : (direct + 32) * PAGE, 1);
+        }
+    }
+}
+
+int main(void)
+{
+    eligibility();
+    extensions();
+    capacities();
+    puts("RADV private mixed retry passed R101, direct-only, imports, chain bounds, page rounding and both reserves");
+    return 0;
+}

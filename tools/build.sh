@@ -591,6 +591,7 @@ radv_cache_revision() {
                 6c081a74f8cd32fb73b7b9a59e49d63f9f870bf4ad4b62d19082d58bd9a8ab42) ;; # 0099, host recording capacity and ring fallback
                 147469f181820a4e9f17abcf27e9addf4a558bcd40b0361a3ea832884eb200ea) ;; # 0100, physical placement of private BOs
                 8a5010f64e4688a72d8c4a0e8438bc5671a29cc5a47051d338f036f2d99c0bca) ;; # 0101, idle storage lifetime at command reset
+                a5823d15037500b42f02ce0dd7665367a5e3db0d01eaae6f61b81c7fb7f4d9b5) ;; # 0102, native retry target query
                 *) continue ;;
             esac
         fi
