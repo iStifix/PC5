@@ -1,0 +1,147 @@
+Subject: [PATCH] radv/ps5: reuse fitting shader holes before growing a window arena
+
+Check the lower size bin once on the slow path, respecting prefetch
+padding, replay isolation and the arena lock. Fix publication of split
+holes, recover metadata allocation failures and count successful reuse.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -1162,8 +1162,6 @@
+    alloc->offset = 0;
+    alloc->size = arena_size;
+    list_addtail(&alloc->list, &arena->entries);
+-   if (free_list)
+-      add_hole(free_list, alloc);
+ 
+    if (!(flags & RADEON_FLAG_NO_CPU_ACCESS)) {
+       arena->ptr = (char *)radv_buffer_map(device->ws, arena->bo);
+@@ -1171,6 +1169,9 @@
+          goto fail;
+    }
+ 
++   /* A failed map must leave no link to a dead arena. */
++   if (free_list)
++      add_hole(free_list, alloc);
+    if (replay_va)
+       arena->type = RADV_SHADER_ARENA_REPLAYED;
+    else if (replayable)
+@@ -1213,9 +1214,6 @@
+       left_hole->arena = hole->arena;
+       left_hole->offset = hole->offset;
+       left_hole->size = offset_in_hole;
+-
+-      if (free_list)
+-         add_hole(free_list, left_hole);
+    }
+ 
+    if (hole->size > offset_in_hole + size) {
+@@ -1228,8 +1226,15 @@
+       right_hole->arena = hole->arena;
+       right_hole->offset = hole_begin + offset_in_hole + size;
+       right_hole->size = hole_end - right_hole->offset;
+-
+-      if (free_list)
++   }
++
++   /* Only publish complete splits. Remove using the original size class
++    * before resizing or the free-list bitmap can retain an empty bin. */
++   if (free_list) {
++      remove_hole(free_list, hole);
++      if (left_hole)
++         add_hole(free_list, left_hole);
++      if (right_hole)
+          add_hole(free_list, right_hole);
+    }
+ 
+@@ -1245,10 +1250,41 @@
+       list_add(&right_hole->list, &hole->list);
+    }
+ 
+-   if (free_list)
+-      remove_hole(free_list, hole);
+    return hole;
+ }
++
++#ifdef RADV_PS5
++uint64_t radv_ps5_shader_fit, radv_ps5_shader_fit_bytes, radv_ps5_shader_grow;
++
++/* Search the one bin skipped by ceil(log2(size)) only on a would-be
++ * arena growth. No replay placement changes. Bound work under the
++ * arena mutex, even on a highly fragmented free list. */
++static __attribute__((noinline)) union radv_shader_arena_block *
++radv_ps5_shader_hole(struct radv_device *device, struct radv_shader_free_list *free_list,
++                     unsigned size, void *ptr)
++{
++   const unsigned lower = get_size_class(size, false);
++   if (lower == get_size_class(size, true) || !(free_list->size_mask & (1u << lower)))
++      return NULL;
++
++   unsigned remaining = 64;
++   list_for_each_entry (union radv_shader_arena_block, hole, &free_list->free_lists[lower], freelist) {
++      if (hole->size >= size) {
++         union radv_shader_arena_block *alloc = insert_block(device, hole, 0, size, free_list);
++         if (!alloc)
++            return NULL;
++         alloc->freelist.prev = NULL;
++         alloc->freelist.next = ptr;
++         __atomic_fetch_add(&radv_ps5_shader_fit, 1, __ATOMIC_RELAXED);
++         __atomic_fetch_add(&radv_ps5_shader_fit_bytes, size, __ATOMIC_RELAXED);
++         return alloc;
++      }
++      if (!--remaining)
++         break;
++   }
++   return NULL;
++}
++#endif
+ 
+ /* Segregated fit allocator, implementing a good-fit allocation policy.
+  *
+@@ -1317,13 +1353,30 @@
+       }
+    }
+ 
++#ifdef RADV_PS5
++   if (!replayable) {
++      union radv_shader_arena_block *fit = radv_ps5_shader_hole(device, free_list, size, ptr);
++      if (fit) {
++         mtx_unlock(&device->shader_arena_mutex);
++         return fit;
++      }
++   }
++#endif
+    struct radv_shader_arena *arena = radv_create_shader_arena(device, free_list, size, 0, replayable, 0);
+    union radv_shader_arena_block *alloc = NULL;
+    if (!arena)
+       goto fail;
+ 
+-   alloc =
+-      insert_block(device, list_entry(arena->entries.next, union radv_shader_arena_block, list), 0, size, free_list);
++   union radv_shader_arena_block *initial = list_entry(arena->entries.next, union radv_shader_arena_block, list);
++   alloc = insert_block(device, initial, 0, size, free_list);
++   if (!alloc) {
++      remove_hole(free_list, initial);
++      free_block_obj(device, initial);
++      goto fail;
++   }
++#ifdef RADV_PS5
++   __atomic_fetch_add(&radv_ps5_shader_grow, 1, __ATOMIC_RELAXED);
++#endif
+    alloc->freelist.prev = NULL;
+    alloc->freelist.next = ptr;
+ 
+@@ -1335,11 +1388,8 @@
+ 
+ fail:
+    mtx_unlock(&device->shader_arena_mutex);
+-   free(alloc);
+-   if (arena) {
+-      free(arena->list.next);
++   if (arena)
+       radv_bo_destroy(device, NULL, arena->bo);
+-   }
+    free(arena);
+    return NULL;
+ }

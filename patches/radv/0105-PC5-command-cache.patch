@@ -1,0 +1,133 @@
+Subject: [PATCH] radv/ps5: bound the secondary command buffer cache under pressure
+
+Trim only released handles on externally synchronized pool operations.
+Keep separate hot primary and secondary lists. Retain ordinary recycling
+when memory pressure subsides and report cumulative release counters.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/vulkan/runtime/vk_command_pool.c b/src/vulkan/runtime/vk_command_pool.c
+--- a/src/vulkan/runtime/vk_command_pool.c
++++ b/src/vulkan/runtime/vk_command_pool.c
+@@ -137,6 +137,41 @@
+    vk_free2(&device->alloc, pAllocator, pool);
+ }
+ 
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++extern unsigned radv_ps5_cs_pressure;
++uint64_t vk_ps5_cmd_drop, vk_ps5_cmd_trim;
++
++/* Command pool access is externally synchronized. Never walk live
++ * handles for reclamation. A bulk free can add hundreds of cold objects
++ * to a second cache behind the client's own command allocator. */
++static __attribute__((noinline)) void
++vk_ps5_pool_room(struct vk_command_pool *pool, unsigned room[2])
++{
++   unsigned trimmed = 0;
++   for (unsigned level = 0; level < 2; ++level) {
++      struct list_head *head = &pool->free_command_buffers[level];
++      struct list_head *link = head->next;
++      unsigned slots = 8;
++      while (slots && link != head) {
++         --slots;
++         link = link->next;
++      }
++      room[level] = slots;
++      /* Preserve the eight most recent entries. Limit destruction of
++       * older objects to four per level on each pool operation. */
++      for (unsigned i = 0; i < 4 && link != head; ++i) {
++         struct vk_command_buffer *old = list_last_entry(head, struct vk_command_buffer, pool_link);
++         if (link == &old->pool_link)
++            link = head;
++         old->ops->destroy(old);
++         ++trimmed;
++      }
++   }
++   if (trimmed)
++      __atomic_fetch_add(&vk_ps5_cmd_trim, trimmed, __ATOMIC_RELAXED);
++}
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_ResetCommandPool(VkDevice device,
+                            VkCommandPool commandPool,
+@@ -164,6 +199,14 @@
+          return result;
+    }
+ 
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++   if (pool->recycle_command_buffers &&
++       (!list_is_empty(&pool->free_command_buffers[0]) || !list_is_empty(&pool->free_command_buffers[1])) &&
++       __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
++      unsigned room[2];
++      vk_ps5_pool_room(pool, room);
++   }
++#endif
+    return VK_SUCCESS;
+ }
+ 
+@@ -246,6 +289,32 @@
+ {
+    VK_FROM_HANDLE(vk_command_pool, pool, commandPool);
+ 
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++   if (commandBufferCount && pool->recycle_command_buffers &&
++       __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
++      unsigned room[2], dropped = 0;
++      vk_ps5_pool_room(pool, room);
++      for (uint32_t i = 0; i < commandBufferCount; ++i) {
++         VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, pCommandBuffers[i]);
++         if (!cmd_buffer)
++            continue;
++         assert(pool == cmd_buffer->pool);
++         if (room[cmd_buffer->level]) {
++            --room[cmd_buffer->level];
++            vk_command_buffer_recycle_or_destroy(pool, cmd_buffer);
++         } else {
++            /* The regular non-recycling path finishes the command
++             * buffer and releases its BOs through normal retirement. */
++            cmd_buffer->ops->destroy(cmd_buffer);
++            ++dropped;
++         }
++      }
++      if (dropped)
++         __atomic_fetch_add(&vk_ps5_cmd_drop, dropped, __ATOMIC_RELAXED);
++      return;
++   }
++#endif
++
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+       VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, pCommandBuffers[i]);
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1413,6 +1413,8 @@
+    extern void vk_ps5_timeline_report(void);
+    vk_ps5_timeline_report();
+    radv_ps5_report_agc();
++   extern uint64_t vk_ps5_cmd_drop, vk_ps5_cmd_trim;
++   extern uint64_t radv_ps5_shader_fit, radv_ps5_shader_fit_bytes, radv_ps5_shader_grow;
+    struct ps5_heap_stats heap;
+    ps5_heap_stats(&heap);
+    const uint64_t extent = radv_ps5_memory_available_bytes();
+@@ -1424,12 +1426,18 @@
+    __atomic_store_n(&radv_ps5_cs_pressure, pressure, __ATOMIC_RELAXED);
+    if (pressure || heap.libc_fallbacks)
+       fprintf(stderr, "radv/ps5: host_heap mapped_kib=%zu peak_kib=%zu segments=%u fallbacks=%llu"
+-                      " extent=%llu pressure=%u trims=%u retries=%u upload_retired_kib=%llu gs_retired_kib=%llu\n",
++                      " extent=%llu pressure=%u trims=%u retries=%u upload_retired_kib=%llu gs_retired_kib=%llu"
++                      " arenas=%u cmd_drop=%llu cmd_trim=%llu shader_fit=%llu shader_fit_kib=%llu shader_grow=%llu\n",
+               heap.mapped_bytes >> 10, heap.peak_bytes >> 10, heap.segments, heap.libc_fallbacks,
+               (unsigned long long)extent, pressure, __atomic_load_n(&radv_ps5_cs_trims, __ATOMIC_RELAXED),
+               __atomic_load_n(&radv_ps5_cs_retries, __ATOMIC_RELAXED),
+               (unsigned long long)(__atomic_load_n(&radv_ps5_upload_retired, __ATOMIC_RELAXED) >> 10),
+-              (unsigned long long)(__atomic_load_n(&radv_ps5_gs_retired, __ATOMIC_RELAXED) >> 10));
++              (unsigned long long)(__atomic_load_n(&radv_ps5_gs_retired, __ATOMIC_RELAXED) >> 10), heap.arenas,
++              (unsigned long long)__atomic_load_n(&vk_ps5_cmd_drop, __ATOMIC_RELAXED),
++              (unsigned long long)__atomic_load_n(&vk_ps5_cmd_trim, __ATOMIC_RELAXED),
++              (unsigned long long)__atomic_load_n(&radv_ps5_shader_fit, __ATOMIC_RELAXED),
++              (unsigned long long)(__atomic_load_n(&radv_ps5_shader_fit_bytes, __ATOMIC_RELAXED) >> 10),
++              (unsigned long long)__atomic_load_n(&radv_ps5_shader_grow, __ATOMIC_RELAXED));
+    const unsigned long long ns = os_time_get_nano();
+    const unsigned long long completed = p_atomic_read(&queue->completed_seq);
+    const unsigned long long submitted = p_atomic_read(&queue->submitted_seq);

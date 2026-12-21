@@ -392,7 +392,7 @@ if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
 fi
 if [[ -f $B/PS5_Vulkan/.deps/work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c ]]; then
     python3 tests/test_radv_ps5_tail.py "$B/PS5_Vulkan/.deps/work/radv-src"
-    for check in window hw timeline page_extents recovery sparse types budget upload recording; do
+    for check in window hw timeline page_extents recovery sparse types budget upload recording storage; do
         CFLAGS="-O2 -fsanitize=address,undefined -fno-sanitize-recover=all" \
             python3 "tests/test_radv_ps5_$check.py" "$B/PS5_Vulkan/.deps/work/radv-src"
     done

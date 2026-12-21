@@ -593,6 +593,8 @@ radv_cache_revision() {
                 8a5010f64e4688a72d8c4a0e8438bc5671a29cc5a47051d338f036f2d99c0bca) ;; # 0101, idle storage lifetime at command reset
                 a5823d15037500b42f02ce0dd7665367a5e3db0d01eaae6f61b81c7fb7f4d9b5) ;; # 0102, native retry target query
                 23d1936ce4fde559fb3a0ffcd258a1aa83ebd47d089fd763c5526b6a0d0f7b49) ;; # 0103, native extent contention
+                46371b7091624a69918dbc5a24e0f37afd6c786d8918ee593491343d5215a4ab) ;; # 0104, shader arena placement
+                02f7085ee27f33325915381a668cd715cd29feecad90d0372e6843f0dcbc5041) ;; # 0105, command object retirement
                 *) continue ;;
             esac
         fi
