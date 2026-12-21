@@ -1,0 +1,327 @@
+Subject: [PATCH] Wine: move adjacent fault and spill records locally in a large DMEM table
+
+An isolated fault near the start of 131072 runs shifts almost 3 MiB
+under the VM lock. Keep a sliding gap in otherwise unused slots.
+Never reduce admission capacity. Preserve an ordered logical view for
+lookups and compact once before any transaction using the array tail.
+---
+diff --git a/wine/ps5/pw_wine_dmem.h b/wine/ps5/pw_wine_dmem.h
+--- a/wine/ps5/pw_wine_dmem.h
++++ b/wine/ps5/pw_wine_dmem.h
+@@ -79,7 +79,7 @@
+     int lock;
+     uintptr_t region_low[PW_WINE_DMEM_MAX_REGIONS], region_high[PW_WINE_DMEM_MAX_REGIONS];
+     unsigned regions;
+-    PwWineDmemRun *runs;       /* sorted by address, never overlapping */
++    PwWineDmemRun *runs;       /* private storage, logical runs sorted by address */
+     uint32_t run_count, run_capacity;
+     unsigned zero_fill;
+     /* Optional fallback for an unbacked gap only. Called under the run lock,
+@@ -88,6 +88,10 @@
+     /* Optional monotonic clock for extended physical splits. */
+     uint64_t (*split_clock)(void);
+     PwWineDmemStats stats;
++    /* Physical slots [gap_index, gap_index + gap_slots) are unused.
++     * A logical index >= gap_index therefore skips gap_slots records.
++     * All table access and gap movement hold the same run lock. */
++    uint32_t gap_index, gap_slots;
+ } PwWineDmem;
+ 
+ /* runs is storage for capacity entries. zero_fill clears newly backed
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -5,7 +5,7 @@
+ 
+ enum { READ_WRITE = PW_WINE_DMEM_READ | PW_WINE_DMEM_WRITE };
+ 
+-static void lock(PwWineDmem *d)
++static void lock_runs(PwWineDmem *d)
+ {
+     while (__atomic_exchange_n(&d->lock, 1, __ATOMIC_ACQUIRE))
+         while (__atomic_load_n(&d->lock, __ATOMIC_RELAXED))
+@@ -19,13 +19,41 @@
+ 
+ static uintptr_t end_of(const PwWineDmemRun *run) { return run->address + run->bytes; }
+ 
+-/* The first run that ends above address. */
++/* General replace/protect transactions keep the tail for pending
++ * mappings and rollback. They always enter with a dense live prefix.
++ * Faults, spills and read-only probes use lock_runs directly. */
++static void lock(PwWineDmem *d)
++{
++    lock_runs(d);
++    if (d->gap_slots) {
++        const uint32_t i = d->gap_index;
++        memmove(d->runs + i, d->runs + i + d->gap_slots, (d->run_count - i) * sizeof(*d->runs));
++        d->gap_slots = d->gap_index = 0;
++    }
++}
++
++static inline PwWineDmemRun *run_at(const PwWineDmem *d, uint32_t i)
++{
++    return d->runs + (i < d->gap_index ? i : i + d->gap_slots);
++}
++
++/* The first run that ends above address. Select one sorted span
++ * before the binary search, never probe an uninitialized gap slot. */
+ static uint32_t first_after(const PwWineDmem *d, uintptr_t address)
+ {
+     uint32_t low = 0, high = d->run_count;
++    const PwWineDmemRun *runs = d->runs;
++    if (d->gap_slots) {
++        const uint32_t i = d->gap_index;
++        if (i && end_of(runs + i - 1) > address) high = i;
++        else {
++            low = i;
++            runs += d->gap_slots;
++        }
++    }
+     while (low < high) {
+-        uint32_t mid = (low + high) / 2;
+-        if (end_of(&d->runs[mid]) <= address) low = mid + 1; else high = mid;
++        uint32_t mid = low + (high - low) / 2;
++        if (end_of(&runs[mid]) <= address) low = mid + 1; else high = mid;
+     }
+     return low;
+ }
+@@ -65,6 +93,59 @@
+ {
+     memmove(&d->runs[index], &d->runs[index + 1], (d->run_count - index - 1) * sizeof(d->runs[0]));
+     d->run_count--;
++}
++
++/* Local insert/erase for the private first-touch and eviction paths.
++ * Use at most 24 KiB of initially unused tail as a write cursor. A
++ * deletion also contributes a free slot. The gap is logical free space,
++ * not a permanent reservation. Never allocate from the heap on a fault. */
++enum { GAP_MIN_RUNS = 4096, GAP_BATCH = 1024, GAP_MIN_TAIL = 256 };
++
++static void fault_insert(PwWineDmem *d, uint32_t i, PwWineDmemRun run)
++{
++    PwWineDmemRun *r = d->runs;
++    uint32_t gap = d->gap_slots, at = d->gap_index;
++    const uint32_t tail = d->run_count - i, free_slots = d->run_capacity - d->run_count;
++    if (!gap) {
++        if (d->run_count < GAP_MIN_RUNS || tail < GAP_MIN_TAIL) {
++            insert_at(d, i, run);
++            return;
++        }
++        gap = free_slots < GAP_BATCH ? free_slots : GAP_BATCH;
++        at = d->run_count;
++    }
++    /* Alternating front and tail streams need not move the whole gap
++     * back and forth. An unused tail slot can service the nearer end. */
++    if (i >= at && tail < i - at && free_slots > gap) {
++        memmove(r + i + gap + 1, r + i + gap, tail * sizeof(*r));
++        r[i + gap] = run;
++    } else {
++        if (i < at) memmove(r + i + gap, r + i, (at - i) * sizeof(*r));
++        if (i > at) memmove(r + at, r + at + gap, (i - at) * sizeof(*r));
++        r[i] = run;
++        d->gap_index = i + 1;
++        d->gap_slots = gap - 1;
++    }
++    if (++d->run_count > d->stats.peak_runs) d->stats.peak_runs = d->run_count;
++}
++
++static void fault_remove(PwWineDmem *d, uint32_t i)
++{
++    PwWineDmemRun *r = d->runs;
++    const uint32_t gap = d->gap_slots, at = d->gap_index, tail = d->run_count - i - 1;
++    if (!gap && (d->run_count < GAP_MIN_RUNS || tail < GAP_MIN_TAIL)) {
++        remove_at(d, i);
++        return;
++    }
++    if (gap && i >= at && tail < i - at) {
++        memmove(r + i + gap, r + i + gap + 1, tail * sizeof(*r));
++    } else {
++        if (gap && i + 1 < at) memmove(r + i + gap + 1, r + i + 1, (at - i - 1) * sizeof(*r));
++        if (gap && i > at) memmove(r + at, r + at + gap, (i - at) * sizeof(*r));
++        d->gap_index = i;
++        d->gap_slots = gap + 1;
++    }
++    --d->run_count;
+ }
+ 
+ /* Drop the runs' share of [low, high), whose mappings are already gone, and
+@@ -111,11 +192,11 @@
+ /* Record a run whose range no run touches, joining the runs on either side
+  * that continue it. One entry is free and i is first_after(d, run.address)
+  * from the same locked table, without intervening insertions or removals. */
+-static void add_run_at(PwWineDmem *d, PwWineDmemRun run, uint32_t i)
++static inline void add_record(PwWineDmem *d, PwWineDmemRun run, uint32_t i, int fault)
+ {
+     const int caller = run.offset == PW_WINE_DMEM_CALLER;
+-    PwWineDmemRun *before = i ? &d->runs[i - 1] : NULL;
+-    PwWineDmemRun *after = i < d->run_count ? &d->runs[i] : NULL;
++    PwWineDmemRun *before = i ? (fault ? run_at(d, i - 1) : &d->runs[i - 1]) : NULL;
++    PwWineDmemRun *after = i < d->run_count ? (fault ? run_at(d, i) : &d->runs[i]) : NULL;
+ 
+     if (before && end_of(before) != run.address) before = NULL;
+     if (before && (caller ? before->offset != PW_WINE_DMEM_CALLER
+@@ -130,15 +211,23 @@
+         before->bytes += run.bytes;
+         if (after) {
+             before->bytes += after->bytes;
+-            remove_at(d, i);
++            if (fault) fault_remove(d, i);
++            else remove_at(d, i);
+         }
+     } else if (after) {
+         after->address = run.address;
+         after->bytes += run.bytes;
+         after->offset = run.offset;
++    } else if (fault) {
++        fault_insert(d, i, run);
+     } else {
+         insert_at(d, i, run);
+     }
++}
++
++static void add_run_at(PwWineDmem *d, PwWineDmemRun run, uint32_t i)
++{
++    add_record(d, run, i, 0);
+ }
+ 
+ static __attribute__((noinline)) void add_run(PwWineDmem *d, PwWineDmemRun run)
+@@ -424,7 +513,7 @@
+ 
+ int pw_wine_dmem_split(PwWineDmem *d, uintptr_t address, size_t bytes, size_t *piece)
+ {
+-    lock(d);
++    lock_runs(d);
+     int owned = split_locked(d, address, bytes, piece);
+     unlock(d);
+     return owned;
+@@ -434,7 +523,7 @@
+ {
+     int owns;
+ 
+-    lock(d);
++    lock_runs(d);
+     owns = valid(d, address, bytes);
+     unlock(d);
+     return owns;
+@@ -588,11 +677,13 @@
+     const uintptr_t high = address + bytes;
+     size_t total = 0;
+ 
+-    lock(d);
+-    for (uint32_t i = first_after(d, address); i < d->run_count && d->runs[i].address < high; i++) {
+-        if (d->runs[i].offset == PW_WINE_DMEM_CALLER) continue;
+-        uintptr_t from = d->runs[i].address > address ? d->runs[i].address : address;
+-        uintptr_t to = end_of(&d->runs[i]) < high ? end_of(&d->runs[i]) : high;
++    lock_runs(d);
++    for (uint32_t i = first_after(d, address); i < d->run_count; i++) {
++        const PwWineDmemRun *r = run_at(d, i);
++        if (r->address >= high) break;
++        if (r->offset == PW_WINE_DMEM_CALLER) continue;
++        uintptr_t from = r->address > address ? r->address : address;
++        uintptr_t to = end_of(r) < high ? end_of(r) : high;
+         total += to - from;
+     }
+     unlock(d);
+@@ -614,7 +705,7 @@
+ 
+ void pw_wine_dmem_stats(PwWineDmem *d, PwWineDmemStats *stats)
+ {
+-    lock(d);
++    lock_runs(d);
+     *stats = d->stats;
+     stats->runs = d->run_count;
+     unlock(d);
+@@ -630,11 +721,11 @@
+ {
+     int status = -1;
+     int64_t offset;
+-    lock(d);
++    lock_runs(d);
+     if (!valid(d, address, bytes)) { status = -2; goto done; }
+     uint32_t i = first_after(d, address);
+-    if (i < d->run_count && d->runs[i].address < address + bytes) {
+-        status = d->runs[i].offset == PW_WINE_DMEM_CALLER ? -4 : -3;
++    if (i < d->run_count && run_at(d, i)->address < address + bytes) {
++        status = run_at(d, i)->offset == PW_WINE_DMEM_CALLER ? -4 : -3;
+         goto done;
+     }
+     if (d->run_count >= d->run_capacity) {
+@@ -648,7 +739,7 @@
+         goto done;
+     }
+     /* publish maps the validated gap and updates statistics only. */
+-    add_run_at(d, (PwWineDmemRun){address, bytes, offset}, i);
++    add_record(d, (PwWineDmemRun){address, bytes, offset}, i, 1);
+     /* The kernel zeroes a flexible anonymous page at publication.
+      * It has no direct offset, cannot be spilled as DMEM and must not
+      * charge direct usage. Report this distinction to the VM owner. */
+@@ -670,11 +761,11 @@
+ {
+     const size_t bytes = d->ops.page;
+     int status = -1;
+-    lock(d);
++    lock_runs(d);
+     if (!valid(d, address, bytes)) goto done;
+     uint32_t index = first_after(d, address);
+     if (index >= d->run_count) goto done;
+-    PwWineDmemRun run = d->runs[index];
++    PwWineDmemRun run = *run_at(d, index);
+     if (run.address > address || run.offset == PW_WINE_DMEM_CALLER ||
+         end_of(&run) < address + bytes) goto done;
+     size_t left = address - run.address, right = end_of(&run) - address - bytes;
+@@ -689,12 +780,12 @@
+     if (spill(address, offset, contents, &d->stats)) goto done;
+     /* The snapshot is authoritative from here. All remaining operations
+      * use memory reserved before publication. No fallible callbacks. */
+-    if (left) d->runs[index].bytes = left;
++    if (left) run_at(d, index)->bytes = left;
+     if (right) {
+         PwWineDmemRun tail = { address + bytes, right, offset + (int64_t)bytes };
+-        if (left) insert_at(d, index + 1, tail);
+-        else d->runs[index] = tail;
+-    } else if (!left) remove_at(d, index);
++        if (left) fault_insert(d, index + 1, tail);
++        else *run_at(d, index) = tail;
++    } else if (!left) fault_remove(d, index);
+     note_backed(d, address, bytes, -1);
+     status = 0;
+ done:
+@@ -714,36 +805,14 @@
+      * unrelated split. This is an admission check for this range. */
+     if (available <= SPLIT_BATCH || bytes / d->ops.page > available - SPLIT_BATCH) return 0;
+     uint32_t i = first_after(d, address);
+-    return i == d->run_count || d->runs[i].address >= address + bytes;
++    return i == d->run_count || run_at(d, i)->address >= address + bytes;
+ }
+ 
+ int pw_wine_dmem_can_defer(PwWineDmem *d, uintptr_t address, size_t bytes);
+ int pw_wine_dmem_can_defer(PwWineDmem *d, uintptr_t address, size_t bytes)
+ {
+-    lock(d);
++    lock_runs(d);
+     int ok = can_defer_locked(d, address, bytes, d->run_capacity);
+     unlock(d);
+     return ok;
+ }
+-
+-/* Probe with replacement == NULL, then repeat with private storage.
+- * No pending tail or pointer into the table survives the run lock.
+- * The original array is static and the new storage lives until exit. */
+-int pw_wine_dmem_expand_deferred(PwWineDmem *, uintptr_t, size_t, const PwWineDmemRun *,
+-                                  PwWineDmemRun *, uint32_t);
+-int pw_wine_dmem_expand_deferred(PwWineDmem *d, uintptr_t address, size_t bytes,
+-                                  const PwWineDmemRun *original, PwWineDmemRun *replacement, uint32_t capacity)
+-{
+-    lock(d);
+-    int ok = d->runs == original && replacement != original && capacity > d->run_capacity &&
+-             can_defer_locked(d, address, bytes, capacity);
+-    if (ok && replacement) {
+-        memcpy(replacement, d->runs, d->run_count * sizeof(*replacement));
+-        d->runs = replacement;
+-        /* Only statistics readers can sample the monotonic limit
+-         * without the run lock. They never dereference this pointer. */
+-        __atomic_store_n(&d->run_capacity, capacity, __ATOMIC_RELEASE);
+-    }
+-    unlock(d);
+-    return ok;
+-}
