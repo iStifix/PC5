@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 00:52:00 +0700
+Subject: [PATCH] PC5: compact the Wine direct heap ownership table
+
+Keep all 65536 buckets and 32768 simultaneously mapped blocks. Use
+one-based bucket IDs and recycle vacant records through their page
+count field. Only initialize the bucket array. Preserve the full host
+address and validate both page quantities before narrowing.
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -299,15 +299,24 @@
+  * kernel, less what the heap took since; it is read again once the heap has
+  * grown by HEAP_RESYNC net, so allocating and freeing costs no extra call.
+  * The table of blocks is itself direct memory, taken when the backing is
+- * installed: in the module's .bss it would be 1.5 MiB of the flexible
+- * memory this saves. */
++ * installed. A half-full probe table needs only one record per two
++ * buckets. The heap lock serializes record and bucket ownership. */
+ #ifndef PW_WINE_HEAP_SLOTS
+ #define PW_WINE_HEAP_SLOTS (1 << 16)
+ #endif
+ enum { HEAP_SLOTS = PW_WINE_HEAP_SLOTS, HEAP_RESYNC = 16 << 20 };
+-typedef struct HeapBlock { uintptr_t address; size_t bytes; int64_t offset; } HeapBlock;
+-static HeapBlock *heap_blocks;
+-static unsigned heap_block_count;
++_Static_assert(HEAP_SLOTS >= 2 && !(HEAP_SLOTS & (HEAP_SLOTS - 1)), "power-of-two heap table");
++_Static_assert(HEAP_SLOTS / 2 <= UINT16_MAX, "one-based heap record IDs");
++typedef struct HeapBlock {
++    uintptr_t address;
++    uint32_t pages, first;
++} HeapBlock;
++typedef struct HeapIndex {
++    uint16_t slots[HEAP_SLOTS];
++    HeapBlock blocks[HEAP_SLOTS / 2];
++} HeapIndex;
++static HeapIndex *heap_index;
++static unsigned heap_block_count, heap_free_id;
+ static uint64_t heap_direct_bytes, heap_spilled_bytes;
+ static size_t heap_headroom, heap_spill_cap, heap_free_estimate;
+ static int64_t heap_growth = HEAP_RESYNC;  /* net, since the last reading */
+@@ -343,13 +352,20 @@
+     if (heap_block_count >= HEAP_SLOTS / 2) return heap_spill(span);
+     if (heap_free_estimate < span + heap_headroom && heap_spilled_bytes + span <= heap_spill_cap)
+         return heap_spill(span);
+-    if (allocate(NULL, span, &offset)) return heap_spill(span);
+-    if (sceKernelMapDirectMemory(&at, span, map_protection, 0, offset, PAGE) || !at) {
++    if (span / PAGE > UINT32_MAX || allocate(NULL, span, &offset)) return heap_spill(span);
++    if (offset < 0 || (offset & (PAGE - 1)) || (uint64_t)offset / PAGE > UINT32_MAX ||
++        sceKernelMapDirectMemory(&at, span, map_protection, 0, offset, PAGE) || !at) {
+         release(NULL, offset, span);
+         return heap_spill(span);
+     }
+-    for (slot = heap_slot((uintptr_t)at); heap_blocks[slot].address; slot = (slot + 1) & (HEAP_SLOTS - 1)) {}
+-    heap_blocks[slot] = (HeapBlock){ (uintptr_t)at, span, offset };
++    /* With no free list every previously issued record is occupied.
++     * Never consult an uninitialized record. */
++    unsigned id = heap_free_id ? heap_free_id : heap_block_count + 1;
++    HeapBlock *block = &heap_index->blocks[id - 1];
++    if (heap_free_id) heap_free_id = block->pages;
++    *block = (HeapBlock){ (uintptr_t)at, (uint32_t)(span / PAGE), (uint32_t)((uint64_t)offset / PAGE) };
++    for (slot = heap_slot((uintptr_t)at); heap_index->slots[slot]; slot = (slot + 1) & (HEAP_SLOTS - 1)) {}
++    heap_index->slots[slot] = (uint16_t)id;
+     heap_block_count++;
+     heap_direct_bytes += span;
+     if (heap_free_estimate != SIZE_MAX) heap_free_estimate = heap_free_estimate > span ? heap_free_estimate - span : 0;
+@@ -361,25 +377,30 @@
+     size_t slot, hole, next;
+     (void)context;
+     heap_growth -= (int64_t)bytes;
+-    for (slot = heap_slot((uintptr_t)address); heap_blocks[slot].address; slot = (slot + 1) & (HEAP_SLOTS - 1)) {
+-        HeapBlock block = heap_blocks[slot];
+-        if (block.address != (uintptr_t)address) continue;
+-        unmap(NULL, block.address, block.bytes);
+-        release(NULL, block.offset, block.bytes);
++    for (slot = heap_slot((uintptr_t)address); heap_index->slots[slot]; slot = (slot + 1) & (HEAP_SLOTS - 1)) {
++        unsigned id = heap_index->slots[slot];
++        HeapBlock *block = &heap_index->blocks[id - 1];
++        if (block->address != (uintptr_t)address) continue;
++        size_t span = (size_t)block->pages * PAGE;
++        unmap(NULL, block->address, span);
++        release(NULL, (int64_t)block->first * PAGE, span);
+         heap_block_count--;
+-        heap_direct_bytes -= block.bytes;
+-        if (heap_free_estimate != SIZE_MAX) heap_free_estimate += block.bytes;
+-        /* Linear-probe deletion: move later entries of the run back. */
+-        heap_blocks[slot].address = 0;
+-        for (hole = slot, next = (slot + 1) & (HEAP_SLOTS - 1); heap_blocks[next].address;
++        heap_direct_bytes -= span;
++        if (heap_free_estimate != SIZE_MAX) heap_free_estimate += span;
++        block->pages = heap_free_id;
++        heap_free_id = id;
++        /* Repair the linear probe chain by moving IDs only. Empty the
++         * final bucket after the scan, including a wrap through slot 0. */
++        for (hole = slot, next = (slot + 1) & (HEAP_SLOTS - 1); heap_index->slots[next];
+              next = (next + 1) & (HEAP_SLOTS - 1)) {
+-            size_t home = heap_slot(heap_blocks[next].address);
++            uint16_t next_id = heap_index->slots[next];
++            size_t home = heap_slot(heap_index->blocks[next_id - 1].address);
+             if (((next - home) & (HEAP_SLOTS - 1)) >= ((next - hole) & (HEAP_SLOTS - 1))) {
+-                heap_blocks[hole] = heap_blocks[next];
+-                heap_blocks[next].address = 0;
++                heap_index->slots[hole] = next_id;
+                 hole = next;
+             }
+         }
++        heap_index->slots[hole] = 0;
+         return 0;
+     }
+     /* Not ours: spilled, or an anonymous mapping from before direct memory. */
+@@ -405,7 +426,7 @@
+ static void heap_use_direct_memory(void)
+ {
+     static const PwWineHeapBacking backing = { NULL, heap_map, heap_unmap };
+-    size_t table = ((size_t)HEAP_SLOTS * sizeof(HeapBlock) + PAGE - 1) & ~(size_t)(PAGE - 1);
++    size_t table = (sizeof(HeapIndex) + PAGE - 1) & ~(size_t)(PAGE - 1);
+     int64_t offset;
+     void *at = NULL;
+ 
+@@ -418,8 +439,8 @@
+         fprintf(stderr, "wine-ps5: heap stays in flexible memory (its table could not be mapped)\n");
+         return;
+     }
+-    memset(at, 0, table);   /* direct memory is not handed out zeroed */
+-    heap_blocks = at;
++    heap_index = at;
++    memset(heap_index->slots, 0, sizeof(heap_index->slots));
+     heap_headroom = heap_megabytes("WINE_PS5_HEAP_HEADROOM_MB", 256);
+     heap_spill_cap = heap_megabytes("WINE_PS5_HEAP_SPILL_MB", 128);
+     pw_wine_heap_set_backing(&backing);

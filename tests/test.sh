@@ -324,6 +324,10 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-s
     tests/test_wine_zero_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_zero_commit"
 "$out/test_wine_zero_commit"
 python3 -B tests/test_wine_empty_pool.py "$PW"
+python3 -B tests/test_wine_heap_index.py "$PW"
+if [[ -f "$B/PS5_PayloadSDK/platform/tests/host_kernel.c" ]]; then
+    python3 -B tests/test_vulkan_heap_step.py "$PW" "$B/PS5_PayloadSDK"
+fi
 cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-sections \
     -Wl,--gc-sections -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
     tests/test_wine_spill_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_spill_commit"

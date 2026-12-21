@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 01:00:00 +0700
+Subject: [PATCH] PC5: grow only libvulkan.prx's direct arenas in 4 MiB steps
+
+Set the statically linked platform dlmalloc's granularity before the
+driver's C++ constructors and workers. Keep the SDK defaults for every
+other module, and preserve the existing maximums and allocation policy.
+---
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -26,6 +26,24 @@
+ #include "pw_framegen.h"
+ #include "pw_mihawkgen.h"
+ #include <time.h>
++
++#if defined(__PROSPERO__)
++/* libps5platform.a supplies a private, statically linked dlmalloc to
++ * this PRX. Require that definition even when libc is also loaded.
++ * The module marker has priority 101. Set the granularity once before
++ * default-priority C++ initializers or worker threads can use an arena.
++ * A runtime change would race dlmalloc's unlocked reads of mparams. */
++extern int mspace_mallopt(int parameter, int value) __attribute__((visibility("hidden")));
++/* The target compiler can emit DEFAULT visibility on an extern despite
++ * its C attribute. Enforce local binding in the ELF object as well. */
++__asm__(".hidden mspace_mallopt");
++
++__attribute__((constructor(102))) static void pc5_vulkan_heap_init(void)
++{
++    enum { DL_GRANULARITY = -2 };
++    (void)mspace_mallopt(DL_GRANULARITY, 4 << 20);
++}
++#endif
+ 
+ PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *name);
+ PFN_vkVoidFunction VKAPI_CALL vk_common_GetDeviceProcAddr(VkDevice device, const char *name);
