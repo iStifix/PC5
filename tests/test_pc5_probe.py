@@ -343,11 +343,13 @@ class Probe(unittest.TestCase):
     def test_residency(self):
         r = summarize(
             "wine-ps5: residency direct_kib=1024 heap_kib=256 owned_kib=1280 saved_pages=256 "
-            "disk_pages=128 zero_pages=120 packed_pages=8 net_kib=-9120",
+            "disk_pages=128 zero_pages=120 packed_pages=8 net_kib=-9120 runs=131073 peak_runs=138512 run_limit=1048576 table_full=0",
             "radv/ps5: bo_usage ns=45252 driver=4294967296 direct=4294967296 flex=0 live_direct_only=2147483648 "
             "live_window=268435456 live_other=1879048192 retained=0",
             "wine-ps5: first_touch single=130 stream=42 demand_kib=12000 filled_kib=40000 issued_kib=160000")
         self.assertEqual(r["last"]["residency"]["net_kib"], -9120)
+        self.assertEqual(r["last"]["residency"]["runs"], 131073)
+        self.assertEqual(r["last"]["residency"]["run_limit"], 1048576)
         self.assertEqual(r["last"]["bo_usage"]["driver"], 1 << 32)
         self.assertEqual(r["last"]["first_touch"]["stream"], 42)
 

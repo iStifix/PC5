@@ -34,6 +34,8 @@ static void sample(unsigned disk, unsigned packed, unsigned zero, unsigned stage
     pc5_usage_sample_at(tick);
     assert(pc5_usage_ready == 1 && !dmem.lock);
     assert(pc5_usage.direct == dmem.stats.backed_bytes);
+    assert(pc5_usage.runs == dmem.run_count && pc5_usage.peak == dmem.stats.peak_runs);
+    assert(pc5_usage.limit == dmem.run_capacity && pc5_usage.full == dmem.stats.table_full);
     assert(pc5_usage.saved == disk + packed + zero + staged + held);
     assert(pc5_usage.disk == disk && pc5_usage.packed == packed && pc5_usage.zero == zero);
     assert(pc5_usage.staged == staged && pc5_usage.held == held);

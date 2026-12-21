@@ -53,7 +53,7 @@ GAUGES = {
     "residency": ("direct_kib", "file_kib", "inflight_kib", "heap_kib", "heap_index_kib",
                   "heap_spill_kib", "reserve_kib", "pending_kib", "owned_kib", "saved_pages",
                   "disk_pages", "packed_pages", "zero_pages", "staged_pages", "held_pages",
-                  "cells_kib", "store_kib", "relief_kib", "net_kib"),
+                  "cells_kib", "store_kib", "relief_kib", "net_kib", "runs", "peak_runs", "run_limit", "table_full"),
     "scratch": ("growth", "available", "returned", "count"),
     "pace": ("slices",),
     "UMA demand": ("small_kib", "burst_kib", "clean_kib", "checks"),

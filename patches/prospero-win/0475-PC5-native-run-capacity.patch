@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 04:38:00 +0700
+Subject: [PATCH] PC5: cover every native page before the first private fault
+
+Publication can exhaust run metadata even with gigabytes of free direct
+memory. Keep a stable index for every physical page plus caller aliases.
+Track occupancy inside the existing DMEM snapshot.
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -39,10 +39,10 @@
+     MEMORY_TYPE = 0x0c,       /* as ps5-xash3d's heap */
+     CPU_READ_WRITE = 0x03,
+     CPU_GPU_READ_WRITE = 0xf2,  /* what ps5-xash3d's heap maps with */
+-    /* An Unreal Engine 5 game commits its memory 64 KiB at a time, a run
+-     * each: 32768 ran out at about 4.5 GiB (PC5#150), and the
+-     * console's 12 GiB at that rate takes about 90000. 24 bytes each. */
+-    RUNS = 131072,
++    /* A 12 GiB direct pool may fragment into 786432 single pages.
++     * Keep another 262144 slots for caller-backed and flexible ranges.
++     * A fault never borrows a record from a speculative allocation. */
++    RUNS = (16u * 1024u) * (1024u * 1024u / PAGE),
+ };
+ 
+ /* WINE_PS5_WAIT_WATCHDOG: a direct-memory call slower than 50 ms is
+@@ -258,7 +258,11 @@
+ 
+ static const PwWineDmemOps ops = { NULL, PAGE, reserve, allocate, map, protect, unmap, release, largest, split };
+ static PwWineDmem dmem;
++/* Fixed, uninitialized storage. There is no memset of the capacity,
++ * no concurrent table replacement, and no dependency on a giant commit
++ * or spare flexible memory to publish previously admitted pages. */
+ static PwWineDmemRun runs[RUNS];
++_Static_assert(RUNS == 1048576 && sizeof(runs) == (24u << 20), "native run coverage");
+ 
+ static uint32_t pc5_run_limit(void)
+ {
+@@ -1084,6 +1088,8 @@
+     uint64_t direct, file, inflight, heap, index, spill, reserve, pending;
+     uint64_t cells, store;
+     unsigned saved, disk, packed, zero, staged, held;
++    unsigned runs, peak, limit;
++    uint64_t full;
+ };
+ static struct pc5_residency pc5_usage;
+ static unsigned pc5_usage_ready;
+@@ -1091,6 +1097,10 @@
+ static void pc5_usage_dmem(PwWineDmemStats *stats)
+ {
+     pc5_usage.direct = stats->backed_bytes;
++    pc5_usage.runs = dmem.run_count;
++    pc5_usage.peak = stats->peak_runs;
++    pc5_usage.limit = dmem.run_capacity;
++    pc5_usage.full = stats->table_full;
+     pc5_usage.reserve = (uint64_t)CACHE_GET(fault_bank.count) * PAGE;
+     pc5_usage.pending = zero_pending.bytes;
+ }
+@@ -1170,11 +1180,13 @@
+     fprintf(stderr, "wine-ps5: residency direct_kib=%llu file_kib=%llu inflight_kib=%llu heap_kib=%llu"
+             " heap_index_kib=%llu heap_spill_kib=%llu reserve_kib=%llu pending_kib=%llu owned_kib=%llu"
+             " saved_pages=%u disk_pages=%u packed_pages=%u zero_pages=%u staged_pages=%u held_pages=%u"
+-            " cells_kib=%llu store_kib=%llu relief_kib=%llu net_kib=%lld\n",
++            " cells_kib=%llu store_kib=%llu relief_kib=%llu net_kib=%lld"
++            " runs=%u peak_runs=%u run_limit=%u table_full=%llu\n",
+             PC5_KIB(u.direct), PC5_KIB(u.file), PC5_KIB(u.inflight), PC5_KIB(u.heap),
+             PC5_KIB(u.index), PC5_KIB(u.spill), PC5_KIB(u.reserve), PC5_KIB(u.pending), PC5_KIB(owned),
+             u.saved, u.disk, u.packed, u.zero, u.staged, u.held, PC5_KIB(u.cells), PC5_KIB(u.store),
+-            PC5_KIB(saved - payload), (long long)(net / 1024));
++            PC5_KIB(saved - payload), (long long)(net / 1024), u.runs, u.peak, u.limit,
++            (unsigned long long)u.full);
+ #undef PC5_KIB
+     errno = saved_errno;
+ }
+@@ -1446,53 +1458,9 @@
+ 
+ extern int pw_wine_dmem_can_defer(PwWineDmem *, uintptr_t, size_t);
+ 
+-#if defined(__PROSPERO__) || defined(PC5_TEST_LARGE_RUNS)
+-extern int pw_wine_dmem_expand_deferred(PwWineDmem *, uintptr_t, size_t, const PwWineDmemRun *,
+-                                        PwWineDmemRun *, uint32_t);
+-extern int sceKernelAvailableFlexibleMemorySize(size_t *);
+-
+-/* One record per 16 KiB of 16 GiB, including headroom beyond the
+- * 12 GiB direct pool for adopted mappings and anonymous flexible gaps.
+- * Only ps5_zero_mark calls this, under virtual_mutex before publishing
+- * pending pages. No first-touch, restore or split path grows the table. */
+-enum { PC5_LARGE_RUNS = 8 * RUNS };
+-static int __attribute__((cold, noinline)) pc5_defer_large(uintptr_t address, size_t bytes)
+-{
+-    const size_t size = PC5_LARGE_RUNS * sizeof(PwWineDmemRun), floor = 128u << 20;
+-    static PwWineDmemRun *spare;
+-    size_t available;
+-    int saved = errno, ok = 0;
+-
+-    if (!pw_wine_dmem_expand_deferred(&dmem, address, bytes, runs, NULL, PC5_LARGE_RUNS)) return 0;
+-    if (!spare) {
+-        if (sceKernelAvailableFlexibleMemorySize(&available) || available < floor + size) goto done;
+-        void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+-        if (mem == MAP_FAILED) goto done;
+-        if (!mem) {
+-            (void)munmap(mem, size);
+-            goto done;
+-        }
+-        spare = mem;
+-    }
+-    if (!sceKernelAvailableFlexibleMemorySize(&available) && available >= floor)
+-        ok = pw_wine_dmem_expand_deferred(&dmem, address, bytes, runs, spare, PC5_LARGE_RUNS);
+-    /* A refused cleanup leaves a valid, private table. Reuse it on
+-     * the next eligible commit rather than leaking a new mapping. */
+-    if (ok || !munmap(spare, size)) spare = NULL;
+-done:
+-    errno = saved;
+-    return ok;
+-}
+-#endif
+-
+ int __wine_ps5_can_defer(void *addr, size_t bytes)
+ {
+-    if (state <= 0 || !addr) return 0;
+-    if (pw_wine_dmem_can_defer(&dmem, (uintptr_t)addr, bytes)) return 1;
+-#if defined(__PROSPERO__) || defined(PC5_TEST_LARGE_RUNS)
+-    if (bytes >= (1u << 30)) return pc5_defer_large((uintptr_t)addr, bytes);
+-#endif
+-    return 0;
++    return state > 0 && addr && pw_wine_dmem_can_defer(&dmem, (uintptr_t)addr, bytes);
+ }
+ 
+ /* Use the largest extent as a fragmentation-sensitive pressure signal.
