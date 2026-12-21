@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 10:00:00 +0700
+Subject: [PATCH] vkd3d: release idle device scratch on private image OOM
+
+A single dedicated image node identifies an ordinary private allocation.
+Retry its unchanged memory requirements only after returning idle scratch.
+Handle smaller private buffer failures in the same way. Keep the old large
+buffer recovery bound and never visit command allocator scratch. Release
+the budget lock on the oversize exit before returning to a retry caller.
+---
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -995,6 +995,8 @@
+ 
+         if (allocate_info.allocationSize > heap_size)
+         {
++            if (rebar_budget && respect_budget)
++                pthread_mutex_unlock(&memory_info->budget_lock);
+             ERR("Allocation size %"PRIu64" exceeds maximum allocation size on heap %u (%"PRIu64").\n", allocate_info.allocationSize, heap_index, heap_size);
+             return E_OUTOFMEMORY;
+         }
+@@ -1290,7 +1292,7 @@
+ /* The device scratch pools contain only returned buffers. Never inspect
+  * an active command allocator or take its lock. Limit the stack footprint
+  * and work even when producers continuously replenish the pools. */
+-static __attribute__((noinline)) VkDeviceSize vkd3d_pc5_trim_idle_scratch(struct d3d12_device *device)
++static __attribute__((noinline)) VkDeviceSize vkd3d_pc5_trim_idle_scratch(struct d3d12_device *device, bool limited)
+ {
+     struct vkd3d_memory_allocation batch[16];
+     VkDeviceSize released = 0;
+@@ -1298,7 +1300,7 @@
+     size_t count, i;
+ 
+     /* The three RADV pools hold at most 32 + 128 + 32 buffers. */
+-    for (pass = 0; pass < 12; ++pass)
++    for (pass = 0; pass < (limited ? 1u : 12u); ++pass)
+     {
+ #ifdef _WIN32
+         if (!TryAcquireSRWLockExclusive(&device->mutex.lock))
+@@ -1319,6 +1321,14 @@
+                 if (!(allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) ||
+                         !allocation->device_allocation.vk_memory || allocation->chunk || allocation->clear_semaphore_value)
+                     continue;
++                /* A new private retry must be independent of the budget lock,
++                 * pending work, host write tracking and resource views. */
++                if (limited && ((allocation->flags & VKD3D_ALLOCATION_FLAG_ALLOW_WRITE_WATCH) ||
++                        allocation->resource.view_map || !allocation->device_allocation.size ||
++                        allocation->device_allocation.size > VKD3D_SCRATCH_BUFFER_SIZE_DEFAULT ||
++                        allocation->device_allocation.vk_memory_type >= 32 ||
++                        (device->memory_info.rebar_budget_mask & (1u << allocation->device_allocation.vk_memory_type))))
++                    continue;
+                 batch[count++] = *allocation;
+                 *candidate = pool->scratch_buffers[--pool->scratch_buffer_count];
+                 vkd3d_pc5_scratch_changed(device, kind, i - 1);
+@@ -1339,6 +1349,41 @@
+     if (released)
+         vkd3d_pc5_large_memory("scratch_return", released, VK_NULL_HANDLE, 0, 0, 0);
+     return released;
++}
++
++/* Called only for E_OUTOFMEMORY after the normal memory type fallbacks.
++ * The completed request has released any budget lock. In particular,
++ * a dedicated image alone does not imply import or external ownership. */
++static bool vkd3d_pc5_private_retry(struct d3d12_device *device,
++        const struct vkd3d_allocate_memory_info *info, VkDeviceSize bytes)
++{
++    const VkBaseInStructure *next = info->pNext;
++
++    if (bytes < VKD3D_VA_BLOCK_SIZE || info->host_ptr ||
++            (info->flags & (VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH | VKD3D_ALLOCATION_FLAG_NO_FALLBACK |
++                            VKD3D_ALLOCATION_FLAG_ALLOW_WRITE_WATCH)) ||
++            (info->heap_flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER |
++                                 D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH)) ||
++            (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET) ||
++            vkd3d_address_binding_tracker_active(&device->address_binding_tracker))
++        return false;
++
++    if (next)
++    {
++        const VkMemoryDedicatedAllocateInfo *dedicated;
++        if (!(info->flags & VKD3D_ALLOCATION_FLAG_DEDICATED) ||
++                next->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO || next->pNext)
++            return false;
++        dedicated = info->pNext;
++        if (!dedicated->image || dedicated->buffer)
++            return false;
++    }
++    else if (!(info->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER))
++        return false;
++
++    /* At most one batch, including the normally retained hot tail.
++     * A returned handle alone does not guarantee physical headroom. */
++    return vkd3d_pc5_trim_idle_scratch(device, true) != 0;
+ }
+ 
+ static bool vkd3d_pc5_try_scratch_lock(struct d3d12_device *device)
+@@ -1677,9 +1722,10 @@
+                 type_mask, &flags_info, allocation->heap_type == D3D12_HEAP_TYPE_UPLOAD, &allocation->device_allocation);
+         /* budget_lock is released by the low-level allocator. Private
+          * heaps and buffers get just one retry after actual releases. */
+-        if (hr == E_OUTOFMEMORY && memory_requirements.size >= VKD3D_PC5_LARGE_BYTES &&
+-                !info->pNext && !(info->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) &&
+-                vkd3d_pc5_trim_idle_scratch(device))
++        if (hr == E_OUTOFMEMORY &&
++                (memory_requirements.size >= VKD3D_PC5_LARGE_BYTES && !info->pNext ?
++                 !(info->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) && vkd3d_pc5_trim_idle_scratch(device, false) :
++                 vkd3d_pc5_private_retry(device, info, memory_requirements.size)))
+             hr = vkd3d_allocate_device_memory(device, memory_requirements.size, type_flags,
+                     type_mask, &flags_info, allocation->heap_type == D3D12_HEAP_TYPE_UPLOAD,
+                     &allocation->device_allocation);

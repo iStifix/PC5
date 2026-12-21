@@ -26,7 +26,9 @@ def main():
     take = device[get:device.index("            pthread_mutex_unlock(", get)]
     ret = device.index("        pool->scratch_buffers[pool->scratch_buffer_count++] = *scratch;")
     put = device[ret:device.index("        if (pool->scratch_buffer_count > pool->high_water_mark)", ret)]
-    start = mem.index("if (hr == E_OUTOFMEMORY && memory_requirements.size >= VKD3D_PC5_LARGE_BYTES")
+    start = mem.index("if (hr == E_OUTOFMEMORY &&", mem.index("/* budget_lock", start))
+    oversize = mem.index('ERR("Allocation size %')
+    assert "if (rebar_budget && respect_budget)\n                pthread_mutex_unlock(&memory_info->budget_lock);" in mem[oversize-180:oversize]
     retry = mem[start:mem.index(";", start) + 1]
     program = (FIXTURE.replace("@CHANGED@", changed).replace("@TRIM@", trim).replace("@RETRY@", retry)
                .replace("@PRESSURE@", pressure).replace("@TAKE@", take).replace("@PUT@", put))
@@ -54,6 +56,8 @@ FIXTURE = r"""
 #define VKD3D_PC5_LARGE_BYTES (128ull << 20)
 #define VKD3D_SCRATCH_POOL_KIND_COUNT 3
 #define VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH 64
+#define VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER 1
+#define VKD3D_ALLOCATION_FLAG_DEDICATED 32
 #define VK_NULL_HANDLE 0
 #define E_OUTOFMEMORY (-1)
 #define max(a,b) ((a) > (b) ? (a) : (b))
@@ -67,6 +71,7 @@ enum { VKD3D_ALLOCATION_FLAG_NO_FALLBACK = 16, VKD3D_ALLOCATION_FLAG_ALLOW_WRITE
        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT = 3 };
 typedef uint64_t VkDeviceSize;
 typedef struct VkBaseInStructure { unsigned sType; const struct VkBaseInStructure *pNext; } VkBaseInStructure;
+typedef struct { unsigned sType; const VkBaseInStructure *pNext; uint64_t image, buffer; } VkMemoryDedicatedAllocateInfo;
 typedef struct { unsigned sType; VkDeviceSize heapBudget[2], heapUsage[2]; } VkPhysicalDeviceMemoryBudgetPropertiesEXT;
 typedef struct {
     unsigned sType;
@@ -175,11 +180,69 @@ static void growth(struct d3d12_device *device, struct vkd3d_allocate_memory_inf
     struct { VkDeviceSize size; } memory_requirements = {bytes};
     @PRESSURE@
 }
-static int request(struct d3d12_device *device, int hr, VkDeviceSize bytes, unsigned flags, int external) {
+static int try_request(struct d3d12_device *device, int hr, VkDeviceSize bytes, struct vkd3d_allocate_memory_info *info) {
     struct { VkDeviceSize size; } memory_requirements = {bytes};
-    struct req { unsigned flags; int pNext; } input = {flags, external}, *info = &input;
     @RETRY@
     return hr;
+}
+static int request(struct d3d12_device *device, int hr, VkDeviceSize bytes, unsigned flags, int external) {
+    VkBaseInStructure ext = {6, NULL};
+    struct vkd3d_allocate_memory_info info = {.flags = flags, .pNext = external ? &ext : NULL};
+    return try_request(device, hr, bytes, &info);
+}
+static void test_private(void) {
+    struct d3d12_device d = {0};
+    VkBaseInStructure ext = {6, NULL};
+    VkMemoryDedicatedAllocateInfo node = {5, NULL, 42, 0};
+    struct vkd3d_allocate_memory_info info = {.flags = 32, .pNext = &node};
+    replenish = locks = retries = next_id = freed = 0;
+    memset(seen, 0, sizeof(seen));
+    for (unsigned i = 0; i < 4; ++i) push(&d, 0);
+    assert(!d.pc5_scratch_mask);
+    assert(try_request(&d, -1, 2*MIB-1, &info) == -1);
+    assert(try_request(&d, -2, 2*MIB, &info) == -2);
+    assert(!try_request(&d, 0, 2*MIB, &info));
+    for (unsigned f = 1; f <= 4; f *= 2) {
+        info.heap_flags = f;
+        assert(try_request(&d, -1, 2*MIB, &info) == -1);
+    }
+    info.heap_flags = 0;
+    info.host_ptr = &d;
+    assert(try_request(&d, -1, 2*MIB, &info) == -1);
+    info.host_ptr = NULL;
+    node.pNext = &ext;
+    assert(try_request(&d, -1, 2*MIB, &info) == -1);
+    node.pNext = NULL;
+    node.buffer = 1;
+    assert(try_request(&d, -1, 2*MIB, &info) == -1);
+    node.buffer = node.image = 0;
+    assert(try_request(&d, -1, 2*MIB, &info) == -1);
+    node.image = 42;
+    for (unsigned f = 8; f <= 64; f *= 2) {
+        if (f == 32) continue;
+        info.flags = 32 | f;
+        assert(try_request(&d, -1, 2*MIB, &info) == -1);
+    }
+    info.flags = 32;
+    assert(!locks && !retries && !freed);
+    d.mutex.lock = 1;
+    assert(try_request(&d, -1, 2*MIB, &info) == -1 && !freed && !retries && d.mutex.lock);
+    d.mutex.lock = 0;
+    assert(!try_request(&d, -1, 2*MIB, &info) && freed == 4 && retries == 1);
+    assert(try_request(&d, -1, 2*MIB, &info) == -1 && retries == 1);
+    for (unsigned i = 0; i < 32; ++i) push(&d, 1);
+    struct vkd3d_scratch_buffer *b = d.scratch_pools[1].scratch_buffers;
+    b[31].allocation.resource.view_map = 1;
+    b[30].allocation.device_allocation.vk_memory_type = 1;
+    b[29].allocation.device_allocation.vk_memory_type = 32;
+    b[28].allocation.chunk = 1;
+    b[27].allocation.clear_semaphore_value = 1;
+    b[26].allocation.device_allocation.size = 2*MIB;
+    d.memory_info.rebar_budget_mask = 2;
+    assert(!request(&d, -1, 8*MIB, 1, 0) && retries == 2 && freed == 20);
+    assert(d.scratch_pools[1].scratch_buffer_count == 16 && !d.mutex.lock);
+    for (unsigned i = 31; i <= 36; ++i) assert(!seen[i]);
+    puts("VKD3D private OOM passed dedicated image, private buffer, ownership and one-batch retry");
 }
 static void test_growth(void) {
     struct d3d12_device d = {0};
@@ -325,6 +388,7 @@ int main(void) {
     assert(d.scratch_pools[0].scratch_buffer_count == 20 && !d.mutex.lock && reported == freed << 20);
     puts("VKD3D scratch: contention, ownership, pending clear, bounded work and retry passed");
     test_growth();
+    test_private();
 }
 """
 

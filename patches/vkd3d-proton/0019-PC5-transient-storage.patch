@@ -1,0 +1,330 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 10:00:00 +0700
+Subject: [PATCH] vkd3d: compact sparse bindings in place and cap descriptor scratch
+
+A single linear tile region visits each index once. Avoid allocating
+a resource-sized reverse map for it. Preserve duplicate resolution for
+boxes and multi-region updates. Record hazards before compacting into
+the submission's owned array. Bound temporary null descriptor payloads
+and provide a small stack fallback if the host allocation fails.
+---
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3548,18 +3548,16 @@
+     VKD3D_SPARSE_MEMORY_BIND_MODE_COPY,
+ };
+ 
++/* PC5 compact in the queue-owned array after recording hazards.
++ * The source tile is consumed before its slot becomes a range. */
+ struct vkd3d_sparse_memory_bind
+ {
+     uint32_t dst_tile;
+-    uint32_t src_tile;
+-    VkDeviceMemory vk_memory;
+-    VkDeviceSize vk_offset;
+-};
+-
+-struct vkd3d_sparse_memory_bind_range
+-{
+-    uint32_t tile_index;
+-    uint32_t tile_count;
++    union
++    {
++        uint32_t src_tile;
++        uint32_t tile_count;
++    };
+     VkDeviceMemory vk_memory;
+     VkDeviceSize vk_offset;
+ };
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -21592,8 +21592,7 @@
+     UINT range_size, range_offset;
+     size_t bind_infos_size = 0;
+     VkDeviceSize heap_offset;
+-    uint32_t *bound_tiles;
+-    unsigned int i;
++    uint32_t *bound_tiles = NULL;
+ 
+     TRACE("iface %p, resource %p, region_count %u, region_coords %p, "
+             "region_sizes %p, heap %p, range_count %u, range_flags %p, heap_range_offsets %p, "
+@@ -21643,14 +21642,15 @@
+     range_size = ~0u;
+     range_offset = 0;
+ 
+-    if (!(bound_tiles = vkd3d_calloc(sparse->tile_count, sizeof(*bound_tiles))))
++    /* A linear region only advances through the tile sequence. A
++     * single box can alias indices in the packed tail, so use the
++     * reverse map for boxes and for multiple regions. Zero is unused. */
++    if ((region_count != 1 || region_size.UseBox) &&
++            !(bound_tiles = vkd3d_calloc(sparse->tile_count, sizeof(*bound_tiles))))
+     {
+         ERR("Failed to allocate tile mapping table.\n");
+         return;
+     }
+-
+-    for (i = 0; i < sparse->tile_count; i++)
+-        bound_tiles[i] = VKD3D_INVALID_TILE_INDEX;
+ 
+     while (region_idx < region_count && range_idx < range_count)
+     {
+@@ -21699,7 +21699,7 @@
+ 
+             if (tile_index != VKD3D_INVALID_TILE_INDEX)
+             {
+-                if (bound_tiles[tile_index] == VKD3D_INVALID_TILE_INDEX)
++                if (!bound_tiles || !bound_tiles[tile_index])
+                 {
+                     if (!vkd3d_array_reserve((void **)&sub.bind_sparse.bind_infos, &bind_infos_size,
+                             sub.bind_sparse.bind_count + 1, sizeof(*sub.bind_sparse.bind_infos)))
+@@ -21708,13 +21708,14 @@
+                         goto fail;
+                     }
+ 
+-                    bound_tiles[tile_index] = sub.bind_sparse.bind_count;
++                    if (bound_tiles)
++                        bound_tiles[tile_index] = sub.bind_sparse.bind_count + 1;
+                     bind = &sub.bind_sparse.bind_infos[sub.bind_sparse.bind_count++];
+                 }
+                 else
+                 {
+                     /* App binds the same tile multiple times, use last binding. */
+-                    bind = &sub.bind_sparse.bind_infos[bound_tiles[tile_index]];
++                    bind = &sub.bind_sparse.bind_infos[bound_tiles[tile_index] - 1];
+                 }
+ 
+                 bind->dst_tile = tile_index;
+@@ -23837,17 +23838,18 @@
+ }
+ 
+ static unsigned int vkd3d_compact_sparse_bind_ranges(const struct d3d12_resource *src_resource,
+-        struct vkd3d_sparse_memory_bind_range *bind_ranges, struct vkd3d_sparse_memory_bind *bind_infos,
++        struct vkd3d_sparse_memory_bind *bind_infos,
+         unsigned int count, enum vkd3d_sparse_memory_bind_mode mode)
+ {
+-    struct vkd3d_sparse_memory_bind_range *range = NULL;
++    struct vkd3d_sparse_memory_bind *range = NULL;
+     VkDeviceMemory vk_memory;
+     VkDeviceSize vk_offset;
+     unsigned int i, j;
+ 
+     for (i = 0, j = 0; i < count; i++)
+     {
+-        struct vkd3d_sparse_memory_bind *bind = &bind_infos[i];
++        const struct vkd3d_sparse_memory_bind *bind = &bind_infos[i];
++        uint32_t dst_tile = bind->dst_tile;
+ 
+         if (mode == VKD3D_SPARSE_MEMORY_BIND_MODE_UPDATE)
+         {
+@@ -23861,15 +23863,17 @@
+             vk_offset = src_tile->vk_offset;
+         }
+ 
+-        if (range && bind->dst_tile == range->tile_index + range->tile_count && vk_memory == range->vk_memory &&
++        if (range && dst_tile == range->dst_tile + range->tile_count && vk_memory == range->vk_memory &&
+                 (vk_offset == range->vk_offset + range->tile_count * VKD3D_TILE_SIZE || !vk_memory))
+         {
+             range->tile_count++;
+         }
+         else
+         {
+-            range = &bind_ranges[j++];
+-            range->tile_index = bind->dst_tile;
++            /* PC5 compact after consuming all of input i. j never
++             * exceeds i, even when the copy source is the destination. */
++            range = &bind_infos[j++];
++            range->dst_tile = dst_tile;
+             range->tile_count = 1;
+             range->vk_memory = vk_memory;
+             range->vk_offset = vk_offset;
+@@ -23951,7 +23955,6 @@
+         struct d3d12_resource *src_resource, unsigned int count,
+         struct vkd3d_sparse_memory_bind *bind_infos)
+ {
+-    struct vkd3d_sparse_memory_bind_range *bind_ranges = NULL;
+     VkSparseImageOpaqueMemoryBindInfo *opaque_info = NULL;
+     VkSparseBufferMemoryBindInfo *buffer_info = NULL;
+     unsigned int first_packed_tile, processed_tiles;
+@@ -23965,15 +23968,9 @@
+     TRACE("queue %p, dst_resource %p, src_resource %p, count %u, bind_infos %p.\n",
+           command_queue, dst_resource, src_resource, count, bind_infos);
+ 
+-    if (!(bind_ranges = vkd3d_malloc(count * sizeof(*bind_ranges))))
+-    {
+-        ERR("Failed to allocate bind range info.\n");
+-        goto cleanup;
+-    }
+-
+     d3d12_command_queue_register_sparse_hazard(command_queue, dst_resource, bind_infos, count);
+ 
+-    count = vkd3d_compact_sparse_bind_ranges(src_resource, bind_ranges, bind_infos, count, mode);
++    count = vkd3d_compact_sparse_bind_ranges(src_resource, bind_infos, count, mode);
+ 
+     first_packed_tile = dst_resource->sparse.tile_count;
+ 
+@@ -24003,12 +24000,12 @@
+ 
+         for (i = 0; i < count; i++)
+         {
+-            const struct vkd3d_sparse_memory_bind_range *bind = &bind_ranges[i];
+-
+-            if (bind->tile_index < first_packed_tile)
+-                image_bind_count += min(bind->tile_count, first_packed_tile - bind->tile_index);
+-            if (bind->tile_index + bind->tile_count > first_packed_tile)
+-                opaque_bind_count += min(bind->tile_count, bind->tile_index + bind->tile_count - first_packed_tile);
++            const struct vkd3d_sparse_memory_bind *bind = &bind_infos[i];
++
++            if (bind->dst_tile < first_packed_tile)
++                image_bind_count += min(bind->tile_count, first_packed_tile - bind->dst_tile);
++            if (bind->dst_tile + bind->tile_count > first_packed_tile)
++                opaque_bind_count += min(bind->tile_count, bind->dst_tile + bind->tile_count - first_packed_tile);
+         }
+ 
+         if (opaque_bind_count)
+@@ -24052,12 +24049,12 @@
+ 
+     for (i = 0; i < count; i++)
+     {
+-        struct vkd3d_sparse_memory_bind_range *bind = &bind_ranges[i];
++        struct vkd3d_sparse_memory_bind *bind = &bind_infos[i];
+         command_queue->sparse.total_tiles += bind->tile_count;
+ 
+         while (bind->tile_count)
+         {
+-            struct d3d12_sparse_tile *tile = &dst_resource->sparse.tiles[bind->tile_index];
++            struct d3d12_sparse_tile *tile = &dst_resource->sparse.tiles[bind->dst_tile];
+ 
+             if (d3d12_resource_is_buffer(dst_resource))
+             {
+@@ -24077,14 +24074,14 @@
+ 
+                 processed_tiles = bind->tile_count;
+             }
+-            else if (bind->tile_index < first_packed_tile)
++            else if (bind->dst_tile < first_packed_tile)
+             {
+                 const D3D12_SUBRESOURCE_TILING *tiling = &dst_resource->sparse.tilings[tile->image.subresource_index];
+                 const uint32_t tile_count = tiling->WidthInTiles * tiling->HeightInTiles * tiling->DepthInTiles;
+ 
+                 assert(image_info->bindCount < image_bind_count);
+ 
+-                if (bind->tile_index == tiling->StartTileIndexInOverallResource && bind->tile_count >= tile_count)
++                if (bind->dst_tile == tiling->StartTileIndexInOverallResource && bind->tile_count >= tile_count)
+                 {
+                     /* Bind entire subresource at once to reduce overhead */
+                     const struct d3d12_sparse_tile *last_tile = &tile[tile_count - 1];
+@@ -24136,15 +24133,13 @@
+                 tile[j].vk_offset = bind->vk_offset + j * VKD3D_TILE_SIZE;
+             }
+ 
+-            bind->tile_index += processed_tiles;
++            bind->dst_tile += processed_tiles;
+             bind->tile_count -= processed_tiles;
+             bind->vk_offset += processed_tiles * VKD3D_TILE_SIZE;
+         }
+     }
+ 
+ cleanup:
+-    vkd3d_free(bind_ranges);
+-
+     d3d12_resource_decref(dst_resource);
+ }
+ 
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -8557,11 +8557,18 @@
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &descriptor_heap->device->vk_procs;
+     const struct d3d12_device *device = descriptor_heap->device;
+-    VkDescriptorBufferInfo *buffer_infos = NULL;
+-    VkDescriptorImageInfo *image_infos = NULL;
+-    VkBufferView *buffer_view_infos = NULL;
++    /* PC5 descriptor chunk. The host payload is read synchronously.
++     * A short stack template also works when the heap is exhausted. */
++    union
++    {
++        VkDescriptorImageInfo images[64];
++        VkDescriptorBufferInfo buffers[64];
++        VkBufferView views[64];
++    } local;
+     VkWriteDescriptorSet write;
+-    uint32_t i;
++    uint32_t i, count = min(4096u, descriptor_count);
++    size_t stride;
++    void *scratch = NULL;
+ 
+     /* Clear out descriptor heap with the largest possible descriptor type we know of when using mutable descriptor type.
+      * Purely for defensive purposes. */
+@@ -8582,32 +8589,50 @@
+     {
+     case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+     case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+-        image_infos = vkd3d_calloc(descriptor_count, sizeof(*image_infos));
+-        write.pImageInfo = image_infos;
++        stride = sizeof(local.images[0]);
+         break;
+-
+     case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+     case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+-        buffer_infos = vkd3d_calloc(descriptor_count, sizeof(*buffer_infos));
+-        write.pBufferInfo = buffer_infos;
+-        for (i = 0; i < descriptor_count; i++)
+-            buffer_infos[i].range = VK_WHOLE_SIZE;
++        stride = sizeof(local.buffers[0]);
+         break;
+-
+     case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+     case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+-        buffer_view_infos = vkd3d_calloc(descriptor_count, sizeof(*buffer_view_infos));
+-        write.pTexelBufferView = buffer_view_infos;
++        stride = sizeof(local.views[0]);
+         break;
+-
+     default:
+-        break;
+-    }
+-
+-    VK_CALL(vkUpdateDescriptorSets(device->vk_device, 1, &write, 0, NULL));
+-    vkd3d_free(image_infos);
+-    vkd3d_free(buffer_view_infos);
+-    vkd3d_free(buffer_infos);
++        VK_CALL(vkUpdateDescriptorSets(device->vk_device, 1, &write, 0, NULL));
++        return;
++    }
++
++    if (count > ARRAY_SIZE(local.images))
++        scratch = vkd3d_calloc(count, stride);
++    if (!scratch)
++    {
++        count = min(count, ARRAY_SIZE(local.images));
++        memset(&local, 0, sizeof(local));
++    }
++
++    if (vk_descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
++            vk_descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
++    {
++        VkDescriptorBufferInfo *buffers = scratch ? scratch : local.buffers;
++        for (i = 0; i < count; ++i)
++            buffers[i].range = VK_WHOLE_SIZE;
++        write.pBufferInfo = buffers;
++    }
++    else if (vk_descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
++            vk_descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
++        write.pImageInfo = scratch ? scratch : local.images;
++    else
++        write.pTexelBufferView = scratch ? scratch : local.views;
++
++    while (write.dstArrayElement < descriptor_count)
++    {
++        write.descriptorCount = min(count, descriptor_count - write.dstArrayElement);
++        VK_CALL(vkUpdateDescriptorSets(device->vk_device, 1, &write, 0, NULL));
++        write.dstArrayElement += write.descriptorCount;
++    }
++    vkd3d_free(scratch);
+ }
+ 
+ static void d3d12_descriptor_heap_get_host_mapping(struct d3d12_descriptor_heap *descriptor_heap,
