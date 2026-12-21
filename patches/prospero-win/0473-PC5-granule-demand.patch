@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: defer eligible private granules before large bursts
+
+Cover ordinary 64 KiB commits from the end of bootstrap. Keep protected,
+shared, previously backed and imported spans ineligible. Separate file
+copy volume, fresh private commits and pin transitions in release reports.
+---
+diff --git a/wine/patches/1261-pc5-granule-demand.patch b/wine/patches/1261-pc5-granule-demand.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1261-pc5-granule-demand.patch
+@@ -0,0 +1,177 @@
++Subject: [PATCH] ntdll: defer eligible private granules before large bursts
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3443,6 +3443,11 @@
++  * Wrapper for mmap() to map a file into a view, falling back to read if mmap fails.
++  * virtual_mutex must be held by caller.
++  */
+++#ifdef __PROSPERO__
+++/* Bytes passing each route under the VM lock. Neither a live-byte
+++ * estimate nor an indication that a mapping is safe to discard. */
+++static ULONG64 ps5_file_copy, ps5_image_copy, ps5_file_paged;
+++#endif
++ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start, size_t size,
++                                     off_t offset, unsigned int vprot, BOOL removable )
++ {
++@@ -3614,6 +3619,8 @@
++             if (!got) break;  /* the last partial page is zero-filled */
++             done += (size_t)got;
++         }
+++        if (view->protect & SEC_IMAGE) ps5_image_copy += done;
+++        else ps5_file_copy += done;
++     }
++ #else
++     mprotect( map_addr, map_size, PROT_READ | PROT_WRITE );
++@@ -3704,6 +3711,10 @@
++ extern int __wine_ps5_can_defer( void *addr, size_t bytes );
++ extern int __wine_ps5_private_pressure( size_t bytes );
++ static ULONG64 zero_deferred, zero_filled, zero_small;
+++static ULONG64 ps5_denied, ps5_rejected, ps5_pins;
+++#ifdef __PROSPERO__
+++static ULONG64 ps5_private_new, ps5_private_fresh, ps5_private_tiny;
+++#endif
++ static int ps5_zero_level;
++ /* A direct-mapped hint is not ownership. A stale match can at most
++  * enable the former speculative cluster after full protection checks. */
++@@ -3711,12 +3722,11 @@
++ static ULONG64 ps5_single_faults, ps5_stream_faults, ps5_fault_backed;
++ enum { PS5_PRIVATE_MIN = 64 * 1024, PS5_PRIVATE_NORMAL = 256 * 1024 };
++ 
++-/* Only admit smaller fresh ranges under high pressure. Do not infer
++- * ownership from an existing RW mapping. The usual guarded, shared,
++- * imported, partial and already backed ranges remain ineligible. */
+++/* Admit full 64 KiB Windows granules before the pool is fragmented.
+++ * Ownership, protection and absence of prior backing are checked below. */
++ static inline BOOL ps5_private_size( SIZE_T size )
++ {
++-    return size >= (ps5_zero_level == 2 ? PS5_PRIVATE_MIN : PS5_PRIVATE_NORMAL);
+++    return size >= PS5_PRIVATE_MIN;
++ }
++ 
++ /* Called once per eligible commit, never on the page-fault path. Leave
++@@ -3731,10 +3741,9 @@
++ #endif
++     ps5_zero_level = __wine_ps5_private_pressure( bytes );
++ #ifdef __PROSPERO__
++-    /* Large fresh x64 commits can be sparse long before the largest
++-     * free range crosses the pressure threshold. Keep the loader gate,
++-     * opt-out, WoW64 default and explicit host pinning unchanged. */
++-    if (!ps5_zero_level && bytes >= (1u << 20)) ps5_zero_level = 1;
+++    /* Ordinary early heaps are commonly committed one Windows granule
+++     * at a time. Never pay for four native pages on a single touch. */
+++    if (!ps5_zero_level) ps5_zero_level = 1;
++ #endif
++     return ps5_zero_level && ps5_private_size( bytes );
++ }
++@@ -3747,10 +3756,16 @@
++         !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
++         (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)) ||
++         (UINT_PTR)base < 0x100000000ULL || mmap_is_in_reserved_area( base, size ) != 1)
+++    {
+++        ps5_rejected += size;
++         return FALSE;
++-
+++    }
++     pages = host_prot_pages( base, size );
++-    if (!host_prot_matches( pages, PROT_NONE ) || !__wine_ps5_can_defer( base, size )) return FALSE;
+++    if (!host_prot_matches( pages, PROT_NONE ) || !__wine_ps5_can_defer( base, size ))
+++    {
+++        ps5_denied += size;
+++        return FALSE;
+++    }
++     /* Publish a conservative envelope for I/O probes. Only the VM owner
++      * widens it. Ordinary buffers outside it need no mutex or cache walk. */
++     if ((UINT_PTR)base < __atomic_load_n( &ps5_private_low, __ATOMIC_RELAXED ))
++@@ -4291,6 +4306,8 @@
++     ULONG64 slices = 0;
++ #ifdef __PROSPERO__
++     ULONG64 singles = 0, streams = 0, backed = 0, committed = 0, filled = 0;
+++    ULONG64 file_copy = 0, image_copy = 0, file_paged = 0, pins = 0, rejected = 0, denied = 0;
+++    ULONG64 fresh = 0, mapped = 0, small = 0, tiny = 0;
++     static ULONG64 stream_report_at;
++     BOOL report_streams = FALSE;
++ #endif
++@@ -4316,7 +4333,7 @@
++             extern void __wine_ps5_usage_sample(void);
++             __wine_ps5_usage_sample();
++         }
++-        if (start >= stream_report_at && zero_deferred)
+++        if (start >= stream_report_at && (zero_deferred || ps5_private_new || ps5_file_copy))
++         {
++             stream_report_at = start + 5000000000ULL;
++             report_streams = TRUE;
++@@ -4325,6 +4342,16 @@
++             backed = ps5_fault_backed;
++             committed = zero_deferred;
++             filled = zero_filled;
+++            small = zero_small;
+++            file_copy = ps5_file_copy;
+++            image_copy = ps5_image_copy;
+++            file_paged = ps5_file_paged;
+++            pins = ps5_pins;
+++            rejected = ps5_rejected;
+++            denied = ps5_denied;
+++            fresh = ps5_private_fresh;
+++            mapped = ps5_private_new;
+++            tiny = ps5_private_tiny;
++         }
++ #endif
++     }
++@@ -4476,6 +4503,13 @@
++         fprintf( stderr, "wine-ps5: first_touch single=%llu stream=%llu demand_kib=%llu filled_kib=%llu issued_kib=%llu\n",
++                  (unsigned long long)singles, (unsigned long long)streams, (unsigned long long)(backed >> 10),
++                  (unsigned long long)(filled >> 10), (unsigned long long)(committed >> 10) );
+++    if (report_streams)
+++        fprintf( stderr, "wine-ps5: vm_routes new_kib=%llu fresh_kib=%llu tiny_kib=%llu small_kib=%llu private_denied_kib=%llu invalid_kib=%llu file_copy_kib=%llu image_copy_kib=%llu file_paged_kib=%llu pins=%llu\n",
+++                 (unsigned long long)(mapped >> 10), (unsigned long long)(fresh >> 10),
+++                 (unsigned long long)(tiny >> 10), (unsigned long long)(small >> 10),
+++                 (unsigned long long)(denied >> 10), (unsigned long long)(rejected >> 10),
+++                 (unsigned long long)(file_copy >> 10), (unsigned long long)(image_copy >> 10),
+++                 (unsigned long long)(file_paged >> 10), (unsigned long long)pins );
++ #endif
++     if (report_threads && !log) pc5_pthread_report();
++     if (log)
++@@ -5241,7 +5275,11 @@
++             {
++                 SIZE_T i;
++                 for (i = 0; i < count; ++i)
++-                    if (entry[i] == PS5_ZERO_READY || entry[i] == PS5_ZERO_HOT) entry[i] = PS5_ZERO_PINNED;
+++                    if (entry[i] == PS5_ZERO_READY || entry[i] == PS5_ZERO_HOT)
+++                    {
+++                        entry[i] = PS5_ZERO_PINNED;
+++                        ++ps5_pins;
+++                    }
++             }
++             range.first += count;
++         }
++@@ -5381,6 +5419,8 @@
++             if (!(runs[i].vprot & VPROT_COMMITTED)) fresh += runs[i].size;
++         if (fresh)
++         {
+++            ps5_private_fresh += fresh;
+++            if (fresh < PS5_PRIVATE_MIN) ps5_private_tiny += fresh;
++             __wine_ps5_file_commit_pressure( fresh );
++             ps5_private_commit_pressure( fresh );
++         }
++@@ -6701,7 +6741,10 @@
++     if (!growing && view->read_only_data && (!ps5_read_views || size > ((SIZE_T)128 << 20)) &&
++         !(alloc_type & MEM_REPLACE_PLACEHOLDER) && !force_exec_prot &&
++         mmap_is_in_reserved_area( view->base, size ) == 1)
+++    {
++         view->file_cache = __wine_ps5_file_begin( view->base, size, offset.QuadPart, unix_handle, data_path );
+++        if (view->file_cache) ps5_file_paged += size;
+++    }
++     if (growing)
++     {
++         SIZE_T initial = min( size, full_size - offset.QuadPart );
++@@ -9058,6 +9101,8 @@
++     if ((type & MEM_COMMIT) && !(type & MEM_RESET) && !(protect & PAGE_NOACCESS) &&
++         ((type & MEM_RESERVE) || !base))
++     {
+++        ps5_private_new += size;
+++        if (size < PS5_PRIVATE_MIN) ps5_private_tiny += size;
++         __wine_ps5_file_commit_pressure( size );
++         ps5_private_commit_pressure( size );
++     }

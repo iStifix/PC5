@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: observe physical growth outside deferred commits
+
+Grow the cold target from actual resident changes. Include mapping
+fallbacks and small eager commits without counting first touches twice.
+Retain restore backoff and protect the recent working set.
+---
+diff --git a/wine/patches/1262-pc5-resident-bursts.patch b/wine/patches/1262-pc5-resident-bursts.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1262-pc5-resident-bursts.patch
+@@ -0,0 +1,70 @@
++Subject: [PATCH] ntdll: observe physical growth outside deferred commits
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4143,17 +4143,23 @@
++ static struct
++ {
++     ULONG64 sample, filled, until, out, in, backoff;
++-    SIZE_T extra;
+++    SIZE_T extra, previous, growth;
++     unsigned int fast, width, keep;
++ } ps5_cold;
++ 
+++/* Batch observation outside the first-touch path. Net growth also
+++ * sees eager copies, ordinary small commits and private ranges that
+++ * had to fall back. Never add these bytes to demand-fault traffic. */
++ static void ps5_cold_sample( ULONG64 now )
++ {
++     ULONG64 delta;
+++    SIZE_T current;
++     if (!ps5_cold.sample || now < ps5_cold.sample || zero_filled < ps5_cold.filled ||
++         ps5_out < ps5_cold.out || ps5_in < ps5_cold.in)
++     {
++         ps5_cold.sample = now;
+++        ps5_cold.previous = __wine_ps5_resident_bytes();
+++        ps5_cold.growth = 0;
++         ps5_cold.filled = zero_filled;
++         ps5_cold.out = ps5_out;
++         ps5_cold.in = ps5_in;
++@@ -4164,7 +4170,12 @@
++     }
++     if (ps5_cold.until <= now) ps5_cold.extra = 0;
++     if (now - ps5_cold.sample < 250000000) return;
+++    current = __wine_ps5_resident_bytes();
+++    ps5_cold.growth = current > ps5_cold.previous && ps5_cold.previous &&
+++                      now - ps5_cold.sample <= 1000000000 ? current - ps5_cold.previous : 0;
+++    ps5_cold.previous = current;
++     delta = zero_filled - ps5_cold.filled;
+++    if (delta < ps5_cold.growth) delta = ps5_cold.growth;
++     if (now - ps5_cold.sample <= 1000000000 && delta >= (8u << 20))
++     {
++         if (delta > (256u << 20)) delta = 256u << 20;
++@@ -4197,8 +4208,13 @@
++     window = ps5_cold.extra;
++     if (window < ps5_small_peak * 4) window = ps5_small_peak * 4;
++     goal = pool / 16 + window;
++-    if (goal > pool / 6) goal = pool / 6;
++-    budget = (SIZE_T)(ps5_depth - 16384) * host_page_size / 2;
+++    /* A 1 GiB/s rise in CPU residency can consume the old target
+++     * before one sample completes. Start voluntary capture earlier.
+++     * Existing hot and refault exclusions above are unconditional. */
+++    if (ps5_cold.growth >= (64u << 20) && goal < pool / 4) goal = pool / 4;
+++    if (goal > pool / 4) goal = pool / 4;
+++    budget = (SIZE_T)(ps5_depth - 16384) * host_page_size;
+++    if (ps5_cold.growth < (64u << 20)) budget /= 2;
++     if (goal > budget) goal = budget;
++     ps5_cold.keep = 16384;
++     return goal > normal ? goal : normal;
++@@ -4461,6 +4477,10 @@
++     if (ps5_cold.keep && moved >= 16 * host_page_size && now > start &&
++         elapsed <= 12000000 && !ps5_slow_streak && ps5_fault_errors == errors &&
++         ps5_pressure_next > now + 4000000) ps5_pressure_next = now + 4000000;
+++    /* Replace the speculative debt after a burst. Do not extrapolate
+++     * physical releases across a competing allocation. */
+++    if (ps5_cold.growth >= (64u << 20) && ps5_check_ns > start + 64000000)
+++        ps5_check_ns = start + 64000000;
++     if (elapsed > ps5_idle_worst) ps5_idle_worst = elapsed;
++     if (elapsed > 4000000)
++         __atomic_store_n( &ps5_deadline_ns, now + (elapsed > 12000000 ? 64000000 : 32000000),

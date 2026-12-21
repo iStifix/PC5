@@ -40,6 +40,8 @@ static BYTE *subpages(const void *p) { return leaf + (((UINT_PTR)p >> page_shift
 static int subpage_guard = -1, saved_page = -1, io_error;
 static unsigned char was_saved[MODEL_PAGES], stored[MODEL_PAGES];
 static SIZE_T free_pool = 10ull << 30;
+static SIZE_T model_resident;
+static SIZE_T __wine_ps5_resident_bytes(void) { return model_resident; }
 static SIZE_T largest_extent = ~(SIZE_T)0;
 static SIZE_T clean_pool, recount_base, reclaim_spent, stolen_clean;
 static SIZE_T recount_extent = 65536;
@@ -495,6 +497,18 @@ static void test_cold_controller(void)
     model_clock += 5000000000ULL;
     ps5_cold_sample(model_clock);
     assert(!ps5_cold.extra);
+    /* A burst of eager mappings can bypass zero_filled entirely. */
+    ps5_depth = 420000;
+    model_resident = 4145ull << 20;
+    model_clock += 500000000;
+    ps5_cold_sample(model_clock);
+    model_resident += 98ull << 20;
+    model_clock += 250000000;
+    zero_filled += 4 * mib;
+    ps5_cold_sample(model_clock);
+    assert(ps5_cold.growth == 98 * mib && ps5_cold.extra == 784 * mib);
+    assert(ps5_cold_target(12ull << 30, 48 * mib, model_clock) == 3072 * mib);
+    model_resident = 0;
     memset(&ps5_cold, 0, sizeof(ps5_cold));
     zero_filled = old_fill;
     budget = old_budget;
@@ -1297,11 +1311,14 @@ int main(void)
     pressure = 0;
     assert(!ps5_defer_commit(LENGTH));
     pressure = 1;
-    assert(!ps5_defer_commit(65536) && !ps5_zero_mark(&view, start, 65536));
+    assert(ps5_defer_commit(65536) && ps5_zero_mark(&view, start, 65536));
+    assert(!attempts && ps5_zero_pending(start + 3 * page));
+    assert(!ps5_zero_mark(&view, start, 65536) && ps5_denied >= 65536);
+    host_prot_record(start, 65536, HOST_PROT_KNOWN | PROT_NONE);
     pressure = 2;
     assert(!ps5_defer_commit(49152) && ps5_defer_commit(65536));
     assert(!ps5_zero_mark(&view, start, 65536 - page));
-    assert(ps5_zero_mark(&view, start, 65536) && zero_small == 65536);
+    assert(ps5_zero_mark(&view, start, 65536) && zero_small == 2 * 65536);
     assert(!ps5_zero_mark(&view, start, 65536));
     host_prot_record(start, 65536, HOST_PROT_KNOWN | PROT_NONE);
     pressure = 1;
