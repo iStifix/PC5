@@ -140,7 +140,7 @@ VKD3D_SOURCE_URL=https://github.com/HansKristian-Work/vkd3d-proton.git
 VKD3D_SOURCE_COMMIT=3b10bd7a7ec6a7347e616cf8bea59333afec2255   # tag v3.0.1, the release's build
 # Built here with patches/vkd3d-proton (piece vkd3d); app/pc5/dxvk.txt names the result with
 # DXVK's, and PC5 gives installed games its DLLs when the name changes.
-VKD3D_NAME=3.0.1-pc5.2
+VKD3D_NAME=3.0.1-pc5.3
 
 TITLE=PPSA11018
 STEPS="sources title radv tools hostwine wineps5 dxvk vkd3d zink package app bundle"

@@ -16,6 +16,10 @@ def main():
     device = (src / "device.c").read_text()
     start = header.index("#define VKD3D_PC5_SCRATCH_KEEP ")
     changed = header[start:header.index("\n}", start) + 2]
+    start = header.index("static inline bool is_cpu_accessible_heap(")
+    access = header[start:header.index("\n}", start) + 2]
+    start = mem.index("        tmp_info = *info;", mem.index("HRESULT vkd3d_allocate_memory("))
+    strip = mem[start:mem.index("        info = &tmp_info;", start)]
     start = mem.index("static __attribute__((noinline)) VkDeviceSize vkd3d_pc5_trim_idle_scratch(")
     trim = mem[start:mem.index("static bool vkd3d_is_imported_allocation(", start)]
     start = mem.index("if (memory_requirements.size >= VKD3D_VA_BLOCK_SIZE &&")
@@ -31,6 +35,7 @@ def main():
     assert "if (rebar_budget && respect_budget)\n                pthread_mutex_unlock(&memory_info->budget_lock);" in mem[oversize-180:oversize]
     retry = mem[start:mem.index(";", start) + 1]
     program = (FIXTURE.replace("@CHANGED@", changed).replace("@TRIM@", trim).replace("@RETRY@", retry)
+               .replace("@ACCESS@", access).replace("@STRIP@", strip)
                .replace("@PRESSURE@", pressure).replace("@TAKE@", take).replace("@PUT@", put))
     with tempfile.TemporaryDirectory(prefix="pc5-vkd3d-scratch-") as folder:
         exe = Path(folder) / "test"
@@ -58,6 +63,8 @@ FIXTURE = r"""
 #define VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH 64
 #define VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER 1
 #define VKD3D_ALLOCATION_FLAG_DEDICATED 32
+#define VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION 128
+#define VKD3D_MEMORY_IMAGE_HEAP_SUBALLOCATE_THRESHOLD (8 * MIB)
 #define VK_NULL_HANDLE 0
 #define E_OUTOFMEMORY (-1)
 #define max(a,b) ((a) > (b) ? (a) : (b))
@@ -65,7 +72,11 @@ FIXTURE = r"""
 #define vkd3d_atomic_uint32_store_explicit(p,v,o) __atomic_store_n(p, v, __ATOMIC_RELAXED)
 #define vkd3d_atomic_uint32_increment(p,o) __atomic_add_fetch(p, 1, __ATOMIC_RELAXED)
 enum { VKD3D_ALLOCATION_FLAG_NO_FALLBACK = 16, VKD3D_ALLOCATION_FLAG_ALLOW_WRITE_WATCH = 8,
-       D3D12_HEAP_FLAG_SHARED = 1, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER = 2, D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH = 4,
+       D3D12_HEAP_FLAG_SHARED = 1, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER = 0x20, D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH = 0x200,
+       D3D12_HEAP_FLAG_CREATE_NOT_ZEROED = 0x1000, D3D12_HEAP_FLAG_DENY_BUFFERS = 4,
+       D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES = 0x44, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES = 0x84,
+       D3D12_HEAP_TYPE_DEFAULT = 1, D3D12_HEAP_TYPE_CUSTOM = 4,
+       D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE = 2, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK = 3,
        VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET = 1, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO = 5,
        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 = 2,
        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT = 3 };
@@ -82,7 +93,20 @@ typedef struct {
         struct { VkDeviceSize size; } memoryHeaps[2];
     } memoryProperties;
 } VkPhysicalDeviceMemoryProperties2;
-struct vkd3d_allocate_memory_info { unsigned flags, heap_flags; void *host_ptr; const void *pNext; };
+typedef unsigned D3D12_HEAP_FLAGS;
+typedef struct { unsigned Type, CPUPageProperty; } D3D12_HEAP_PROPERTIES;
+struct vkd3d_allocate_memory_info {
+    unsigned flags, heap_flags;
+    void *host_ptr;
+    const void *pNext;
+    D3D12_HEAP_PROPERTIES heap_properties;
+    struct { unsigned memoryTypeBits; } memory_requirements;
+    uint64_t explicit_global_buffer_usage;
+};
+@ACCESS@
+static const unsigned external_flags[] = {
+    D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER, D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH
+};
 struct vkd3d_vk_device_procs { int dummy; };
 struct vkd3d_memory_allocation {
     struct { unsigned vk_memory, size, vk_memory_type; } device_allocation;
@@ -202,8 +226,8 @@ static void test_private(void) {
     assert(try_request(&d, -1, 2*MIB-1, &info) == -1);
     assert(try_request(&d, -2, 2*MIB, &info) == -2);
     assert(!try_request(&d, 0, 2*MIB, &info));
-    for (unsigned f = 1; f <= 4; f *= 2) {
-        info.heap_flags = f;
+    for (unsigned f = 0; f < ARRAY_SIZE(external_flags); ++f) {
+        info.heap_flags = external_flags[f];
         assert(try_request(&d, -1, 2*MIB, &info) == -1);
     }
     info.heap_flags = 0;
@@ -244,6 +268,57 @@ static void test_private(void) {
     for (unsigned i = 31; i <= 36; ++i) assert(!seen[i]);
     puts("VKD3D private OOM passed dedicated image, private buffer, ownership and one-batch retry");
 }
+static void test_texture_heap(void) {
+    struct d3d12_device d = {0};
+    struct vkd3d_allocate_memory_info original = {
+        .flags = VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER | VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION,
+        .heap_flags = 0x1044, .heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT,
+        .memory_requirements.memoryTypeBits = 0x252, .explicit_global_buffer_usage = 2,
+    };
+    struct vkd3d_allocate_memory_info *info = &original, tmp_info;
+    const unsigned ok[] = {0x1044, 0x44, 0x4, 0x84, 0x1004, 0x1084};
+    const unsigned skip[] = {0, 1, 0x40, 0x80, 0xc0, 0xc4, 0x45, 0x64, 0x244,
+                             0x144, 0x844, 0x444, 0x4c, 0x2044};
+    @STRIP@
+    assert(tmp_info.flags == 128 && !tmp_info.explicit_global_buffer_usage);
+    info = &tmp_info;
+    replenish = locks = retries = next_id = freed = 0;
+    memset(seen, 0, sizeof(seen));
+    push(&d, 0);
+    assert(try_request(&d, -1, 8*MIB - 1, info) == -1);
+    assert(try_request(&d, -2, 64*MIB, info) == -2);
+    assert(!try_request(&d, 0, 64*MIB, info));
+    info->memory_requirements.memoryTypeBits = 0;
+    assert(try_request(&d, -1, 64*MIB, info) == -1);
+    info->memory_requirements.memoryTypeBits = 0x252;
+    info->explicit_global_buffer_usage = 2;
+    assert(try_request(&d, -1, 64*MIB, info) == -1);
+    info->explicit_global_buffer_usage = 0;
+    info->heap_properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    info->heap_properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    assert(try_request(&d, -1, 64*MIB, info) == -1);
+    info->heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    info->host_ptr = &d;
+    assert(try_request(&d, -1, 64*MIB, info) == -1);
+    info->host_ptr = NULL;
+    info->flags |= VKD3D_ALLOCATION_FLAG_DEDICATED;
+    assert(try_request(&d, -1, 64*MIB, info) == -1);
+    info->flags = VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION;
+    for (unsigned i = 0; i < ARRAY_SIZE(skip); ++i) {
+        info->heap_flags = skip[i];
+        assert(try_request(&d, -1, 64*MIB, info) == -1);
+    }
+    assert(!locks && !retries && !freed);
+    for (unsigned i = 0; i < ARRAY_SIZE(ok); ++i) {
+        if (i) push(&d, 0);
+        info->heap_flags = ok[i];
+        assert(!try_request(&d, -1, i ? 8*MIB : 64*MIB, info));
+        assert(info->heap_flags == ok[i] && info->memory_requirements.memoryTypeBits == 0x252);
+        assert(freed == i + 1 && retries == i + 1 && !d.mutex.lock);
+    }
+    assert(try_request(&d, -1, 64*MIB, info) == -1 && retries == ARRAY_SIZE(ok));
+    puts("VKD3D texture heap retry passed 64 MiB 0x1044, preserved 0x252, external and forbidden combinations");
+}
 static void test_growth(void) {
     struct d3d12_device d = {0};
     struct vkd3d_allocate_memory_info info = {0};
@@ -274,8 +349,8 @@ static void test_growth(void) {
     info.host_ptr = &d;
     growth(&d, &info, request, 7);
     info.host_ptr = NULL;
-    for (unsigned i = 1; i <= 4; i *= 2) {
-        info.heap_flags = i;
+    for (unsigned i = 0; i < ARRAY_SIZE(external_flags); ++i) {
+        info.heap_flags = external_flags[i];
         growth(&d, &info, request, 7);
     }
     info.heap_flags = 0;
@@ -389,6 +464,7 @@ int main(void) {
     puts("VKD3D scratch: contention, ownership, pending clear, bounded work and retry passed");
     test_growth();
     test_private();
+    test_texture_heap();
 }
 """
 

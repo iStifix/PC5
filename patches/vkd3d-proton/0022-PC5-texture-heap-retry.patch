@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 10:00:00 +0700
+Subject: [PATCH] vkd3d: retry private texture heaps after returning idle scratch
+
+A non-pooled image heap may lose its transfer-only global buffer when
+the driver supports zero initialization. Recognize that exact remaining
+request in the existing bounded post-OOM path. Preserve the sparse type
+mask, ownership, flags and requested size on the single retry.
+---
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1379,7 +1379,22 @@
+             return false;
+     }
+     else if (!(info->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER))
+-        return false;
++    {
++        /* vkd3d_allocate_memory drops the transfer-only buffer when a
++         * private image heap needs no command clear. Accept the remaining
++         * allocation flag alone. Both the cleared and non-cleared forms
++         * are valid. Preserve the caller's direct-only sparse types. */
++        D3D12_HEAP_FLAGS flags = info->heap_flags & ~D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
++
++        if (info->flags != VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION ||
++                bytes < VKD3D_MEMORY_IMAGE_HEAP_SUBALLOCATE_THRESHOLD ||
++                !info->memory_requirements.memoryTypeBits || info->explicit_global_buffer_usage ||
++                is_cpu_accessible_heap(&info->heap_properties) ||
++                (flags != D3D12_HEAP_FLAG_DENY_BUFFERS &&
++                 flags != D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES &&
++                 flags != D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES))
++            return false;
++    }
+ 
+     /* At most one batch, including the normally retained hot tail.
+      * A returned handle alone does not guarantee physical headroom. */
