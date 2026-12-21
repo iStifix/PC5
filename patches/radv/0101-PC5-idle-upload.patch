@@ -1,0 +1,209 @@
+Subject: [PATCH] radv/ps5: release cold command storage on a legal reset
+
+Keep upload and geometry storage while in use. Only retire after a
+sustained run of light recordings under existing queue pressure. Limit
+each decision to once per pressure episode per command buffer. Reuse
+the normal winsys retirement path. No changes to shader compilation.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -512,6 +512,11 @@
+ struct radv_cmd_buffer_upload {
+    uint8_t *map;
+    unsigned offset;
++#ifdef RADV_PS5
++   /* Per-recording history in the existing 64-bit alignment gap. */
++   uint8_t ps5_upload_idle, ps5_gs_idle;
++   bool ps5_gs_used;
++#endif
+    uint64_t size;
+    struct radeon_winsys_bo *upload_bo;
+    struct list_head list;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -229,6 +229,11 @@
+ #endif
+ };
+ 
++/* Pressure sampled by the existing hardware report. These byte counts
++ * measure ownership handed back to the winsys, not completed frees. */
++extern unsigned radv_ps5_cs_pressure;
++extern uint64_t radv_ps5_upload_retired, radv_ps5_gs_retired;
++
+ #if PC5_TRACE
+ void radv_ps5_record_begin(struct ac_cmdbuf *base);
+ #endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -902,7 +902,9 @@
+  * Use hysteresis, and retire a disproportionate high-water mark only
+  * after eight underfilled recordings. The old buffer stays usable if
+  * shrinking fails. Never move a recording before the caller resets it. */
+-static unsigned radv_ps5_cs_pressure, radv_ps5_cs_trims, radv_ps5_cs_retries;
++unsigned radv_ps5_cs_pressure;
++uint64_t radv_ps5_upload_retired, radv_ps5_gs_retired;
++static unsigned radv_ps5_cs_trims, radv_ps5_cs_retries;
+ 
+ static inline void
+ radv_ps5_cs_trim(struct radv_ps5_cs *cs)
+@@ -1422,10 +1424,12 @@
+    __atomic_store_n(&radv_ps5_cs_pressure, pressure, __ATOMIC_RELAXED);
+    if (pressure || heap.libc_fallbacks)
+       fprintf(stderr, "radv/ps5: host_heap mapped_kib=%zu peak_kib=%zu segments=%u fallbacks=%llu"
+-                      " extent=%llu pressure=%u trims=%u retries=%u\n",
++                      " extent=%llu pressure=%u trims=%u retries=%u upload_retired_kib=%llu gs_retired_kib=%llu\n",
+               heap.mapped_bytes >> 10, heap.peak_bytes >> 10, heap.segments, heap.libc_fallbacks,
+               (unsigned long long)extent, pressure, __atomic_load_n(&radv_ps5_cs_trims, __ATOMIC_RELAXED),
+-              __atomic_load_n(&radv_ps5_cs_retries, __ATOMIC_RELAXED));
++              __atomic_load_n(&radv_ps5_cs_retries, __ATOMIC_RELAXED),
++              (unsigned long long)(__atomic_load_n(&radv_ps5_upload_retired, __ATOMIC_RELAXED) >> 10),
++              (unsigned long long)(__atomic_load_n(&radv_ps5_gs_retired, __ATOMIC_RELAXED) >> 10));
+    const unsigned long long ns = os_time_get_nano();
+    const unsigned long long completed = p_atomic_read(&queue->completed_seq);
+    const unsigned long long submitted = p_atomic_read(&queue->submitted_seq);
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1328,6 +1328,77 @@
+    memset(&cmd_buffer->state.render, 0, sizeof(cmd_buffer->state.render));
+ }
+ 
++#ifdef RADV_PS5
++/* Recycled command buffers can come through RELEASE_RESOURCES as often
++ * as once per frame. Require repeated underuse even for those resets.
++ * A regrown BO stays protected until a reset observes low pressure. */
++static inline bool
++radv_ps5_storage_cold(uint8_t *age, bool unused)
++{
++   if (*age == UINT8_MAX)
++      return false;
++   if (!unused) {
++      *age = 0;
++      return false;
++   }
++   if (++*age < 32)
++      return false;
++   *age = UINT8_MAX;
++   return true;
++}
++
++/* Called only from reset, after discarding both streams but before
++ * unlinking the old upload chain. A small final offset after growth
++ * is not evidence that the whole recording was small. */
++static void __attribute__((cold, noinline))
++radv_ps5_trim_recording(struct radv_cmd_buffer *cmd_buffer, bool large)
++{
++   struct radv_cmd_buffer_upload *u = &cmd_buffer->upload;
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   if (large && radv_ps5_storage_cold(&u->ps5_upload_idle,
++                                       u->offset <= RADV_PS5_PAGE_BYTES && list_is_empty(&u->list))) {
++      const uint64_t size = u->size;
++      radv_rmv_log_command_buffer_bo_destroy(device, u->upload_bo);
++      radv_bo_destroy(device, &cmd_buffer->vk.base, u->upload_bo);
++      u->upload_bo = NULL;
++      u->map = NULL;
++      u->size = 0;
++      u->offset = 0;
++      for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
++         cmd_buffer->descriptors[i].push_set.set.va = 0;
++         cmd_buffer->descriptors[i].indirect_descriptor_sets_va = 0;
++      }
++      if (!cmd_buffer->gfx9_fence_bo_tmz)
++         cmd_buffer->gfx9_fence_va = 0;
++      if (!cmd_buffer->gfx9_eop_bug_bo_tmz)
++         cmd_buffer->gfx9_eop_bug_va = 0;
++      __atomic_fetch_add(&radv_ps5_upload_retired, size, __ATOMIC_RELAXED);
++   }
++   if (cmd_buffer->gs_compute_heap && radv_ps5_storage_cold(&u->ps5_gs_idle, !u->ps5_gs_used)) {
++      const uint64_t size = cmd_buffer->gs_compute_heap->size;
++      radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gs_compute_heap);
++      cmd_buffer->gs_compute_heap = NULL;
++      __atomic_fetch_add(&radv_ps5_gs_retired, size, __ATOMIC_RELAXED);
++   }
++   u->ps5_gs_used = false;
++}
++
++static inline void
++radv_ps5_reset_storage(struct radv_cmd_buffer *cmd_buffer)
++{
++   struct radv_cmd_buffer_upload *u = &cmd_buffer->upload;
++   const bool large = u->size >= 16 * RADV_PS5_PAGE_BYTES;
++   if (!large && !cmd_buffer->gs_compute_heap)
++      return;
++   if (__atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED))
++      radv_ps5_trim_recording(cmd_buffer, large);
++   else {
++      u->ps5_upload_idle = u->ps5_gs_idle = 0;
++      u->ps5_gs_used = false;
++   }
++}
++#endif
++
+ static void
+ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandBufferResetFlags flags)
+ {
+@@ -1351,6 +1422,10 @@
+       radv_destroy_cmd_stream(device, cmd_buffer->gang.cs);
+       cmd_buffer->gang.cs = NULL;
+    }
++
++#ifdef RADV_PS5
++   radv_ps5_reset_storage(cmd_buffer);
++#endif
+ 
+    list_for_each_entry_safe (struct radv_cmd_buffer_upload, up, &cmd_buffer->upload.list, list) {
+       radv_rmv_log_command_buffer_bo_destroy(device, up->upload_bo);
+@@ -1519,7 +1594,12 @@
+ 
+    if (alignment)
+       offset = align64(offset, alignment);
++#ifdef RADV_PS5
++   /* Even a zero-length descriptor table needs a valid base VA. */
++   if (!cmd_buffer->upload.size || offset + size > cmd_buffer->upload.size)
++#else
+    if (offset + size > cmd_buffer->upload.size)
++#endif
+       return radv_cmd_buffer_resize_upload_buf(cmd_buffer, size, out_offset, ptr);
+ 
+    *out_offset = offset;
+@@ -14534,6 +14614,10 @@
+       };
+       radv_write_data(cmd_buffer, V_371_MICRO_ENGINE, va, sizeof(header) / 4, (const uint32_t *)&header, false);
+       cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_INV_VCACHE | RADV_CMD_FLAG_INV_SCACHE;
++#ifdef RADV_PS5
++      /* Secondary execution can invalidate state mid-recording. */
++      cmd_buffer->upload.ps5_gs_used = true;
++#endif
+       cmd_buffer->state.gs_compute_heap_ready = true;
+    }
+    return va;
+diff --git a/src/amd/vulkan/meta/radv_meta_buffer.c b/src/amd/vulkan/meta/radv_meta_buffer.c
+--- a/src/amd/vulkan/meta/radv_meta_buffer.c
++++ b/src/amd/vulkan/meta/radv_meta_buffer.c
+@@ -492,7 +492,8 @@
+    } else {
+       uint32_t buf_offset;
+ 
+-      radv_cmd_buffer_upload_data(cmd_buffer, size, data, &buf_offset);
++      if (!radv_cmd_buffer_upload_data(cmd_buffer, size, data, &buf_offset))
++         return;
+ 
+       const VkAddressCopyFlagsKHR src_copy_flags = radv_get_copy_flags_from_bo(cmd_buffer->upload.upload_bo);
+       const uint64_t src_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + buf_offset;
+diff --git a/src/amd/vulkan/radv_cp_dma.c b/src/amd/vulkan/radv_cp_dma.c
+--- a/src/amd/vulkan/radv_cp_dma.c
++++ b/src/amd/vulkan/radv_cp_dma.c
+@@ -233,7 +233,8 @@
+ 
+    assert(size < SI_CPDMA_ALIGNMENT);
+ 
+-   radv_cmd_buffer_upload_alloc(cmd_buffer, buf_size, &offset, NULL);
++   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, buf_size, &offset, NULL))
++      return;
+ 
+    va = radv_buffer_get_va(cmd_buffer->upload.upload_bo);
+    va += offset;

@@ -590,6 +590,7 @@ radv_cache_revision() {
                 588db23e64a75a9376c9bc7d2bac3481ffa79ec9c71675c97412609fb1d852bb) ;; # 0098, physical budget accounting
                 6c081a74f8cd32fb73b7b9a59e49d63f9f870bf4ad4b62d19082d58bd9a8ab42) ;; # 0099, host recording capacity and ring fallback
                 147469f181820a4e9f17abcf27e9addf4a558bcd40b0361a3ea832884eb200ea) ;; # 0100, physical placement of private BOs
+                8a5010f64e4688a72d8c4a0e8438bc5671a29cc5a47051d338f036f2d99c0bca) ;; # 0101, idle storage lifetime at command reset
                 *) continue ;;
             esac
         fi

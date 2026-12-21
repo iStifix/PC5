@@ -13,6 +13,12 @@ static uint64_t align64(uint64_t value, uint64_t alignment) { return (value + al
 
 struct list_head { struct list_head *next, *prev; };
 #include "types.inc"
+_Static_assert(sizeof(struct radv_cmd_buffer_upload) == 48, "64-bit upload record size");
+_Static_assert(offsetof(struct radv_cmd_buffer_upload, offset) == 8, "upload offset");
+_Static_assert(offsetof(struct radv_cmd_buffer_upload, size) == 16, "upload size");
+_Static_assert(offsetof(struct radv_cmd_buffer_upload, upload_bo) == 24, "BO pointer");
+_Static_assert(offsetof(struct radv_cmd_buffer_upload, list) == 32, "lifetime chain");
+static bool list_is_empty(const struct list_head *list) { return list->next == list; }
 static void list_add(struct list_head *node, struct list_head *head)
 {
     node->prev = head;
@@ -23,6 +29,8 @@ static void list_add(struct list_head *node, struct list_head *head)
 typedef enum { VK_SUCCESS, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_OUT_OF_HOST_MEMORY = -1,
                VK_ERROR_DEVICE_LOST = -4 } VkResult;
 enum { RADV_BO_PRIORITY_UPLOAD_BUFFER = 30, GFX10 = 10 };
+enum { MAX_BIND_POINTS = 3, RADV_BUFFER_UPDATE_THRESHOLD = 1024, RADV_QUEUE_TRANSFER = 2, SI_CPDMA_ALIGNMENT = 32 };
+typedef unsigned VkAddressCopyFlagsKHR;
 struct radeon_winsys_bo { uint64_t size; uint8_t *bytes; };
 struct winsys { enum radeon_bo_domain (*cs_domain)(struct winsys *); };
 struct radv_device { struct winsys *ws; };
@@ -32,11 +40,20 @@ struct radv_cmd_buffer {
     struct vk_command_buffer vk;
     struct radv_cmd_stream *cs;
     struct radv_cmd_buffer_upload upload;
+    struct radeon_winsys_bo *gs_compute_heap, *gfx9_fence_bo_tmz, *gfx9_eop_bug_bo_tmz;
+    uint64_t gfx9_fence_va, gfx9_eop_bug_va;
+    struct {
+        struct { struct { uint64_t va; } set; } push_set;
+        uint64_t indirect_descriptor_sets_va;
+    } descriptors[MAX_BIND_POINTS];
+    unsigned qf;
 };
 static enum radeon_bo_domain domain(struct winsys *ws) { assert(ws); return RADEON_DOMAIN_GTT; }
 static struct winsys ws = {domain};
 static struct radv_device device = {&ws};
 static unsigned registered, attempts, live, reports;
+static unsigned radv_ps5_cs_pressure, destroyed, copies;
+static uint64_t radv_ps5_upload_retired, radv_ps5_gs_retired;
 static uint64_t sizes[12], limit;
 static VkResult first_error;
 static bool no_map, no_record;
@@ -92,6 +109,25 @@ static void radv_rmv_log_command_buffer_bo_create(struct radv_device *d, struct 
     assert(d == &device && bo->size == bytes && !offset && !flags && registered == reports + 1);
     ++reports;
 }
+static void radv_rmv_log_command_buffer_bo_destroy(struct radv_device *d, struct radeon_winsys_bo *bo)
+{
+    assert(d == &device && bo && bo->bytes && destroyed < reports);
+    ++destroyed;
+}
+static uint64_t radv_buffer_get_va(struct radeon_winsys_bo *bo)
+{
+    assert(bo && bo->bytes);
+    return (uintptr_t)bo->bytes;
+}
+#define radv_update_memory_cp(cb, va, src, n) abort()
+#define radv_get_copy_flags_from_bo(bo) ((unsigned)!!(bo))
+#define radv_copy_memory(cb, src, dst, n, sf, df) do { \
+    assert((cb) && (src) && (dst) && (n) && (sf) && !(df)); ++copies; \
+} while (0)
+#define radv_cp_dma_prepare(cb, n, m, flags) do { assert((cb) && (n) == (m)); *(flags) = 1; } while (0)
+#define radv_emit_cp_dma(cb, src, dst, n, flags) do { \
+    assert((cb) && (src) && (dst) && (n) && (flags)); ++copies; \
+} while (0)
 #define malloc(n) (no_record ? NULL : malloc(n))
 #include "upload.inc"
 #undef malloc
@@ -102,13 +138,15 @@ static void init(struct radv_cmd_buffer *cb)
     assert(!live);
     *cb = (struct radv_cmd_buffer){.cs = &stream};
     cb->upload.list.next = cb->upload.list.prev = &cb->upload.list;
-    registered = reports = attempts = 0;
+    registered = reports = attempts = destroyed = copies = 0;
+    radv_ps5_cs_pressure = 0;
+    radv_ps5_upload_retired = radv_ps5_gs_retired = 0;
     no_map = no_record = false;
     limit = 16 * PAGE;
 }
 static void finish(struct radv_cmd_buffer *cb)
 {
-    assert(live == registered && registered == reports);
+    assert(live + destroyed == registered && registered == reports);
     struct list_head *head = &cb->upload.list;
     while (head->next != head) {
         struct radv_cmd_buffer_upload *old =
@@ -189,10 +227,118 @@ static void bounds(void)
     finish(&cb);
 }
 
+static void repeat_reset(struct radv_cmd_buffer *cb, unsigned used, unsigned iterations)
+{
+    for (unsigned n = 0; n < iterations; ++n) {
+        assert(used <= cb->upload.size);
+        cb->upload.offset = used;
+        radv_ps5_reset_storage(cb);
+        cb->upload.offset = 0;
+    }
+}
+
+static void cold_resets(void)
+{
+    struct radv_cmd_buffer cb;
+    const unsigned large = 16 * PAGE;
+    unsigned at;
+    void *ptr;
+    init(&cb);
+    assert(radv_cmd_buffer_upload_alloc(&cb, large, &at, &ptr));
+    memset(ptr, 0xfa, large);
+    repeat_reset(&cb, 4, 1000);
+    assert(!cb.upload.ps5_upload_idle && live == 1 && !destroyed);
+    radv_ps5_cs_pressure = 1;
+    for (unsigned n = 0; n < 100; ++n) {
+        repeat_reset(&cb, PAGE, 31);
+        repeat_reset(&cb, PAGE + 4, 1);
+    }
+    assert(!cb.upload.ps5_upload_idle && live == 1 && !destroyed);
+    repeat_reset(&cb, PAGE, 31);
+    assert(cb.upload.map == ptr && cb.upload.map[large - 1] == 0xfa && live == 1);
+    cb.descriptors[0].push_set.set.va = cb.descriptors[1].indirect_descriptor_sets_va = 44;
+    cb.gfx9_fence_va = cb.gfx9_eop_bug_va = 81;
+    cb.gfx9_fence_bo_tmz = (void *)&cb;
+    repeat_reset(&cb, PAGE, 1);
+    assert(!cb.upload.map && !cb.upload.upload_bo && !cb.upload.size && !cb.upload.offset);
+    assert(!cb.descriptors[0].push_set.set.va && !cb.descriptors[1].indirect_descriptor_sets_va);
+    assert(cb.gfx9_fence_va == 81 && !cb.gfx9_eop_bug_va && list_is_empty(&cb.upload.list));
+    assert(!live && attempts == 1 && destroyed == 1 && radv_ps5_upload_retired == large);
+    /* Same pressure episode: even a large regrowth must remain reusable. */
+    assert(radv_cmd_buffer_upload_alloc(&cb, large, &at, &ptr));
+    repeat_reset(&cb, 0, 10000);
+    assert(attempts == 2 && destroyed == 1 && live == 1);
+    radv_ps5_cs_pressure = 0;
+    repeat_reset(&cb, 0, 1);
+    radv_ps5_cs_pressure = 1;
+    repeat_reset(&cb, 0, 32);
+    assert(!live && destroyed == 2 && radv_ps5_upload_retired == 2 * large);
+    assert(radv_cmd_buffer_upload_alloc(&cb, 0, &at, &ptr));
+    assert(!at && ptr && cb.upload.size == PAGE && cb.upload.offset == 0);
+    repeat_reset(&cb, 0, 512);
+    assert(live == 1 && attempts == 3 && destroyed == 2);
+    finish(&cb);
+
+    /* The low offset of a newly doubled BO hides a full precursor. */
+    init(&cb);
+    assert(radv_cmd_buffer_upload_alloc(&cb, large / 2, &at, &ptr));
+    assert(radv_cmd_buffer_upload_alloc(&cb, 4, &at, &ptr));
+    assert(cb.upload.size == large && cb.upload.offset == 4 && live == 2);
+    radv_ps5_cs_pressure = 1;
+    cb.upload.ps5_upload_idle = 31;
+    radv_ps5_reset_storage(&cb);
+    assert(!cb.upload.ps5_upload_idle && live == 2 && !destroyed);
+    finish(&cb);
+}
+
+static void geometry_resets(void)
+{
+    struct radv_cmd_buffer cb;
+    init(&cb);
+    radv_ps5_cs_pressure = 1;
+    cb.gs_compute_heap = calloc(1, sizeof(*cb.gs_compute_heap));
+    assert(cb.gs_compute_heap);
+    cb.gs_compute_heap->size = 64u << 20;
+    ++live;
+    repeat_reset(&cb, 0, 31);
+    cb.upload.ps5_gs_used = true;
+    repeat_reset(&cb, 0, 1);
+    assert(!cb.upload.ps5_gs_idle && !cb.upload.ps5_gs_used && live == 1);
+    repeat_reset(&cb, 0, 31);
+    assert(cb.gs_compute_heap && live == 1);
+    repeat_reset(&cb, 0, 1);
+    assert(!cb.gs_compute_heap && !live && !destroyed && radv_ps5_gs_retired == 64u << 20);
+    finish(&cb);
+}
+
+static void failed_first_upload(void)
+{
+    struct radv_cmd_buffer cb;
+    uint32_t data = 7;
+    for (unsigned i = 0; i < 2; ++i) {
+        init(&cb);
+        cb.qf = RADV_QUEUE_TRANSFER;
+        limit = 0;
+        if (i) radv_update_memory(&cb, 4, sizeof(data), &data, 0);
+        else radv_cp_dma_realign_engine(&cb, 16);
+        assert(cb.vk.status == VK_ERROR_OUT_OF_DEVICE_MEMORY && !copies && !live);
+        finish(&cb);
+    }
+    init(&cb);
+    cb.qf = RADV_QUEUE_TRANSFER;
+    radv_update_memory(&cb, 4, sizeof(data), &data, 0);
+    radv_cp_dma_realign_engine(&cb, 16);
+    assert(!cb.vk.status && copies == 2 && live == 1);
+    finish(&cb);
+}
+
 int main(void)
 {
     growth();
     failures();
     bounds();
-    puts("RADV PS5 uploads passed growth fallback, page tails, alignment, ownership, failures and overflow");
+    cold_resets();
+    geometry_resets();
+    failed_first_upload();
+    puts("RADV PS5 uploads passed growth, failures, layout, idle reset, GS retirement and 10000 protected resets");
 }

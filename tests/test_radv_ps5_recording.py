@@ -12,7 +12,7 @@ import tempfile
 def main():
     src = (Path(sys.argv[1]) / "src/amd/vulkan/winsys/ps5/radv_ps5_cs.c").read_text()
     initial = src.index("#define RADV_PS5_CS_INITIAL_DW")
-    start = src.index("static unsigned radv_ps5_cs_pressure")
+    start = src.index("unsigned radv_ps5_cs_pressure;")
     reset = src.index("static void\nradv_ps5_cs_reset(")
     parts = [src[initial:src.index("/* The most words", initial)],
              src[start:src.index("static struct ac_cmdbuf *", start)],
