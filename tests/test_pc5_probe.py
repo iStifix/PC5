@@ -208,13 +208,14 @@ class Probe(unittest.TestCase):
         hud = HUD.format(1, 3, 1000000000, 3, 0)
         error = "radv/ps5: allocation bytes=16777344 type=6 flags=0x342 result=-2"
         desc = "PC5 descriptor class=0 flags=0x1 count=262144 padded=262145 sets=2 stride=64 " \
-               "offset=64 bytes=16777344 stage=allocate status=0x8007000e init_us=0"
+               "offset=64 bytes=16777344 stage=allocate status=0x8007000e init_us=0 live_bytes=134217728"
         result = summarize(hud, FLIP, error, desc, HUD.format(2, 0, 2000000000, 0, 0),
                            HUD.format(3, 0, 1000000000, 0, 0))
         self.assertEqual((result["fps"], result["presented"], result["trailing_zero_s"]), (.75, 3, 3))
         self.assertEqual((result["flip_samples"], result["flip_p50_us"], result["flip_low1_fps"]), (3, 20000, 25))
         self.assertEqual((result["failed_reports"], result["post_failure_frames"]), (2, 0))
         self.assertEqual(result["descriptors"][0]["stage"], "allocate")
+        self.assertEqual(result["descriptors"][0]["live_bytes"], 134217728)
         for bad in ([hud], [hud, FLIP, FLIP], [hud, FLIP.replace("first=0", "first=2")],
                     [hud.replace("flip_lost=0", "flip_lost=1"), FLIP], [hud.replace("presented=3", "presented=4"), FLIP]):
             self.assertNotIn("flip_samples", summarize(*bad))

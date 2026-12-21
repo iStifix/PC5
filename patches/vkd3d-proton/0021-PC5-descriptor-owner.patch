@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 03:20:00 +0700
+Subject: [PATCH] vkd3d: retire descriptor mappings exactly once on partial failure
+
+Make bind and map failures leave an empty owner for outer cleanup.
+Report live allocation bytes without counting aliased sets twice.
+---
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -8254,6 +8254,28 @@
+  * Keep failures observable after the success sample is exhausted. */
+ static uint32_t vkd3d_pc5_descriptor_reports[2];
+ 
++/* Sum owned descriptor buffers once per VkDeviceMemory. Offsets for
++ * aliased sets and host-only tables do not contribute. This is requested
++ * allocation size in this module, not additional physical usage. */
++static uint64_t vkd3d_pc5_descriptor_live __attribute__((aligned(8)));
++
++static void vkd3d_pc5_release_descriptor_buffer(struct d3d12_descriptor_heap *heap, bool counted)
++{
++    struct d3d12_device *device = heap->device;
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++
++    if (heap->descriptor_buffer.vk_buffer)
++        VK_CALL(vkDestroyBuffer(device->vk_device, heap->descriptor_buffer.vk_buffer, NULL));
++    if (heap->descriptor_buffer.device_allocation.vk_memory)
++    {
++        if (counted)
++            __atomic_fetch_sub(&vkd3d_pc5_descriptor_live,
++                    heap->descriptor_buffer.device_allocation.size, __ATOMIC_RELAXED);
++        vkd3d_free_device_memory(device, &heap->descriptor_buffer.device_allocation);
++    }
++    memset(&heap->descriptor_buffer, 0, sizeof(heap->descriptor_buffer));
++}
++
+ static uint64_t vkd3d_pc5_descriptor_begin(uint64_t bytes)
+ {
+     if (bytes < (16ull << 20) ||
+@@ -8276,10 +8298,12 @@
+         return;
+     end = start ? vkd3d_get_current_time_ns() : 0;
+     INFO("PC5 descriptor class=%u flags=%#x count=%u padded=%"PRIu64" sets=%u stride=%"PRIu64
+-            " offset=%"PRIu64" bytes=%"PRIu64" stage=%s status=%#x init_us=%"PRIu64"\n",
++            " offset=%"PRIu64" bytes=%"PRIu64" stage=%s status=%#x init_us=%"PRIu64
++            " live_bytes=%"PRIu64"\n",
+             (unsigned int)desc->Type, (unsigned int)desc->Flags, (unsigned int)desc->NumDescriptors,
+             count, sets, (uint64_t)stride, (uint64_t)offset, bytes, stage,
+-            (unsigned int)status, end > start ? (end - start) / 1000 : 0);
++            (unsigned int)status, end > start ? (end - start) / 1000 : 0,
++            __atomic_load_n(&vkd3d_pc5_descriptor_live, __ATOMIC_RELAXED));
+ }
+ 
+ static HRESULT d3d12_descriptor_heap_create_descriptor_buffer(struct d3d12_descriptor_heap *descriptor_heap)
+@@ -8407,7 +8431,10 @@
+         stage = "create";
+         if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device, usage, total_alloc_size,
+                 "descriptor-buffer", &descriptor_heap->descriptor_buffer.vk_buffer)))
++        {
++            descriptor_heap->descriptor_buffer.vk_buffer = VK_NULL_HANDLE;
+             goto report;
++        }
+ 
+         stage = "allocate";
+         property_flags = device->memory_info.descriptor_heap_memory_properties;
+@@ -8416,8 +8443,11 @@
+                 property_flags,
+                 &descriptor_heap->descriptor_buffer.device_allocation)))
+         {
+-            VK_CALL(vkDestroyBuffer(device->vk_device, descriptor_heap->descriptor_buffer.vk_buffer, NULL));
+-            descriptor_heap->descriptor_buffer.vk_buffer = VK_NULL_HANDLE;
++            /* Size is published only on successful vkAllocateMemory.
++             * A later bind failure still owns the allocated memory. */
++            if (!descriptor_heap->descriptor_buffer.device_allocation.size)
++                descriptor_heap->descriptor_buffer.device_allocation.vk_memory = VK_NULL_HANDLE;
++            vkd3d_pc5_release_descriptor_buffer(descriptor_heap, false);
+             goto report;
+         }
+ 
+@@ -8430,11 +8460,13 @@
+                 0, VK_WHOLE_SIZE, 0, (void**)&descriptor_heap->descriptor_buffer.host_allocation))))
+         {
+             ERR("Failed to map descriptor set memory.\n");
+-            vkd3d_free_device_memory(device, &descriptor_heap->descriptor_buffer.device_allocation);
+-            VK_CALL(vkDestroyBuffer(device->vk_device, descriptor_heap->descriptor_buffer.vk_buffer, NULL));
++            /* Outer heap cleanup must see an empty descriptor buffer. */
++            vkd3d_pc5_release_descriptor_buffer(descriptor_heap, false);
+             hr = hresult_from_vk_result(vr);
+             goto report;
+         }
++        __atomic_fetch_add(&vkd3d_pc5_descriptor_live,
++                descriptor_heap->descriptor_buffer.device_allocation.size, __ATOMIC_RELAXED);
+     }
+     else
+     {
+@@ -9340,8 +9372,7 @@
+ 
+     if (!descriptor_heap->descriptor_buffer.device_allocation.vk_memory)
+         vkd3d_free_aligned(descriptor_heap->descriptor_buffer.host_allocation);
+-    vkd3d_free_device_memory(device, &descriptor_heap->descriptor_buffer.device_allocation);
+-    VK_CALL(vkDestroyBuffer(device->vk_device, descriptor_heap->descriptor_buffer.vk_buffer, NULL));
++    vkd3d_pc5_release_descriptor_buffer(descriptor_heap, true);
+ 
+     vkd3d_descriptor_debug_unregister_heap(descriptor_heap->cookie);
+ }

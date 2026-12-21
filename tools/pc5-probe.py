@@ -439,7 +439,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 counters[tag].append((tick, data))
         if tag == "descriptor":
             row = {k: data[k] for k in ("class", "flags", "count", "padded", "sets", "stride", "offset",
-                                        "bytes", "status", "init_us") if k in data}
+                                        "bytes", "status", "init_us", "live_bytes") if k in data}
             stage = re.search(rb"\bstage=(allocate|create|fill|host|map)\b", line)
             if stage:
                 row["stage"] = stage[1].decode("ascii")

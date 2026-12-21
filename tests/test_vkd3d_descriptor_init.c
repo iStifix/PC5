@@ -40,7 +40,7 @@ struct d3d12_device {
     } device_info;
     struct { unsigned descriptor_heap_memory_properties; } memory_info;
 };
-struct allocation { unsigned vk_memory; };
+struct allocation { unsigned vk_memory; uint64_t size; };
 struct d3d12_descriptor_heap {
     struct d3d12_device *device;
     D3D12_DESCRIPTOR_HEAP_DESC desc;
@@ -85,6 +85,8 @@ static int vkd3d_allocate_internal_buffer_memory(struct d3d12_device *d, unsigne
 {
     assert(d && buffer == 17 && flags == 7);
     a->vk_memory = 25;
+    a->size = failure == 2 ? 0 : allocated;
+    if (failure == 5) return E_OUTOFMEMORY; /* bind after successful allocation */
     return failure == 2 ? E_OUTOFMEMORY : 0;
 }
 static void vkd3d_free_device_memory(struct d3d12_device *d, struct allocation *a)
@@ -145,10 +147,15 @@ int main(void)
     assert(allocated == 16777344 && logs == 1 && clocks == 2);
     assert(strstr(line, "class=0 flags=0x1 count=262144 padded=262145 sets=2 stride=64 offset=64"));
     assert(strstr(line, "bytes=16777344 stage=fill status=0 init_us=7"));
+    assert(strstr(line, "live_bytes=16777344"));
     for (unsigned i = 0; i < 64; ++i) assert(data[i] == 0xaa);
     for (unsigned i = 0; i < 262145; ++i) assert(!memcmp(data + 64 + i * 64, pattern, 64));
     assert(data[allocated] == 0xaa);
     free(data);
+    vkd3d_pc5_release_descriptor_buffer(&heap, true);
+    assert(!vkd3d_pc5_descriptor_live && destroyed == 1 && freed == 1);
+    vkd3d_pc5_release_descriptor_buffer(&heap, true);
+    assert(destroyed == 1 && freed == 1);
     dev.bindless_state.set_count = 1;
     dev.bindless_state.set_info[0].heap_type = heap.desc.Type = 1;
     dev.bindless_state.set_info[0].vk_descriptor_type = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -157,6 +164,8 @@ int main(void)
     data = heap.descriptor_buffer.host_allocation;
     for (size_t i = 0; i <= allocated; ++i) assert(data[i] == 0xaa);
     free(data);
+    vkd3d_pc5_release_descriptor_buffer(&heap, true);
+    assert(!vkd3d_pc5_descriptor_live && destroyed == 2 && freed == 2);
     for (unsigned i = 0; i < 50; ++i)
         vkd3d_pc5_descriptor_report(&heap.desc, 3, 16777344, 1, 64, 64, 0, "fill", 1);
     assert(logs == 32 && !vkd3d_pc5_descriptor_begin(16777344));
@@ -165,8 +174,15 @@ int main(void)
         heap.desc.Flags = failure == 4 ? 0 : 1;
         assert(d3d12_descriptor_heap_create_descriptor_buffer(&heap) == (failure == 4 ? -2 : -(int)failure));
         assert(logs == 32 + failure && strstr(line, stages[failure]) && strstr(line, "init_us=0"));
+        assert(!heap.descriptor_buffer.vk_buffer && !heap.descriptor_buffer.device_allocation.vk_memory);
+        assert(!heap.descriptor_buffer.host_allocation && !vkd3d_pc5_descriptor_live);
+        vkd3d_pc5_release_descriptor_buffer(&heap, true);
     }
-    assert(destroyed == 2 && freed == 1);
+    assert(destroyed == 4 && freed == 3);
+    heap.desc.Flags = 1;
+    assert(d3d12_descriptor_heap_create_descriptor_buffer(&heap) == E_OUTOFMEMORY);
+    vkd3d_pc5_release_descriptor_buffer(&heap, true);
+    assert(destroyed == 5 && freed == 4 && !vkd3d_pc5_descriptor_live);
     for (unsigned i = 0; i < 50; ++i)
         vkd3d_pc5_descriptor_report(&heap.desc, 3, 256, 1, 64, 64, E_OUTOFMEMORY, "host", 0);
     assert(logs == 64);
