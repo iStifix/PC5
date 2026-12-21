@@ -42,6 +42,7 @@ static unsigned char was_saved[MODEL_PAGES], stored[MODEL_PAGES];
 static SIZE_T free_pool = 10ull << 30;
 static SIZE_T largest_extent = ~(SIZE_T)0;
 static SIZE_T clean_pool, recount_base, reclaim_spent, stolen_clean;
+static SIZE_T recount_extent = 65536;
 static unsigned int recount_calls, recovery_budget;
 static int competing, force_recount;
 SIZE_T __wine_ps5_file_emergency(SIZE_T n)
@@ -63,7 +64,7 @@ SIZE_T __wine_ps5_pool_recount(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
 {
     SIZE_T left = physical_free();
     *pool = 12ull << 30;
-    *extent = left < 65536 ? left : 65536;
+    *extent = left < recount_extent ? left : recount_extent;
     ++recount_calls;
     assert(n > 0);
     return left;
@@ -292,6 +293,19 @@ static void test_adaptive_touch(void)
     for (unsigned pages = 2; pages <= 8; pages *= 2)
         for (unsigned i = 0; i < 8; ++i) assert(touch_trial() == pages);
     assert(touch_trial() == 16 && !ps5_touch_left);
+
+    /* Avoid publishing fifteen speculative pages while GPU recovery
+     * is yielding the VM. Explicit access still prepares the full range. */
+    char *base = start + 16 * host_page_size;
+    ps5_foreground = 1;
+    unsigned left = budget;
+    assert(!ps5_fault_fill(base, 16 * host_page_size));
+    assert(left == budget + 1 && !ps5_zero_pending(base));
+    assert(ps5_zero_pending(base + host_page_size));
+    assert(ps5_zero_prepare(base, 16 * host_page_size) && left == budget + 16);
+    ps5_foreground = 0;
+    ps5_discard_pages(base, 65535);
+    assert(budget == left && touch_trial() == 16);
 
     /* Model sustained first touches under 16 and 32 KiB extents.
      * A 64 KiB request previously failed once for every publication. */
@@ -850,6 +864,93 @@ static void test_recovery_progress_deadline(void)
     puts("Wine slow recovery passed measured R100 progress, competing allocations and deadline stops");
 }
 
+/* R101 recorded total physical deltas, not individual CPU publications.
+ * One possible interleaving has two short bursts and concurrent frees.
+ * Charge every first touch to zero_filled, only the net loss to the pool. */
+static unsigned burst_case, burst_stage;
+static SIZE_T burst_peak;
+static void cpu_burst_at_handoff(void)
+{
+    const SIZE_T p = host_page_size;
+    if (!ps5_foreground || budget == recovery_budget) return;
+    unsigned moved = budget - recovery_budget;
+    if (burst_case == 0) {
+        if (moved >= 64) batch_ns = 4673000; /* One fast double batch. */
+        if (!burst_stage && moved >= 288) {
+            zero_filled += 224 * p;
+            recovery_budget += 192;
+            burst_peak = physical_free();
+            ++burst_stage;
+        } else if (burst_stage == 1 && moved + 192 >= 329) {
+            zero_filled += 104 * p;
+            recovery_budget += 72;
+            assert(physical_free() > recount_base && physical_free() < burst_peak);
+            ++burst_stage;
+        }
+    } else if (burst_case == 1) {
+        if (!burst_stage && moved >= 251) {
+            zero_filled += 685 * p;
+            recount_base -= 685 * p;
+            assert(physical_free() < 50577408);
+            ++burst_stage;
+        }
+    } else {
+        zero_filled += moved * p;
+        recovery_budget = budget;
+        ++burst_stage;
+    }
+}
+
+static void test_recovery_cpu_bursts(void)
+{
+    enum { ready = 8192 };
+    const SIZE_T p = host_page_size;
+    unsigned failures = 0;
+    force_recount = 1;
+    clean_pool = reclaim_spent = stolen_clean = 0;
+    for (burst_case = 0; burst_case < 3; ++burst_case) {
+        SIZE_T request = (burst_case == 1 ? 64u : 8u) << 20;
+        unsigned prefix = burst_case == 1 ? 1621 : 1103;
+        unsigned split = burst_case == 1 ? 251 : 329;
+        ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+        ps5_fault_errors = ps5_urgent_out = ps5_cooldown = 0;
+        host_prot_record(start, p, PS5_ZERO_PINNED);
+        host_prot_record(start + p, ready * p, PS5_ZERO_READY);
+        for (unsigned i = 0; i < prefix; ++i) ps5_queue_page(start);
+        for (unsigned i = 1; i <= ready; ++i) {
+            ps5_queue_page(start + i * p);
+            /* End the last observed batch at the stale scan limit. */
+            if (i == split)
+                for (unsigned j = split % 32; j < 256; ++j) ps5_queue_page(start);
+        }
+        model_clock = 60000000000ULL + burst_case * 3000000000ULL;
+        batch_ns = burst_case == 1 ? 7241875 : 3000000;
+        batch_stop = model_clock + (burst_case == 2 ? 192000000 : 1500000000);
+        recovery_budget = budget;
+        recount_base = burst_case == 1 ? 50577408 : 1409024;
+        recount_extent = burst_case == 0 ? 753664 : 65536;
+        recount_calls = burst_stage = 0;
+        on_release = cpu_burst_at_handoff;
+        int retry = __wine_ps5_gpu_recover(request);
+        on_release = NULL;
+        assert(!ps5_foreground && !ps5_walking && !batch_open && !ps5_fault_errors && live[0]);
+        assert(burst_stage && recount_calls >= 2 && ps5_depth > 512);
+        if (burst_case == 2) {
+            assert(!retry && physical_free() == recount_base);
+        } else {
+            assert(burst_stage == (burst_case ? 1u : 2u));
+            assert(!retry || physical_free() >= request);
+            assert(!retry || physical_free() >= request + PS5_CLUSTER * p);
+            if (!retry) ++failures;
+        }
+        assert(ps5_zero_prepare(start, (ready + 1) * p) && ps5_in == ps5_out);
+    }
+    batch_ns = batch_stop = model_clock = 0;
+    force_recount = recovery_budget = 0;
+    assert(!failures);
+    puts("Wine recovery passed R101 transient CPU bursts and stopped on sustained drain");
+}
+
 static void test_capture_budget(void)
 {
     unsigned scanned;
@@ -1207,6 +1308,7 @@ int main(void)
     test_recovery_after_stale_hints();
     test_empty_pool_recovery();
     test_recovery_progress_deadline();
+    test_recovery_cpu_bursts();
     test_capture_budget();
     test_vm_service_time();
     test_small_burst();

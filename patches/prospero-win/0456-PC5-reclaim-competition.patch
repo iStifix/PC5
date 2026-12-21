@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: absorb transient CPU bursts without consuming the next allocation margin
+
+Bound recovery by consecutive observations of physical progress instead
+of a single noisy interval. An interrupted search must earn an extension
+by beating the last high-water mark. Keep the intended reserve on slow
+paths. Avoid speculative CPU first-touch clusters during recovery.
+---
+diff --git a/wine/patches/1252-pc5-reclaim-competition.patch b/wine/patches/1252-pc5-reclaim-competition.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1252-pc5-reclaim-competition.patch
+@@ -0,0 +1,150 @@
++Subject: [PATCH] ntdll: absorb transient CPU bursts without consuming the next allocation margin
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4550,6 +4550,10 @@
++     ULONG64 start, now, hot, errors, restored, filled, consumed = 0;
++     ULONG64 allowance = 192000000, measured, elapsed = 0;
++     unsigned int extensions = 0, width = PS5_CLUSTER, fast = 0, wide = 0;
+++    unsigned int dips = 0, stalled = 0, stop = 0, finishing = 0;
+++    SIZE_T high = 0, prior, net;
+++    ULONG64 first_zero, first_in;
+++    unsigned int first_exchange;
++     SIZE_T pool, extent = 0, before, after, clean = 0, moved = 0, target, margin;
++     SIZE_T base, checkpoint = 0, probe_stride;
++     unsigned int scanned = 0, reports_left, scan_limit, checks = 0, skipped = 0;
++@@ -4574,6 +4578,10 @@
++     before = __wine_ps5_pool_recount( target, &pool, &extent );
++     if (!pool || bytes >= pool) { blocked = 3; goto unlock; }
++     ps5_foreground = 1;
+++    high = before;
+++    first_zero = zero_filled;
+++    first_in = ps5_in;
+++    first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED );
++     measured = start;
++     hot = ps5_urgent_out;
++     errors = ps5_fault_errors;
++@@ -4610,7 +4618,7 @@
++             now = ps5_uma_now();
++             if (!now || now < measured || now - start >= allowance || ps5_fault_errors != errors ||
++                 __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
++-            n = ps5_capture_batch( pages < width ? pages : width, 512, &count, TRUE, 0, TRUE );
+++            n = ps5_capture_batch( pages < width ? pages : width, 512, &count, !finishing, 0, TRUE );
++             if (n > PS5_CLUSTER) ++wide;
++             scanned += count;
++             moved += n * host_page_size;
++@@ -4648,30 +4656,66 @@
++         after = __wine_ps5_pool_recount( target, &pool, &extent );
++         now = ps5_uma_now();
++         ++checks;
++-        if (!pool || ps5_fault_errors != errors || __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
++-        if (after >= bytes)
+++        if (!pool) { stop = 1; break; }
+++        if (ps5_fault_errors != errors) { stop = 2; break; }
+++        if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) { stop = 3; break; }
+++        prior = checks == 1 ? before : base;
+++        net = after > high ? after - high : 0;
+++        if (net) high = after;
+++        /* A real shortfall followed by a burst can leave exactly
+++         * the driver's mandatory 32 pages. Give one final bounded
+++         * pass to a growing pool, without evicting the hot queue. */
+++        if (after >= bytes && !(!finishing && before < bytes && (extensions || dips) &&
+++            after < target && net && moved > checkpoint && checks < 12 &&
+++            ps5_depth > 512 && scanned < scan_limit && now >= measured &&
+++            now - start < 1500000000))
++         {
++             retry = clean || moved || before < bytes;
+++            if (!retry) stop = 4;
++             break;
++         }
++-        /* Compare samples, never a sample to promised clean credit.
++-         * A peer may consume all clean credit before any private pass. */
++-        if (!(checks == 1 && clean && !moved) &&
++-            (after <= (checks == 1 ? before : base) || moved == checkpoint)) break;
++-        if (checks >= 12 || !now || now < measured || now - start >= 1500000000 ||
++-            scanned >= scan_limit || (ps5_depth <= 512 && ps5_recent_count <= PS5_HOT_KEEP)) break;
+++        if (!now || now < measured) { stop = 5; break; }
++         elapsed = now - start;
+++        if (elapsed >= 1500000000) { stop = 6; break; }
+++        if (checks >= 12) { stop = 7; break; }
+++        if (scanned >= scan_limit || (ps5_depth <= 512 && ps5_recent_count <= PS5_HOT_KEEP))
+++        {
+++            stop = 8;
+++            break;
+++        }
+++        finishing = after >= bytes;
+++        /* A burst of CPU first touches can temporarily consume more
+++         * than a full writeback. Admit a single correction inside the
+++         * current slice, with fresh accounting. Never extend time for
+++         * a flat or oscillating pool, or retry a failed save. */
+++        if (checks == 1 && clean && !moved)
+++        {
+++            if (elapsed >= allowance) { stop = 9; break; }
+++        }
+++        else if (moved == checkpoint) { stop = 10; break; }
+++        else if (net) stalled = 0;
+++        else
+++        {
+++            ++dips;
+++            if (++stalled > 1 || elapsed >= allowance ||
+++                (zero_filled == filled && ps5_in == restored && after <= prior))
+++            {
+++                stop = 11;
+++                break;
+++            }
+++            width = PS5_CLUSTER;
+++            fast = 0;
+++        }
++         if (elapsed >= allowance)
++         {
++-            SIZE_T prior = checks == 1 ? before : base;
++             ULONG64 slice;
++-            if (after <= prior || moved == checkpoint) break;
++-            slice = ps5_recovery_slice( bytes - after, after - prior, now - measured );
+++            if (!net) { stop = 12; break; }
+++            slice = ps5_recovery_slice( target - after, net, now - measured );
++             allowance = elapsed + slice;
++             if (allowance > 1500000000) allowance = 1500000000;
++-            /* Only the mandatory request and one cluster of safety
++-             * headroom remain once recovery has crossed the first slice. */
++-            target = bytes + PS5_CLUSTER * host_page_size;
+++            /* Keep the original size-dependent margin. Reducing it to
+++             * 32 pages leaves only the driver's mandatory reserve and
+++             * no room for another allocation during split mapping. */
++             ++extensions;
++         }
++         measured = now;
++@@ -4694,13 +4738,18 @@
++     }
++     reports_left = reports < 64;
++     if (reports_left) ++reports;
+++    first_zero = zero_filled - first_zero;
+++    first_in = ps5_in - first_in;
+++    first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) - first_exchange;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (reports_left)
++-        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu\n",
+++        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u\n",
++                  (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
++                  (size_t)after, (size_t)extent, scanned, retry,
++                  (unsigned long long)(now >= start ? (now - start) / 1000 : 0), checks, !!pool,
++-                 extensions, wide, (unsigned long long)(allowance / 1000) );
+++                 extensions, wide, (unsigned long long)(allowance / 1000), dips, stop,
+++                 (size_t)high, (size_t)target, (unsigned long long)first_zero,
+++                 (unsigned long long)first_in, first_exchange );
++     goto done;
++ unlock:
++     reports_left = skips < 16;
++@@ -4845,7 +4894,10 @@
++ 
++ static inline int ps5_fault_fill( char *page, SIZE_T limit )
++ {
++-    int rc = ps5_zero_fill( page, limit );
+++    /* The allocating thread already relinquished the VM. Only a
+++     * demand fault may narrow its speculative run. I/O ranges and
+++     * pinned mappings still prepare every byte the caller requested. */
+++    int rc = ps5_zero_fill( page, ps5_foreground ? host_page_size : limit );
++     return rc == -ENOMEM ? ps5_fault_replace( page ) : rc;
++ }
++ 
