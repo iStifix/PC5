@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 08:20:00 +0700
+Subject: [PATCH] PC5: extend DMEM ownership tracking for large clean commits
+
+Keep the ordinary table and the one-entry-per-page admission check. On
+a capacity refusal for a large untouched range, provision one bounded
+index from flexible memory on the ordinary commit path. Recheck both
+ownership and capacity before switching tables under the run lock.
+No mapper in the fault path. Keep headroom for other flexible users.
+---
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -706,20 +706,44 @@
+  * reservation from a committed anonymous or imported NOACCESS run.
+  * The caller serializes VM changes under virtual_mutex. Check the
+  * run table over the whole interval, including a run crossing low. */
++static int can_defer_locked(const PwWineDmem *d, uintptr_t address, size_t bytes, uint32_t capacity)
++{
++    if (!valid(d, address, bytes) || d->run_count >= capacity) return 0;
++    uint32_t available = capacity - d->run_count;
++    /* Budget for one isolated fault per page and leave room for an
++     * unrelated split. This is an admission check for this range. */
++    if (available <= SPLIT_BATCH || bytes / d->ops.page > available - SPLIT_BATCH) return 0;
++    uint32_t i = first_after(d, address);
++    return i == d->run_count || d->runs[i].address >= address + bytes;
++}
++
+ int pw_wine_dmem_can_defer(PwWineDmem *d, uintptr_t address, size_t bytes);
+ int pw_wine_dmem_can_defer(PwWineDmem *d, uintptr_t address, size_t bytes)
+ {
+-    int ok = 0;
+-    lock(d);
+-    if (valid(d, address, bytes)) {
+-        uint32_t i = first_after(d, address);
+-        uint32_t available = d->run_capacity - d->run_count;
+-        /* Allow for an isolated first fault per page and leave another
+-         * fragmented allocation room to progress. This is an admission
+-         * check, not a reservation for future faults in other regions. */
+-        ok = available > SPLIT_BATCH && bytes / d->ops.page <= available - SPLIT_BATCH &&
+-             (i == d->run_count || d->runs[i].address >= address + bytes);
+-    }
++    lock(d);
++    int ok = can_defer_locked(d, address, bytes, d->run_capacity);
+     unlock(d);
+     return ok;
+ }
++
++/* Probe with replacement == NULL, then repeat with private storage.
++ * No pending tail or pointer into the table survives the run lock.
++ * The original array is static and the new storage lives until exit. */
++int pw_wine_dmem_expand_deferred(PwWineDmem *, uintptr_t, size_t, const PwWineDmemRun *,
++                                  PwWineDmemRun *, uint32_t);
++int pw_wine_dmem_expand_deferred(PwWineDmem *d, uintptr_t address, size_t bytes,
++                                  const PwWineDmemRun *original, PwWineDmemRun *replacement, uint32_t capacity)
++{
++    lock(d);
++    int ok = d->runs == original && replacement != original && capacity > d->run_capacity &&
++             can_defer_locked(d, address, bytes, capacity);
++    if (ok && replacement) {
++        memcpy(replacement, d->runs, d->run_count * sizeof(*replacement));
++        d->runs = replacement;
++        /* Only statistics readers can sample the monotonic limit
++         * without the run lock. They never dereference this pointer. */
++        __atomic_store_n(&d->run_capacity, capacity, __ATOMIC_RELEASE);
++    }
++    unlock(d);
++    return ok;
++}
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -259,6 +259,13 @@
+ static const PwWineDmemOps ops = { NULL, PAGE, reserve, allocate, map, protect, unmap, release, largest, split };
+ static PwWineDmem dmem;
+ static PwWineDmemRun runs[RUNS];
++
++static uint32_t pc5_run_limit(void)
++{
++    uint32_t capacity = __atomic_load_n(&dmem.run_capacity, __ATOMIC_ACQUIRE);
++    return capacity ? capacity : RUNS;
++}
++
+ /* 0 before the self-check, 1 in use, -1 refused: every call passes. */
+ static int state;
+ 
+@@ -1021,7 +1028,7 @@
+     values[6] = dmem_stats.low_backed_bytes;
+     values[7] = dmem_stats.peak_low_backed_bytes;
+     values[8] = dmem_stats.peak_runs;
+-    values[9] = RUNS;
++    values[9] = state > 0 ? pc5_run_limit() : RUNS;
+     values[10] = dmem_stats.table_full;
+     values[11] = HEAP_READ(heap_direct_bytes);
+     values[12] = HEAP_READ(heap_spilled_bytes);
+@@ -1439,9 +1446,53 @@
+ 
+ extern int pw_wine_dmem_can_defer(PwWineDmem *, uintptr_t, size_t);
+ 
++#if defined(__PROSPERO__) || defined(PC5_TEST_LARGE_RUNS)
++extern int pw_wine_dmem_expand_deferred(PwWineDmem *, uintptr_t, size_t, const PwWineDmemRun *,
++                                        PwWineDmemRun *, uint32_t);
++extern int sceKernelAvailableFlexibleMemorySize(size_t *);
++
++/* One record per 16 KiB of 16 GiB, including headroom beyond the
++ * 12 GiB direct pool for adopted mappings and anonymous flexible gaps.
++ * Only ps5_zero_mark calls this, under virtual_mutex before publishing
++ * pending pages. No first-touch, restore or split path grows the table. */
++enum { PC5_LARGE_RUNS = 8 * RUNS };
++static int __attribute__((cold, noinline)) pc5_defer_large(uintptr_t address, size_t bytes)
++{
++    const size_t size = PC5_LARGE_RUNS * sizeof(PwWineDmemRun), floor = 128u << 20;
++    static PwWineDmemRun *spare;
++    size_t available;
++    int saved = errno, ok = 0;
++
++    if (!pw_wine_dmem_expand_deferred(&dmem, address, bytes, runs, NULL, PC5_LARGE_RUNS)) return 0;
++    if (!spare) {
++        if (sceKernelAvailableFlexibleMemorySize(&available) || available < floor + size) goto done;
++        void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++        if (mem == MAP_FAILED) goto done;
++        if (!mem) {
++            (void)munmap(mem, size);
++            goto done;
++        }
++        spare = mem;
++    }
++    if (!sceKernelAvailableFlexibleMemorySize(&available) && available >= floor)
++        ok = pw_wine_dmem_expand_deferred(&dmem, address, bytes, runs, spare, PC5_LARGE_RUNS);
++    /* A refused cleanup leaves a valid, private table. Reuse it on
++     * the next eligible commit rather than leaking a new mapping. */
++    if (ok || !munmap(spare, size)) spare = NULL;
++done:
++    errno = saved;
++    return ok;
++}
++#endif
++
+ int __wine_ps5_can_defer(void *addr, size_t bytes)
+ {
+-    return state > 0 && addr && pw_wine_dmem_can_defer(&dmem, (uintptr_t)addr, bytes);
++    if (state <= 0 || !addr) return 0;
++    if (pw_wine_dmem_can_defer(&dmem, (uintptr_t)addr, bytes)) return 1;
++#if defined(__PROSPERO__) || defined(PC5_TEST_LARGE_RUNS)
++    if (bytes >= (1u << 30)) return pc5_defer_large((uintptr_t)addr, bytes);
++#endif
++    return 0;
+ }
+ 
+ /* Use the largest extent as a fragmentation-sensitive pressure signal.
+@@ -1514,7 +1565,8 @@
+     if (extent) *extent = 0;
+     if (state <= 0 || pc5_store.pending) return 0;
+     pw_wine_dmem_stats(&dmem, &usage);
+-    if (usage.runs >= RUNS - RUNS / 8) return 0;
++    uint32_t limit = pc5_run_limit();
++    if (usage.runs >= limit - limit / 8) return 0;
+ 
+     const size_t pool = sceKernelGetDirectMemorySize();
+     if (!pool || pool > INT64_MAX || (pool & (PAGE - 1))) return 0;

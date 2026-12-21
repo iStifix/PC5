@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 08:15:00 +0700
+Subject: [PATCH] PC5: demand page large read-only file views
+
+Keep 4 bytes per 256 KiB of virtual file data and the existing resident
+limit. Stay inside the 16 GiB range that DMEM always re-reserves on
+unmap. Walk the bounded resident set when tearing down large views.
+---
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -11,9 +11,12 @@
+ #include <stdint.h>
+ #include <time.h>
+ 
++/* Cap metadata at 256 KiB. Stay within both the 16-bit resident
++ * index and the range pw_wine_dmem_replace re-reserves on unmap.
++ * The resident cache budget and first read are independent of size. */
++#define FILE_MAX_VIEW (UINT64_C(16) << 30)
+ enum {
+     FILE_BLOCK = 256 * 1024,         /* sixteen 16 KiB PS5 pages */
+-    FILE_MAX_VIEW = 1024 * 1024 * 1024,
+     FILE_MAX_BLOCKS = FILE_MAX_VIEW / FILE_BLOCK,
+     FILE_HANDLES = 32,
+     FILE_READERS = 16,             /* up to 4 MiB inside the ordinary cache budget */
+@@ -45,12 +48,15 @@
+ 
+ struct file_cache_slot {
+     struct file_cache_view *view;
+-    unsigned short index;
++    uint16_t index;
+     unsigned char credit;
+     uint16_t next, prev;
+     int64_t offset;
+     size_t bytes;
+ };
++
++_Static_assert(sizeof(off_t) >= 8, "file pager needs 64-bit offsets");
++_Static_assert(FILE_MAX_BLOCKS - 1 <= UINT16_MAX, "resident index too narrow");
+ 
+ static struct file_cache_slot file_slots[FILE_SLOTS];
+ static struct file_cache_view *file_handles[FILE_HANDLES];
+@@ -750,7 +756,7 @@
+     int refault = v->slots[index] != 0;
+     struct file_cache_slot *slot = file_claim();
+     slot->view = v;
+-    slot->index = (unsigned short)index;
++    slot->index = (uint16_t)index;
+     slot->bytes = bytes;
+     slot->offset = phys;
+     slot->credit = refault ? FILE_WARM : 0;
+@@ -1094,14 +1100,16 @@
+     struct stat st;
+     if (!path || path[0] != '/' || bytes < FILE_BLOCK * 2 || bytes > FILE_MAX_VIEW || offset < 0 ||
+         !address || (uintptr_t)address % PAGE || bytes > UINTPTR_MAX - (uintptr_t)address ||
+-        state <= 0) return NULL;
++        bytes - 1 > (uint64_t)INT64_MAX - (uint64_t)offset || state <= 0) return NULL;
+     size_t span = page_span(address, bytes);
+-    if (span > UINTPTR_MAX - (uintptr_t)address || !pw_wine_dmem_owns(&dmem, (uintptr_t)address, span)) return NULL;
++    if (span < bytes || span > UINTPTR_MAX - (uintptr_t)address ||
++        !pw_wine_dmem_owns(&dmem, (uintptr_t)address, span)) return NULL;
+     size_t n = strlen(path);
+     if (n >= 1024 || fstat(fd, &st) || !S_ISREG(st.st_mode) || offset >= st.st_size ||
+         bytes > (uint64_t)(st.st_size - offset) + PAGE - 1) return NULL;
+-    size_t blocks = (span + FILE_BLOCK - 1) / FILE_BLOCK;
+-    if (blocks > FILE_MAX_BLOCKS) return NULL;
++    size_t blocks = 1 + (span - 1) / FILE_BLOCK;
++    if (blocks > FILE_MAX_BLOCKS ||
++        blocks > (SIZE_MAX - sizeof(struct file_cache_view) - n - 1) / sizeof(uint32_t)) return NULL;
+     struct file_cache_view *v = calloc(1, sizeof(*v) + blocks * sizeof(*v->slots) + n + 1);
+     if (!v) return NULL;
+     v->slots = (uint32_t *)(v + 1);
+@@ -1243,13 +1251,24 @@
+         file_urgent = file_relief = 0;
+         while (parked_head) file_release_parked();
+     }
+-    for (unsigned i = 0; (size_t)i * FILE_BLOCK < v->size; ++i) {
+-        uint16_t id = file_slot_id(v, i);
+-        if (!id) continue;
+-        struct file_cache_slot *s = &file_slots[id - 1];
++    /* A sparse view can have far more block entries than resident slots.
++     * file_drop unlinks a slot in place and never moves another slot. */
++    size_t blocks = 1 + (v->size - 1) / FILE_BLOCK;
++    int by_slot = blocks > FILE_SLOTS;
++    unsigned limit = by_slot ? file_initialized : (unsigned)blocks;
++    for (unsigned i = 0; i < limit; ++i) {
++        struct file_cache_slot *s;
++        if (by_slot) {
++            s = &file_slots[i];
++            if (s->view != v) continue;
++        } else {
++            uint16_t id = file_slot_id(v, i);
++            if (!id) continue;
++            s = &file_slots[id - 1];
++        }
+         /* Never reuse padding as file data. A hit always has a full
+          * block from an immutable mapping with a known file identity. */
+-        size_t pos = (size_t)i * FILE_BLOCK;
++        size_t pos = (size_t)s->index * FILE_BLOCK;
+         if (file_views && file_park_limit && v->inode && v->changed.tv_sec &&
+             pos + FILE_BLOCK <= v->payload && file_used + file_inflight + parked_count <= file_limit &&
+             !file_find_parked(v, v->offset + (off_t)pos)) {
