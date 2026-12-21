@@ -31,6 +31,24 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_dmem_burst_across_reads(self):
+        def sample(n, t, what):
+            return f"REC seq={n} t={t} WINESERVER wine-ps5: {what}".encode()
+        a = {1: sample(1, "10.001", "residency direct_kib=4244576"),
+             2: sample(2, "10.002", "first_touch filled_kib=5004592"),
+             3: sample(3, "15.165", "residency direct_kib=6229808")}
+        b = {4: sample(4, "15.166", "first_touch filled_kib=5185808")}
+        run = PROBE["summarize"]
+        _, base = run(6, ID.strip(), a)
+        r, _ = run(6, ID.strip(), b, 3, base)
+        self.assertEqual(r["largest_dmem_rise"],
+                         dict(first_seq=1, last_seq=3, elapsed_ms=5164.0, growth_kib=1985232,
+                              first_touch_kib=181216, excess_kib=1804016))
+        for c in ({5: sample(5, "15.166", "first_touch filled_kib=5185808")},
+                  {4: sample(4, "15.466", "first_touch filled_kib=5185808")},
+                  {4: sample(4, "15.166", "first_touch filled_kib=512")}):
+            self.assertNotIn("largest_dmem_rise", run(6, ID.strip(), c, 3, base)[0])
+
     def test_api_origin_and_recording_heap(self):
         r = summarize("wine-ps5: pthread attempts=80 active=7 attr_bad=0 create_bad=0 joins=73 "
                       "join_bad=1 join_rc=16 aborts=1 abort_status=0xc0000001",

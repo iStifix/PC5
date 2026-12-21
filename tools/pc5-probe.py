@@ -287,6 +287,11 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     base = baseline or {}
     counters = {k: [base[k]] if k in base else [] for k in COUNTERS}
     last, failed, descriptors, windows, probes = {}, [], [], [], []
+    # The title samples DMEM and cumulative first touches on the same
+    # heartbeat. Pair only complete records from one contiguous sequence.
+    vm_pending = base.get("vm_pending")
+    vm_previous = base.get("vm_previous")
+    vm_burst = None
     recovery, retries, tails, refused = [], [], [], []
     memory_events = []
     hw = base.get("pending_hw", {})
@@ -319,6 +324,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             first_tick = tick
         last_tick = tick
         if n != prev + 1:
+            vm_pending = vm_previous = None
             gaps += 1
             misses += n - prev - 1
             streak = 0
@@ -440,6 +446,22 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 for x in NUMBER.finditer(line, m.start())}
         if tag in GAUGES:
             row = {k: data[k] for k in GAUGES[tag] if k in data}
+            if tag == "residency":
+                vm_pending = ((n, tick, row) if row.get("direct_kib", -1) >= 0 else None)
+            elif tag == "first_touch" and vm_pending:
+                first, stamp, raw = vm_pending
+                vm_pending = None
+                if 0 <= tick - stamp <= NS // 10 and row.get("filled_kib", -1) >= 0:
+                    if vm_previous:
+                        prior, when, used, filled = vm_previous
+                        growth = raw["direct_kib"] - used
+                        touches = row["filled_kib"] - filled
+                        if (0 < stamp - when <= 7 * NS and growth > 0 and touches >= 0 and
+                                (not vm_burst or growth > vm_burst["growth_kib"])):
+                            vm_burst = dict(first_seq=prior, last_seq=first, elapsed_ms=round((stamp - when) / 1e6, 3),
+                                            growth_kib=growth, first_touch_kib=touches,
+                                            excess_kib=max(0, growth - touches))
+                    vm_previous = first, stamp, raw["direct_kib"], row["filled_kib"]
             if tag == "vk_sizes":
                 if row.get("sparse") in (0, 1) and len(row) == len(GAUGES[tag]):
                     last["vk_sizes_" + str(row["sparse"])] = row
@@ -612,10 +634,13 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         amounts = [sum(row[k] for k in GAUGES["vk_sizes"][2:]) for row in sizes]
         if min(amounts) >= 0 and sum(amounts) == live.get("bytes"):
             report["vk_backing"] = dict(ns=live["ns"], ordinary=amounts[0], sparse_capable=amounts[1])
+    if vm_burst:
+        report["largest_dmem_rise"] = vm_burst
     report["last"] = last
     report["deltas"] = {k: delta(k, v) for k, v in counters.items() if len(v) >= 2}
     state = {k: v[-1] for k, v in counters.items() if v}
-    state.update(last_tick=last_tick, last_hud=last_hud, first_failure=first_failure,
+    state.update(vm_pending=vm_pending, vm_previous=vm_previous,
+                 last_tick=last_tick, last_hud=last_hud, first_failure=first_failure,
                  pending_hw=pending_hw, pacing=pacing, streak=streak, park=park, objects=objects,
                  device_loss=device_loss)
     return report, state
