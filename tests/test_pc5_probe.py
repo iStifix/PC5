@@ -308,6 +308,20 @@ class Probe(unittest.TestCase):
         self.assertEqual((report["recovery"][0]["valid"], report["recovery"][0]["checks"]), (1, 2))
         self.assertEqual(report["recovery"][0]["limit_us"], 192000)
 
+    def test_vulkan_ownership(self):
+        live = "PC5 vk_live ns=500 bytes=134217728 balanced=1 chunks=4096 slices=4000 mirror=1024"
+        sizes = "PC5 vk_sizes ns=500 sparse={} small=0 s2=0 s8=0 s16=0 s32=0 s48=0 s64=67108864 mid=0 big=0"
+        a, b = sizes.format(0), sizes.format(1)
+        r = summarize(live, a, b, "wine-ps5: vm_routes tiny_kib=65200 pins=400 new_kib=99999",
+                      "radv/ps5: upload_reserve pages=64 used=3 hits=7", "PC5 pso_cache queued=9 peak=20 dropped=0")
+        self.assertEqual(r["vk_backing"], {"ns": 500, "ordinary": 67108864, "sparse_capable": 67108864})
+        self.assertEqual(r["last"]["vm_routes"]["pins"], 400)
+        self.assertEqual(r["last"]["upload_reserve"]["hits"], 7)
+        self.assertEqual(r["last"]["pso_cache"]["peak"], 20)
+        for bad in ((live, a, a), (live, a, b.replace("500", "501")),
+                    (live.replace("balanced=1", "balanced=0"), a, b), (live, a, b.replace("big=0", "big=1"))):
+            self.assertNotIn("vk_backing", summarize(*bad))
+
     def test_residency(self):
         r = summarize(
             "wine-ps5: residency direct_kib=1024 heap_kib=256 owned_kib=1280 saved_pages=256 "

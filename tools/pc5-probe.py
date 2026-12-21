@@ -41,6 +41,13 @@ COUNTERS = {
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
 GAUGES = {
+    "upload_reserve": ("pages", "used", "hits"),
+    "vm_routes": ("new_kib", "fresh_kib", "tiny_kib", "small_kib", "private_denied_kib",
+                  "invalid_kib", "file_copy_kib", "image_copy_kib", "file_paged_kib", "pins"),
+    "vk_live": ("ns", "bytes", "chunks", "slices", "pool_valid", "scratch", "images", "buffers", "heaps",
+                "staged", "mirror", "placed_mirror", "imports", "allocated", "freed", "balanced", "failure"),
+    "vk_sizes": ("ns", "sparse", "small", "s2", "s8", "s16", "s32", "s48", "s64", "mid", "big"),
+    "pso_cache": ("queued", "peak", "dropped"),
     "bo_usage": ("ns", "driver", "direct", "flex", "live_direct_only", "live_window", "live_other", "retained"),
     "first_touch": ("single", "stream", "demand_kib", "filled_kib", "issued_kib"),
     "residency": ("direct_kib", "file_kib", "inflight_kib", "heap_kib", "heap_index_kib",
@@ -74,9 +81,9 @@ GAUGES = {
                 "unlocked_pages", "unlocked_retired", "batch_split", "disk_high", "disk_holes"),
     "cache": ("resident_kib", "worst_us"),
 }
-MESSAGE = re.compile(rb"(?:radv/ps5: (bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
-                     rb"|wine-ps5: (residency|first_touch|fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
-                     rb"|PW_WINE64 (alive|memory)|PC5 (file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
+MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
+                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|PW_WINE64 (alive|memory)|PC5 (vk_live|vk_sizes|pso_cache|file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
 BLOCKED = re.compile(rb"wait timed out in thread ([0-9a-fA-F]{4,8}), blocked by ([0-9a-fA-F]{4,8})\b")
@@ -433,7 +440,10 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 for x in NUMBER.finditer(line, m.start())}
         if tag in GAUGES:
             row = {k: data[k] for k in GAUGES[tag] if k in data}
-            if row:
+            if tag == "vk_sizes":
+                if row.get("sparse") in (0, 1) and len(row) == len(GAUGES[tag]):
+                    last["vk_sizes_" + str(row["sparse"])] = row
+            elif row:
                 last["memory_kib" if tag == "memory" else tag] = row
         if tag == "swap_io" and all(data.get(k, -1) >= 0 for k in COUNTERS["swap_batches"]):
             counters["swap_batches"].append((tick, data))
@@ -593,6 +603,15 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     pacing.by_second.clear()
     if flips:
         report.update(PERF["flip_stats"](flips))
+    # Both size rows partition one VkDeviceMemory sample. A duplicate
+    # mapping, an imported pointer or a different timestamp is not additive.
+    live = last.get("vk_live", {})
+    sizes = [last.get("vk_sizes_" + str(i), {}) for i in range(2)]
+    if (live.get("balanced") == 1 and live.get("ns", 0) > 0 and
+            all(row.get("ns") == live["ns"] for row in sizes)):
+        amounts = [sum(row[k] for k in GAUGES["vk_sizes"][2:]) for row in sizes]
+        if min(amounts) >= 0 and sum(amounts) == live.get("bytes"):
+            report["vk_backing"] = dict(ns=live["ns"], ordinary=amounts[0], sparse_capable=amounts[1])
     report["last"] = last
     report["deltas"] = {k: delta(k, v) for k, v in counters.items() if len(v) >= 2}
     state = {k: v[-1] for k, v in counters.items() if v}
