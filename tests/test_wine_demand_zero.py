@@ -13,6 +13,10 @@ def main():
     src = Path(sys.argv[1]) / "dlls"
     virtual = (src / "ntdll/unix/virtual.c").read_text()
     vulkan = (src / "win32u/vulkan.c").read_text()
+    process = (src / "ntdll/unix/process.c").read_text()
+    shutdown = process[process.index("NTSTATUS WINAPI NtTerminateProcess("):]
+    assert shutdown.index("if (!handle) ps5_private_quiesce();") < shutdown.index("SERVER_START_REQ( terminate_process )")
+    assert shutdown.index("SERVER_END_REQ;") < shutdown.index("ps5_private_stop();") < shutdown.index("process_exiting = TRUE;")
     assert "__wine_ps5_prepare_host_access( mapping, alloc_size )" in vulkan
     assert "__wine_ps5_prepare_host_access( pointer_info->pHostPointer" in vulkan
     start = virtual.index("enum { HOST_PROT_LEAF_SHIFT")

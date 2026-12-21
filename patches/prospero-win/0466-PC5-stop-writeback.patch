@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: quiesce writers before terminating peer threads
+
+Drain the writer gate before a peer can exit while servicing a VM call.
+Retain the final reserve cleanup and reports after the server response.
+---
+diff --git a/wine/patches/1257-pc5-stop-writeback.patch b/wine/patches/1257-pc5-stop-writeback.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1257-pc5-stop-writeback.patch
+@@ -0,0 +1,52 @@
++Subject: [PATCH] ntdll: quiesce writers before terminating peer threads
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4178,13 +4178,18 @@
++     return (ULONG64)ts.tv_sec * 1000000000 + ts.tv_nsec;
++ }
++ 
++-void ps5_private_stop(void)
+++void ps5_private_quiesce(void)
++ {
++     __atomic_store_n( &ps5_closing, 1, __ATOMIC_RELEASE );
++     /* Serialize with a possibly running title callback before Wine
++      * changes its lock policy. No requests or I/O while holding it. */
++     pthread_mutex_lock( &ps5_pulse_gate );
++     pthread_mutex_unlock( &ps5_pulse_gate );
+++}
+++
+++void ps5_private_stop(void)
+++{
+++    ps5_private_quiesce();
++     {
++         extern void __wine_ps5_fault_drain(void);
++         __wine_ps5_fault_drain();
++diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
++--- a/dlls/ntdll/unix/unix_private.h
+++++ b/dlls/ntdll/unix/unix_private.h
++@@ -258,6 +258,7 @@
++ extern unsigned int server_call_unlocked( void *req_ptr );
++ extern unsigned int server_call_view( void *req_ptr, BOOL image );
++ extern int server_private_ready(void);
+++extern void ps5_private_quiesce(void);
++ extern void ps5_private_stop(void);
++ extern int ps5_prepare_io( const void *base, SIZE_T len );
++ extern void server_finish_bootstrap( unsigned int tid );
++diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
++--- a/dlls/ntdll/unix/process.c
+++++ b/dlls/ntdll/unix/process.c
++@@ -1227,6 +1227,12 @@
++         fprintf( stderr, "wine-ps5: process exit code=0x%08x\n", (unsigned int)exit_code );
++ #endif
++ 
+++#ifdef __PROSPERO__
+++    /* The writer must reacquire virtual_mutex to retire its pinned
+++     * slots. Drain it while all VM owners can still finish server calls.
+++     * Do not drain the emergency reserve until self is confirmed. */
+++    if (!handle) ps5_private_quiesce();
+++#endif
++     SERVER_START_REQ( terminate_process )
++     {
++         req->handle    = wine_server_obj_handle( handle );

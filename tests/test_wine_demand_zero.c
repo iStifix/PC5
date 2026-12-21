@@ -458,6 +458,11 @@ static void test_quiet_interval(struct file_view *view)
     __wine_ps5_private_pulse();
     assert(batches == before + 1);
     batch_error = 0;
+    ps5_private_quiesce();
+    assert(!drained && ps5_closing);
+    model_clock += 2000000000ull;
+    __wine_ps5_private_pulse();
+    assert(batches == before + 1);
     ps5_private_stop();
     assert(drained == 1 && refill_calls);
     model_clock += 4000000000ULL;
