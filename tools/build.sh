@@ -140,7 +140,7 @@ VKD3D_SOURCE_URL=https://github.com/HansKristian-Work/vkd3d-proton.git
 VKD3D_SOURCE_COMMIT=3b10bd7a7ec6a7347e616cf8bea59333afec2255   # tag v3.0.1, the release's build
 # Built here with patches/vkd3d-proton (piece vkd3d); app/pc5/dxvk.txt names the result with
 # DXVK's, and PC5 gives installed games its DLLs when the name changes.
-VKD3D_NAME=3.0.1-pc5.3
+VKD3D_NAME=3.0.1-pc5.4
 
 TITLE=PPSA11018
 STEPS="sources title radv tools hostwine wineps5 dxvk vkd3d zink package app bundle"
@@ -597,6 +597,7 @@ radv_cache_revision() {
                 02f7085ee27f33325915381a668cd715cd29feecad90d0372e6843f0dcbc5041) ;; # 0105, command object retirement
                 3a5d5c4998d42927bb9f77334d86f3a30236c34d90fbe4c130476ba883ee32f5) ;; # 0106, private sub-granule backing
                 15e09c5a442526f432364d074225fd7e75c01b9073c7039ea47ba7739e412512) ;; # 0107, ownership counters
+                c9b508f70109cb0c6d504957274aed8bd45b69a6451b6ed0effbfa786333e06b) ;; # 0108, upload page lifetime
                 *) continue ;;
             esac
         fi

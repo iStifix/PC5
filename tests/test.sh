@@ -294,7 +294,7 @@ sed -n '/^static char sink_line\[/,/^static volatile unsigned long sink_calls;/p
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I"$out" -pthread tests/test_wine_output_sink.c -o "$out/test_wine_output_sink"
 "$out/test_wine_output_sink"
-for case_name in test_wine_file_cache test_wine_growing_file test_wine_dmem_compact test_pc5_pacing; do
+for case_name in test_wine_file_cache test_wine_large_views test_wine_growing_file test_wine_dmem_compact test_pc5_pacing; do
     cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         -pthread -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
     "$out/$case_name"
@@ -323,6 +323,10 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-s
     -Wl,--gc-sections -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
     tests/test_wine_zero_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_zero_commit"
 "$out/test_wine_zero_commit"
+cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -fsanitize=address,undefined -fno-sanitize-recover=all -I"$PW/wine/ps5" \
+    tests/test_wine_large_commits.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_large_commits"
+"$out/test_wine_large_commits"
 python3 -B tests/test_wine_empty_pool.py "$PW"
 python3 -B tests/test_wine_heap_index.py "$PW"
 python3 -B tests/test_wine_residency.py "$PW"
@@ -387,7 +391,7 @@ fi
 check_pc5_graphics() {
     local check amd_work
 if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
-    for check in chunk chunk_fit lifetime scratch descriptor_init submission sparse transient command_pool ps5_hresult; do
+    for check in chunk chunk_fit lifetime scratch descriptor_init submission sparse transient command_pool memory_stats pso_queue ps5_hresult; do
         python3 "tests/test_vkd3d_$check.py" "$B/vkd3d-proton-source"
     done
 fi

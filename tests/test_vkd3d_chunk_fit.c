@@ -90,13 +90,16 @@ static void verify(struct vkd3d_memory_chunk *c, struct vkd3d_memory_allocation 
 {
     unsigned char in_use[SPACE] = {0};
     unsigned count = 0;
+    VkDeviceSize bytes = 0;
     for (unsigned i = 0; i < ACTIVE; ++i) {
         if (!live[i].chunk) continue;
         ++count;
+        bytes += live[i].resource.size;
         assert(live[i].chunk == c && live[i].offset + live[i].resource.size <= SPACE);
         for (unsigned j = 0; j < live[i].resource.size; ++j) assert(!in_use[live[i].offset + j]++);
     }
     assert(count == c->live_slices && count + c->free_ranges_count <= c->free_ranges_size);
+    assert(bytes == c->pc5_slice_bytes);
     for (size_t i = 0; i < c->free_ranges_count; ++i) {
         struct vkd3d_memory_free_range r = c->free_ranges[i];
         assert(r.length && r.offset + r.length <= SPACE && r.length <= c->largest_free_bound);

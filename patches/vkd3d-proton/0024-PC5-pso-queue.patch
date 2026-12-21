@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 10:00:00 +0700
+Subject: [PATCH] vkd3d: bound asynchronous PSO ownership and release failed graphics pipelines
+
+Use two fixed banks of references for the optional disk serializer.
+Hand off only published entries, flush on idle and drain accepted work
+before teardown. Leave application pipeline libraries and compilation
+unchanged. Release partially built graphics handles on failed creation.
+---
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -2442,9 +2442,11 @@
+     pthread_mutex_t lock;
+     bool thread_active;
+ 
+-    struct vkd3d_pipeline_library_disk_cache_item *items;
+-    size_t items_count;
+-    size_t items_size;
++    /* PC5 disk cache banks. The worker alone owns the detached bank,
++     * and the mutex protects producers writing to the other one. */
++    struct vkd3d_pipeline_library_disk_cache_item items[2][512];
++    unsigned int items_count, bank, peak, dropped;
++    bool worker_failed;
+ 
+     char read_path[VKD3D_PATH_MAX];
+     char write_path[VKD3D_PATH_MAX];
+diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
+--- a/libs/vkd3d/cache.c
++++ b/libs/vkd3d/cache.c
+@@ -2865,14 +2865,29 @@
+         struct vkd3d_pipeline_library_disk_cache *cache,
+         struct d3d12_pipeline_state *state)
+ {
+-    /* Push new work to disk cache thread. */
++    unsigned int dropped, peak, queued;
++
++    /* Only internal disk serialization is optional. Compile and return
++     * the real PSO even if producers outrun this device's disk worker.
++     * Never acquire a reference that cannot be handed to that worker. */
++    pthread_mutex_lock(&cache->lock);
++    if (cache->worker_failed || !cache->thread_active ||
++            cache->items_count == ARRAY_SIZE(cache->items[0]))
++    {
++        dropped = ++cache->dropped;
++        peak = cache->peak;
++        queued = cache->items_count;
++        pthread_mutex_unlock(&cache->lock);
++        if (dropped && !(dropped & (dropped - 1)))
++            INFO("PC5 pso_cache queued=%u peak=%u dropped=%u\n", queued, peak, dropped);
++        return S_FALSE;
++    }
+     d3d12_pipeline_state_inc_ref(state);
+-    pthread_mutex_lock(&cache->lock);
+-    vkd3d_array_reserve((void**)&cache->items, &cache->items_size,
+-            cache->items_count + 1, sizeof(*cache->items));
+-    cache->items[cache->items_count].state = state;
+-    cache->items_count++;
+-    condvar_reltime_signal(&cache->cond);
++    cache->items[cache->bank][cache->items_count++].state = state;
++    if (cache->peak < cache->items_count)
++        cache->peak = cache->items_count;
++    if (cache->items_count == 1)
++        condvar_reltime_signal(&cache->cond);
+     pthread_mutex_unlock(&cache->lock);
+ 
+     return S_OK;
+@@ -3310,11 +3325,11 @@
+             vkd3d_pipeline_library_disk_cache_initial_setup(cache);
+ 
+         cache->thread_active = true;
+-        if ((rc = pthread_mutex_init(&cache->lock, NULL)) < 0)
++        if ((rc = pthread_mutex_init(&cache->lock, NULL)))
+             goto mutex_fail;
+-        if ((rc = condvar_reltime_init(&cache->cond)) < 0)
++        if ((rc = condvar_reltime_init(&cache->cond)))
+             goto cond_fail;
+-        if ((rc = pthread_create(&cache->thread, NULL, vkd3d_pipeline_library_disk_thread_main, cache)) < 0)
++        if ((rc = pthread_create(&cache->thread, NULL, vkd3d_pipeline_library_disk_thread_main, cache)))
+             goto thread_fail;
+     }
+ 
+@@ -3355,10 +3370,8 @@
+         pthread_mutex_destroy(&cache->lock);
+     }
+ 
+-    vkd3d_free(cache->items);
+-    cache->items = NULL;
+-    cache->items_count = 0;
+-    cache->items_size = 0;
++    if (cache->peak || cache->dropped)
++        INFO("PC5 pso_cache queued=%u peak=%u dropped=%u\n", cache->items_count, cache->peak, cache->dropped);
+ 
+     if (cache->library)
+     {
+@@ -3430,8 +3443,7 @@
+     struct vkd3d_pipeline_library_disk_cache_item *tmp_items = NULL;
+     struct vkd3d_pipeline_library_disk_cache *cache = userarg;
+     unsigned int wakeup_counter = 0;
+-    size_t tmp_items_count = 0;
+-    size_t tmp_items_size = 0;
++    size_t tmp_items_count;
+     bool active = true;
+     bool dirty = false;
+     HRESULT hr;
+@@ -3452,26 +3464,20 @@
+     {
+         pthread_mutex_lock(&cache->lock);
+ 
+-        /* If new pipelines haven't been queued up for a while, flush out the disk cache. */
+-        active = cache->thread_active;
+-
+-        if (active)
++        /* Work can have arrived while the thread was parsing the
++         * archive or writing the previous bank. Do not sleep over it. */
++        rc = 0;
++        if (!cache->items_count && cache->thread_active)
+             rc = condvar_reltime_wait_timeout_seconds(&cache->cond, &cache->lock, 1);
+-        else
+-            rc = 0;
+-
+-        /* For debug purposes, it's useful to know how hard we're being hammered. */
++        if (rc < 0)
++            cache->worker_failed = true;
++        active = cache->thread_active && !cache->worker_failed;
+         wakeup_counter++;
+ 
+-        /* Should have a local array so we can serialize without being in a lock. */
+-        if (cache->items_count > 0)
+-        {
+-            vkd3d_array_reserve((void**)&tmp_items, &tmp_items_size,
+-                    tmp_items_count + cache->items_count, sizeof(*tmp_items));
+-            memcpy(tmp_items + tmp_items_count, cache->items, cache->items_count * sizeof(*cache->items));
+-            tmp_items_count += cache->items_count;
+-            cache->items_count = 0;
+-        }
++        tmp_items_count = cache->items_count;
++        tmp_items = cache->items[cache->bank];
++        cache->items_count = 0;
++        cache->bank ^= 1;
+ 
+         pthread_mutex_unlock(&cache->lock);
+ 
+@@ -3490,8 +3496,8 @@
+             }
+ 
+             d3d12_pipeline_state_dec_ref(tmp_items[i].state);
+-        }
+-        tmp_items_count = 0;
++            tmp_items[i].state = NULL;
++        }
+ 
+         if (rc > 0)
+         {
+@@ -3515,41 +3521,13 @@
+         }
+     }
+ 
+-    /* Teardown path. */
+-    for (i = 0; i < tmp_items_count; i++)
+-    {
+-        if (FAILED(hr = vkd3d_pipeline_library_disk_cache_save_pipeline_state(cache, &tmp_items[i])))
+-        {
+-            /* INVALIDARG is expected for duplicates. */
+-            if (hr != E_INVALIDARG)
+-                ERR("Failed to serialize pipeline to disk cache, hr #%x.\n", hr);
+-        }
+-        else
+-            dirty = true;
+-
+-        d3d12_pipeline_state_dec_ref(tmp_items[i].state);
+-    }
+-
+-    for (i = 0; i < cache->items_count; i++)
+-    {
+-        if (FAILED(hr = vkd3d_pipeline_library_disk_cache_save_pipeline_state(cache, &cache->items[i])))
+-        {
+-            /* INVALIDARG is expected for duplicates. */
+-            if (hr != E_INVALIDARG)
+-                ERR("Failed to serialize pipeline to disk cache, hr #%x.\n", hr);
+-        }
+-        else
+-            dirty = true;
+-
+-        d3d12_pipeline_state_dec_ref(cache->items[i].state);
+-    }
+-
++    /* Stop and wait-error both seal the last accepted bank under
++     * the same lock as enqueue. Its entries were processed above. */
+     if (cache->stream_archive_write_file)
+     {
+         fclose(cache->stream_archive_write_file);
+         cache->stream_archive_write_file = NULL;
+     }
+ 
+-    vkd3d_free(tmp_items);
+     return NULL;
+ }
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -5983,7 +5983,16 @@
+         d3d12_pipeline_state_free_spirv_code_debug(object);
+         d3d12_pipeline_state_destroy_shader_modules(object, device);
+         if (object->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS || object->pipeline_type == VKD3D_PIPELINE_TYPE_MESH_GRAPHICS)
++        {
++            /* A library can outlive failure of the linked pipeline, and
++             * either handle can precede a failed late bytecode copy.
++             * The fallback list is not initialized on every error path. */
++            if (object->graphics.pipeline)
++                VK_CALL(vkDestroyPipeline(device->vk_device, object->graphics.pipeline, NULL));
++            if (object->graphics.library)
++                VK_CALL(vkDestroyPipeline(device->vk_device, object->graphics.library, NULL));
+             d3d12_pipeline_state_free_cached_desc(&object->graphics.cached_desc);
++        }
+         VK_CALL(vkDestroyPipelineCache(device->vk_device, object->vk_pso_cache, NULL));
+         rwlock_destroy(&object->lock);
+ 
