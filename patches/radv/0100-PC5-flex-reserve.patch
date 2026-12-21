@@ -1,0 +1,201 @@
+Subject: [PATCH] radv/ps5: plan private mixed backing before spending the CPU reserve
+
+Keep the contiguous path unchanged. Check the usable flexible capacity
+only after a refusal, cap the direct prefix and keep final headroom checks.
+Do not use the flexible plan for aliases, windows or dedicated submits.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -296,6 +296,28 @@
+ #define RADV_PS5_FLEX_LIMIT (UINT64_C(128) << 20)
+ static simple_mtx_t radv_ps5_flex_lock = SIMPLE_MTX_INITIALIZER;
+ static uint64_t radv_ps5_flex_bytes;
++
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++uint64_t radv_ps5_flex_capacity(void);
++
++/* One advisory sample, never a reservation. The actual mapping still
++ * rechecks both the driver quota and libc reserve under the same lock. */
++uint64_t
++radv_ps5_flex_capacity(void)
++{
++   uint64_t fit = 0;
++   size_t available = 0;
++   simple_mtx_lock(&radv_ps5_flex_lock);
++   if (radv_ps5_flex_bytes < RADV_PS5_FLEX_LIMIT && !sceKernelAvailableFlexibleMemorySize(&available) &&
++       available > RADV_PS5_FLEX_RESERVE && available <= INT64_MAX) {
++      const uint64_t quota = RADV_PS5_FLEX_LIMIT - radv_ps5_flex_bytes;
++      const uint64_t slack = available - RADV_PS5_FLEX_RESERVE;
++      fit = (quota < slack ? quota : slack) / RADV_PS5_PAGE_BYTES * RADV_PS5_PAGE_BYTES;
++   }
++   simple_mtx_unlock(&radv_ps5_flex_lock);
++   return fit;
++}
++#endif
+ 
+ static bool
+ radv_ps5_flex_tail(void *hint, uint64_t bytes, uint64_t *fit)
+@@ -424,14 +446,15 @@
+  * before publishing it. Only count disjoint ranges. A bounded scan
+  * that cannot prove enough headroom conservatively declines the tail.
+  * This snapshot does not reserve pages against concurrent allocators. */
++#define RADV_PS5_PAGE_RESERVE (32 * RADV_PS5_PAGE_BYTES)
++
+ static bool
+-radv_ps5_page_headroom(int64_t pool, uint64_t start_ns)
++radv_ps5_direct_cover(int64_t pool, uint64_t start_ns, uint64_t left, unsigned limit)
+ {
+    struct interval { int64_t lo, hi; } stack[32], range = {0, pool};
+    unsigned depth = 0;
+    const uint64_t page = RADV_PS5_PAGE_BYTES;
+-   uint64_t left = 32 * page;
+-   for (unsigned i = 0; i < 96; ++i) {
++   for (unsigned i = 0; i < limit; ++i) {
+       if (!(i & 15) && radv_ps5_now_ns() - start_ns >= UINT64_C(250000000))
+          return false;
+       int64_t pos = -1;
+@@ -443,8 +466,11 @@
+             return true;
+          left -= length;
+          const int64_t end = pos + (int64_t)length;
+-         if (range.hi - end >= (int64_t)page)
++         if (range.hi - end >= (int64_t)page) {
++            if (depth == 32)
++               return false;
+             stack[depth++] = (struct interval){end, range.hi};
++         }
+          if (pos - range.lo >= (int64_t)page) {
+             range.hi = pos;
+             continue;
+@@ -455,6 +481,12 @@
+       range = stack[--depth];
+    }
+    return false;
++}
++
++static bool
++radv_ps5_page_headroom(int64_t pool, uint64_t start_ns)
++{
++   return radv_ps5_direct_cover(pool, start_ns, RADV_PS5_PAGE_RESERVE, 96);
+ }
+ #endif
+ 
+@@ -497,6 +529,25 @@
+       return false;
+    uint8_t *const base = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+ 
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++   const uint64_t recovery_ns = radv_ps5_now_ns();
++   uint64_t planned_fit = 0;
++   unsigned plan = 0;
++   /* Contiguous allocation already failed. Only private, non-aliasing
++    * BOs can trade direct backing for anonymous GPU-visible pages.
++    * Preserve the normal split when eight disjoint-range probes can
++    * already cover it plus the CPU reserve. Otherwise cap the direct
++    * prefix, including any whole granules, at the minimum needed. */
++   if (private_pages && !require_direct && alignment == RADV_PS5_LARGE_BYTES && bytes <= RADV_PS5_FLEX_LIMIT) {
++      planned_fit = radv_ps5_flex_capacity();
++      if (!planned_fit)
++         plan = 3;
++      else if (!radv_ps5_direct_cover(pool, recovery_ns, bytes + RADV_PS5_PAGE_RESERVE, 8)) {
++         plan = planned_fit >= bytes ? 1 : 2;
++         size = plan == 1 ? 0 : bytes - planned_fit;
++      }
++   }
++#endif
+    while (size && done < bytes && count < RADV_PS5_LARGE_BLOCKS) {
+       const uint64_t left = bytes - done;
+       int64_t start = -1, physical = -1;
+@@ -538,6 +589,10 @@
+       blocks[count++] = (struct radv_ps5_block){.physical = physical, .end = done + size};
+       done += size;
+       size = bytes - done;
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++      if (plan == 2)
++         size -= planned_fit;
++#endif
+    }
+    /* Granules already guarantee VA alignment. Keep the contiguous and
+     * whole-granule fast paths above. On private buffers, a physical
+@@ -555,7 +610,10 @@
+    const bool split_start = private_pages && !prefix && (alignment == RADV_PS5_LARGE_BYTES || require_direct);
+    uint64_t first_align = 0;
+    struct radv_ps5_extent_cursor cursor = {0};
+-   const uint64_t recovery_ns = radv_ps5_now_ns();
++   if (plan == 1 || plan == 2) {
++      flex_checked = true;
++      flex_fit = planned_fit;
++   }
+    if (!require_direct && !map_failed && tail && (alignment != RADV_PS5_LARGE_BYTES || tail <= RADV_PS5_LARGE_BYTES)) {
+       flex_checked = true;
+       flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+@@ -621,6 +679,16 @@
+          if (last_rc || largest < RADV_PS5_PAGE_BYTES || (!done && physical_align == alignment && largest >= bytes))
+             break;
+          size = (largest < tail ? largest : tail) / RADV_PS5_PAGE_BYTES * RADV_PS5_PAGE_BYTES;
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++         /* The final direct extent can be much larger than the shortfall.
++          * Retain the remainder in the shared pool. If the fit shrank,
++          * the normal flex attempt updates the bound before we get here. */
++         if (private_pages && !require_direct && flex_checked && flex_fit && flex_fit < tail) {
++            const uint64_t rounded = flex_fit / RADV_PS5_PAGE_BYTES * RADV_PS5_PAGE_BYTES;
++            if (size > tail - rounded)
++               size = tail - rounded;
++         }
++#endif
+          if (count == capacity) {
+             const uint32_t next = capacity < RADV_PS5_MAX_BLOCKS / 4 ? capacity * 4 : RADV_PS5_MAX_BLOCKS;
+             struct radv_ps5_block *grown = malloc((next + 1) * sizeof(*grown));
+@@ -665,13 +733,15 @@
+       if (!require_direct && !map_failed && !flexible && tail && (done > prefix || !flex_checked) &&
+           (!private_pages || !flex_checked || tail <= flex_fit))
+          flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+-      if ((cursor.native || (split_start && first_align)) && (!tail || flexible))
+-         headroom_failed = !radv_ps5_page_headroom(pool, recovery_ns);
+ #else
+       if (!require_direct && !map_failed && done > prefix && tail)
+          flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+ #endif
+    }
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++   if ((plan == 1 || plan == 2 || cursor.native || (split_start && first_align)) && (!tail || flexible))
++      headroom_failed = !radv_ps5_page_headroom(pool, recovery_ns);
++#endif
+    const uint64_t small = done - prefix;
+    if (flexible) {
+       blocks[count++] = (struct radv_ps5_block){.physical = -1, .end = done + tail};
+@@ -687,15 +757,17 @@
+       }
+    }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-   if (split_start || cursor.native || cursor.skipped) {
++   if (plan || split_start || cursor.native || cursor.skipped) {
+       static unsigned reports[2];
+       const unsigned failed = done != bytes || blocks == prefix_blocks || headroom_failed;
+       if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) < 32 &&
+           __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) < 32)
+          fprintf(stderr, "radv/ps5: page_tail bytes=%" PRIu64 " blocks=%u page_level=%u skipped=%u"
+-                         " reserve_failed=%u failed=%u rc=%#x us=%" PRIu64 " first_align=%" PRIu64 "\n",
++                         " reserve_failed=%u failed=%u rc=%#x us=%" PRIu64 " first_align=%" PRIu64
++                         " plan=%u fit=%" PRIu64 " direct=%" PRIu64 " flex=%" PRIu64 " reserve_need=%" PRIu64 "\n",
+                  bytes, count, (unsigned)cursor.native, cursor.skipped, (unsigned)headroom_failed, failed, (unsigned)last_rc,
+-                 (radv_ps5_now_ns() - recovery_ns) / 1000, prefix ? alignment : first_align);
++                 (radv_ps5_now_ns() - recovery_ns) / 1000, prefix ? alignment : first_align, plan, planned_fit,
++                 bytes - tail, flexible ? tail : 0, (uint64_t)RADV_PS5_PAGE_RESERVE);
+    }
+    if (headroom_failed || done != bytes || blocks == prefix_blocks) {
+ #else
+@@ -704,9 +776,9 @@
+       if (bytes >= (UINT64_C(1) << 20))
+          fprintf(stderr, "radv/ps5: split refused bytes=%" PRIu64 " direct=%" PRIu64
+                          " blocks=%u map_failed=%d align=%" PRIu64 " first=%zu rc=%#x metadata=%d small=%" PRIu64
+-                         " timeout=%d capacity=%u require_direct=%u\n",
++                         " timeout=%d capacity=%u require_direct=%u flex=%" PRIu64 "\n",
+                  bytes, bytes - tail, count, map_failed, alignment, first_extent, (unsigned)last_rc, metadata_failed,
+-                 small, timed_out, capacity, (unsigned)require_direct);
++                 small, timed_out, capacity, (unsigned)require_direct, flexible ? tail : 0);
+       if (radv_ps5_blocks_give(base, blocks, count))
+          radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       if (blocks != prefix_blocks)

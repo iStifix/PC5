@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise private layout admission and R88/R89/R93/R95 fragmented PS5 allocations."""
+"""Exercise private layout admission and fragmented allocations through R101."""
 import os
 from pathlib import Path
 import shlex
@@ -29,7 +29,17 @@ def main():
         subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
                         "-UNDEBUG", "-I", ps5, "-I", folder, Path(__file__).with_suffix(".c"), "-o", folder / "test"],
                        check=True, timeout=30)
-        subprocess.run([folder / "test"], check=True, timeout=15)
+        result = subprocess.run([folder / "test"], stderr=subprocess.PIPE, text=True, timeout=15)
+        if result.returncode:
+            sys.exit(result.stderr or f"page extent test exited with {result.returncode}")
+        tails = [line for line in result.stderr.splitlines() if "page_tail bytes=8388608 " in line]
+        assert any("reserve_failed=1 failed=1 rc=0x8002000c" in line and
+                   "direct=1015808 flex=7372800 reserve_need=524288" in line for line in tails)
+        assert any("reserve_failed=0 failed=0" in line and
+                   "plan=1 fit=8388608 direct=0 flex=8388608 reserve_need=524288" in line for line in tails)
+        for failed in (0, 1):
+            assert any(f"reserve_failed={failed} failed={failed}" in line and
+                       "plan=2 fit=7503872 direct=884736 flex=7503872 reserve_need=524288" in line for line in tails)
 
 
 if __name__ == "__main__":

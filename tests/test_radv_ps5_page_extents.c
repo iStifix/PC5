@@ -45,6 +45,8 @@ static unsigned count, released, unmapped, queries, page_calls, timed, flex_call
 static unsigned aligned, first_pages, extra_pages, gaps, deny_map, move_map, no_gpu, forced;
 static unsigned first_alignment, short_attempts, first_pages_r89, reject_after;
 static unsigned flex_queries, split_r93, flex_pressure;
+static unsigned fail_probe, replay_r101, large_prefix;
+static size_t consume_after_probe;
 static int32_t reject_status;
 static size_t flex_free, mapped, flex_len;
 static uintptr_t flex_va;
@@ -57,6 +59,7 @@ static int64_t physical(unsigned index)
 {
     /* Every extent starts between 2 MiB boundaries. The end cannot
      * extend to the next boundary except for the single-span case. */
+    if (large_prefix && !index) return 2 * MiB;
     if (requested_mib == 8 || requested_mib == 16)
         return 2 * MiB + PS5_KERNEL_DIRECT_ALIGNMENT + 16 * MiB * index + (index >= aligned ? PAGE : 0);
     if (index == 0) return 2 * MiB;
@@ -64,6 +67,7 @@ static int64_t physical(unsigned index)
 }
 static size_t length(unsigned index)
 {
+    if (large_prefix) return (index ? first_pages_r89 - 128 : 128) * PAGE;
     if (requested_mib == 8) return (index ? 1 : first_pages_r89) * PAGE;
     if (requested_mib == 16) return (index < 23 ? 26 : index < 32 ? 25 : 1) * PAGE;
     return (index < first_pages - aligned ? 2 : 1) * PAGE;
@@ -73,6 +77,21 @@ static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t ali
 {
     ++queries;
     assert(lo >= 0 && hi <= sceKernelGetDirectMemorySize() && hi > lo);
+    if (large_prefix && !count && alignment == 2 * MiB) {
+        *at = physical(0);
+        *bytes = length(0);
+        return 0;
+    }
+    /* No manufactured reserve. The unused suffix of the first extent
+     * remains available to a 16 KiB headroom probe. */
+    if (replay_r101 && count && alignment == PAGE && pieces[count-1].len < length(count-1)) {
+        const int64_t start = physical(count-1) + (int64_t)pieces[count-1].len;
+        if (start >= lo && physical(count-1) + (int64_t)length(count-1) <= hi) {
+            *at = start;
+            *bytes = length(count-1) - pieces[count-1].len;
+            return 0;
+        }
+    }
     if ((requested_mib == 8 || requested_mib == 16) && alignment == 2 * MiB) return NO_MEMORY;
     if (alignment == 2 * MiB && (!count ? forced : 1)) return NO_MEMORY;
     if (count >= aligned && alignment > PAGE) return NO_MEMORY;
@@ -101,7 +120,7 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes, s
         }
         if (!count) first_alignment = alignment;
     } else if (requested_mib == 8 || requested_mib == 16) {
-        if (alignment == 2 * MiB) return NO_MEMORY;
+        if (alignment == 2 * MiB && (!large_prefix || count)) return NO_MEMORY;
         if (alignment == PS5_KERNEL_DIRECT_ALIGNMENT && count == reject_after && reject_status) {
             ++short_attempts;
             return reject_status;
@@ -140,6 +159,8 @@ static int sceKernelReleaseDirectMemory(int64_t pa, size_t bytes)
 static int sceKernelAvailableFlexibleMemorySize(size_t *avail)
 {
     ++flex_queries;
+    if (fail_probe && flex_queries == 1) return -1;
+    if (consume_after_probe && flex_queries == 2) flex_free -= consume_after_probe;
     *avail = flex_pressure && flex_va ? 96 * MiB - PAGE : flex_free;
     return 0;
 }
@@ -294,6 +315,9 @@ static void r93(unsigned available_pages, unsigned runs, unsigned before_failure
     first_pages = available_pages;
     extra_pages = 0;
     split_r93 = 1;
+    /* A failed advisory probe cannot disable the original direct-first
+     * search. Repeat all R93 fallback scenarios with that failure. */
+    fail_probe = 1;
     reject_after = before_failure;
     count = released = unmapped = queries = page_calls = gaps = flex_calls = 0;
     short_attempts = first_alignment = flex_queries = 0;
@@ -319,7 +343,7 @@ static void r93(unsigned available_pages, unsigned runs, unsigned before_failure
     assert(!va_busy && !flex_va && radv_ps5_flex_bytes == prior_flex && flex_free == free_flex);
     assert(count == released && unmapped == count);
     radv_ps5_flex_bytes = 0;
-    split_r93 = no_gpu = flex_pressure = timed = 0;
+    split_r93 = no_gpu = flex_pressure = timed = fail_probe = 0;
 }
 
 static void test_r93_flex(void)
@@ -328,20 +352,20 @@ static void test_r93_flex(void)
     /* A transition before any data was mapped can use flexible memory
      * directly. This leaves all 830 direct pages available for the CPU. */
     r93(830, 661, 0, 192 * MiB, 0, 32 * MiB, true);
-    assert(!count && !mapped && !page_calls && flex_queries == 2);
+    assert(!count && !mapped && !page_calls && flex_queries == 3);
     r93(830, 661, 7, 192 * MiB, 0, 32 * MiB - 14 * PAGE, true);
-    assert(count == 7 && !page_calls && flex_queries == 2);
+    assert(count == 7 && !page_calls && flex_queries == 3);
     r93(830, 661, 661, 192 * MiB, 0, 31 * MiB, true);
-    assert(count == 32 && !page_calls && flex_queries == 2);
+    assert(count == 32 && !page_calls && flex_queries == 3);
 
     /* Only recheck a rejected size once enough direct backing exists.
      * Exercise the kernel reserve and the independent per-driver cap. */
     r93(830, 661, 0, 96 * MiB + observed, 0, observed, true);
-    assert(count == 423 && page_calls == count && flex_queries == 3);
+    assert(count == 423 && page_calls == count && flex_queries == 4);
     r93(830, 661, 0, 192 * MiB, 128 * MiB - observed, observed, true);
-    assert(count == 423 && page_calls == count && flex_queries == 2);
+    assert(count == 423 && page_calls == count && flex_queries == 3);
     r93(830, 661, 0, 96 * MiB, 0, 0, false);
-    assert(mapped == 13598720 && count == 661 && !flex_calls && flex_queries == 1);
+    assert(mapped == 13598720 && count == 661 && !flex_calls && flex_queries == 2);
     r93(830, 661, 0, 192 * MiB, 128 * MiB, 0, false);
     assert(count == 661 && !flex_calls && !flex_queries);
     r93(32, 32, 0, 128 * MiB, 0, 32 * MiB, true);
@@ -352,10 +376,10 @@ static void test_r93_flex(void)
     assert(count == 661 && flex_calls == 2);
     flex_pressure = 1;
     r93(830, 661, 0, 192 * MiB, 0, 0, false);
-    assert(count == 661 && flex_calls == 2 && flex_queries == 4);
+    assert(count == 661 && flex_calls == 2 && flex_queries == 5);
     timed = 192;
     r93(830, 661, 0, 96 * MiB + observed, 0, 0, false);
-    assert(count == 192 && !flex_calls && flex_queries == 1);
+    assert(count == 192 && !flex_calls && flex_queries == 2);
     puts("RADV R93: native allocation refusal, adaptive flexible suffix, quota, pressure and rollback passed");
 }
 
@@ -371,7 +395,8 @@ static void r95(bool require_direct, unsigned tail_pages, bool success)
     extra_pages = tail_pages;
     count = released = unmapped = queries = page_calls = gaps = flex_calls = flex_queries = 0;
     mapped = 0;
-    flex_free = 192 * MiB;
+    const size_t initial = require_direct ? 192 * MiB : 96 * MiB + suffix;
+    flex_free = initial;
     reject_status = 0;
     const unsigned flags = 0x644 | (require_direct ? RADEON_FLAG_PS5_REQUIRE_DIRECT : 0);
     assert(radv_ps5_memory_alloc_split(16 * MiB, 2 * MiB, radv_ps5_private_page_layout(flags),
@@ -399,11 +424,94 @@ static void r95(bool require_direct, unsigned tail_pages, bool success)
         free(mem.blocks);
     } else assert(!mem.cpu && !mem.blocks && !mem.block_count);
     assert(count == released && count == unmapped && !va_busy);
-    assert(!flex_va && !radv_ps5_flex_bytes && flex_free == 192 * MiB);
+    assert(!flex_va && !radv_ps5_flex_bytes && flex_free == initial);
+}
+
+/* R101 assembled 1,015,808 direct bytes plus a 7,372,800-byte suffix,
+ * then lost the 32-page headroom test. Reproduce that failed transaction
+ * and the full and mixed plans on the same physical interval layout. */
+static void r101(unsigned first, unsigned extra, size_t slack, size_t prior,
+                 unsigned direct, bool require_direct, bool success)
+{
+    struct radv_ps5_memory mem = {0};
+    replay_r101 = 1;
+    requested_mib = 8;
+    first_pages_r89 = first;
+    aligned = large_prefix ? 2 : 1;
+    extra_pages = extra;
+    count = released = unmapped = queries = page_calls = gaps = flex_calls = flex_queries = 0;
+    reject_status = 0;
+    mapped = 0;
+    flex_free = 96 * MiB + slack;
+    radv_ps5_flex_bytes = prior;
+    const unsigned flags = 0x643 | (require_direct ? RADEON_FLAG_PS5_REQUIRE_DIRECT : 0);
+    assert(radv_ps5_memory_alloc_split(8 * MiB, 2 * MiB, radv_ps5_private_page_layout(flags),
+                                      require_direct, &mem) == success);
+    assert(mapped == direct * PAGE);
+    if (require_direct) assert(!flex_queries && !flex_calls && !flex_va);
+    if (success) {
+        assert(mem.bytes == 8 * MiB && mem.physical < 0 && mem.blocks && mem.granules == 4);
+        assert(mem.block_count == count + !!flex_va && mem.blocks[mem.block_count-1].end == mem.bytes);
+        assert(mem.bytes == mapped + radv_ps5_flex_bytes - prior);
+        assert((first + extra) * PAGE - mapped >= 32 * PAGE);
+        assert(flex_free >= 96 * MiB && radv_ps5_flex_bytes <= 128 * MiB);
+        if (flex_va) {
+            assert(flex_calls == 1 && flex_va == RADV_PS5_REGION_BASE + mapped);
+            assert(mem.blocks[count].physical == -1 && flex_len == mem.bytes - mapped);
+        }
+        if (count) assert(mem.blocks[count-1].end == mapped);
+        assert(radv_ps5_blocks_give(mem.cpu, mem.blocks, mem.block_count));
+        radv_ps5_granules_give(&radv_ps5_region, mem.granule, mem.granules);
+        free(mem.blocks);
+    } else assert(!mem.cpu && !mem.blocks && !mem.block_count);
+    assert(!va_busy && !flex_va && radv_ps5_flex_bytes == prior);
+    assert(flex_free + consume_after_probe == 96 * MiB + slack && count == released && count == unmapped);
+    assert(flex_queries <= 5 && queries < 110);
+    replay_r101 = fail_probe = consume_after_probe = large_prefix = no_gpu = flex_pressure = 0;
+    radv_ps5_flex_bytes = 0;
+}
+
+static void test_flex_plan(void)
+{
+    fail_probe = 1;
+    r101(62, 24, 8 * MiB, 0, 62, false, false);
+    assert(count == 1 && mapped == 1015808 && flex_calls == 1 && flex_len == 7372800);
+    /* If only the exact original suffix fits, a plan cannot manufacture
+     * extra bytes. A retry needs eight more direct pages or flexible space. */
+    r101(62, 24, 450 * PAGE, 0, 62, false, false);
+    r101(62, 32, 450 * PAGE, 0, 62, false, true);
+    r101(62, 24, 8 * MiB, 0, 0, false, true);
+    assert(!count && flex_len == 8 * MiB && flex_queries == 3);
+    r101(62, 24, 458 * PAGE + PAGE - 1, 0, 54, false, true);
+    assert(count == 1 && flex_len == 458 * PAGE);
+    r101(62, 24, 200 * MiB, 128 * MiB - 458 * PAGE, 54, false, true);
+    r101(62, 23, 458 * PAGE, 0, 54, false, false);
+    assert(count == 1 && flex_calls == 1);
+    consume_after_probe = 54 * PAGE;
+    r101(62, 24, 8 * MiB, 0, 54, false, true);
+    no_gpu = 1;
+    r101(62, 24, 8 * MiB, 0, 86, false, false);
+    flex_pressure = 1;
+    r101(62, 24, 8 * MiB, 0, 86, false, false);
+    r101(62, 24, 8 * MiB, 0, 86, true, false);
+    r101(544, 0, 8 * MiB, 0, 512, false, true);
+    assert(!flex_calls && count == 1);
+    large_prefix = 1;
+    r101(223, 0, 5 * MiB + PAGE, 0, 191, false, true);
+    assert(flex_len == 5 * MiB + PAGE);
+    flex_free = SIZE_MAX;
+    assert(!radv_ps5_flex_capacity());
+    flex_free = 96 * MiB + PAGE - 1;
+    assert(!radv_ps5_flex_capacity());
+    flex_free = 96 * MiB + 2 * PAGE - 1;
+    assert(radv_ps5_flex_capacity() == PAGE);
+    puts("RADV R101 reserve rejection, exact mixed prefix, full flex, direct-only, quotas and rollback passed");
 }
 
 int main(void)
 {
+    test_flex_plan();
+    requested_mib = 32;
     run(1375, 1038, 673+32, 86, true);
     assert(page_calls == 673 && queries < 500);
     run(1260, 988, 788+32, 86, true);
