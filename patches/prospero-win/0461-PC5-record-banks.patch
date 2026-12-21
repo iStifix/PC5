@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 03:15:00 +0700
+Subject: [PATCH] PC5: grow swap metadata by demand outside fault handling
+
+Keep dense base IDs, the old working capacity and stable pointers while
+a writer runs without the VM lock. Add bounded nonmoving banks, never a
+realloc of live records. Check flexible headroom on both sides of mmap.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -11,7 +11,9 @@
+     PC5_STORE_CELL = 256, PC5_STORE_CELLS = (4 << 20) / PC5_STORE_CELL,
+     PC5_STORE_DISK_BASE = 262144, PC5_STORE_DISK = 2097152,
+     PC5_STORE_RECORDS = PC5_STORE_CELLS + PC5_STORE_DISK_BASE,
+-    PC5_STORE_BUCKETS = 32768, PC5_STORE_DEPTH = 32,
++    PC5_STORE_MAX_RECORDS = PC5_STORE_CELLS + PC5_STORE_DISK,
++    PC5_STORE_BANK = 16384, PC5_STORE_BANKS = (PC5_STORE_MAX_RECORDS - PC5_STORE_RECORDS) / PC5_STORE_BANK,
++    PC5_STORE_BUCKETS = 1u << 18, PC5_STORE_DEPTH = 32,
+     PC5_STORE_BUSY = 65534, PC5_STORE_HELD = 65535,
+     PC5_KIND_CLOSED = 0, PC5_KIND_RW = 1
+ };
+@@ -249,6 +251,8 @@
+ 
+ static struct {
+     struct pc5_page_record records[PC5_STORE_RECORDS];
++    struct pc5_page_record *banks[PC5_STORE_BANKS];
++    unsigned bank_count;
+     uint32_t bucket[PC5_STORE_BUCKETS];
+     uint32_t records_free, records_high, pending;
+     struct pc5_store_list ram;
+@@ -261,6 +265,24 @@
+     unsigned char decoded[PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+ } pc5_store;
+ 
++_Static_assert(PC5_STORE_RECORDS + PC5_STORE_BANKS * PC5_STORE_BANK == PC5_STORE_MAX_RECORDS,
++               "whole record banks");
++_Static_assert(PC5_STORE_BUCKETS == (UINT64_C(1) << (64 - 46)), "bucket shift");
++
++static inline unsigned pc5_capacity(void)
++{
++    return PC5_STORE_RECORDS + pc5_store.bank_count * PC5_STORE_BANK;
++}
++
++/* All IDs in buckets and the free chain are nonzero and have a
++ * published bank. The original working set needs no pointer load. */
++static inline struct pc5_page_record *pc5_record(uint32_t id)
++{
++    if (id <= PC5_STORE_RECORDS) return &pc5_store.records[id - 1];
++    unsigned n = id - PC5_STORE_RECORDS - 1;
++    return &pc5_store.banks[n / PC5_STORE_BANK][n % PC5_STORE_BANK];
++}
++
+ static uint32_t pc5_store_take(struct pc5_store_list *list, uint32_t *next, unsigned capacity)
+ {
+     uint32_t id = list->head;
+@@ -285,10 +307,12 @@
+     uint64_t key = addr / PC5_CODEC_BYTES;
+     key ^= key >> 17;
+     key *= UINT64_C(0x9e3779b97f4a7c15);
+-    uint32_t *link = &pc5_store.bucket[key >> 49];
++    uint32_t *link = &pc5_store.bucket[key >> 46];
+     for (unsigned i = 0; i < PC5_STORE_DEPTH; ++i) {
+-        if (!*link || pc5_store.records[*link - 1].addr == addr) return link;
+-        link = &pc5_store.records[*link - 1].next;
++        if (!*link) return link;
++        struct pc5_page_record *r = pc5_record(*link);
++        if (r->addr == addr) return link;
++        link = &r->next;
+     }
+     return NULL;
+ }
+@@ -296,16 +320,16 @@
+ static unsigned char *pc5_store_begin(uintptr_t addr, unsigned kind)
+ {
+     if (kind > PC5_KIND_RW || !addr || (addr & (PC5_CODEC_BYTES - 1)) || addr > UINTPTR_MAX - PC5_CODEC_BYTES ||
+-        pc5_store.pending || pc5_store.active == PC5_STORE_RECORDS) return NULL;
++        pc5_store.pending || pc5_store.active >= pc5_capacity()) return NULL;
+     uint32_t *link = pc5_store_find(addr);
+     if (!link || *link) return NULL;
+     /* Reserve enough room even if the page is incompressible. */
+     uint32_t slot = pc5_disk_take(&pc5_store.disk);
+     if (!slot) return NULL;
+     uint32_t id = pc5_store.records_free;
+-    if (id) pc5_store.records_free = pc5_store.records[id - 1].next;
++    if (id) pc5_store.records_free = pc5_record(id)->next;
+     else id = ++pc5_store.records_high;
+-    struct pc5_page_record *r = &pc5_store.records[id - 1];
++    struct pc5_page_record *r = pc5_record(id);
+     r->addr = addr;
+     r->kind = (unsigned char)kind;
+     r->first = slot;
+@@ -329,15 +353,15 @@
+ static void pc5_store_unlink(uint32_t *link)
+ {
+     uint32_t id = *link;
+-    if (pc5_fault_payload.addr == pc5_store.records[id - 1].addr) {
++    if (pc5_fault_payload.addr == pc5_record(id)->addr) {
+         pc5_fault_payload.id = 0;
+         pc5_fault_payload.addr = 0;
+     }
+-    *link = pc5_store.records[id - 1].next;
+-    pc5_store.records[id - 1].next = pc5_store.records_free;
++    *link = pc5_record(id)->next;
++    pc5_record(id)->next = pc5_store.records_free;
+     pc5_store.records_free = id;
+     if (pc5_store.pending == id) pc5_store.pending = 0;
+-    if (pc5_store.records[id - 1].kind == PC5_KIND_CLOSED) --pc5_store.closed;
++    if (pc5_record(id)->kind == PC5_KIND_CLOSED) --pc5_store.closed;
+     --pc5_store.active;
+ }
+ 
+@@ -347,7 +371,7 @@
+ {
+     uint32_t *link = pc5_store_find(addr);
+     if (!link || !*link || *link != pc5_store.pending) return;
+-    struct pc5_page_record *r = &pc5_store.records[*link - 1];
++    struct pc5_page_record *r = pc5_record(*link);
+     if (r->length != PC5_STORE_BUSY) return;
+     pc5_disk_put(&pc5_store.disk, r->first);
+     pc5_store_unlink(link);
+@@ -392,7 +416,7 @@
+ static void pc5_store_finish(uintptr_t addr, const unsigned char *captured)
+ {
+     if (!pc5_store.pending) return;
+-    struct pc5_page_record *r = &pc5_store.records[pc5_store.pending - 1];
++    struct pc5_page_record *r = pc5_record(pc5_store.pending);
+     if (r->addr != addr) return;
+     if (r->length == PC5_STORE_BUSY) {
+         if (pc5_store_is_zero(captured)) {
+@@ -451,7 +475,7 @@
+     if (pc5_fault_payload.addr && pc5_fault_payload.addr != addr) pc5_fault_payload.addr = 0;
+     uint32_t *link = pc5_store_find(addr);
+     if (!link || !*link) return NULL;
+-    const struct pc5_page_record *r = &pc5_store.records[*link - 1];
++    const struct pc5_page_record *r = pc5_record(*link);
+     uint32_t id = r->first;
+     if (retry && pc5_fault_payload.addr == addr) {
+         if (retry != *link || r->kind != PC5_KIND_RW || pc5_fault_payload.first != id ||
+@@ -491,7 +515,7 @@
+ {
+     uint32_t *link = pc5_store_find(addr);
+     if (!link || !*link) return;
+-    struct pc5_page_record *r = &pc5_store.records[*link - 1];
++    struct pc5_page_record *r = pc5_record(*link);
+     uint32_t id = r->first;
+     if (r->length == PC5_STORE_BUSY) return;
+     if (!id) {
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -363,13 +363,60 @@
+     __atomic_store_n(&pc5_batch_cost.disk_holes, high - pc5_store.disk.used, __ATOMIC_RELAXED);
+ }
+ 
++#if defined(__PROSPERO__) || defined(PC5_TEST_RECORD_BANKS)
++#include <sys/mman.h>
++extern int sceKernelAvailableFlexibleMemorySize(size_t *);
++extern int sceKernelMunmap(void *, size_t);
++
++/* virtual_mutex owns the free list and publication. Only an ordinary
++ * batch may provision another bank. Mandatory faults, held writes and
++ * closed captures never enter the native mapper. Banks live until exit
++ * because all generations of the free list can reference the same bank. */
++static void __attribute__((cold, noinline)) pc5_provision_records(void)
++{
++    const size_t bytes = PC5_STORE_BANK * sizeof(struct pc5_page_record);
++    const size_t floor = 96u << 20;
++    static uint64_t next;
++    size_t available;
++    int saved = errno;
++    uint64_t now = pc5_io_stamp();
++    if (!now || now < next) goto done;
++    next = now + UINT64_C(250000000);
++    if (sceKernelAvailableFlexibleMemorySize(&available) || available < floor + bytes) goto done;
++    void *bank = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (bank == MAP_FAILED) goto done;
++    if (!bank) {
++        (void)sceKernelMunmap(bank, bytes);
++        goto done;
++    }
++    if ((sceKernelAvailableFlexibleMemorySize(&available) || available < floor) &&
++        !sceKernelMunmap(bank, bytes)) goto done;
++    /* If the kernel refused to unmap, retain and use the valid mapping. */
++    pc5_store.banks[pc5_store.bank_count++] = bank;
++    next = 0;
++done:
++    errno = saved;
++}
++
++static inline void pc5_prepare_records(void)
++{
++    if (pc5_store.active >= pc5_capacity() - PC5_STORE_BANK / 2 &&
++        pc5_store.bank_count < PC5_STORE_BANKS && pc5_batch.active &&
++        !fault_recycling && !pc5_batch.writing)
++        pc5_provision_records();
++}
++#endif
++
+ static int pc5_save_private(void *addr, unsigned kind)
+ {
+     int saved = errno;
+     if (pc5_batch.failed || (pc5_batch.active && kind != PC5_KIND_RW)) return -1;
++#if defined(__PROSPERO__) || defined(PC5_TEST_RECORD_BANKS)
++    pc5_prepare_records();
++#endif
+     unsigned char *buf = pc5_store_begin((uintptr_t)addr, kind);
+     if (!buf) return -1;
+-    unsigned slot = pc5_store.records[pc5_store.pending - 1].first - 1;
++    unsigned slot = pc5_record(pc5_store.pending)->first - 1;
+     pc5_invalidate_read(slot);
+     if (pc5_batch.active) {
+         /* Anchor at the first actual slot, including partial file tails.
+@@ -432,7 +479,7 @@
+     if (pc5_batch.mask || pc5_window.valid) {
+         uint32_t *link = pc5_store_find(addr);
+         if (link && *link) {
+-            const struct pc5_page_record *r = &pc5_store.records[*link - 1];
++            const struct pc5_page_record *r = pc5_record(*link);
+             if (r->length == PC5_CODEC_BYTES) pc5_invalidate_read(r->first - 1);
+             unsigned i = r->first - 1 - pc5_batch.base;
+             if (r->length == PC5_CODEC_BYTES && i < PC5_BATCH_PAGES) {
+@@ -529,7 +576,7 @@
+ 
+ static int pc5_restore_private(uint32_t id)
+ {
+-    const struct pc5_page_record *r = &pc5_store.records[id - 1];
++    const struct pc5_page_record *r = pc5_record(id);
+     uintptr_t addr = r->addr;
+     unsigned kind = r->kind;
+     const unsigned char *buf = pc5_store_load(addr);
+@@ -558,7 +605,7 @@
+ static int pc5_visit_rw(uintptr_t addr, int restore)
+ {
+     uint32_t *link = pc5_store_find(addr);
+-    const struct pc5_page_record *r = link && *link ? &pc5_store.records[*link - 1] : NULL;
++    const struct pc5_page_record *r = link && *link ? pc5_record(*link) : NULL;
+     if (!r || r->kind != PC5_KIND_RW || r->length == PC5_STORE_BUSY) {
+         pc5_fault_payload.id = 0;
+         return -1;
+@@ -583,7 +630,7 @@
+ 
+ static int pc5_visit_closed(uint32_t id, int op)
+ {
+-    const struct pc5_page_record *r = &pc5_store.records[id - 1];
++    const struct pc5_page_record *r = pc5_record(id);
+     if (op == 3) return 1;
+     if (op == 4) return r->kind == PC5_KIND_RW;
+     if (op == 2) {
+@@ -621,9 +668,9 @@
+     } else {
+         for (unsigned i = 0; !rc && i < PC5_STORE_BUCKETS; ++i) {
+             for (uint32_t id = pc5_store.bucket[i]; id;) {
+-                uintptr_t at = pc5_store.records[id - 1].addr;
++                uintptr_t at = pc5_record(id)->addr;
+                 uint32_t current = id;
+-                id = pc5_store.records[id - 1].next;
++                id = pc5_record(id)->next;
+                 if (at >= first && at < end && (rc = pc5_visit_closed(current, op))) break;
+             }
+         }

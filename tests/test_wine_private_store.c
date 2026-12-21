@@ -302,7 +302,7 @@ static void large_range(void)
     save(4);
     save(6);
     save(7);
-    assert(address[6] - address[0] > LEN * PC5_STORE_BUCKETS);
+    assert(address[6] - address[0] > (uintptr_t)LEN * PC5_STORE_BUCKETS);
     assert(visit(address[1], address[6] - address[1], 0) == 1);
     uint64_t reads = private_reads;
     assert(!visit(address[1], address[6] - address[1], 2));
@@ -1235,7 +1235,7 @@ int main(void)
     int n = snprintf(name, sizeof(name), "%s/pages", directory);
     assert(n > 0 && (size_t)n < sizeof(name));
     for (unsigned i = 0; i < N; ++i) {
-        address[i] = UINT64_C(0x230000000) + i * LEN + (i >= 6 ? UINT64_C(0x40000000) : 0);
+        address[i] = UINT64_C(0x230000000) + i * LEN + (i >= 6 ? UINT64_C(0x140000000) : 0);
         if (i >= 3) for (unsigned j = 0; j < LEN; ++j) source[i][j] = (unsigned char)(j * 29 + i);
     }
     ranges();

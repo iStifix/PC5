@@ -197,10 +197,10 @@ static void collision(void)
     unsigned bucket_ids[PC5_STORE_DEPTH];
     static const unsigned char zero[PAGE_BYTES];
     unsigned n = 0;
-    for (unsigned i = 0; i < 2000000; ++i) {
+    for (unsigned i = 0; i < PC5_STORE_BUCKETS * 64u; ++i) {
         uint64_t key = va(i) / PAGE_BYTES;
         key ^= key >> 17;
-        if ((key * UINT64_C(0x9e3779b97f4a7c15)) >> 49) continue;
+        if ((key * UINT64_C(0x9e3779b97f4a7c15)) >> 46) continue;
         if (n == PC5_STORE_DEPTH) {
             assert(!pc5_store_begin(va(i)));
             pc5_store_drop(va(bucket_ids[7]));
