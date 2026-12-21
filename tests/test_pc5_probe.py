@@ -308,6 +308,17 @@ class Probe(unittest.TestCase):
         self.assertEqual((report["recovery"][0]["valid"], report["recovery"][0]["checks"]), (1, 2))
         self.assertEqual(report["recovery"][0]["limit_us"], 192000)
 
+    def test_residency(self):
+        r = summarize(
+            "wine-ps5: residency direct_kib=1024 heap_kib=256 owned_kib=1280 saved_pages=256 "
+            "disk_pages=128 zero_pages=120 packed_pages=8 net_kib=-9120",
+            "radv/ps5: bo_usage ns=45252 driver=4294967296 direct=4294967296 flex=0 live_direct_only=2147483648 "
+            "live_window=268435456 live_other=1879048192 retained=0",
+            "wine-ps5: first_touch single=130 stream=42 demand_kib=12000 filled_kib=40000 issued_kib=160000")
+        self.assertEqual(r["last"]["residency"]["net_kib"], -9120)
+        self.assertEqual(r["last"]["bo_usage"]["driver"], 1 << 32)
+        self.assertEqual(r["last"]["first_touch"]["stream"], 42)
+
     def test_mixed_reserve(self):
         report = summarize(
             "radv/ps5: host_heap mapped_kib=524288 upload_retired_kib=1024 gs_retired_kib=65536 "
@@ -321,7 +332,8 @@ class Probe(unittest.TestCase):
             "wine-ps5: UMA placement bytes=8388608 direct=1540096 type=3",
             "wine-ps5: UMA recover bytes=1540096 before=1409024 clean=0 private=2097152 hot=0 "
             "after=2473984 largest=753664 scanned=1679 retry=1 us=43384 checks=2 valid=1 dips=1 "
-            "stop=0 peak=2473984 goal=3637248 cpu_zero=212992 cpu_restore=81 exchange_pages=80")
+            "stop=0 peak=2473984 goal=3637248 cpu_zero=212992 cpu_restore=81 exchange_pages=80 joined_us=122000")
+        self.assertEqual(report["recovery"][0]["joined_us"], 122000)
         self.assertEqual(report["page_tails"][0]["reserve_need"], 524288)
         self.assertEqual(report["page_tails"][0]["reprobes"], 8)
         self.assertEqual(report["refused"][0]["stage"], 6)

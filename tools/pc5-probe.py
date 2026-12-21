@@ -41,6 +41,12 @@ COUNTERS = {
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
 GAUGES = {
+    "bo_usage": ("ns", "driver", "direct", "flex", "live_direct_only", "live_window", "live_other", "retained"),
+    "first_touch": ("single", "stream", "demand_kib", "filled_kib", "issued_kib"),
+    "residency": ("direct_kib", "file_kib", "inflight_kib", "heap_kib", "heap_index_kib",
+                  "heap_spill_kib", "reserve_kib", "pending_kib", "owned_kib", "saved_pages",
+                  "disk_pages", "packed_pages", "zero_pages", "staged_pages", "held_pages",
+                  "cells_kib", "store_kib", "relief_kib", "net_kib"),
     "scratch": ("growth", "available", "returned", "count"),
     "pace": ("slices",),
     "UMA demand": ("small_kib", "burst_kib", "clean_kib", "checks"),
@@ -68,8 +74,8 @@ GAUGES = {
                 "unlocked_pages", "unlocked_retired", "batch_split", "disk_high", "disk_holes"),
     "cache": ("resident_kib", "worst_us"),
 }
-MESSAGE = re.compile(rb"(?:radv/ps5: (hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
-                     rb"|wine-ps5: (fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+MESSAGE = re.compile(rb"(?:radv/ps5: (bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
+                     rb"|wine-ps5: (residency|first_touch|fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -490,7 +496,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 entry = dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys})
                 if tag == "UMA recover":
                     entry.update({k: data[k] for k in ("checks", "valid", "extensions", "wide", "limit_us", "dips",
-                                                        "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages")
+                                                        "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages", "joined_us")
                                   if k in data})
                 if tag in ("page_tail", "split refused"):
                     entry.update({k: data[k] for k in ("races", "reprobes", "shrinks", "stale") if k in data})
