@@ -221,15 +221,17 @@ int __wine_ps5_batch_end(void)
 #include "zero.inc"
 #undef clock_gettime
 
-static unsigned unlocked_batches;
+static unsigned unlocked_batches, idle_batches;
 int __wine_ps5_batch_gpu(void (*release)(void), void (*acquire)(void))
 {
-    assert(batch_open && !ps5_walking && ps5_foreground && !recycling);
+    assert(batch_open && !ps5_walking && (ps5_foreground || ps5_pulse_io) && !recycling);
+    assert(!ps5_foreground || !ps5_pulse_io);
     release();
     assert(pthread_mutex_trylock(&ps5_pulse_gate) == EBUSY);
     assert(!pthread_mutex_trylock(&virtual_mutex));
     assert(!pthread_mutex_unlock(&virtual_mutex));
-    ++unlocked_batches;
+    if (ps5_pulse_io) ++idle_batches;
+    else ++unlocked_batches;
     acquire();
     return __wine_ps5_batch_end();
 }
@@ -356,7 +358,7 @@ static void test_shared_pool_bursts(struct file_view *view)
         set_page_vprot(start, model_len, PS5_ZERO_RW);
         host_prot_record(start, model_len, PS5_ZERO_READY);
         ps5_private_high = (UINT_PTR)start + model_len;
-        memset(ps5_private_regions, 1, sizeof(ps5_private_regions));
+        memset(ps5_private_regions, 0xff, sizeof(ps5_private_regions));
         for (unsigned i = 0; i < MODEL_PAGES; ++i) {
             assert(!was_saved[i]);
             live[i] = 1;
@@ -422,7 +424,7 @@ static void test_quiet_interval(struct file_view *view)
     errno = EDOM;
     __wine_ps5_private_pulse();
     /* The first scan hits a run of pinned addresses immediately. */
-    assert(ps5_out == 1 && errno == EDOM && !batch_open);
+    assert(ps5_out == 1 && errno == EDOM && !batch_open && idle_batches && !ps5_pulse_io);
     __wine_ps5_private_pulse();
     assert(ps5_out == 1);
     /* Replay the same pool trajectory as the R85 regression, including
@@ -975,6 +977,23 @@ static void test_capture_budget(void)
     capture_ns = 0;
     assert(ps5_age_batch(2, 0, &scanned, model_clock) == 2);
     assert(ps5_zero_prepare(start, 16 * (SIZE_T)host_page_size));
+    /* A pulse may walk stale hints but only opens one useful batch.
+     * A slow search must stop at the end of its first group. */
+    ps5_head = ps5_depth = 0;
+    host_prot_record(start, host_page_size, PS5_ZERO_PINNED);
+    for (unsigned i = 0; i < 5000; ++i) ps5_queue_page(start);
+    host_prot_record(start + host_page_size, host_page_size, PS5_ZERO_READY);
+    ps5_queue_page(start + host_page_size);
+    assert(!pthread_mutex_lock(&ps5_pulse_gate));
+    assert(!pthread_mutex_lock(&virtual_mutex));
+    before = idle_batches;
+    assert(!ps5_idle_batch(4, 0, model_clock - 500000) && ps5_depth == 5001 - 256);
+    assert(!ps5_idle_batch(4, 0, model_clock) && ps5_depth == 5001 - 256 - 4096);
+    assert(ps5_idle_batch(4, 0, model_clock) == 1 && !ps5_depth);
+    assert(idle_batches == before + 1 && !ps5_pulse_io && !ps5_walking && !batch_open);
+    assert(!pthread_mutex_unlock(&virtual_mutex));
+    assert(!pthread_mutex_unlock(&ps5_pulse_gate));
+    assert(ps5_zero_prepare(start, 2 * (SIZE_T)host_page_size));
     model_clock = 0;
     puts("Wine slow batch stopped between captures and preserved mandatory progress");
 }
@@ -1091,6 +1110,14 @@ int main(void)
     struct file_view view = {VPROT_READ | VPROT_WRITE, TRUE, start, LENGTH};
     owner = &view;
     const size_t page = host_page_size;
+    assert(sizeof(ps5_private_regions) == 65536);
+    ps5_mark_regions(63ull << 21, 67ull << 21);
+    assert(ps5_private_regions[0] == 1ull << 63 && ps5_private_regions[1] == UINT64_MAX);
+    assert(ps5_private_regions[2] == 3);
+    ps5_mark_regions((1ull << 40) - 1, 2);
+    assert(ps5_private_regions[8191] == 1ull << 63);
+    ps5_mark_regions(1ull << 40, 1);
+    memset(ps5_private_regions, 0, sizeof(ps5_private_regions));
     memset(contents, 0xa5, sizeof(contents));
     assert(!ps5_zero_mark(&view, start, LENGTH));
     host_prot_record(start, LENGTH, HOST_PROT_KNOWN | PROT_NONE);

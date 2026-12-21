@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: release the VM during idle page writes and pack region presence
+
+Keep the shutdown gate across a title write. Let mandatory faults read
+immutable staged data. Bound stale scans and limit speculative growth
+around a fragmented GPU retry.
+---
+diff --git a/wine/patches/1255-pc5-idle-writeback.patch b/wine/patches/1255-pc5-idle-writeback.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1255-pc5-idle-writeback.patch
+@@ -0,0 +1,213 @@
++Subject: [PATCH] ntdll: release the VM during idle page writes and pack region presence
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3681,7 +3681,24 @@
++ /* Monotonic 2 MiB buckets for the console VA partition. A set bit only
++  * asks the VM owner to inspect a span. Stale positives never grant access.
++  * Keep native stack and scalar IPC outside the VM lock wherever possible. */
++-static unsigned char ps5_private_regions[1u << 19];
+++enum { PS5_PRIVATE_REGIONS = 1u << 19 };
+++static ULONG64 ps5_private_regions[PS5_PRIVATE_REGIONS / 64];
+++
+++/* virtual_mutex serializes all writers. Readers can only ask for
+++ * a conservative hit. No locked RMW and no clearing live bits. */
+++static void ps5_mark_regions( UINT_PTR start, SIZE_T bytes )
+++{
+++    SIZE_T first = start >> 21, last = (start + bytes - 1) >> 21;
+++    while (first <= last && first < PS5_PRIVATE_REGIONS)
+++    {
+++        ULONG64 *word = &ps5_private_regions[first >> 6];
+++        ULONG64 mask = ~(ULONG64)0 << (first & 63);
+++        ULONG64 old = __atomic_load_n( word, __ATOMIC_RELAXED );
+++        if ((first >> 6) == (last >> 6)) mask &= ~(ULONG64)0 >> (63 - (last & 63));
+++        if ((old & mask) != mask) __atomic_store_n( word, old | mask, __ATOMIC_RELEASE );
+++        first = (first | 63) + 1;
+++    }
+++}
++ #define PS5_ZERO_RW (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE)
++ extern int __wine_ps5_zero_commit( void *addr, size_t bytes );
++ extern int __wine_ps5_can_defer( void *addr, size_t bytes );
++@@ -3733,11 +3750,7 @@
++         __atomic_store_n( &ps5_private_low, (UINT_PTR)base, __ATOMIC_RELEASE );
++     if ((UINT_PTR)base + size > __atomic_load_n( &ps5_private_high, __ATOMIC_RELAXED ))
++         __atomic_store_n( &ps5_private_high, (UINT_PTR)base + size, __ATOMIC_RELEASE );
++-    {
++-        SIZE_T i, last = ((UINT_PTR)base + size - 1) >> 21;
++-        for (i = (UINT_PTR)base >> 21; i <= last && i < sizeof(ps5_private_regions); ++i)
++-            __atomic_store_n( &ps5_private_regions[i], 1, __ATOMIC_RELEASE );
++-    }
+++    ps5_mark_regions( (UINT_PTR)base, size );
++     host_prot_store( pages, PS5_ZERO_PENDING );
++     set_page_vprot( base, size, PS5_ZERO_RW );
++     zero_deferred += size;
++@@ -3890,7 +3903,9 @@
++ 
++ static ULONG64 ps5_uma_now(void);
++ static ULONG64 ps5_age_yields;
++-static int ps5_closing, ps5_foreground;
+++static int ps5_closing, ps5_foreground, ps5_pulse_io;
+++static unsigned int ps5_touch_pages = 16, ps5_touch_left;
+++enum { PS5_CAPTURE_LOCKED, PS5_CAPTURE_GPU, PS5_CAPTURE_IDLE };
++ static pthread_mutex_t ps5_pulse_gate = PTHREAD_MUTEX_INITIALIZER;
++ 
++ /* GPU budget and recovery already run inside a Wine uninterrupted
++@@ -3900,8 +3915,13 @@
++ static void ps5_writeback_unlock(void) { mutex_unlock( &virtual_mutex ); }
++ static void ps5_writeback_lock(void)   { mutex_lock( &virtual_mutex ); }
++ 
+++/* The native title loop holds the raw mutex and the shutdown gate.
+++ * It is outside Wine's uninterrupted-section wrappers. */
+++static void ps5_idle_unlock(void) { pthread_mutex_unlock( &virtual_mutex ); }
+++static void ps5_idle_lock(void)   { pthread_mutex_lock( &virtual_mutex ); }
+++
++ static unsigned int ps5_capture_batch( unsigned int pages, unsigned int keep, unsigned int *examined,
++-                                       BOOL urgent, ULONG64 voluntary_start, BOOL gpu )
+++                                       BOOL urgent, ULONG64 voluntary_start, unsigned int mode )
++ {
++     unsigned int taken = 0;
++     BOOL opened = FALSE;
++@@ -3972,9 +3992,21 @@
++     ps5_scanned += *examined;
++     /* Stop waits on this gate before process_exiting disables Wine's
++      * mutex wrappers. Never wait for the gate while holding the VM. */
++-    if (opened && gpu && !pthread_mutex_trylock( &ps5_pulse_gate ))
++-    {
++-        /* Only ps5_foreground can submit an unlocked write. No pointer
+++    if (opened && mode == PS5_CAPTURE_IDLE)
+++    {
+++        /* Staged bytes and their slots remain pinned across pwrite.
+++         * Let page faults and real GPU shortfalls proceed. A competing
+++         * store uses its separate single-page capture while writing. */
+++        ps5_walking = 0;
+++        ps5_pulse_io = 1;
+++        if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) ?
+++            __wine_ps5_batch_end() : __wine_ps5_batch_gpu( ps5_idle_unlock, ps5_idle_lock ))
+++            ++ps5_fault_errors;
+++        ps5_pulse_io = 0;
+++    }
+++    else if (opened && mode == PS5_CAPTURE_GPU && !pthread_mutex_trylock( &ps5_pulse_gate ))
+++    {
+++        /* The GPU owner acquired the shutdown gate. No pointer
++          * to a view or a protection entry survives this handoff. The
++          * owner checks the physical pool again before a Vulkan retry. */
++         ps5_walking = 0;
++@@ -3995,12 +4027,32 @@
++  * existing bounds. Never charge the speculative time slice to a fault. */
++ static unsigned int ps5_take_batch( unsigned int pages, unsigned int keep, unsigned int *examined, BOOL urgent )
++ {
++-    return ps5_capture_batch( pages, keep, examined, urgent, 0, FALSE );
+++    return ps5_capture_batch( pages, keep, examined, urgent, 0, PS5_CAPTURE_LOCKED );
++ }
++ 
++ static unsigned int ps5_age_batch( unsigned int pages, unsigned int keep, unsigned int *examined, ULONG64 start )
++ {
++-    return ps5_capture_batch( pages, keep, examined, FALSE, start, FALSE );
+++    return ps5_capture_batch( pages, keep, examined, FALSE, start, PS5_CAPTURE_LOCKED );
+++}
+++
+++/* Consume stale hints in small groups, only in the native idle callback.
+++ * One real batch per pulse, even if the first usable address is far away.
+++ * A bad clock, a failed capture or shutdown ends the search immediately. */
+++static unsigned int ps5_idle_batch( unsigned int pages, unsigned int keep, ULONG64 start )
+++{
+++    ULONG64 errors = ps5_fault_errors;
+++    unsigned int i;
+++    for (i = 0; i < 16; ++i)
+++    {
+++        ULONG64 now;
+++        unsigned int examined, n;
+++        n = ps5_capture_batch( pages, keep, &examined, FALSE, start, PS5_CAPTURE_IDLE );
+++        if (n || !examined || ps5_depth <= keep || ps5_fault_errors != errors ||
+++            __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return n;
+++        now = ps5_uma_now();
+++        if (now < start || now - start >= 500000) break;
+++    }
+++    return 0;
++ }
++ 
++ /* A refault-heavy interval means the useful working set is getting
++@@ -4142,7 +4194,6 @@
++     int report_threads = 0;
++     ULONG64 start, now, elapsed, errors, available, goal, depth;
++     SIZE_T pool, moved;
++-    unsigned int scanned;
++     int saved = errno, log = 0;
++     ULONG64 saved_kib = 0, restored = 0, worst = 0, calls = 0, protected_depth = 0, urgent = 0;
++     ULONG64 commit_kib = 0, closed_kib = 0, service_us = 0, skipped = 0;
++@@ -4230,9 +4281,9 @@
++     errors = ps5_fault_errors;
++     /* Keep a slow I/O batch off the next heartbeat. A scan can skip
++      * stale or pinned hints without counting them as physical progress. */
++-    moved = ps5_age_batch( ps5_slow_streak ? 4 :
+++    moved = ps5_idle_batch( ps5_slow_streak ? 4 :
++                            (ps5_idle_available < (96u << 20) && ps5_idle_debt >= 16 * host_page_size ? 16 : 8),
++-                           4096, &scanned, start ) * host_page_size;
+++                           4096, start ) * host_page_size;
++     ps5_idle_debt -= moved < ps5_idle_debt ? moved : ps5_idle_debt;
++     ps5_idle_saved += moved;
++     ++ps5_idle_calls;
++@@ -4303,7 +4354,7 @@
++     SIZE_T pool, available, target;
++     ULONG64 start;
++     unsigned int scanned, taken;
++-    if (ps5_walking || ps5_foreground || ps5_depth <= 4096 || !bytes) return;
+++    if (ps5_walking || ps5_foreground || ps5_pulse_io || ps5_depth <= 4096 || !bytes) return;
++     if (ps5_cooldown)
++     {
++         ps5_cooldown -= bytes < ps5_cooldown ? bytes : ps5_cooldown;
++@@ -4475,7 +4526,7 @@
++          * another batch after the request's time budget expired. */
++         if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) ||
++             (attempts && ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns)) break;
++-        n = ps5_capture_batch( PS5_CLUSTER, keep, &count, urgent, 0, TRUE );
+++        n = ps5_capture_batch( PS5_CLUSTER, keep, &count, urgent, 0, PS5_CAPTURE_GPU );
++         scanned += count;
++         attempts += count + 1;
++         reclaimed += n * host_page_size;
++@@ -4618,7 +4669,7 @@
++             now = ps5_uma_now();
++             if (!now || now < measured || now - start >= allowance || ps5_fault_errors != errors ||
++                 __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
++-            n = ps5_capture_batch( pages < width ? pages : width, 512, &count, !finishing, 0, TRUE );
+++            n = ps5_capture_batch( pages < width ? pages : width, 512, &count, !finishing, 0, PS5_CAPTURE_GPU );
++             if (n > PS5_CLUSTER) ++wide;
++             scanned += count;
++             moved += n * host_page_size;
++@@ -4726,6 +4777,14 @@
++         consumed = 0;
++     }
++     hot = ps5_urgent_out - hot;
+++    /* A fragmented retry competes with speculative first touches again
+++     * as soon as the VM unlocks. Restart the existing ramp at one page.
+++     * Mandatory range preparation still publishes the entire range. */
+++    if (pool && extent < bytes && (after < bytes || after - bytes <= margin))
+++    {
+++        ps5_touch_pages = 1;
+++        ps5_touch_left = 32;
+++    }
++     ps5_foreground = 0;
++     ps5_check_ns = ps5_idle_debt = 0;
++     ps5_refault_feedback();
++@@ -4773,8 +4832,6 @@
++  * Delay the next wider attempt until enough native pages have succeeded.
++  * Only complete clusters train the next step. Saved pages, peer retries
++  * and previously published ranges leave the prediction untouched. */
++-static unsigned int ps5_touch_pages = 16, ps5_touch_left;
++-
++ static int ps5_zero_fill( char *page, SIZE_T limit )
++ {
++     SIZE_T bytes = host_page_size, span;
++@@ -4987,8 +5044,9 @@
++     if (end < start) return FALSE;
++     if (!len || start >= __atomic_load_n( &ps5_private_high, __ATOMIC_ACQUIRE ) ||
++         end <= __atomic_load_n( &ps5_private_low, __ATOMIC_ACQUIRE )) return TRUE;
++-    if ((start >> 21) < sizeof(ps5_private_regions) && (start >> 21) == ((end - 1) >> 21) &&
++-        !__atomic_load_n( &ps5_private_regions[start >> 21], __ATOMIC_ACQUIRE )) return TRUE;
+++    if ((start >> 21) < PS5_PRIVATE_REGIONS && (start >> 21) == ((end - 1) >> 21) &&
+++        !(__atomic_load_n( &ps5_private_regions[start >> 27], __ATOMIC_ACQUIRE ) &
+++          ((ULONG64)1 << ((start >> 21) & 63)))) return TRUE;
++     return __wine_ps5_prepare_host_access( base, len );
++ }
++ 
