@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 04:40:00 +0700
+Subject: [PATCH] tests: verify native page coverage even when direct memory is unavailable
+
+The static run capacity is independent of whether the native mapping
+self-check succeeded. Verify the full new limit on both paths.
+---
+diff --git a/tests/test_pw_wine_dmem_ps5.c b/tests/test_pw_wine_dmem_ps5.c
+--- a/tests/test_pw_wine_dmem_ps5.c
++++ b/tests/test_pw_wine_dmem_ps5.c
+@@ -162,7 +162,7 @@
+         {
+             uint64_t counters[COUNTERS] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+             assert(__wine_ps5_memory_stats(counters, COUNTERS) == COUNTERS && !counters[0] && !counters[2] &&
+-                   !counters[6] && counters[9] == 131072 && !counters[10] && !counters[11] && !counters[12]);
++                   !counters[6] && counters[9] == 1048576 && !counters[10] && !counters[11] && !counters[12]);
+         }
+         _exit(0);
+     }
+@@ -333,7 +333,7 @@
+         assert(__wine_ps5_memory_stats(counters, COUNTERS) == COUNTERS);
+         assert(counters[0] == 2 * PAGE && counters[1] == 2 * PAGE && counters[2] == 1 && counters[3] == 0);
+         assert(counters[6] == low && counters[7] == low && counters[11] == 0 && counters[12] == 0);
+-        assert(counters[8] >= 1 && counters[9] == 131072 && counters[10] == 0);
++        assert(counters[8] >= 1 && counters[9] == 1048576 && counters[10] == 0);
+         assert(__wine_ps5_memory_stats(counters, 1) == COUNTERS);
+     }
+     memset(base, 0x33, 2 * PAGE);
