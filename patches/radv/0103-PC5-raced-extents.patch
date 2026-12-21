@@ -1,0 +1,223 @@
+Subject: [PATCH] radv/ps5: recover a lost native extent after a successful query
+
+Refresh stale page hints and bound a new run on native EAGAIN.
+Keep the VA and already acquired direct pages. Preserve the shared
+deadline, direct-only policy, reserve check and full rollback on failure.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -519,6 +519,11 @@
+    uint64_t done = 0, size = bytes;
+    int32_t last_rc = 0;
+    size_t first_extent = 0;
++   enum {
++      SPLIT_QUERY = 1, SPLIT_ALLOC, SPLIT_MAP, SPLIT_METADATA, SPLIT_TIMEOUT, SPLIT_RESERVE, SPLIT_LIMIT
++   };
++   unsigned stage = SPLIT_LIMIT, last_skip = 0, stale = 0, races = 0, reprobes = 0, shrinks = 0;
++   uint64_t last_align = 0, last_extent = 0, last_request = 0;
+ 
+    if (pool <= 0 || !bytes || bytes > RADV_PS5_REGION_BYTES)
+       return false;
+@@ -579,6 +584,10 @@
+       int32_t rc = sceKernelMapDirectMemory(&address, size, RADV_PS5_PROTECTION, 0, physical, alignment);
+       if (rc || address != base + done) {
+          last_rc = rc;
++         last_align = alignment;
++         last_extent = largest;
++         last_request = size;
++         stage = SPLIT_MAP;
+          map_failed = true;
+          if (rc || (address && !sceKernelMunmap(address, size)))
+             sceKernelReleaseDirectMemory(physical, size);
+@@ -610,6 +619,12 @@
+    const bool split_start = private_pages && !prefix && (alignment == RADV_PS5_LARGE_BYTES || require_direct);
+    uint64_t first_align = 0;
+    struct radv_ps5_extent_cursor cursor = {0};
++   /* The query is a snapshot. A CPU page-in may take the proposed run
++    * before the allocator does. Allow only a bounded number of fresh
++    * queries for the entire BO, including stale single-page hints. */
++   enum { max_reprobes = 32 };
++   uint64_t retry_cap = 0;
++   bool retry_query = false, retry_page = false;
+    if (plan == 1 || plan == 2) {
+       flex_checked = true;
+       flex_fit = planned_fit;
+@@ -639,6 +654,7 @@
+          /* Limit extended searches. The time check cannot bound a single
+           * kernel call or the mandatory rollback of acquired extents. */
+          if (count >= 192 && !(count & 63) && radv_ps5_now_ns() - start_ns >= UINT64_C(250000000)) {
++            stage = SPLIT_TIMEOUT;
+             timed_out = true;
+             break;
+          }
+@@ -659,6 +675,12 @@
+                break;
+             }
+          }
++         if ((retry_query || retry_cap) && radv_ps5_now_ns() - recovery_ns >= UINT64_C(250000000)) {
++            stage = SPLIT_TIMEOUT;
++            timed_out = true;
++            break;
++         }
++         last_skip = !!cursor.skip;
+          last_rc = radv_ps5_extent_query(&cursor, pool, physical_align, done || split_start, &start, &largest);
+ #else
+          last_rc = sceKernelAvailableDirectMemorySize(0, pool, physical_align, &start, &largest);
+@@ -673,13 +695,42 @@
+          }
+          if ((done || split_start) && radv_ps5_extent_next(&cursor, last_rc, largest, private_pages))
+             continue;
++         /* An interrupted native probe earns one real retry. It offers
++          * no size evidence, so do not shrink the request here. */
++         if (private_pages && cursor.native && (uint32_t)last_rc == 0x80020023u &&
++             !retry_query && reprobes < max_reprobes) {
++            stage = SPLIT_QUERY;
++            last_align = physical_align;
++            last_extent = last_request = 0;
++            retry_query = true;
++            cursor.skip = 0;
++            ++reprobes;
++            continue;
++         }
++         retry_query = false;
++         if (private_pages && cursor.native && !last_rc && !last_skip &&
++             (start < 0 || start >= pool || largest > (uint64_t)(pool - start) ||
++              (((uint64_t)start | largest) % RADV_PS5_PAGE_BYTES))) {
++            stage = SPLIT_QUERY;
++            last_align = physical_align;
++            last_extent = largest;
++            last_request = 0;
++            break;
++         }
+ #endif
+          /* A complete range with looser physical alignment is a new
+           * candidate, unlike a repeated call with the original request. */
+-         if (last_rc || largest < RADV_PS5_PAGE_BYTES || (!done && physical_align == alignment && largest >= bytes))
++         if (last_rc || largest < RADV_PS5_PAGE_BYTES || (!done && physical_align == alignment && largest >= bytes)) {
++            stage = SPLIT_QUERY;
++            last_align = physical_align;
++            last_extent = last_rc ? 0 : largest;
++            last_request = 0;
+             break;
++         }
+          size = (largest < tail ? largest : tail) / RADV_PS5_PAGE_BYTES * RADV_PS5_PAGE_BYTES;
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++         if (retry_cap && size > retry_cap)
++            size = retry_cap;
+          /* The final direct extent can be much larger than the shortfall.
+           * Retain the remainder in the shared pool. If the fit shrank,
+           * the normal flex attempt updates the bound before we get here. */
+@@ -693,6 +744,10 @@
+             const uint32_t next = capacity < RADV_PS5_MAX_BLOCKS / 4 ? capacity * 4 : RADV_PS5_MAX_BLOCKS;
+             struct radv_ps5_block *grown = malloc((next + 1) * sizeof(*grown));
+             if (!grown) {
++               stage = SPLIT_METADATA;
++               last_align = physical_align;
++               last_extent = largest;
++               last_request = size;
+                metadata_failed = true;
+                break;
+             }
+@@ -704,10 +759,31 @@
+          }
+          last_rc = sceKernelAllocateDirectMemory(0, pool, size, physical_align, RADV_PS5_DIRECT_TYPE, &physical);
+          if (last_rc) {
++            stage = SPLIT_ALLOC;
++            last_align = physical_align;
++            last_extent = largest;
++            last_request = size;
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+             if ((split_start || (done && (private_pages || size == RADV_PS5_PAGE_BYTES))) &&
+                 radv_ps5_extent_next(&cursor, last_rc, largest, private_pages))
+                continue;
++            if (private_pages && cursor.native && (uint32_t)last_rc == 0x80020023u) {
++               ++races;
++               stale += last_skip;
++               if (!retry_page && reprobes < max_reprobes) {
++                  /* No ownership was acquired. Abandon speculative page
++                   * skips and bound the next run by both a fresh sample
++                   * and half the refused size. At one page, verify once
++                   * before giving up. Successful mappings reset the cap. */
++                  cursor.skip = 0;
++                  ++reprobes;
++                  retry_page = size == RADV_PS5_PAGE_BYTES;
++                  retry_cap = MAX2(UINT64_C(1), size / RADV_PS5_PAGE_BYTES / 2) * RADV_PS5_PAGE_BYTES;
++                  if (!retry_page)
++                     ++shrinks;
++                  continue;
++               }
++            }
+ #endif
+             break;
+          }
+@@ -715,6 +791,10 @@
+          const uint64_t map_align = (done & (step - 1)) ? RADV_PS5_PAGE_BYTES : physical_align;
+          last_rc = sceKernelMapDirectMemory(&address, size, RADV_PS5_PROTECTION, 0, physical, map_align);
+          if (last_rc || address != base + done) {
++            stage = SPLIT_MAP;
++            last_align = map_align;
++            last_extent = largest;
++            last_request = size;
+             if (last_rc || (address && !sceKernelMunmap(address, size)))
+                sceKernelReleaseDirectMemory(physical, size);
+             else
+@@ -724,7 +804,10 @@
+          }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+          if (!done) first_align = physical_align;
+-#endif
++         retry_cap = 0;
++         retry_page = false;
++#endif
++         stage = SPLIT_LIMIT;
+          blocks[count++] = (struct radv_ps5_block){.physical = physical, .end = done + size};
+          done += size;
+          tail -= size;
+@@ -741,6 +824,8 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+    if ((plan == 1 || plan == 2 || cursor.native || (split_start && first_align)) && (!tail || flexible))
+       headroom_failed = !radv_ps5_page_headroom(pool, recovery_ns);
++   if (headroom_failed)
++      stage = SPLIT_RESERVE;
+ #endif
+    const uint64_t small = done - prefix;
+    if (flexible) {
+@@ -753,6 +838,7 @@
+          memcpy(kept, blocks, count * sizeof(*kept));
+          blocks = kept;
+       } else {
++         stage = SPLIT_METADATA;
+          metadata_failed = true;
+       }
+    }
+@@ -764,10 +850,11 @@
+           __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) < 32)
+          fprintf(stderr, "radv/ps5: page_tail bytes=%" PRIu64 " blocks=%u page_level=%u skipped=%u"
+                          " reserve_failed=%u failed=%u rc=%#x us=%" PRIu64 " first_align=%" PRIu64
+-                         " plan=%u fit=%" PRIu64 " direct=%" PRIu64 " flex=%" PRIu64 " reserve_need=%" PRIu64 "\n",
++                         " plan=%u fit=%" PRIu64 " direct=%" PRIu64 " flex=%" PRIu64 " reserve_need=%" PRIu64
++                         " races=%u reprobes=%u shrinks=%u stale=%u\n",
+                  bytes, count, (unsigned)cursor.native, cursor.skipped, (unsigned)headroom_failed, failed, (unsigned)last_rc,
+                  (radv_ps5_now_ns() - recovery_ns) / 1000, prefix ? alignment : first_align, plan, planned_fit,
+-                 bytes - tail, flexible ? tail : 0, (uint64_t)RADV_PS5_PAGE_RESERVE);
++                 bytes - tail, flexible ? tail : 0, (uint64_t)RADV_PS5_PAGE_RESERVE, races, reprobes, shrinks, stale);
+    }
+    if (headroom_failed || done != bytes || blocks == prefix_blocks) {
+ #else
+@@ -776,9 +863,12 @@
+       if (bytes >= (UINT64_C(1) << 20))
+          fprintf(stderr, "radv/ps5: split refused bytes=%" PRIu64 " direct=%" PRIu64
+                          " blocks=%u map_failed=%d align=%" PRIu64 " first=%zu rc=%#x metadata=%d small=%" PRIu64
+-                         " timeout=%d capacity=%u require_direct=%u flex=%" PRIu64 "\n",
++                         " timeout=%d capacity=%u require_direct=%u flex=%" PRIu64
++                         " stage=%u last_align=%" PRIu64 " last_extent=%" PRIu64 " last_request=%" PRIu64
++                         " last_skip=%u races=%u reprobes=%u shrinks=%u stale=%u\n",
+                  bytes, bytes - tail, count, map_failed, alignment, first_extent, (unsigned)last_rc, metadata_failed,
+-                 small, timed_out, capacity, (unsigned)require_direct, flexible ? tail : 0);
++                 small, timed_out, capacity, (unsigned)require_direct, flexible ? tail : 0,
++                 stage, last_align, last_extent, last_request, last_skip, races, reprobes, shrinks, stale);
+       if (radv_ps5_blocks_give(base, blocks, count))
+          radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       if (blocks != prefix_blocks)

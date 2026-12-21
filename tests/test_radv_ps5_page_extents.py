@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise private layout admission and fragmented allocations through R101."""
+"""Exercise private layout admission and fragmented allocations through R102."""
 import os
 from pathlib import Path
 import shlex
@@ -40,6 +40,19 @@ def main():
         for failed in (0, 1):
             assert any(f"reserve_failed={failed} failed={failed}" in line and
                        "plan=2 fit=7503872 direct=884736 flex=7503872 reserve_need=524288" in line for line in tails)
+        native = [line for line in result.stderr.splitlines() if "page_tail bytes=16777216 " in line]
+        assert any("failed=0 rc=0 " in line and "races=1 reprobes=1 shrinks=0 stale=1" in line for line in native)
+        assert any("failed=0 rc=0 " in line and "races=3 reprobes=3 shrinks=3 stale=0" in line for line in native)
+        refused = [line for line in result.stderr.splitlines() if "split refused bytes=16777216 " in line]
+        assert any("direct=12271616 blocks=212 " in line and "first=196608 rc=0x80020023" in line and
+                   "stage=2 last_align=16384 last_extent=196608 last_request=16384" in line and
+                   "last_skip=0 races=5 reprobes=4 shrinks=3 stale=0" in line for line in refused)
+        assert any("direct=10698752 blocks=325 " in line and "stage=2 last_align=16384" in line and
+                   "last_skip=0 races=2 reprobes=1 shrinks=0 stale=1" in line for line in refused)
+        assert any("stage=1 last_align=16384 last_extent=0 last_request=0" in line and
+                   "races=0 reprobes=1 shrinks=0" in line for line in refused)
+        assert any("timeout=1 " in line and "stage=5 " in line for line in refused)
+        assert any("stage=6 " in line and "require_direct=1 flex=0" in line for line in refused)
 
 
 if __name__ == "__main__":

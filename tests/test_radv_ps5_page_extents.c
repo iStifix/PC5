@@ -50,8 +50,93 @@ static size_t consume_after_probe;
 static int32_t reject_status;
 static size_t flex_free, mapped, flex_len;
 static uintptr_t flex_va;
+enum collision { OFF, ONCE, REDUCE, STUCK, QUERY, QUERY_STUCK, HARD, EXPIRED, STORM, BAD_REPLY, SHORTER };
+static struct {
+    enum collision mode;
+    unsigned boundary, stock, rejected, probed, refresh, query_failures, skipped, last_count;
+    size_t attempts[40];
+} race;
 static int64_t sceKernelGetDirectMemorySize(void) { return 12288 * MiB; }
-uint64_t radv_ps5_now_ns(void) { return timed && count >= timed ? 250000000 : 0; }
+uint64_t radv_ps5_now_ns(void)
+{
+    return ((timed && count >= timed) || (race.mode == EXPIRED && race.rejected)) ? 250000000 : 0;
+}
+
+/* Both control points are exact R102 byte and block counts. The
+ * physical geometry between them is synthetic. The second sequence
+ * reaches the race after a one-page query armed a 31-page skip. */
+static unsigned race_extent(void)
+{
+    if (!count) return 12;
+    if (count < race.boundary) {
+        if (race.boundary == 212) return count <= 104 ? 4 : 3;
+        return count <= 317 ? 2 : 1;
+    }
+    if (race.mode == SHORTER && race.rejected && count == race.boundary) return 2;
+    if (race.boundary == 325 || race.mode == STORM) return 1;
+    return 12;
+}
+static int64_t race_physical(void)
+{
+    return 2 * MiB + count * MiB + (count ? PAGE : 0);
+}
+static int race_query(int64_t lo, int64_t hi, size_t align, int64_t *at, size_t *bytes)
+{
+    if (align == 2 * MiB) {
+        assert(!count);
+        *at = race_physical();
+        *bytes = 196608;
+        return 0;
+    }
+    if (align > PAGE) return NO_MEMORY;
+    if (mapped == 16 * MiB) {
+        if (lo || hi != sceKernelGetDirectMemorySize()) return NO_MEMORY;
+        *at = race_physical();
+        *bytes = race.stock * PAGE;
+        return 0;
+    }
+    assert(!lo && hi == sceKernelGetDirectMemorySize());
+    if (count == race.boundary &&
+        (race.mode == QUERY_STUCK || (race.mode == QUERY && !race.query_failures))) {
+        ++race.query_failures;
+        return TRY_AGAIN;
+    }
+    if (race.refresh) {
+        ++race.probed;
+        race.refresh = 0;
+    }
+    race.last_count = count;
+    *at = race_physical();
+    *bytes = race_extent() * PAGE;
+    if (race.mode == BAD_REPLY && race.rejected) ++*at;
+    return 0;
+}
+
+static int race_allocate(size_t bytes, size_t alignment, int64_t *at)
+{
+    assert(alignment == PAGE && !race.refresh);
+    assert(bytes <= race_extent() * PAGE && bytes <= race.stock * PAGE);
+    if (count == race.boundary)
+        assert(mapped == (race.boundary == 212 ? 12271616 : 10698752));
+    if ((count == race.boundary && race.mode != QUERY &&
+         (!race.rejected || race.mode == STUCK || (race.mode == REDUCE && bytes > PAGE))) ||
+        (race.mode == STORM && count == race.boundary + race.rejected)) {
+        assert(race.rejected < 40);
+        race.attempts[race.rejected++] = bytes;
+        if (race.last_count != count) ++race.skipped;
+        race.refresh = 1;
+        return race.mode == HARD ? (int32_t)0x80020016u : TRY_AGAIN;
+    }
+    if (count == race.boundary && race.mode == ONCE)
+        assert(bytes == (race.boundary == 212 ? 6 : 1) * PAGE);
+    if (count == race.boundary && race.mode == REDUCE) assert(bytes == PAGE);
+    if (count == race.boundary && race.mode == SHORTER) assert(bytes == 2 * PAGE);
+    if (count == race.boundary + 1 && race.mode == REDUCE) assert(bytes == 12 * PAGE);
+    *at = race_physical();
+    race.stock -= bytes / PAGE;
+    pieces[count++] = (struct mapping){0, *at, bytes};
+    return 0;
+}
 
 /* The first 1038 or 988 aligned fragments account for the exact totals
  * of the two R88 refusals. The rest can only start on a 16 KiB boundary. */
@@ -77,6 +162,7 @@ static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t ali
 {
     ++queries;
     assert(lo >= 0 && hi <= sceKernelGetDirectMemorySize() && hi > lo);
+    if (race.mode) return race_query(lo, hi, alignment, at, bytes);
     if (large_prefix && !count && alignment == 2 * MiB) {
         *at = physical(0);
         *bytes = length(0);
@@ -112,6 +198,7 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes, s
 {
     assert(!lo && hi == sceKernelGetDirectMemorySize() && type == RADV_PS5_DIRECT_TYPE);
     assert(count < 2049 && bytes && !(bytes % PAGE));
+    if (race.mode) return race_allocate(bytes, alignment, at);
     if (split_r93) {
         assert(alignment != 2 * MiB);
         if (alignment == PS5_KERNEL_DIRECT_ALIGNMENT && count == reject_after) {
@@ -508,9 +595,73 @@ static void test_flex_plan(void)
     puts("RADV R101 reserve rejection, exact mixed prefix, full flex, direct-only, quotas and rollback passed");
 }
 
+static void collision_test(unsigned boundary, enum collision mode, bool direct_only, unsigned spare, bool success)
+{
+    requested_mib = 16;
+    struct radv_ps5_memory mem = {0};
+    const unsigned flags = 0x643 | (direct_only ? RADEON_FLAG_PS5_REQUIRE_DIRECT : 0);
+    memset(&race, 0, sizeof(race));
+    race.mode = mode;
+    race.boundary = boundary;
+    race.stock = 1024 + spare;
+    count = released = unmapped = queries = flex_queries = flex_calls = 0;
+    mapped = 0;
+    flex_free = (direct_only ? 192 : 96) * MiB;
+    assert(radv_ps5_memory_alloc_split(16 * MiB, 2 * MiB, radv_ps5_private_page_layout(flags),
+                                      direct_only, &mem) == success);
+    assert(!flex_calls && !radv_ps5_flex_bytes && !flex_va && (!direct_only || !flex_queries));
+    if (success) {
+        assert(mem.block_count == count && mem.bytes == 16 * MiB && mapped == mem.bytes);
+        assert(mem.blocks && mem.physical == -1 && race.stock == spare);
+        for (unsigned i = 0; i < count; ++i) {
+            assert(mem.blocks[i].physical == pieces[i].pa && pieces[i].pa >= 0);
+            assert(mem.blocks[i].end == (i ? mem.blocks[i-1].end : 0) + pieces[i].len);
+        }
+        assert(radv_ps5_blocks_give(mem.cpu, mem.blocks, mem.block_count));
+        radv_ps5_granules_give(&radv_ps5_region, mem.granule, mem.granules);
+        free(mem.blocks);
+    } else assert(!mem.cpu && !mem.blocks);
+    assert(!va_busy && count == released && unmapped == count);
+    assert(queries <= count + 40 && race.probed <= 32);
+    race.mode = OFF;
+}
+
+static void test_r102(void)
+{
+    collision_test(212, ONCE, false, 128, true);
+    assert(race.rejected == 1 && race.probed == 1 && !race.skipped);
+    collision_test(325, ONCE, false, 128, true);
+    assert(race.rejected == 1 && race.probed == 1 && race.skipped == 1);
+    collision_test(212, SHORTER, false, 128, true);
+    assert(race.rejected == 1 && race.probed == 1);
+    collision_test(212, REDUCE, true, 32, true);
+    assert(race.rejected == 3 && race.probed == 3);
+    assert(race.attempts[0] == 12 * PAGE && race.attempts[1] == 6 * PAGE && race.attempts[2] == 3 * PAGE);
+    collision_test(212, REDUCE, true, 31, false);
+    assert(mapped == 16 * MiB && race.stock == 31);
+    collision_test(212, STUCK, false, 128, false);
+    assert(count == 212 && race.rejected == 5 && race.probed == 4);
+    collision_test(325, STUCK, false, 128, false);
+    assert(count == 325 && race.rejected == 2 && race.probed == 1 && race.skipped == 1);
+    collision_test(212, QUERY, false, 128, true);
+    assert(race.query_failures == 1 && !race.rejected);
+    collision_test(212, QUERY_STUCK, false, 128, false);
+    assert(count == 212 && race.query_failures == 2 && !race.rejected);
+    collision_test(212, HARD, false, 128, false);
+    assert(count == 212 && race.rejected == 1 && !race.probed);
+    collision_test(212, BAD_REPLY, false, 128, false);
+    assert(count == 212 && race.rejected == 1 && race.probed == 1);
+    collision_test(212, EXPIRED, false, 128, false);
+    assert(count == 212 && race.rejected == 1 && !race.probed);
+    collision_test(212, STORM, false, 128, false);
+    assert(count == 244 && race.rejected == 33 && race.probed == 32);
+    puts("RADV R102 native allocation race, skipped hint, probe contention, deadline and 32-reprobe ceiling passed");
+}
+
 int main(void)
 {
     test_flex_plan();
+    test_r102();
     requested_mib = 32;
     run(1375, 1038, 673+32, 86, true);
     assert(page_calls == 673 && queries < 500);
