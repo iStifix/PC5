@@ -26,6 +26,172 @@ static void simple_mtx_unlock(bool *m) { assert(*m); *m = false; }
 static struct radv_ps5_granules radv_ps5_window_replay;
 #define sceKernelReserveVirtualRange(...) (abort(), -1)
 
+#ifdef PC5_TEST_PAGE_EXTENTS
+/* R108 measured 70 MiB in large pieces and 918339584 additional bytes
+ * at 4800 mappings. Individual holes and clock costs are synthetic. */
+#define PAGE RADV_PS5_PAGE_BYTES
+#define REQUEST UINT64_C(1605763072)
+#define NO_MEMORY ((int32_t)0x8002000cu)
+enum scenario { STEADY, NATIVE, DIRECT, RESERVE_SHORT, STALLED, SLOW, EXPIRED, HARD_ERROR, LATE_MAP, SMALL, EARLY };
+static enum scenario mode;
+static struct { size_t length; void *va; } runs[9000];
+static unsigned count, released, unmapped, queries, rejected, reserves, last_probe;
+static size_t mapped, request;
+
+uint64_t radv_ps5_now_ns(void)
+{
+    if (mode == SMALL || mode == EARLY) return count >= 960 ? UINT64_C(250000000) : 0;
+    if (mode == STALLED && count == 4800 && rejected > 1) return UINT64_C(300000000);
+    if (mode == SLOW && count >= 4816) return UINT64_C(300000000);
+    if (mode == EXPIRED && count >= 8208) return UINT64_C(750000000);
+    return count <= 3 ? 0 : (count - 3) * UINT64_C(250000000) / (4800 - 3);
+}
+
+static bool native(unsigned i)
+{
+    return (mode == NATIVE || mode == RESERVE_SHORT || mode == EXPIRED) && i >= 4800;
+}
+static int64_t physical(unsigned i)
+{
+    if (i < 3) return i * 32 * MiB;
+    return (128 + i) * MiB + PS5_KERNEL_DIRECT_ALIGNMENT + (native(i) ? PAGE : 0);
+}
+static size_t extent(unsigned i)
+{
+    if (i < 3) return (i < 2 ? 24 : 22) * MiB;
+    return (i < 3287 ? 12 : 11) * PAGE;
+}
+static int64_t sceKernelGetDirectMemorySize(void) { return 12 * 1024 * MiB; }
+static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t alignment,
+                                             int64_t *start, size_t *bytes)
+{
+    assert(lo >= 0 && lo < hi && hi <= sceKernelGetDirectMemorySize());
+    if (mapped == request) {
+        assert(alignment == PAGE);
+        ++reserves;
+        *start = 11 * 1024 * MiB;
+        *bytes = (mode == RESERVE_SHORT ? 31 : 32) * PAGE;
+        return *start >= lo && *start + (int64_t)*bytes <= hi ? 0 : NO_MEMORY;
+    }
+    assert(!lo && hi == sceKernelGetDirectMemorySize());
+    ++queries;
+    last_probe = count;
+    *start = physical(count);
+    *bytes = extent(count);
+    if (count == 4800) assert(mapped == UINT64_C(991739904));
+    if (alignment == RADV_PS5_LARGE_BYTES && count >= 3) *bytes = 0;
+    else if (native(count) && alignment > PAGE) return NO_MEMORY;
+    else assert(!(*start % alignment));
+    return 0;
+}
+static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes,
+                                        size_t alignment, int type, int64_t *at)
+{
+    assert(!lo && hi == sceKernelGetDirectMemorySize() && type == RADV_PS5_DIRECT_TYPE);
+    assert(count < 9000 && bytes && !(bytes % PAGE));
+    if (bytes == request) return NO_MEMORY;
+    if (count == 4800) {
+        assert(mapped == UINT64_C(991739904));
+        if (mode == HARD_ERROR || mode == STALLED) {
+            assert(last_probe != count);
+            ++rejected;
+            return mode == HARD_ERROR ? (int32_t)0x80020016u : NO_MEMORY;
+        }
+    }
+    if (bytes > extent(count) || (native(count) && alignment != PAGE)) {
+        assert(last_probe != count && (count == 3287 || count == 4800));
+        ++rejected;
+        return mode == DIRECT ? (int32_t)0x80020023u : NO_MEMORY;
+    }
+    if (count == 3287) assert(last_probe == count && alignment == PS5_KERNEL_DIRECT_ALIGNMENT);
+    *at = physical(count);
+    assert(!(*at % alignment) && *at + (int64_t)bytes < hi);
+    assert(!count || physical(count - 1) + (int64_t)runs[count - 1].length < *at);
+    /* A private flexible suffix is probed again at the 128 MiB quota. */
+    size_t left = request - mapped;
+    if (mode != NATIVE && mode != DIRECT && left > 128 * MiB) left -= 128 * MiB;
+    assert(bytes == (extent(count) < left ? extent(count) : left));
+    runs[count++].length = bytes;
+    return 0;
+}
+static int sceKernelMapDirectMemory(void **at, size_t bytes, int prot, int flags,
+                                    int64_t pa, size_t alignment)
+{
+    assert(prot == RADV_PS5_PROTECTION && !flags && !((uintptr_t)*at % alignment) && !(pa % alignment));
+    assert((uintptr_t)*at == RADV_PS5_REGION_BASE + mapped && pa == physical(count - 1));
+    assert(runs[count - 1].length == bytes);
+    if (mode == LATE_MAP && count == 5003) return -1;
+    runs[count - 1].va = *at;
+    mapped += bytes;
+    return 0;
+}
+static int sceKernelMunmap(void *at, size_t bytes)
+{
+    assert(unmapped < count && runs[unmapped].va == at && runs[unmapped].length == bytes);
+    runs[unmapped++].va = NULL;
+    return 0;
+}
+static int sceKernelReleaseDirectMemory(int64_t pa, size_t bytes)
+{
+    const unsigned i = mode == LATE_MAP ? (released ? released - 1 : count - 1) : released;
+    assert(i < count && !runs[i].va && pa == physical(i) && runs[i].length == bytes);
+    runs[i].length = 0;
+    ++released;
+    return 0;
+}
+static int sceKernelAvailableFlexibleMemorySize(size_t *bytes) { *bytes = 96 * MiB; return 0; }
+#define mmap(...) (abort(), MAP_FAILED)
+#define sceKernelMprotect(at, bytes, prot) ((void)(at), (void)(bytes), abort(), -1)
+#include "blocks.inc"
+
+static void stress(enum scenario test, bool success, unsigned expected)
+{
+    struct radv_ps5_memory mem = {0};
+    mode = test;
+    request = mode == SMALL ? 256 * MiB : REQUEST;
+    count = released = unmapped = queries = rejected = reserves = last_probe = mapped = 0;
+    assert(radv_ps5_memory_alloc_bo(request, 65536, false, mode != DIRECT, mode == NATIVE || mode == DIRECT, &mem)
+           == success);
+    if (success) {
+        assert(mem.bytes == request && mapped == request && mem.block_count == count);
+        uint64_t end = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            end += runs[i].length;
+            assert(mem.blocks[i].physical == physical(i) && mem.blocks[i].end == end);
+        }
+        assert(end == request);
+        radv_ps5_memory_free(&mem);
+    }
+    assert(!mem.cpu && !mem.blocks && !radv_ps5_flex_bytes && !radv_ps5_flex_lock);
+    assert(count == expected && released == count && unmapped + (mode == LATE_MAP) == count);
+    assert(radv_ps5_granules_free(&radv_ps5_region, 0, radv_ps5_region.count));
+    if (mode == SMALL) assert(queries >= count && !rejected);
+    else assert(queries < count / 10);
+    if (mode == NATIVE || mode == RESERVE_SHORT) assert(reserves && rejected == 2);
+    if (mode == STEADY) {
+        assert(rejected == 1);
+        printf("RADV R108 split: %u probes, %u mappings, %u stale size, exact release passed\n",
+               queries, count, rejected);
+    }
+}
+int main(void)
+{
+    assert(radv_ps5_granules_init(&radv_ps5_region, RADV_PS5_REGION_BASE, 2048 * MiB, 2 * MiB));
+    stress(STEADY, true, 8208);
+    stress(NATIVE, true, 8207);
+    stress(DIRECT, true, 8207);
+    stress(RESERVE_SHORT, false, 8208);
+    stress(STALLED, false, 4800);
+    stress(SLOW, false, 4816);
+    stress(EXPIRED, false, 8208);
+    stress(HARD_ERROR, false, 4800);
+    stress(LATE_MAP, false, 5003);
+    stress(SMALL, false, 960);
+    stress(EARLY, false, 960);
+    free(radv_ps5_region.used);
+    return 0;
+}
+#else
 /* No host pages needed. Every range must be unmapped once at the returned address,
  * and only real physical offsets may be released, including offset zero. */
 enum fault { OK, NO_DIRECT, SPLIT_ONLY, MAP_ERROR, MAP_MOVED, QUERY_ERROR, NO_MMAP, WRONG_HINT,
@@ -219,3 +385,4 @@ int main(void)
     puts("RADV PS5 buffers: direct, split, flexible, reserve and rollback passed");
     return 0;
 }
+#endif

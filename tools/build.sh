@@ -599,6 +599,7 @@ radv_cache_revision() {
                 15e09c5a442526f432364d074225fd7e75c01b9073c7039ea47ba7739e412512) ;; # 0107, ownership counters
                 c9b508f70109cb0c6d504957274aed8bd45b69a6451b6ed0effbfa786333e06b) ;; # 0108, upload page lifetime
                 3b320c5ca313677c5dc6a8dba4c3ecfd402a61a487d468a25b7f0f4ba9fa4769) ;; # 0109, private split recovery target
+                f76e4d42cadad62de89db53619d0f8d437d4ed2723d27ccede50f81a2a3e32a5) ;; # 0110, split placement progress and extent selection
                 *) continue ;;
             esac
         fi

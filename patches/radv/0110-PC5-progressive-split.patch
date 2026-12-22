@@ -1,0 +1,304 @@
+Subject: [PATCH] radv/ps5: amortize repeated extent probes and bound large splits by progress
+
+A large placement can reach the normal search deadline after
+thousands of successful mappings. Batch only observed equal lengths.
+Keep fresh probes on stale hints and charge only committed mappings.
+Allow large, productive searches short extensions against one clock,
+including retries and the final CPU reserve check.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -449,13 +449,13 @@
+ #define RADV_PS5_PAGE_RESERVE (32 * RADV_PS5_PAGE_BYTES)
+ 
+ static bool
+-radv_ps5_direct_cover(int64_t pool, uint64_t start_ns, uint64_t left, unsigned limit)
++radv_ps5_direct_cover(int64_t pool, uint64_t start_ns, uint64_t budget_ns, uint64_t left, unsigned limit)
+ {
+    struct interval { int64_t lo, hi; } stack[32], range = {0, pool};
+    unsigned depth = 0;
+    const uint64_t page = RADV_PS5_PAGE_BYTES;
+    for (unsigned i = 0; i < limit; ++i) {
+-      if (!(i & 15) && radv_ps5_now_ns() - start_ns >= UINT64_C(250000000))
++      if (!(i & 15) && radv_ps5_now_ns() - start_ns >= budget_ns)
+          return false;
+       int64_t pos = -1;
+       size_t length = 0;
+@@ -484,9 +484,49 @@
+ }
+ 
+ static bool
+-radv_ps5_page_headroom(int64_t pool, uint64_t start_ns)
++radv_ps5_page_headroom(int64_t pool, uint64_t start_ns, uint64_t budget_ns)
+ {
+-   return radv_ps5_direct_cover(pool, start_ns, RADV_PS5_PAGE_RESERVE, 96);
++   return radv_ps5_direct_cover(pool, start_ns, budget_ns, RADV_PS5_PAGE_RESERVE, 96);
++}
++#endif
++
++#define RADV_PS5_SPLIT_NS UINT64_C(250000000)
++struct radv_ps5_split_progress {
++   uint64_t limit_ns, sample_ns, mapped;
++};
++
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++/* Only for large placements. At each deadline require at least half mapped
++ * and recent throughput sufficient to finish within the absolute cap.
++ * Neither a query nor a potential flexible suffix counts as progress.
++ * The 256 GiB VA region holds 2^24 pages. Both products fit in 64 bits. */
++static bool
++radv_ps5_split_continue(struct radv_ps5_split_progress *progress, uint64_t elapsed,
++                        uint64_t bytes, uint64_t done)
++{
++   const uint64_t slice = UINT64_C(50000000), cap = 3 * RADV_PS5_SPLIT_NS;
++   if (elapsed < progress->limit_ns) {
++      /* Exclude fast prefix mappings when the fragmented tail slows. */
++      if (!progress->sample_ns && elapsed >= RADV_PS5_SPLIT_NS - slice &&
++          elapsed < RADV_PS5_SPLIT_NS - slice / 2) {
++         progress->sample_ns = elapsed;
++         progress->mapped = done;
++      }
++      return true;
++   }
++   if (elapsed >= cap || elapsed - progress->limit_ns >= slice ||
++       done < bytes - done || done <= progress->mapped)
++      return false;
++
++   const uint64_t gained = (done - progress->mapped) / RADV_PS5_PAGE_BYTES;
++   const uint64_t left = (bytes - done) / RADV_PS5_PAGE_BYTES;
++   if (gained * (cap - elapsed) < left * (elapsed - progress->sample_ns))
++      return false;
++
++   progress->sample_ns = elapsed;
++   progress->mapped = done;
++   progress->limit_ns += slice;
++   return true;
+ }
+ #endif
+ 
+@@ -528,6 +568,9 @@
+    uint64_t done = 0, size = bytes;
+    int32_t last_rc = 0;
+    size_t first_extent = 0;
++   struct radv_ps5_split_progress progress = {.limit_ns = RADV_PS5_SPLIT_NS};
++   unsigned batched = 0, misses = 0;
++   uint64_t elapsed_us = 0;
+    enum {
+       SPLIT_QUERY = 1, SPLIT_ALLOC, SPLIT_MAP, SPLIT_METADATA, SPLIT_TIMEOUT, SPLIT_RESERVE, SPLIT_LIMIT
+    };
+@@ -545,6 +588,7 @@
+ 
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+    const uint64_t recovery_ns = radv_ps5_now_ns();
++   const bool large = bytes >= (UINT64_C(512) << 20);
+    uint64_t planned_fit = 0;
+    unsigned plan = 0;
+    /* Contiguous allocation already failed. Only private, non-aliasing
+@@ -556,7 +600,7 @@
+       planned_fit = radv_ps5_flex_capacity();
+       if (!planned_fit)
+          plan = 3;
+-      else if (!radv_ps5_direct_cover(pool, recovery_ns, bytes + RADV_PS5_PAGE_RESERVE, 8)) {
++      else if (!radv_ps5_direct_cover(pool, recovery_ns, progress.limit_ns, bytes + RADV_PS5_PAGE_RESERVE, 8)) {
+          plan = planned_fit >= bytes ? 1 : 2;
+          size = plan == 1 ? 0 : bytes - planned_fit;
+       }
+@@ -637,6 +681,8 @@
+     * before the allocator does. Allow only a bounded number of fresh
+     * queries for the entire BO, including stale single-page hints. */
+    enum { max_reprobes = 32 };
++   uint64_t batch_size = 0, batch_align = 0;
++   unsigned batch_left = 0;
+    uint64_t retry_cap = 0;
+    bool retry_query = false, retry_page = false;
+    if (plan == 1 || plan == 2) {
+@@ -651,7 +697,9 @@
+    flexible = !require_direct && !map_failed && tail && radv_ps5_flex_tail(base + done, tail, &flex_fit);
+ #endif
+    if (!map_failed && !flexible && tail && (small_private || alignment == RADV_PS5_LARGE_BYTES || require_direct)) {
+-#if defined(__PROSPERO__) || defined(PC5_TEST_ALLOC_CLOCK)
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++      const uint64_t start_ns = large ? recovery_ns : radv_ps5_now_ns();
++#elif defined(PC5_TEST_ALLOC_CLOCK)
+       const uint64_t start_ns = radv_ps5_now_ns();
+ #endif
+       while (tail >= RADV_PS5_PAGE_BYTES && count < RADV_PS5_MAX_BLOCKS) {
+@@ -664,10 +712,18 @@
+          else if (split_start)
+             physical_align = step;
+ #endif
+-#if defined(__PROSPERO__) || defined(PC5_TEST_ALLOC_CLOCK)
+-         /* Limit extended searches. The time check cannot bound a single
+-          * kernel call or the mandatory rollback of acquired extents. */
+-         if (count >= 192 && !(count & 63) && radv_ps5_now_ns() - start_ns >= UINT64_C(250000000)) {
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS) || defined(PC5_TEST_ALLOC_CLOCK)
++         /* Kernel calls and mandatory rollback cannot be interrupted.
++          * Use one clock for a large split, including stale hints. */
++         bool expired;
++#if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++         if (large)
++            expired = (!(count & 15) || retry_query || retry_cap) &&
++                      !radv_ps5_split_continue(&progress, radv_ps5_now_ns() - start_ns, bytes, done);
++         else
++#endif
++            expired = count >= 192 && !(count & 63) && radv_ps5_now_ns() - start_ns >= RADV_PS5_SPLIT_NS;
++         if (expired) {
+             stage = SPLIT_TIMEOUT;
+             timed_out = true;
+             break;
+@@ -689,13 +745,23 @@
+                break;
+             }
+          }
+-         if ((retry_query || retry_cap) && radv_ps5_now_ns() - recovery_ns >= UINT64_C(250000000)) {
++         if (!large && (retry_query || retry_cap) && radv_ps5_now_ns() - recovery_ns >= RADV_PS5_SPLIT_NS) {
+             stage = SPLIT_TIMEOUT;
+             timed_out = true;
+             break;
+          }
+-         last_skip = !!cursor.skip;
+-         last_rc = radv_ps5_extent_query(&cursor, pool, physical_align, done || split_start, &start, &largest);
++         /* Two matching, fully mapped runs can predict the next size,
++          * never the address. Revalidate periodically even on success. */
++         const bool hinted = batch_left != 0;
++         last_skip = hinted || cursor.skip;
++         if (hinted) {
++            --batch_left;
++            ++batched;
++            largest = batch_size;
++            last_rc = 0;
++         } else {
++            last_rc = radv_ps5_extent_query(&cursor, pool, physical_align, done || split_start, &start, &largest);
++         }
+ #else
+          last_rc = sceKernelAvailableDirectMemorySize(0, pool, physical_align, &start, &largest);
+ #endif
+@@ -784,6 +850,16 @@
+             last_extent = largest;
+             last_request = size;
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++            batch_size = 0;
++            batch_left = 0;
++            if (hinted && radv_ps5_extent_shortage(last_rc, true)) {
++               /* A stale size says nothing about the current alignment.
++                * Refresh it here before changing levels or shrinking. */
++               ++misses;
++               ++reprobes;
++               retry_query = true;
++               continue;
++            }
+             if ((split_start || (done && (private_pages || size == RADV_PS5_PAGE_BYTES))) &&
+                 radv_ps5_extent_next(&cursor, last_rc, largest, private_pages))
+                continue;
+@@ -824,6 +900,18 @@
+          }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+          if (!done) first_align = physical_align;
++         if (large && !hinted) {
++            /* Keep half the existing retry allowance for actual races. */
++            if (count >= RADV_PS5_LARGE_BLOCKS && reprobes < max_reprobes / 2 && !retry_cap &&
++                size == largest && size > RADV_PS5_PAGE_BYTES) {
++               if (size == batch_size && physical_align == batch_align)
++                  batch_left = 31;
++               batch_size = size;
++               batch_align = physical_align;
++            } else {
++               batch_size = 0;
++            }
++         }
+          retry_cap = 0;
+          retry_page = false;
+ #endif
+@@ -833,7 +921,8 @@
+          tail -= size;
+       }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-      if (!require_direct && !map_failed && !flexible && tail && (done > prefix || !flex_checked) &&
++      if (!require_direct && !map_failed && !(large && timed_out) && !flexible && tail &&
++          (done > prefix || !flex_checked) &&
+           (!private_pages || !flex_checked || tail <= flex_fit))
+          flexible = radv_ps5_flex_tail(base + done, tail, &flex_fit);
+ #else
+@@ -842,8 +931,16 @@
+ #endif
+    }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-   if ((plan == 1 || plan == 2 || cursor.native || (split_start && first_align)) && (!tail || flexible))
+-      headroom_failed = !radv_ps5_page_headroom(pool, recovery_ns);
++   if ((plan == 1 || plan == 2 || cursor.native || (split_start && first_align)) && (!tail || flexible)) {
++      /* A completed direct prefix by itself needs no new search.
++       * Charge the required headroom check to the same budget. */
++      if (large && !radv_ps5_split_continue(&progress, radv_ps5_now_ns() - recovery_ns, bytes, done)) {
++         stage = SPLIT_TIMEOUT;
++         timed_out = true;
++      } else {
++         headroom_failed = !radv_ps5_page_headroom(pool, recovery_ns, progress.limit_ns);
++      }
++   }
+    if (headroom_failed)
+       stage = SPLIT_RESERVE;
+ #endif
+@@ -863,20 +960,21 @@
+       }
+    }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-   if (plan || split_start || cursor.native || cursor.skipped) {
++   const unsigned failed = done != bytes || blocks == prefix_blocks || headroom_failed || (large && timed_out);
++   elapsed_us = (radv_ps5_now_ns() - recovery_ns) / 1000;
++   if (large || plan || split_start || cursor.native || cursor.skipped) {
+       static unsigned reports[2];
+-      const unsigned failed = done != bytes || blocks == prefix_blocks || headroom_failed;
+       if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) < 32 &&
+           __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) < 32)
+          fprintf(stderr, "radv/ps5: page_tail bytes=%" PRIu64 " blocks=%u page_level=%u skipped=%u"
+                          " reserve_failed=%u failed=%u rc=%#x us=%" PRIu64 " first_align=%" PRIu64
+                          " plan=%u fit=%" PRIu64 " direct=%" PRIu64 " flex=%" PRIu64 " reserve_need=%" PRIu64
+-                         " races=%u reprobes=%u shrinks=%u stale=%u\n",
++                         " races=%u reprobes=%u shrinks=%u stale=%u budget_us=%" PRIu64 " batched=%u misses=%u\n",
+                  bytes, count, (unsigned)cursor.native, cursor.skipped, (unsigned)headroom_failed, failed, (unsigned)last_rc,
+-                 (radv_ps5_now_ns() - recovery_ns) / 1000, prefix ? alignment : first_align, plan, planned_fit,
+-                 bytes - tail, flexible ? tail : 0, (uint64_t)RADV_PS5_PAGE_RESERVE, races, reprobes, shrinks, stale);
++                 elapsed_us, prefix ? alignment : first_align, plan, planned_fit, bytes - tail, flexible ? tail : 0,
++                 (uint64_t)RADV_PS5_PAGE_RESERVE, races, reprobes, shrinks, stale, progress.limit_ns / 1000, batched, misses);
+    }
+-   if (headroom_failed || done != bytes || blocks == prefix_blocks) {
++   if (failed) {
+ #else
+    if (done != bytes || blocks == prefix_blocks) {
+ #endif
+@@ -885,10 +983,12 @@
+                          " blocks=%u map_failed=%d align=%" PRIu64 " first=%zu rc=%#x metadata=%d small=%" PRIu64
+                          " timeout=%d capacity=%u require_direct=%u flex=%" PRIu64
+                          " stage=%u last_align=%" PRIu64 " last_extent=%" PRIu64 " last_request=%" PRIu64
+-                         " last_skip=%u races=%u reprobes=%u shrinks=%u stale=%u\n",
++                         " last_skip=%u races=%u reprobes=%u shrinks=%u stale=%u"
++                         " budget_us=%" PRIu64 " elapsed_us=%" PRIu64 " batched=%u misses=%u\n",
+                  bytes, bytes - tail, count, map_failed, alignment, first_extent, (unsigned)last_rc, metadata_failed,
+                  small, timed_out, capacity, (unsigned)require_direct, flexible ? tail : 0,
+-                 stage, last_align, last_extent, last_request, last_skip, races, reprobes, shrinks, stale);
++                 stage, last_align, last_extent, last_request, last_skip, races, reprobes, shrinks, stale,
++                 progress.limit_ns / 1000, elapsed_us, batched, misses);
+       if (radv_ps5_blocks_give(base, blocks, count))
+          radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       if (blocks != prefix_blocks)
+@@ -905,7 +1005,8 @@
+       .block_count = count,
+    };
+    fprintf(stderr, "radv/ps5: %" PRIu64 " bytes of device memory taken in %u blocks flex_bytes=%" PRIu64
+-                   " small=%" PRIu64 " require_direct=%u\n", bytes, (unsigned)count, tail, small, (unsigned)require_direct);
++                   " small=%" PRIu64 " require_direct=%u budget_us=%" PRIu64 " elapsed_us=%" PRIu64 " batched=%u misses=%u\n",
++           bytes, (unsigned)count, tail, small, (unsigned)require_direct, progress.limit_ns / 1000, elapsed_us, batched, misses);
+    return true;
+ }
+ 
+@@ -1076,7 +1177,7 @@
+       stage = "limit";
+    }
+ 
+-   if (done == bytes && !radv_ps5_page_headroom(pool, start_ns)) {
++   if (done == bytes && !radv_ps5_page_headroom(pool, start_ns, UINT64_C(250000000))) {
+       stage = "headroom";
+       reserve_failed = true;
+    }
