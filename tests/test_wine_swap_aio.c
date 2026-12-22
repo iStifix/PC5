@@ -313,6 +313,44 @@ static void independent_failure(void)
     empty();
 }
 
+/* Both asynchronous slots are busy. A short synchronous write of
+ * recycled cold pages must leave the sole copies recoverable in the
+ * third bank even if the same virtual address is immediately reused. */
+static void exchange_during_saturation(void)
+{
+    initialize(1);
+    submit_run(3, 1);
+    paused = 3;
+    submit_run(4, 8);
+    submit_run(12, 8);
+    assert(pc5_aio.pending == 2);
+    load_rw(7);
+    source[7][23] ^= 0x85;
+    unsigned before = write_calls;
+    fault_recycling = 2;
+    __wine_ps5_batch_begin();
+    save_rw(7);
+    for (unsigned i = 20; i < 27; ++i) save_rw(i);
+    short_write = 1;
+    assert(__wine_ps5_batch_end() == -1 && write_calls == before + 1);
+    short_write = fault_recycling = 0;
+    assert(pc5_batch.failed && pc5_batch.mask == 255 && last_write == 8 * LEN);
+    check_counts(23, 1);
+    paused = 1;
+    assert(__wine_ps5_swap_poll() == 1 && pc5_batch.failed && pc5_batch.mask == 255);
+    deny_read = 1;
+    fail_restore = 7;
+    assert(__wine_ps5_load_rw((void *)address[7]) < 0 && closed[7] && pc5_batch.mask == 255);
+    fail_restore = -1;
+    load_rw(7);
+    for (unsigned i = 20; i < 27; ++i) load_rw(i);
+    assert(!pc5_batch.mask && !pc5_batch.failed);
+    deny_read = paused = 0;
+    assert(!__wine_ps5_swap_poll() && pc5_aio.retired == 1);
+    for (unsigned i = 3; i < 20; ++i) if (i != 7) load_rw(i);
+    empty();
+}
+
 static void duplicate_id(void)
 {
     /* Model two uncertain leases using only fake descriptors. Neither
@@ -349,6 +387,7 @@ int main(void)
     replace_completed(0);
     replace_completed(1);
     independent_failure();
+    exchange_during_saturation();
     duplicate_id();
     assert(submits == deletes && !duplicate_copies && pc5_from_bank);
     /* Ambiguous error with a nonnegative ID never authorizes reuse or

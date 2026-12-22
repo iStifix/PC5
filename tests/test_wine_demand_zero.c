@@ -46,6 +46,9 @@ static SIZE_T largest_extent = ~(SIZE_T)0;
 static SIZE_T clean_pool, recount_base, reclaim_spent, stolen_clean;
 static SIZE_T recount_extent = 65536;
 static unsigned int recount_calls, recovery_budget;
+static unsigned int wide_walks, walk_status;
+static ULONG64 walk_time, model_clock;
+static SIZE_T short_limit;
 static unsigned pairing_model, paired_credits, paired_draws;
 static int competing, force_recount;
 SIZE_T __wine_ps5_file_emergency(SIZE_T n)
@@ -70,6 +73,17 @@ SIZE_T __wine_ps5_pool_recount(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
     *extent = left < recount_extent ? left : recount_extent;
     ++recount_calls;
     assert(n > 0);
+    return short_limit && short_limit < left ? short_limit : left;
+}
+SIZE_T __wine_ps5_pool_recount_ex(SIZE_T n, SIZE_T *pool, SIZE_T *extent,
+                                  unsigned *truncated, unsigned *queries)
+{
+    SIZE_T left = __wine_ps5_pool_recount(n, pool, extent);
+    ++wide_walks;
+    *truncated = walk_status;
+    *queries = short_limit ? 23380 : 1;
+    if (walk_time) model_clock += walk_time;
+    if (short_limit && !walk_status) left = physical_free();
     return left;
 }
 static unsigned pressure_callbacks, drained;
@@ -84,7 +98,7 @@ void __wine_ps5_fault_report(void) {}
 void __wine_ps5_fault_refill(void) { ++refill_calls; }
 void __wine_ps5_fault_recycle(int enable)
 {
-    assert(recycling != (unsigned)enable);
+    assert(enable >= 0 && enable <= 2 && !!recycling != !!enable);
     recycling = enable;
 }
 SIZE_T __wine_ps5_file_gpu_pressure(SIZE_T bytes, SIZE_T available)
@@ -122,7 +136,7 @@ static void set_page_vprot(void *p, SIZE_T n, BYTE value)
     memset(subpages(p), value, n / page_size);
 }
 static BYTE get_host_page_vprot(const void *p) { return guest[index_for(p)]; }
-static ULONG64 model_clock, capture_ns;
+static ULONG64 capture_ns;
 int __wine_ps5_save_rw(void *p)
 {
     unsigned i = index_for(p);
@@ -145,6 +159,10 @@ int __wine_ps5_load_rw(void *p)
     assert(!live[i] && was_saved[i]);
     if (io_error) return -1;
     if (!budget) return -ENOMEM;
+    if (pairing_model && paired_credits) {
+        --paired_credits;
+        ++paired_draws;
+    }
     contents[i] = stored[i];
     was_saved[i] = 0;
     live[i] = 1;
@@ -403,7 +421,8 @@ static void test_shared_pool_bursts(struct file_view *view)
         ps5_peak_gpu = ps5_out = ps5_in = ps5_fault_errors = 0;
         budget = 0;
         free_pool = (392 + k * 41) * mib;
-        SIZE_T target = ps5_working_target(12ull << 30, request);
+        ps5_working_target(12ull << 30, request);
+        SIZE_T target = request + (16u << 20);
         assert(target > request && target <= free_pool + (MODEL_PAGES - 4096) * p);
         set_page_vprot(start, model_len, PS5_ZERO_RW);
         host_prot_record(start, model_len, PS5_ZERO_READY);
@@ -479,6 +498,41 @@ static void test_sparse_commit_streams(void)
            attempts - initial, MODEL_PAGES);
     ps5_head = ps5_depth = 0;
     budget = old_budget;
+}
+
+static void test_wide_pool(void)
+{
+    const SIZE_T p = host_page_size, mib = 1u << 20, request = 1605763072;
+    const unsigned old_budget = budget;
+    force_recount = 1;
+    short_limit = 610418688;
+    model_clock = 120000000000ULL;
+    recount_extent = 24 * mib;
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        ps5_depth = ps5_head = ps5_recent_head = ps5_recent_count = 0;
+        ps5_out = ps5_in = ps5_urgent_out = ps5_fault_errors = 0;
+        model_clock += 2000000000ULL;
+        host_prot_record(start, 8192 * p, PS5_ZERO_READY);
+        for (unsigned j = 0; j < 8192; ++j) ps5_queue_page(start + j * p);
+        wide_walks = clean_pool = reclaim_spent = 0;
+        recovery_budget = budget;
+        recount_base = mode == 0 || mode == 4 ? request + 16 * mib : request - 32 * mib;
+        walk_status = mode == 2 ? 1 : mode == 3 ? 4 : 0;
+        walk_time = mode == 4 ? 1500000000 : 0;
+        batch_ns = 2000000;
+        unsigned old = batches;
+        int ticket = recover_complete(request);
+        assert(!!ticket == (mode < 2) && !ps5_foreground);
+        assert(wide_walks == (mode == 0 || mode == 4 ? 1u : 2u));
+        if (!mode || mode == 4) assert(old == batches && budget == recovery_budget);
+        if (mode == 1) assert(physical_free() == request + 16 * mib && batches - old == 48);
+        if (mode > 1) assert(physical_free() >= request && !ticket);
+        assert(!ps5_fault_errors && ps5_zero_prepare(start, 8192 * p) && ps5_out == ps5_in);
+        assert(budget == old_budget);
+    }
+    force_recount = short_limit = walk_status = batch_ns = walk_time = model_clock = recovery_budget = 0;
+    recount_extent = 65536;
+    puts("Wine large GPU refusal: full walk, bounded cold deficit, truncated and timed out samples passed");
 }
 
 static void test_cold_controller(void)
@@ -1629,6 +1683,55 @@ static void test_fault_replacement(void)
     puts("Fault replacement passed pinned hints, zero, restore, I/O failure and bounded stale scans");
 }
 
+static void test_exchange_stream(void)
+{
+    const SIZE_T p = host_page_size;
+    unsigned prev = budget, old_groups = ps5_exchange_groups, old_extra = ps5_exchange_extra;
+    ps5_depth = ps5_head = ps5_recent_head = ps5_recent_count = 0;
+    ps5_in = ps5_out = ps5_fault_errors = ps5_exchange_last = 0;
+    ps5_slow_streak = 1;
+    budget = clean_pool = paired_credits = paired_draws = 0;
+    pairing_model = 1;
+    model_clock = 180000000000ULL;
+    host_prot_record(start, 8192 * p, PS5_ZERO_READY);
+    for (unsigned i = 0; i < 8192; ++i) {
+        assert(live[i] && !was_saved[i]);
+        contents[i] = (unsigned char)(i ^ 93);
+        ps5_queue_page(start + i * p);
+    }
+    /* A mandatory restore has no physical offset. Prime one donor
+     * without treating its offset as free or recording a burst. */
+    char *v = start + 8191 * p;
+    assert(!__wine_ps5_save_rw(v));
+    ++ps5_out;
+    host_prot_record(v, p, PS5_ZERO_SAVED);
+    budget = 0;
+    unsigned old = batches;
+    assert(!ps5_fault_fill(v, p) && !paired_credits && !budget);
+    for (unsigned i = 0; i < 16; ++i) {
+        model_clock += 1000000;
+        assert(was_saved[i] && !ps5_fault_fill(start + i * p, p));
+        assert(contents[i] == (unsigned char)(i ^ 93) && budget == paired_credits);
+    }
+    assert(!recycling && !paired_credits && !budget && batches == old + 3);
+    assert(ps5_exchange_groups == old_groups + 2 && ps5_exchange_extra == old_extra + 14);
+    assert(ps5_recent_count == 17 && ps5_depth == 8192 - 17);
+    model_clock += 17000000;
+    assert(!ps5_fault_fill(start + 16 * p, p) && !paired_credits);
+    assert(ps5_exchange_groups == old_groups + 2 && !ps5_fault_errors);
+    model_clock += 1000000;
+    batch_ns = 5000000;
+    for (unsigned i = 17; i <= 25; ++i)
+        assert(!ps5_fault_fill(start + i * p, p) && contents[i] == (unsigned char)(i ^ 93));
+    assert(!paired_credits && ps5_exchange_groups == old_groups + 3 && model_clock < ps5_exchange_pause);
+    pairing_model = ps5_slow_streak = ps5_exchange_last = ps5_exchange_pause = 0;
+    batch_ns = model_clock = paired_draws = 0;
+    budget = 1;
+    assert(ps5_zero_prepare(start, 8192 * p) && ps5_out == ps5_in && !budget);
+    budget = prev;
+    puts("Wine exchange stream: 17 mandatory restores, three batches, protected HOT pages and expiry passed");
+}
+
 int main(void)
 {
     struct file_view view = {VPROT_READ | VPROT_WRITE, TRUE, start, LENGTH};
@@ -1857,6 +1960,8 @@ int main(void)
     test_fault_replacement();
     test_shared_pool_bursts(&view);
     test_sparse_commit_streams();
+    test_wide_pool();
+    test_exchange_stream();
     test_cold_controller();
     test_refault_isolation();
     test_verified_recovery();

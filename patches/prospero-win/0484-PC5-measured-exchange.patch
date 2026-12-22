@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 00:25:00 +0700
+Subject: [PATCH] PC5: remeasure fragmented GPU deficits and group repeated cold fault exchanges
+
+Use disjoint physical walks for post-refusal admission. Limit speculative
+headroom on giant requests. Batch only under a demonstrated stream of
+fault exchanges with an intact cold queue and a working clock.
+---
+diff --git a/wine/patches/1268-pc5-measured-exchange.patch b/wine/patches/1268-pc5-measured-exchange.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1268-pc5-measured-exchange.patch
+@@ -0,0 +1,267 @@
++Subject: [PATCH] ntdll: validate large GPU recovery and amortize bursts of cold page exchanges
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3878,6 +3878,8 @@
++ }
++ /* Written by the VM owner. Report outside fault handling, also at exit. */
++ static unsigned int ps5_exchange_zero, ps5_exchange_restore, ps5_exchange_failed, ps5_exchange_pages;
+++static unsigned int ps5_exchange_groups, ps5_exchange_extra;
+++static ULONG64 ps5_exchange_last, ps5_exchange_pause;
++ extern void pc5_pthread_report(void);
++ 
++ static void ps5_report_exchange(void)
++@@ -3889,8 +3891,10 @@
++     pc5_pthread_report();
++     __wine_ps5_fault_report();
++     if (zero || restore || failed)
++-        fprintf( stderr, "wine-ps5: exchange zero=%u restore=%u failed=%u saved=%u\n", zero, restore,
++-                 failed, __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) );
+++        fprintf( stderr, "wine-ps5: exchange zero=%u restore=%u failed=%u saved=%u groups=%u extra=%u\n",
+++                 zero, restore, failed, __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ),
+++                 __atomic_load_n( &ps5_exchange_groups, __ATOMIC_RELAXED ),
+++                 __atomic_load_n( &ps5_exchange_extra, __ATOMIC_RELAXED ) );
++ }
++ 
++ static ULONG64 ps5_out, ps5_in, ps5_scanned, ps5_fault_errors;
++@@ -4174,7 +4178,7 @@
++         ps5_single_cost = 0;
++     }
++     if (ps5_walking) return 0;
++-    /* Only one immutable bank exists. If the idle writer is still
+++    /* While the active capture bank is being handed to the idle writer
++      * outside the VM, a competing mandatory save goes directly to disk.
++      * Yield after one page so the owner can rejoin and retire its bank
++      * before the next group. Never issue a whole unbatched cluster. */
++@@ -4490,6 +4494,8 @@
++     return delta >= window && ps5_idle_available < (256u << 20);
++ }
++ extern SIZE_T __wine_ps5_pool_recount( SIZE_T threshold, SIZE_T *pool, SIZE_T *extent );
+++extern SIZE_T __wine_ps5_pool_recount_ex( SIZE_T threshold, SIZE_T *pool, SIZE_T *extent,
+++                                          unsigned int *truncated, unsigned int *queries );
++ 
++ /* CPU commits and the idle callback run under the same VM lock. A
++  * service delay paid by either producer must pace the other as well.
++@@ -4988,6 +4994,11 @@
++     else
++     {
++         if (!deficit) target = bytes + pool / (tight ? 768 : 192);
+++        /* The old peak can be hundreds of MiB larger than this BO.
+++         * Leave speculative headroom to the refault-aware pulse. Do not
+++         * evict an extra quarter of a giant allocation during loading. */
+++        else if (bytes >= (512u << 20) && target > bytes + pool / 768)
+++            target = bytes + pool / 768;
++         budget_ns = deficit ? 1000000000ULL : tight ? 2000000ULL : 8000000ULL;
++     }
++     if (target <= free_bytes || (ps5_depth <= keep && (!urgent || ps5_recent_count <= PS5_HOT_KEEP))) goto done;
++@@ -5010,7 +5021,14 @@
++          * another batch after the request's time budget expired. */
++         if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) ||
++             (attempts && ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns)) break;
++-        n = ps5_capture_batch( PS5_CLUSTER, keep, &count, urgent, 0, PS5_CAPTURE_GPU );
+++        /* An actual large deficit can fill the complete staging bank.
+++         * Avoid doubling the final partial capture or taking extra HOT
+++         * pages. The pulse and small allocations keep their usual width. */
+++        if (deficit && bytes >= (512u << 20) && ps5_depth >= keep + 2 * PS5_CLUSTER &&
+++            goal + consumed - reclaimed >= 2 * PS5_CLUSTER * host_page_size)
+++            n = ps5_capture_batch( 2 * PS5_CLUSTER, keep, &count, FALSE, 0, PS5_CAPTURE_GPU );
+++        else
+++            n = ps5_capture_batch( PS5_CLUSTER, keep, &count, urgent, 0, PS5_CAPTURE_GPU );
++         scanned += count;
++         attempts += count + 1;
++         reclaimed += n * host_page_size;
++@@ -5098,6 +5116,8 @@
++     SIZE_T base, checkpoint = 0, probe_stride;
++     unsigned int scanned = 0, reports_left, scan_limit, checks = 0, skipped = 0;
++     unsigned int blocked = 0, waiting = 0;
+++    unsigned int first_flags = 0, last_flags = 0, queries = 0, walk_calls = 0;
+++    BOOL large = bytes >= (512u << 20);
++     SIZE_T demand = 0, reserved = 0;
++     ULONG64 joined = 0, cohort = 0;
++     static unsigned int skips;
++@@ -5123,8 +5143,15 @@
++     if (margin < (2u << 20)) margin = 2u << 20;
++     if (margin > (16u << 20)) margin = 16u << 20;
++     target = bytes + margin;
++-    before = __wine_ps5_pool_recount( target, &pool, &extent );
+++    before = __wine_ps5_pool_recount_ex( target, &pool, &extent, &first_flags, &queries );
+++    walk_calls = queries;
++     if (!pool || bytes >= pool) { blocked = 3; goto unlock; }
+++    if (large)
+++    {
+++        now = ps5_uma_now();
+++        if (!now || now < start || now - start >= 1500000000) { blocked = 6; goto unlock; }
+++        if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) { blocked = 7; goto unlock; }
+++    }
++     ps5_foreground = 1;
++     __atomic_store_n( &ps5_owner, start + joined, __ATOMIC_RELEASE );
++     high = before;
++@@ -5144,7 +5171,11 @@
++      * extent exists. After a refusal with sufficient aggregate space,
++      * make a small amount of fresh backing available in useful ranges.
++      * Avoid charging the full request or repeating unchanged placement. */
++-    if (!joined && before >= bytes && extent < bytes) target = before + margin;
+++    if (!joined && before >= bytes && extent < bytes && !large) target = before + margin;
+++    /* A wide walk can prove the pool already covers the request. A
+++     * driver split can still fail for alignment, headroom or time. Never
+++     * invent a larger target from the partial placement it returned. */
+++    if (large && before >= bytes) target = before;
++     if (before < target) clean = __wine_ps5_file_emergency( target - before );
++     /* These FIFOs contain hints, not a count of eligible pages. A single
++      * abandoned range can occupy tens of thousands of consecutive slots.
++@@ -5174,7 +5205,10 @@
++             /* Up to half of a contested batch can stay private. Keep
++              * one contiguous write and cap the cluster at the 64-page
++              * staging capacity, even for a one-page physical deficit. */
++-            if (ps5_contended && !finishing && !ps5_pulse_io && pages >= 2 * PS5_CLUSTER)
+++            if (large && !ps5_contended && !finishing && !ps5_pulse_io &&
+++                pages >= 2 * PS5_CLUSTER && ps5_depth >= 512 + 2 * PS5_CLUSTER)
+++                n = ps5_capture_batch( 2 * PS5_CLUSTER, 512, &count, FALSE, 0, PS5_CAPTURE_GPU );
+++            else if (ps5_contended && !finishing && !ps5_pulse_io && pages >= 2 * PS5_CLUSTER)
++                 n = ps5_capture_batch( 2 * PS5_CLUSTER, 512, &count, TRUE, 0, PS5_CAPTURE_GPU );
++             else if (ps5_contended && !finishing && !ps5_pulse_io && ps5_paired != first_paired &&
++                      ps5_depth > 4096 + 2 * PS5_CLUSTER && scan_limit - scanned >= 8 * PS5_CLUSTER)
++@@ -5229,12 +5263,28 @@
++         /* The same measurement decides both admission and whether it
++          * is useful to do more work. Never count the clean/dirty bytes
++          * again after rebasing. A stationary pool ends this attempt. */
++-        after = __wine_ps5_pool_recount( target, &pool, &extent );
+++        if (large && !checks && !clean && !moved && before >= bytes)
+++        {
+++            /* The first physical walk was also the final measurement.
+++             * No intervening publication, unlock or eviction. */
+++            after = before;
+++            last_flags = first_flags;
+++        }
+++        else
+++        {
+++            after = __wine_ps5_pool_recount_ex( target, &pool, &extent, &last_flags, &queries );
+++            walk_calls += queries;
+++        }
++         now = ps5_uma_now();
++         ++checks;
++         if (!pool) { stop = 1; break; }
++         if (ps5_fault_errors != errors) { stop = 2; break; }
++         if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) { stop = 3; break; }
+++        if (large && (!now || now < measured || now - start >= 1500000000))
+++        {
+++            stop = now < measured ? 5 : 6;
+++            break;
+++        }
++         prior = checks == 1 ? before : base;
++         net = after > high ? after - high : 0;
++         if (net)
++@@ -5250,7 +5300,7 @@
++             ps5_depth > 512 && scanned < scan_limit && now >= measured &&
++             now - start < 1500000000))
++         {
++-            retry = clean || moved || before < bytes || joined;
+++            retry = clean || moved || before < bytes || joined || (large && after >= bytes);
++             if (!retry) stop = 4;
++             break;
++         }
++@@ -5258,6 +5308,9 @@
++         elapsed = now - start;
++         if (elapsed >= 1500000000) { stop = 6; break; }
++         if (checks >= 12) { stop = 7; break; }
+++        /* A partial lower bound is never increased by the capture count.
+++         * Stop on an inconclusive, flat sample, distinct from exhaustion. */
+++        if (last_flags && !net && after < bytes) { stop = 13; break; }
++         if (scanned >= scan_limit || (ps5_depth <= 512 && ps5_recent_count <= PS5_HOT_KEEP))
++         {
++             stop = 8;
++@@ -5340,14 +5393,20 @@
++     waiting = ps5_wait_count;
++     demand = ps5_wait_bytes;
++     cohort = ps5_cohort;
++-    reports_left = reports < 64;
++-    if (reports_left) ++reports;
+++    /* The first 64 reports can be spent on small buffers before the
+++     * largest transition. Keep a separate, finite sample of large calls. */
+++    {
+++        static unsigned int large_reports;
+++        unsigned int *seen = large ? &large_reports : &reports;
+++        reports_left = *seen < (large ? 16u : 64u);
+++        if (reports_left) ++*seen;
+++    }
++     first_zero = zero_filled - first_zero;
++     first_in = ps5_in - first_in;
++     first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) - first_exchange;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (reports_left)
++-        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu paired=%llu singles=%llu missed=%llu guard=%u retained=%u contended=%u waiters=%u demand=%zu cohort=%llu reserved=%zu\n",
+++        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu paired=%llu singles=%llu missed=%llu guard=%u retained=%u contended=%u waiters=%u demand=%zu cohort=%llu reserved=%zu walk_first=%u walk_last=%u queries=%u\n",
++                  (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
++                  (size_t)after, (size_t)extent, scanned, !!retry,
++                  (unsigned long long)(now >= start ? (now - start) / 1000 : 0), checks, !!pool,
++@@ -5356,7 +5415,8 @@
++                  (unsigned long long)first_in, first_exchange, (unsigned long long)(joined / 1000),
++                  (unsigned long long)first_paired, (unsigned long long)first_single,
++                  (unsigned long long)first_miss, priority, retained, guarded,
++-                 waiting, (size_t)demand, (unsigned long long)cohort, (size_t)reserved );
+++                 waiting, (size_t)demand, (unsigned long long)cohort, (size_t)reserved,
+++                 first_flags, last_flags, walk_calls );
++     goto done;
++ unlock:
++     reports_left = skips < 16;
++@@ -5457,7 +5517,7 @@
++ {
++     unsigned int n, scanned, taken = 0;
++     ULONG64 start, now, errors;
++-    BOOL restoring;
+++    BOOL restoring, burst;
++     int rc = -ENOMEM;
++     if (ps5_walking || __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return rc;
++     restoring = !ps5_zero_pending( page );
++@@ -5471,12 +5531,41 @@
++         if (rc != -ENOMEM) goto done;
++     }
++     errors = ps5_fault_errors;
++-    __wine_ps5_fault_recycle( 1 );
+++    /* Only repeated mandatory failures can build a few physical credits
+++     * ahead. Keep the newest 4096 READY hints and the entire HOT queue
+++     * out of the extra work. A writer outside the VM owns staging, and
+++     * no fault may wait on it. Mode 2 asks for consecutive disk slots. */
+++    burst = start > ps5_exchange_last && ps5_exchange_last &&
+++            start - ps5_exchange_last <= 16000000 && start >= ps5_exchange_pause &&
+++            !ps5_foreground && !ps5_pulse_io &&
+++            ps5_depth >= 4096 + 8 && !__wine_ps5_fault_credits();
+++    ps5_exchange_last = 0;
+++    __wine_ps5_fault_recycle( burst ? 2 : 1 );
++     /* A stale address costs a lookup, not an I/O. Bound scans, batch
++      * size and retries even with a full store or a broken clock. A
++      * started I/O must retain its authoritative snapshot until complete. */
++     for (n = 0; n < 256; ++n)
++     {
+++        if (burst)
+++        {
+++            /* One bounded cold-only group. An empty group must fall
+++             * through to the mandatory path even after stale hints. */
+++            taken = ps5_capture_batch( 8, 4096, &scanned, FALSE, start, PS5_CAPTURE_LOCKED );
+++            now = ps5_uma_now();
+++            /* Includes synchronous flush time. Back off on a slow batch
+++             * even if another wave of mandatory faults arrives at once. */
+++            if (now < start || now - start >= 4000000 || errors != ps5_fault_errors)
+++                ps5_exchange_pause = start + 250000000;
+++            if (taken > 1)
+++            {
+++                ps5_fault_count( &ps5_exchange_groups, 1 );
+++                ps5_fault_count( &ps5_exchange_extra, taken - 1 );
+++            }
+++            if (taken || errors != ps5_fault_errors) break;
+++            __wine_ps5_fault_recycle( 0 );
+++            __wine_ps5_fault_recycle( 1 );
+++            burst = FALSE;
+++        }
++         taken = ps5_take_batch( restoring || ps5_slow_streak ? 1 : 4, 0, &scanned, TRUE );
++         if (taken || !scanned || errors != ps5_fault_errors || !start) break;
++         now = ps5_uma_now();
++@@ -5488,6 +5577,7 @@
++     {
++         ps5_fault_count( &ps5_exchange_pages, taken );
++         rc = ps5_zero_fill( page, host_page_size );
+++        if (!rc && start && errors == ps5_fault_errors) ps5_exchange_last = start;
++     }
++ done:
++     if (rc) ps5_fault_count( &ps5_exchange_failed, 1 );
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -187,7 +187,10 @@
+     unsigned group = limit;
+     uint32_t bit = 0;
+ #ifdef PC5_BATCHED_DISK
+-    if (pc5_batch.active && (!fault_recycling || pc5_batch.mask)) {
++    /* An isolated exchange takes the most recent hole. A burst uses
++     * the existing run index even for its first page. Only the first
++     * disk slot changes, never a page's physical owner. */
++    if (pc5_batch.active && (fault_recycling != 1 || pc5_batch.mask)) {
+         uint64_t mask = pc5_batch.mask;
+         if (mask && mask != UINT64_MAX) {
+             /* Prefer an interior slot freed while staging. Otherwise
