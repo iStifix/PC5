@@ -46,6 +46,7 @@ static SIZE_T largest_extent = ~(SIZE_T)0;
 static SIZE_T clean_pool, recount_base, reclaim_spent, stolen_clean;
 static SIZE_T recount_extent = 65536;
 static unsigned int recount_calls, recovery_budget;
+static unsigned pairing_model, paired_credits, paired_draws;
 static int competing, force_recount;
 SIZE_T __wine_ps5_file_emergency(SIZE_T n)
 {
@@ -58,9 +59,9 @@ static SIZE_T physical_free(void)
 {
     if (!force_recount) return free_pool;
     if (competing) return recount_base;
-    assert(budget >= recovery_budget);
+    assert(budget >= recovery_budget + paired_credits);
     SIZE_T clean = reclaim_spent > stolen_clean ? reclaim_spent - stolen_clean : 0;
-    return recount_base + clean + (budget - recovery_budget) * (SIZE_T)host_page_size;
+    return recount_base + clean + (budget - recovery_budget - paired_credits) * (SIZE_T)host_page_size;
 }
 SIZE_T __wine_ps5_pool_recount(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
 {
@@ -75,6 +76,8 @@ static unsigned pressure_callbacks, drained;
 static SIZE_T clean_credit;
 void __wine_ps5_fault_drain(void) { ++drained; }
 static unsigned refill_calls, recycling;
+unsigned __wine_ps5_fault_credits(void) { return paired_credits; }
+unsigned __wine_ps5_fault_draws(void) { return paired_draws; }
 static void ps5_report_page_loss(void) {}
 void pc5_pthread_report(void) {}
 void __wine_ps5_fault_report(void) {}
@@ -129,6 +132,10 @@ int __wine_ps5_save_rw(void *p)
     stored[i] = contents[i];
     was_saved[i] = 1;
     live[i] = 0;
+    if (pairing_model && recycling) {
+        assert(paired_credits < 64);
+        ++paired_credits;
+    }
     ++budget;
     return 0;
 }
@@ -260,6 +267,10 @@ int __wine_ps5_zero_commit(void *p, size_t n)
     unsigned i = index_for(p), pages = n / host_page_size;
     assert(pages && pages <= 16 && i + pages <= model_len / host_page_size && !(n & host_page_mask));
     ++attempts;
+    if (paired_credits && pages == 1) {
+        --paired_credits;
+        ++paired_draws;
+    }
     if (!budget && pages == 1 && flex_pages) {
         --flex_pages;
         assert(!live[i] && guest[i] == PS5_ZERO_RW);
@@ -1068,6 +1079,88 @@ static void cpu_burst_at_handoff(void)
     }
 }
 
+/* A burst arrives every time the VM is dropped. The CPU can use all
+ * newly freed pages, plus pages whose offsets it owns privately. */
+static unsigned pair_next, pair_stop, pair_turns;
+static void race_pending_at_handoff(void)
+{
+    if (!ps5_foreground) return;
+    const SIZE_T p = host_page_size;
+    unsigned due = 32;
+    ++pair_turns;
+    if (!ps5_contended && due > physical_free() / p) due = physical_free() / p;
+    while (due--) {
+        assert(pair_next < pair_stop);
+        char *v = start + pair_next++ * p;
+        SIZE_T before = physical_free();
+        assert(ps5_zero_pending(v) && !ps5_fault_fill(v, p * 16));
+        assert(contents[index_for(v)] == 0);
+        if (ps5_contended) assert(before == physical_free());
+    }
+}
+
+static void test_paired_recovery(void)
+{
+    enum { cold = 12288, fresh = 4096 };
+    const SIZE_T p = host_page_size;
+    const unsigned old_budget = budget;
+    const SIZE_T requests[] = {160 * p, 288 * p, 515 * p};
+    for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        ps5_head = ps5_depth = ps5_recent_count = ps5_recent_head = 0;
+        ps5_fault_errors = ps5_urgent_out = ps5_out = ps5_in = 0;
+        ps5_transfer = paired_draws = paired_credits = pair_turns = 0;
+        model_clock = 82000000000ULL + 2000000000ULL * i;
+        force_recount = pairing_model = 1;
+        clean_pool = reclaim_spent = stolen_clean = recount_base = 0;
+        batch_ns = 0;
+        pair_next = cold;
+        pair_stop = cold + fresh;
+        host_prot_record(start, cold * p, PS5_ZERO_READY);
+        host_prot_record(start, p, PS5_ZERO_PINNED);
+        for (unsigned j = 0; j < cold; ++j) {
+            assert(live[j] && !was_saved[j]);
+            contents[j] = (unsigned char)(j ^ 173);
+            ps5_queue_page(start + j * p);
+        }
+        host_prot_record(start + cold * p, fresh * p, PS5_ZERO_PENDING);
+        memset(live + cold, 0, fresh);
+        memset(contents + cold, 0xaa, fresh);
+        budget = recovery_budget = fresh;
+        unsigned single = ps5_paired_single;
+        on_release = race_pending_at_handoff;
+        int ticket = __wine_ps5_gpu_recover(requests[i]);
+        on_release = NULL;
+        assert(ticket > 1 && !ps5_foreground && !ps5_contended && !recycling);
+        assert(physical_free() >= requests[i] && pair_turns > 1 && paired_draws > 32);
+        assert(ps5_transfer_active());
+        SIZE_T before = physical_free();
+        assert(!ps5_fault_fill(start + pair_next++ * p, 16 * p));
+        assert(before == physical_free() && ps5_zero_pending(start + pair_next * p));
+        assert(ps5_paired_single > single);
+        unsigned newer = ps5_transfer_begin(model_clock);
+        __wine_ps5_gpu_retry_done(ticket);
+        assert(ps5_transfer_active());
+        __wine_ps5_gpu_retry_done(newer);
+        assert(!ps5_transfer_active());
+        ps5_transfer_begin(model_clock);
+        model_clock += 250000000;
+        assert(!ps5_transfer_active() && !ps5_transfer);
+        assert(!ps5_fault_errors && !ps5_urgent_out && !batch_open);
+        printf("Wine paired GPU demand %zu KiB: %u first touches, %u prepaid/exchanged, %zu KiB free\n",
+               requests[i] >> 10, pair_next - cold, paired_draws, physical_free() >> 10);
+        force_recount = pairing_model = paired_credits = recovery_budget = 0;
+        assert(ps5_zero_prepare(start, pair_stop * p) && ps5_out == ps5_in);
+        for (unsigned j = 0; j < pair_stop; ++j) {
+            assert(live[j] && !was_saved[j]);
+            assert(contents[j] == (j < cold ? (unsigned char)(j ^ 173) : 0));
+        }
+        assert(!budget);
+    }
+    budget = old_budget;
+    ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
+    model_clock = 0;
+}
+
 static void test_recovery_cpu_bursts(void)
 {
     enum { ready = 8192 };
@@ -1515,6 +1608,7 @@ int main(void)
     test_empty_pool_recovery();
     test_recovery_progress_deadline();
     test_recovery_cpu_bursts();
+    test_paired_recovery();
     test_capture_budget();
     test_vm_service_time();
     test_small_burst();

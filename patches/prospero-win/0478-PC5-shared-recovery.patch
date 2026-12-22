@@ -1,0 +1,420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: pair competing CPU first touches with private offsets during GPU recovery
+
+Split actual page ownership before unlocking for writeback. Admit the
+original Vulkan request only after a physical recount. Release the
+short-lived protection on every driver return, including device loss.
+---
+diff --git a/wine/patches/1263-pc5-shared-recovery.patch b/wine/patches/1263-pc5-shared-recovery.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1263-pc5-shared-recovery.patch
+@@ -0,0 +1,314 @@
++Subject: [PATCH] ntdll: pair competing CPU first touches with private offsets during GPU recovery
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3926,6 +3926,44 @@
++ static ULONG64 ps5_uma_now(void);
++ static ULONG64 ps5_age_yields;
++ static int ps5_closing, ps5_foreground, ps5_pulse_io;
+++/* virtual_mutex owns scheduling. Only completion of the native retry
+++ * may clear the current ticket from outside the VM. The generation
+++ * prevents late completion from cancelling a newer claim. */
+++static unsigned int ps5_contended, ps5_transfer, ps5_generation;
+++static ULONG64 ps5_transfer_start, ps5_paired, ps5_paired_single, ps5_pair_misses;
+++static unsigned int ps5_cluster_held;
+++static ULONG64 ps5_single_cost;
+++extern unsigned int __wine_ps5_fault_draws(void);
+++extern void __wine_ps5_fault_recycle( int enable );
+++extern unsigned int __wine_ps5_fault_credits(void);
+++
+++DECLSPEC_EXPORT void __wine_ps5_gpu_retry_done( unsigned int ticket )
+++{
+++    if (ticket > 1)
+++        __atomic_compare_exchange_n( &ps5_transfer, &ticket, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
+++}
+++
+++static inline BOOL ps5_transfer_active(void)
+++{
+++    unsigned int ticket;
+++    ULONG64 now;
+++    if (ps5_contended) return TRUE;
+++    if (!(ticket = __atomic_load_n( &ps5_transfer, __ATOMIC_RELAXED ))) return FALSE;
+++    now = ps5_uma_now();
+++    if (now >= ps5_transfer_start && now - ps5_transfer_start < 250000000) return TRUE;
+++    __wine_ps5_gpu_retry_done( ticket );
+++    return FALSE;
+++}
+++
+++static unsigned int ps5_transfer_begin( ULONG64 now )
+++{
+++    if (!now) return 1;
+++    if (ps5_generation >= 0x7fffffff || !ps5_generation) ps5_generation = 1;
+++    ps5_single_cost = 0;
+++    ps5_transfer_start = now;
+++    __atomic_store_n( &ps5_transfer, ++ps5_generation, __ATOMIC_RELEASE );
+++    return ps5_generation;
+++}
++ /* Only a GPU budget or recovery publishes this generation. Faults
++  * never join. A refusal may follow one active producer, without any
++  * VM, allocator or graphics driver lock held by the waiting caller. */
++@@ -3951,14 +3989,28 @@
++                                        BOOL urgent, ULONG64 voluntary_start, unsigned int mode )
++ {
++     unsigned int taken = 0;
++-    BOOL opened = FALSE;
+++    BOOL opened = FALSE, recycling = FALSE;
+++    unsigned int lend = 0, have = 0;
++     *examined = 0;
+++    if (mode == PS5_CAPTURE_GPU)
+++    {
+++        ps5_cluster_held = 0;
+++        ps5_single_cost = 0;
+++    }
++     if (ps5_walking) return 0;
++     /* Only one immutable bank exists. If the idle writer is still
++      * outside the VM, a competing mandatory save goes directly to disk.
++      * Yield after one page so the owner can rejoin and retire its bank
++      * before the next group. Never issue a whole unbatched cluster. */
++     if (ps5_pulse_io && pages > 1) pages = 1;
+++    /* While the GPU owner writes a cluster the VM can publish new
+++     * CPU pages. Prepay part of the NEXT cluster in physical offsets.
+++     * They are never credited as free space by the admission probe. */
+++    if (mode == PS5_CAPTURE_GPU && ps5_contended && pages >= 8)
+++    {
+++        have = __wine_ps5_fault_credits();
+++        if (have < pages / 2) lend = pages / 2 - have;
+++    }
++     ps5_walking = 1;
++     while (taken < pages && *examined < 8 * PS5_CLUSTER &&
++            (ps5_depth > keep || (urgent && ps5_recent_count > PS5_HOT_KEEP)))
++@@ -3993,6 +4045,18 @@
++             __wine_ps5_batch_begin();
++             opened = TRUE;
++         }
+++        /* First slot uses the sequential disk allocator. Avoid taking
+++         * the only release from a batch of mostly stale hints. */
+++        if (lend && taken == 1)
+++        {
+++            __wine_ps5_fault_recycle( 1 );
+++            recycling = TRUE;
+++        }
+++        if (recycling && taken > lend)
+++        {
+++            __wine_ps5_fault_recycle( 0 );
+++            recycling = FALSE;
+++        }
++         if (__wine_ps5_save_rw( page ))
++         {
++             if (hot) ps5_protect_refault( page );
++@@ -4020,6 +4084,12 @@
++     }
++     /* The store owns a resident copy after any failed or short write.
++      * Finish any started batch, including one whose first save failed. */
+++    if (recycling) __wine_ps5_fault_recycle( 0 );
+++    if (lend)
+++    {
+++        unsigned int left = __wine_ps5_fault_credits();
+++        if (left > have && left - have <= taken) ps5_cluster_held = left - have;
+++    }
++     ps5_out += taken;
++     ps5_scanned += *examined;
++     /* Stop waits on this gate before process_exiting disables Wine's
++@@ -4807,7 +4877,9 @@
++     unsigned int extensions = 0, width = PS5_CLUSTER, fast = 0, wide = 0;
++     unsigned int dips = 0, stalled = 0, stop = 0, finishing = 0;
++     SIZE_T high = 0, prior, net;
++-    ULONG64 first_zero, first_in;
+++    ULONG64 first_zero, first_in, first_paired, first_single, first_miss;
+++    unsigned int guarded = 0, retained = 0;
+++    unsigned int paired_base;
++     unsigned int first_exchange;
++     SIZE_T pool, extent = 0, before, after, clean = 0, moved = 0, target, margin;
++     SIZE_T base, checkpoint = 0, probe_stride;
++@@ -4866,6 +4938,10 @@
++     high = before;
++     first_zero = zero_filled;
++     first_in = ps5_in;
+++    first_paired = ps5_paired;
+++    paired_base = __wine_ps5_fault_draws();
+++    first_single = ps5_paired_single;
+++    first_miss = ps5_pair_misses;
++     first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED );
++     measured = start + joined;
++     hot = ps5_urgent_out;
++@@ -4903,10 +4979,17 @@
++             now = ps5_uma_now();
++             if (!now || now < measured || now - start >= allowance || ps5_fault_errors != errors ||
++                 __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
++-            n = ps5_capture_batch( pages < width ? pages : width, 512, &count, !finishing, 0, PS5_CAPTURE_GPU );
+++            /* Up to half of a contested batch can stay private. Keep
+++             * one contiguous write and cap the cluster at the 64-page
+++             * staging capacity, even for a one-page physical deficit. */
+++            if (ps5_contended && !finishing && pages >= 2 * PS5_CLUSTER && !ps5_pulse_io)
+++                n = ps5_capture_batch( 2 * PS5_CLUSTER, 512, &count, TRUE, 0, PS5_CAPTURE_GPU );
+++            else
+++                n = ps5_capture_batch( pages < width ? pages : width, 512, &count, !finishing, 0, PS5_CAPTURE_GPU );
++             if (n > PS5_CLUSTER) ++wide;
++             scanned += count;
++-            moved += n * host_page_size;
+++            retained += ps5_cluster_held;
+++            moved += (n - ps5_cluster_held) * host_page_size;
++             if (!count || ps5_fault_errors != errors ||
++                 base + (moved - checkpoint) >= target + consumed) break;
++             /* No I/O or publication during a stale hint run. Bound
++@@ -4931,6 +5014,17 @@
++                 if (!end || end < now || end - start >= allowance) break;
++             }
++             consumed = zero_filled - filled + (ps5_in - restored) * host_page_size;
+++            /* Activate only on actual contention after a driver refusal.
+++             * Retained offsets and one-for-one replacements need no new
+++             * direct memory. Keep using the physical recount as authority. */
+++            if (!ps5_contended && moved > checkpoint && zero_filled - filled >= (moved - checkpoint) / 2 &&
+++                zero_filled - filled >= 4 * host_page_size)
+++                ps5_contended = 1;
+++            if (ps5_contended)
+++            {
+++                ULONG64 credit = (ULONG64)(__wine_ps5_fault_draws() - paired_base) * host_page_size;
+++                consumed = consumed > credit ? consumed - credit : 0;
+++            }
++             if (moved > checkpoint && consumed > (moved - checkpoint) / 2 + probe_stride) break;
++             if (consumed > margin) consumed = margin;
++         }
++@@ -5006,6 +5100,7 @@
++         measured = now;
++         base = after;
++         checkpoint = moved;
+++        paired_base = __wine_ps5_fault_draws();
++         filled = zero_filled;
++         restored = ps5_in;
++         consumed = 0;
++@@ -5019,6 +5114,13 @@
++         ps5_touch_pages = 1;
++         ps5_touch_left = 32;
++     }
+++    guarded = ps5_contended;
+++    ps5_contended = 0;
+++    if (retry && (guarded || (after <= target && extent < bytes)))
+++        retry = ps5_transfer_begin( now );
+++    first_paired = ps5_paired - first_paired;
+++    first_single = ps5_paired_single - first_single;
+++    first_miss = ps5_pair_misses - first_miss;
++     ps5_foreground = 0;
++     __atomic_store_n( &ps5_owner, 0, __ATOMIC_RELEASE );
++     ps5_check_ns = ps5_idle_debt = 0;
++@@ -5037,13 +5139,15 @@
++     first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) - first_exchange;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (reports_left)
++-        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu\n",
+++        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu paired=%llu singles=%llu missed=%llu guard=%u retained=%u contended=%u\n",
++                  (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
++-                 (size_t)after, (size_t)extent, scanned, retry,
+++                 (size_t)after, (size_t)extent, scanned, !!retry,
++                  (unsigned long long)(now >= start ? (now - start) / 1000 : 0), checks, !!pool,
++                  extensions, wide, (unsigned long long)(allowance / 1000), dips, stop,
++                  (size_t)high, (size_t)target, (unsigned long long)first_zero,
++-                 (unsigned long long)first_in, first_exchange, (unsigned long long)(joined / 1000) );
+++                 (unsigned long long)first_in, first_exchange, (unsigned long long)(joined / 1000),
+++                 (unsigned long long)first_paired, (unsigned long long)first_single,
+++                 (unsigned long long)first_miss, retry > 1, retained, guarded );
++     goto done;
++ unlock:
++     reports_left = skips < 16;
++@@ -5142,7 +5246,6 @@
++  * Only an explicit native allocation shortage permits replacement. */
++ static int __attribute__((cold, noinline)) ps5_fault_replace( char *page )
++ {
++-    extern void __wine_ps5_fault_recycle( int enable );
++     unsigned int n, scanned, taken = 0;
++     ULONG64 start, now, errors;
++     BOOL restoring;
++@@ -5184,6 +5287,43 @@
++     return rc;
++ }
++ 
+++/* Called solely for a verified first touch under virtual_mutex. A
+++ * credit is an already detached offset. If none is ready, attempt a
+++ * single cold exchange, never wait for the writer and never borrow from
+++ * the HOT queue here. A missing donor leaves ordinary demand handling
+++ * in charge. The actual publish still verifies DMEM ownership and zeros
+++ * through a private alias, including for a reused dirty physical page. */
+++static void __attribute__((cold, noinline)) ps5_pair_first_touch(void)
+++{
+++    unsigned int i, examined, taken = 0;
+++    ULONG64 errors, start, end;
+++    if (__wine_ps5_fault_credits())
+++    {
+++        ++ps5_paired;
+++        return;
+++    }
+++    /* A single synchronous spill can be slower than the whole GPU
+++     * batch. Stop optional donors after 2 ms per handoff. Mandatory
+++     * ENOMEM replacement remains available after a real refusal. */
+++    errors = ps5_fault_errors;
+++    if (ps5_single_cost < 2000000 && ps5_depth > 4096 && !ps5_walking &&
+++        !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) && (start = ps5_uma_now()))
+++    {
+++        __wine_ps5_fault_recycle( 1 );
+++        for (i = 0; i < 4; ++i)
+++        {
+++            taken = ps5_take_batch( 1, 4096, &examined, FALSE );
+++            if (taken || !examined || errors != ps5_fault_errors) break;
+++        }
+++        __wine_ps5_fault_recycle( 0 );
+++        end = ps5_uma_now();
+++        if (end < start || errors != ps5_fault_errors) ps5_single_cost = 2000000;
+++        else ps5_single_cost += end - start;
+++    }
+++    if (taken && __wine_ps5_fault_credits()) ++ps5_paired_single;
+++    else ++ps5_pair_misses;
+++}
+++
++ static inline int ps5_fault_fill( char *page, SIZE_T limit )
++ {
++     /* The allocating thread already relinquished the VM. Only a
++@@ -5204,7 +5344,9 @@
++         UINT_PTR va = (UINT_PTR)page;
++         UINT_PTR *next = &ps5_stream_next[((va >> 21) ^ (va >> 31)) & 1023];
++         ULONG64 before = zero_filled;
++-        BOOL stream = *next == va && !ps5_foreground;
+++        BOOL shared = ps5_transfer_active();
+++        BOOL stream = *next == va && !ps5_foreground && !shared;
+++        if (shared && ps5_first_touch_rw( page )) ps5_pair_first_touch();
++         rc = ps5_zero_fill( page, stream ? limit : host_page_size );
++         if (rc == -ENOMEM) rc = ps5_fault_replace( page );
++         if (!rc && zero_filled != before)
++diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
++--- a/dlls/win32u/vulkan.c
+++++ b/dlls/win32u/vulkan.c
++@@ -199,6 +199,7 @@
++ extern int __wine_ps5_prepare_host_access( const void *, SIZE_T );
++ extern void __wine_ps5_gpu_budget( SIZE_T );
++ extern int __wine_ps5_gpu_recover( SIZE_T );
+++extern void __wine_ps5_gpu_retry_done( unsigned int );
++ extern void __wine_ps5_private_pulse(void);
++ static uint64_t (*ps5_recovery_target)( VkDevice, const VkMemoryAllocateInfo * );
++ #endif
++@@ -1058,11 +1059,13 @@
++              * can use a flexible suffix while retaining a direct reserve.
++              * Revalidate the entire original request exactly once. */
++             SIZE_T target = alloc_info->allocationSize;
+++            unsigned int ticket;
++             if (ps5_recovery_target)
++             {
++                 uint64_t need = ps5_recovery_target( device->host.device, alloc_info );
++-                if (need >= (512u << 10) && need < target && !(need & 16383) &&
++-                    target >= (2u << 20) && target <= (128u << 20))
+++                if (target >= (2u << 20) && target <= (128u << 20) &&
+++                    need >= (512u << 10) && !(need & 16383) &&
+++                    need <= ((target + 16383) & ~(SIZE_T)16383) + (512u << 10))
++                 {
++                     static unsigned int reports;
++                     target = need;
++@@ -1072,8 +1075,9 @@
++                                  (size_t)alloc_info->allocationSize, (size_t)target, alloc_info->memoryTypeIndex );
++                 }
++             }
++-            if (!__wine_ps5_gpu_recover( target )) goto failed;
+++            if (!(ticket = __wine_ps5_gpu_recover( target ))) goto failed;
++             res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory );
+++            if (ticket > 1) __wine_ps5_gpu_retry_done( ticket );
++             if (res) host_device_memory = VK_NULL_HANDLE;
++             fprintf( stderr, "wine-ps5: UMA retry bytes=%zu type=%u result=%d\n",
++                      (size_t)alloc_info->allocationSize, alloc_info->memoryTypeIndex, (int)res );
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -478,7 +478,7 @@
+         pw_wine_set_dualsense pw_wine_dualsense_output pw_wine_dualsense pw_wine_dualsense_report pw_wine_pad_changes \
+         pw_wine_set_dualsense_at pw_wine_dualsense_output_at pw_wine_dualsense_at pw_wine_dualsense_report_at \
+         pw_wine_set_audio_sink pw_wine_audio_available pw_wine_audio_output \
+-        __wine_ps5_private_pulse __wine_ps5_gpu_budget __wine_ps5_gpu_recover __wine_ps5_prepare_host_access __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
++        __wine_ps5_private_pulse __wine_ps5_gpu_budget __wine_ps5_gpu_recover __wine_ps5_gpu_retry_done __wine_ps5_prepare_host_access __wine_virtual_stats __wine_virtual_fault_top __wine_ps5_set_output_sink __wine_ps5_memory_stats pw_cwd_set \
+         __wine_ps5_set_segv_hook __wine_ps5_set_segv_unresolved_hook pw_wine_set_display_release pw_wine_release_display \
+         __wine_ps5_set_spawn __wine_ps5_set_remote_kill __wine_ps5_set_thread_registry \
+         --optional-from "$build/dlls/ntdll/ntdll.so" --nm "$sdk/bin/prospero-nm" \
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -854,9 +854,11 @@
+  * cannot protect a restore from a concurrent GPU allocation. Hold native
+  * offsets with no guest VA. Under the DMEM lock each offset has a single
+  * owner: this stack, an unpublished mapping, or a validated DMEM run. */
+-enum { FAULT_PAGES = 64 };
++/* Refill still stops at 64. Space for the largest half-cluster
++ * holds only existing donor offsets and never grows the refill. */
++enum { FAULT_PAGES = 64, FAULT_SLOTS = FAULT_PAGES + 32 };
+ static struct {
+-    int64_t offsets[FAULT_PAGES];
++    int64_t offsets[FAULT_SLOTS];
+     unsigned count, closing, used_zero, used_load, missed, flexible;
+     unsigned credit;
+ } fault_bank;
+@@ -864,6 +866,20 @@
+ /* Set and cleared only by the VM owner during a replacement pass.
+  * Only that owner calls spill_page. Offsets and credit are protected
+  * by the DMEM lock, including during concurrent reserve servicing. */
++/* Snapshot only. All transfers still require the DMEM lock. The
++ * shutdown drain can invalidate this hint before a mapping is made. */
++unsigned __wine_ps5_fault_draws(void);
++unsigned __wine_ps5_fault_draws(void)
++{
++    return CACHE_GET(fault_bank.used_load) + CACHE_GET(fault_bank.used_zero);
++}
++
++unsigned __wine_ps5_fault_credits(void);
++unsigned __wine_ps5_fault_credits(void)
++{
++    return CACHE_GET(fault_bank.credit);
++}
++
+ void __wine_ps5_fault_recycle(int enable);
+ void __wine_ps5_fault_recycle(int enable)
+ {
+@@ -903,7 +919,7 @@
+ static void fault_drain_locked(PwWineDmemStats *stats)
+ {
+     unsigned n = CACHE_GET(fault_bank.count);
+-    fault_bank.credit = 0;
++    __atomic_store_n(&fault_bank.credit, 0, __ATOMIC_RELAXED);
+     while (n) {
+         if (sceKernelReleaseDirectMemory(fault_bank.offsets[n - 1], PAGE)) break;
+         ++stats->releases;
+@@ -937,7 +953,8 @@
+         return 0;
+     }
+     *offset = fault_bank.offsets[n - 1];
+-    if (fault_bank.credit) --fault_bank.credit;
++    unsigned credits = CACHE_GET(fault_bank.credit);
++    if (credits) __atomic_store_n(&fault_bank.credit, credits - 1, __ATOMIC_RELAXED);
+     __atomic_store_n(&fault_bank.count, n - 1, __ATOMIC_RELAXED);
+     __atomic_store_n(counter, CACHE_GET(*counter) + 1, __ATOMIC_RELAXED);
+     return 1;
+@@ -1220,7 +1237,7 @@
+     if (zero_pending.bytes && zero_cleanup(stats)) return -1;
+     /* Replacements already own an offset. Skip both the allocator and
+      * its error path until that many single-page requests are served. */
+-    if (!closed && bytes == PAGE && fault_bank.credit && fault_draw(offset, contents != NULL))
++    if (!closed && bytes == PAGE && CACHE_GET(fault_bank.credit) && fault_draw(offset, contents != NULL))
+         goto acquired;
+     rc = sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset);
+     if (rc) {
+@@ -1373,11 +1390,11 @@
+     memcpy(contents, alias, PAGE);
+     if (fault_recycling && !CACHE_GET(fault_bank.closing)) {
+         unsigned n = CACHE_GET(fault_bank.count);
+-        if (n < FAULT_PAGES && !sceKernelMunmap(alias, PAGE)) {
++        if (n < FAULT_SLOTS && !sceKernelMunmap(alias, PAGE)) {
+             /* No live alias remains. Do not release to the global pool
+              * between a successful capture and its faulting replacement. */
+             fault_bank.offsets[n] = offset;
+-            ++fault_bank.credit;
++            __atomic_store_n(&fault_bank.credit, CACHE_GET(fault_bank.credit) + 1, __ATOMIC_RELAXED);
+             __atomic_store_n(&fault_bank.count, n + 1, __ATOMIC_RELAXED);
+             return 0;
+         }

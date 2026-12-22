@@ -72,7 +72,7 @@ struct vulkan_device {
 };
 static unsigned owned, grants, allocated;
 static int fault;
-static unsigned recovery, attempts;
+static unsigned recovery, attempts, ticket;
 static unsigned queries;
 static uint64_t advisory;
 static size_t expected_need;
@@ -93,7 +93,13 @@ static int __wine_ps5_gpu_recover(size_t size)
 {
     assert(!owned && size == (expected_need ? expected_need : (32u << 20)));
     ++recovery;
-    return fault != 10;
+    ticket = fault == 10 ? 0 : 42;
+    return ticket;
+}
+static void __wine_ps5_gpu_retry_done(unsigned value)
+{
+    assert(ticket == 42 && value == ticket && attempts == 2);
+    ticket = 0;
 }
 static char storage;
 static const void *borrowed = (const void *)(uintptr_t)UINT64_C(0x120000000);
@@ -125,6 +131,7 @@ static int allocate(int d, VkMemoryAllocateInfo *info, void *unused, int *out) {
     ++attempts;
     if (fault >= 9) {
         assert(info->allocationSize == (32u << 20) && !owned);
+        assert(ticket == (attempts == 2 ? 42u : 0u));
         *out = 7;
         if (fault == 13) return -4;
         if (fault == 14) return -1;
@@ -195,18 +202,19 @@ int main(void) {
     int results[] = {0, -2, -2, -4, -4, -1, -2, -2};
     for (int i = 9; i <= 16; ++i) {
         assert(run(i, 0, 32u << 20) == results[i - 9]);
-        assert(recovery == (unsigned)(i <= 12));
+        assert(!ticket && recovery == (unsigned)(i <= 12));
         assert(attempts == (unsigned)(i == 9 || i == 11 || i == 12 ? 2 : 1));
         assert(!allocated && !owned);
     }
     ps5_recovery_target = driver_target;
-    const uint64_t targets[] = {0, 1, 524287, 524288, 540672, 1540096, 1540097, 32u << 20, UINT64_MAX};
+    const uint64_t targets[] = {0, 1, 524287, 524288, 540672, 1540096, 1540097, 32u << 20, UINT64_MAX,
+                                (32u << 20) + 16384, (32u << 20) + 524288, (32u << 20) + 540672};
     for (unsigned j = 0; j < sizeof(targets) / sizeof(*targets); ++j) {
         advisory = targets[j];
-        expected_need = j >= 3 && j <= 5 ? advisory : 32u << 20;
+        expected_need = (j >= 3 && j <= 5) || j == 9 || j == 10 ? advisory : 32u << 20;
         for (int i = 9; i <= 16; ++i) {
             assert(run(i, 0, 32u << 20) == results[i - 9]);
-            assert(queries == (unsigned)(i <= 12) && recovery == queries);
+            assert(!ticket && queries == (unsigned)(i <= 12) && recovery == queries);
             assert(attempts == (unsigned)(i == 9 || i == 11 || i == 12 ? 2 : 1));
             assert(!allocated && !owned);
         }

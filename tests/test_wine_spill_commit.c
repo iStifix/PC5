@@ -246,6 +246,82 @@ static void test_offset_exchange(void)
     puts("1025 page exchanges with a single physical page and no new kernel allocations passed");
 }
 
+/* Simulate sixteen single-page demand faults while the GPU owner has
+ * dropped virtual_mutex for a real 32-page write. The kernel allocator
+ * must never run on this path, even with an empty ordinary reserve. */
+enum { GPU_CREDIT = 16, GPU_BATCH = 2 * GPU_CREDIT };
+static unsigned gpu_callbacks;
+
+static void gpu_credit_unlock(void)
+{
+    const unsigned calls = allocation_calls, draws = fault_bank.used_zero;
+    assert(!gpu_callbacks && !dmem.lock && !fault_recycling && !pc5_batch.active);
+    assert(pc5_batch.mask == UINT32_MAX && pc5_batch.writing == UINT32_MAX);
+    assert(fault_bank.count == GPU_CREDIT && fault_bank.credit == GPU_CREDIT);
+    assert(pages == GPU_CREDIT && !dmem.stats.backed_bytes);
+    allocation_error = (int)0x8002000d;
+    for (unsigned i = 0; i < GPU_CREDIT; ++i) {
+        unsigned char *dst = base + (GPU_BATCH + i) * PAGE;
+        const unsigned left = GPU_CREDIT - i - 1;
+        assert(fault_bank.offsets[left] == (int64_t)left * PAGE);
+        assert(!__wine_ps5_zero_commit(dst, PAGE));
+        assert(allocation_calls == calls && fault_bank.used_zero == draws + i + 1);
+        assert(fault_bank.count == left && fault_bank.credit == left);
+        assert(pages == GPU_CREDIT && dmem.stats.backed_bytes == (i + 1) * PAGE);
+        for (unsigned j = 0; j < PAGE; ++j) assert(!dst[j]);
+        memset(dst, 0x80 + i, PAGE);
+        assert(pread(physical, snapshot, PAGE, (off_t)left * PAGE) == PAGE);
+        assert(!memcmp(snapshot, dst, PAGE));
+    }
+    allocation_error = 0;
+    ++gpu_callbacks;
+}
+
+static void gpu_credit_lock(void)
+{
+    assert(gpu_callbacks == 1 && !dmem.lock && !fault_bank.count && !fault_bank.credit);
+    assert(pc5_batch.writing == UINT32_MAX && pc5_batch.mask == UINT32_MAX);
+    assert(!alias && !zero_pending.bytes && pages == GPU_CREDIT);
+    ++gpu_callbacks;
+}
+
+static void test_gpu_credit(void)
+{
+    assert(!pages && !dmem.run_count && !pc5_store_active() && pc5_swap_fd == -1);
+    assert(!fault_bank.count && !fault_bank.credit && !allocation_error);
+    pc5_swap_fd = memfd_create("pc5-gpu-credit", 0);
+    assert(pc5_swap_fd >= 0);
+    for (unsigned i = 0; i < GPU_BATCH; ++i) {
+        unsigned char *p = base + i * PAGE;
+        assert(!__wine_ps5_zero_commit(p, PAGE));
+        for (unsigned j = 0; j < PAGE; ++j) p[j] = (unsigned char)(j * 31 + 17 + i);
+    }
+    const unsigned calls = allocation_calls;
+    const uint64_t releases = dmem.stats.releases, writes = private_write_calls;
+    __wine_ps5_batch_begin();
+    __wine_ps5_fault_recycle(1);
+    for (unsigned i = 0; i < GPU_CREDIT; ++i) assert(!__wine_ps5_save_rw(base + i * PAGE));
+    assert(fault_bank.credit == GPU_CREDIT && pages == GPU_BATCH && dmem.stats.releases == releases);
+    __wine_ps5_fault_recycle(0);
+    for (unsigned i = GPU_CREDIT; i < GPU_BATCH; ++i) assert(!__wine_ps5_save_rw(base + i * PAGE));
+    assert(dmem.stats.releases == releases + GPU_CREDIT && private_write_calls == writes);
+    assert(pc5_batch.active && pc5_batch.mask == UINT32_MAX && !pc5_store.pending);
+    assert(!__wine_ps5_batch_gpu(gpu_credit_unlock, gpu_credit_lock));
+    assert(gpu_callbacks == 2 && private_write_calls == writes + 1 && allocation_calls == calls);
+    assert(!pc5_batch.writing && !pc5_batch.mask && !pc5_batch.failed);
+    for (unsigned i = 0; i < GPU_BATCH; ++i) {
+        unsigned char *p = base + i * PAGE;
+        assert(!__wine_ps5_load_rw(p));
+        for (unsigned j = 0; j < PAGE; ++j) assert(p[j] == (unsigned char)(j * 31 + 17 + i));
+    }
+    for (unsigned i = 0; i < GPU_CREDIT; ++i)
+        for (unsigned j = 0; j < PAGE; ++j) assert(base[(GPU_BATCH + i) * PAGE + j] == 0x80 + i);
+    assert(!pc5_store_active() && pc5_swap_fd == -1 && pages == GPU_BATCH + GPU_CREDIT);
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, (GPU_BATCH + GPU_CREDIT) * PAGE, 0));
+    assert(!pages && !dmem.run_count && !dmem.stats.backed_bytes && !alias && !zero_pending.bytes);
+    puts("GPU writeback: 16 recycled faults, 16 pages released, one write and 32 intact restores");
+}
+
 static void test_fault_bank(void)
 {
     const int again = (int)0x80020023, no_memory = (int)0x8002000c;
@@ -262,6 +338,22 @@ static void test_fault_bank(void)
     test_flex_burst();
     assert(!__wine_ps5_zero_commit(last, PAGE));
     assert(fault_bank.count == BANK_PAGES && pages == BANK_PAGES + 1);
+    /* A full CPU reserve must not prevent a GPU writer from retaining
+     * an additional donor offset. Do not grow the refill target. */
+    pc5_swap_fd = memfd_create("pc5-full-bank", 0);
+    assert(pc5_swap_fd >= 0);
+    memset(last, 0xd7, PAGE);
+    const unsigned calls_before = allocation_calls, draws_before = __wine_ps5_fault_draws();
+    __wine_ps5_fault_recycle(1);
+    assert(!__wine_ps5_save_rw(last));
+    __wine_ps5_fault_recycle(0);
+    assert(__wine_ps5_fault_credits() == 1 && fault_bank.count == BANK_PAGES + 1);
+    __wine_ps5_fault_refill();
+    assert(!__wine_ps5_load_rw(last) && !__wine_ps5_fault_credits());
+    assert(fault_bank.count == BANK_PAGES && allocation_calls == calls_before);
+    assert(__wine_ps5_fault_draws() == draws_before + 1);
+    for (int j = 0; j < PAGE; ++j) assert(last[j] == 0xd7);
+    assert(pc5_swap_fd == -1 && !pc5_store_active());
     assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)last, PAGE, 0));
 
     /* Neither an unrelated failure, a speculative cluster nor a closed
@@ -426,6 +518,7 @@ int main(int argc, char **argv)
     assert(!pages && !alias && !dmem.run_count && !dmem.stats.backed_bytes);
     test_flex_gates();
     test_offset_exchange();
+    test_gpu_credit();
     test_fault_bank();
     assert(!munmap(raw, RAW_BYTES) && !close(physical));
     puts("Wine private spill passed final store, split, delayed cleanup, 100 cycles and fault bank recovery");
