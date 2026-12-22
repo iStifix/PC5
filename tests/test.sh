@@ -339,7 +339,7 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-s
     tests/test_wine_spill_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_spill_commit"
 "$out/test_wine_spill_commit"
 "$out/test_wine_spill_commit" --deny-probe
-for check in page_codec page_store private_store swap_aio fault_reuse record_banks; do
+for check in page_codec page_store private_store swap_aio fault_reuse record_banks parallel_restore; do
     cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined \
         -fno-sanitize-recover=all -I"$PW/wine/ps5" "tests/test_wine_$check.c" -o "$out/test_wine_$check"
     "$out/test_wine_$check"
@@ -365,7 +365,7 @@ check_pc5_wine() {
     local check
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_flip_probes.py "$PW"
-    for check in direct_fd fd_cache demand_zero recommit vulkan_import server_io direct_submit pthread_report wait_targets select_client; do
+    for check in direct_fd fd_cache demand_zero refault recommit vulkan_import server_io direct_submit pthread_report wait_targets select_client; do
         python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
     done
     bash tests/test_wine_dialog_view.sh "$PW/.deps/wine-ps5/source"

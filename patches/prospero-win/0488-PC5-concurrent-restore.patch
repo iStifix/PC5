@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 02:20:00 +0700
+Subject: [PATCH] PC5: overlap independent private page reads and coalesce identical faults
+
+Keep slots and reads pinned across a VM handoff. Revalidate before
+publication, drop stale results and never issue I/O on a live write.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -86,8 +86,57 @@
+     int direction;
+ } pc5_window;
+ 
++#if defined(__PROSPERO__) || defined(PC5_TEST_PARALLEL_READ)
++#define PC5_PARALLEL_READ 1
++#include <pthread.h>
++enum { PC5_READ_LANES = 8 };
++/* Never lend the shared VM decoder to a syscall. A reader owns one
++ * private page. Only lane zero may also read the sequential tail. */
++struct pc5_read_lane {
++    pthread_mutex_t gate;
++    pthread_t owner;
++    uintptr_t addr;
++    unsigned refs, first, crc, id, retired;
++    unsigned base, count, valid;
++    int status;
++};
++static struct pc5_read_lane pc5_lane[PC5_READ_LANES];
++static unsigned char pc5_read_buffer[PC5_READ_LANES + PC5_READ_PAGES - 1][PC5_CODEC_BYTES]
++    __attribute__((aligned(16384)));
++static unsigned pc5_lane_count, pc5_lane_stop, pc5_lane_active, pc5_read_retired, pc5_handoff;
++static struct {
++    uint64_t issued, joined, busy, stale, invalid, peak, concurrent, elapsed_ns, reacquire_ns;
++    uint64_t overlap_write, slow, max_ns, prefetched;
++} pc5_reads;
++
++/* Run once from the ordinary native callback. No mutex allocation in a
++ * fault handler. Partial setup is valid and zero lanes keeps plain pread. */
++static void pc5_read_setup(void)
++{
++    unsigned i;
++    for (i = 0; i < PC5_READ_LANES; ++i)
++        if (pthread_mutex_init(&pc5_lane[i].gate, NULL)) break;
++    __atomic_store_n(&pc5_lane_count, i, __ATOMIC_RELEASE);
++}
++
++#ifdef PC5_TEST_PARALLEL_READ
++__attribute__((constructor)) static void pc5_test_read_setup(void) { pc5_read_setup(); }
++#endif
++
++static inline void pc5_forget_read(unsigned slot)
++{
++    if (!pc5_lane_active) return;
++    struct pc5_read_lane *r = &pc5_lane[0];
++    unsigned bit = slot - r->base;
++    if (bit < PC5_READ_PAGES) r->valid &= ~(1u << bit);
++}
++#endif
++
+ static void pc5_invalidate_read(unsigned slot)
+ {
++#ifdef PC5_PARALLEL_READ
++    pc5_forget_read(slot);
++#endif
+     unsigned i = slot - pc5_window.base;
+     if (i < PC5_READ_PAGES) pc5_window.valid &= ~(1u << i);
+ }
+@@ -277,6 +326,19 @@
+                     PC5_U64(max_ns / 1000), PC5_U64(max_write_ns / 1000), PC5_U64(pages), PC5_U64(calls),
+                     PC5_U64(last_ns / 1000), PC5_U64(last_write_ns / 1000),
+                     PC5_U64(unlocked), PC5_U64(pages_out), PC5_U64(reused), PC5_U64(split), high, holes);
++#ifdef PC5_PARALLEL_READ
++            if (PC5_GET(pc5_reads.issued))
++                fprintf(stderr, "wine-ps5: fault_read issued=%llu joined=%llu busy=%llu stale=%llu invalid=%llu"
++                        " peak=%llu concurrent=%llu read_us=%llu relock_us=%llu during_write=%llu"
++                        " slow=%llu max_us=%llu prefetched=%llu\n",
++                        PC5_U64(PC5_GET(pc5_reads.issued)), PC5_U64(PC5_GET(pc5_reads.joined)),
++                        PC5_U64(PC5_GET(pc5_reads.busy)), PC5_U64(PC5_GET(pc5_reads.stale)),
++                        PC5_U64(PC5_GET(pc5_reads.invalid)), PC5_U64(PC5_GET(pc5_reads.peak)),
++                        PC5_U64(PC5_GET(pc5_reads.concurrent)), PC5_U64(PC5_GET(pc5_reads.elapsed_ns) / 1000),
++                        PC5_U64(PC5_GET(pc5_reads.reacquire_ns) / 1000), PC5_U64(PC5_GET(pc5_reads.overlap_write)),
++                        PC5_U64(PC5_GET(pc5_reads.slow)), PC5_U64(PC5_GET(pc5_reads.max_ns) / 1000),
++                        PC5_U64(PC5_GET(pc5_reads.prefetched)));
++#endif
+ #undef PC5_U64
+         }
+     }
+@@ -524,11 +586,216 @@
+     }
+ }
+ 
++#ifdef PC5_PARALLEL_READ
++/* An obsolete read can outlive the original address, record, and view.
++ * Only the disk slot and descriptor survive until its last reader leaves. */
++static int pc5_retire_read(const struct pc5_page_record *record)
++{
++    if (!pc5_lane_active || record->length != PC5_CODEC_BYTES) return 0;
++    for (unsigned n = 0; n < PC5_READ_LANES; ++n) {
++        struct pc5_read_lane *r = pc5_lane + n;
++        if (!r->refs || r->retired || r->first != record->first) continue;
++        r->retired = 1;
++        ++pc5_read_retired;
++        pc5_invalidate_read(r->first - 1);
++        pc5_store_unlink(pc5_store_find(record->addr));
++        return 1;
++    }
++    return 0;
++}
++
++/* Do not read a page that is still held by an unconfirmed write, even
++ * after the original address was discarded and its live bit cleared. */
++static int pc5_slot_busy(unsigned slot)
++{
++#ifdef PC5_SWAP_ASYNC
++    for (unsigned n = 0; n < PC5_STAGE_BANKS; ++n) {
++        const struct pc5_stage_bank *b = pc5_banks + n;
++#else
++    {
++        const struct pc5_stage_bank *b = &pc5_batch;
++#endif
++        unsigned bit = slot - b->base;
++        if (bit < PC5_BATCH_PAGES && ((b->mask | b->writing) & (UINT64_C(1) << bit)))
++            return 1;
++    }
++    return 0;
++}
++
++static unsigned pc5_read_span(unsigned slot)
++{
++    int step = slot == pc5_window.last + 1 ? 1 : slot + 1 == pc5_window.last ? -1 : 0;
++    if (!pc5_window.streak || !step) pc5_window.streak = 1;
++    else if (step != pc5_window.direction) pc5_window.streak = 2;
++    else if (pc5_window.streak < 3) ++pc5_window.streak;
++    pc5_window.direction = step;
++    pc5_window.last = slot;
++    unsigned count = 1;
++    if (pc5_window.streak >= 3 && slot < pc5_window.high && !pc5_lane[0].refs) {
++        unsigned end = step < 0 ? slot + 1 : pc5_window.high - slot;
++        while (count < end && count < PC5_READ_PAGES) {
++            unsigned next = step < 0 ? slot - count : slot + count;
++            if (pc5_slot_busy(next) || pc5_disk_is_free(&pc5_store.disk, next)) break;
++            ++count;
++        }
++    }
++    return count;
++}
++
++/* Only virtual_handle_fault on a live, ordinary saved RW page may start
++ * a handoff. Internal VM users retain their synchronous contract. The
++ * signal mask stays unchanged. No record or VM pointer crosses the read. */
++int __wine_ps5_fault_read(void *addr, pthread_mutex_t *vm);
++int __wine_ps5_fault_read(void *addr, pthread_mutex_t *vm)
++{
++    unsigned lanes = __atomic_load_n(&pc5_lane_count, __ATOMIC_ACQUIRE);
++    if (!lanes || pc5_lane_stop || pc5_swap_fd < 0 || pc5_fault_payload.addr) return 0;
++    uint32_t *link = pc5_store_find((uintptr_t)addr);
++    if (!link || !*link) return 0;
++    const struct pc5_page_record *rec = pc5_record(*link);
++    if (rec->kind != PC5_KIND_RW || rec->length != PC5_CODEC_BYTES ||
++        !rec->first || rec->first > PC5_STORE_DISK) return 0;
++    const unsigned slot = rec->first - 1;
++    unsigned bit = slot - pc5_window.base;
++    if ((bit < PC5_READ_PAGES && (pc5_window.valid & (1u << bit))) || pc5_slot_busy(slot)) return 0;
++
++    unsigned index = lanes, spare = lanes;
++    for (unsigned n = 0; n < lanes; ++n) {
++        struct pc5_read_lane *p = pc5_lane + n;
++        if (!p->refs) spare = n;
++        else if (!p->retired && p->first == rec->first) { index = n; break; }
++    }
++    int saved = errno, fd = pc5_swap_fd;
++    int owner = index == lanes;
++    if (owner) {
++        if (spare == lanes) { PRIVATE_TICK(pc5_reads.busy); return 0; }
++        unsigned span = pc5_read_span(slot);
++        index = span > 1 ? 0 : spare;
++        struct pc5_read_lane *p = pc5_lane + index;
++        if (pthread_mutex_trylock(&p->gate)) { PRIVATE_TICK(pc5_reads.busy); return 0; }
++        p->owner = pthread_self();
++        p->addr = (uintptr_t)addr;
++        p->first = rec->first;
++        p->crc = rec->crc;
++        p->id = *link;
++        p->retired = 0;
++        p->count = span;
++        p->base = pc5_window.direction < 0 ? slot + 1 - span : slot;
++        p->valid = (1u << span) - 1;
++        if (pc5_lane_active++) PRIVATE_TICK(pc5_reads.concurrent);
++        if (pc5_lane_active > __atomic_load_n(&pc5_reads.peak, __ATOMIC_RELAXED))
++            __atomic_store_n(&pc5_reads.peak, pc5_lane_active, __ATOMIC_RELAXED);
++        PRIVATE_TICK(pc5_reads.issued);
++#ifdef PC5_SWAP_ASYNC
++        for (unsigned n = 0; n < PC5_STAGE_BANKS; ++n)
++            if (pc5_banks[n].writing) { PRIVATE_TICK(pc5_reads.overlap_write); break; }
++#endif
++    } else {
++        if (pthread_equal(pc5_lane[index].owner, pthread_self())) return 0;
++        PRIVATE_TICK(pc5_reads.joined);
++    }
++    struct pc5_read_lane *r = pc5_lane + index;
++    ++r->refs;
++    unsigned char *const buf = pc5_read_buffer[index ? index + PC5_READ_PAGES - 1 : 0];
++    unsigned pos = slot - r->base;
++    unsigned char *const demanded = buf + pos * PC5_CODEC_BYTES;
++    const size_t bytes = r->count * PC5_CODEC_BYTES;
++    uint64_t start = 0, end = 0, retry_end = 0;
++    ssize_t got = -1, retry = -1;
++    int joined = 1;
++    pthread_mutex_unlock(vm);
++    if (owner) {
++        start = pc5_io_stamp();
++        got = pread(fd, buf, bytes, (off_t)r->base * PC5_CODEC_BYTES);
++        end = pc5_io_stamp();
++        int ok = got == (ssize_t)bytes;
++        if (!ok && r->count > 1) {
++            retry = pread(fd, demanded, PC5_CODEC_BYTES, (off_t)slot * PC5_CODEC_BYTES);
++            retry_end = pc5_io_stamp();
++            ok = retry == PC5_CODEC_BYTES;
++        }
++        r->status = ok && pc5_page_checksum(demanded) == r->crc ? 0 : -EIO;
++    } else {
++        joined = !pthread_mutex_lock(&r->gate);
++    }
++    /* A waiter may still hold an outer recursion level of vm. Release
++     * the private gate before taking vm, even on short or failed I/O. */
++    if (joined) pthread_mutex_unlock(&r->gate);
++    uint64_t resume = pc5_io_stamp();
++    pthread_mutex_lock(vm);
++
++    if (owner) {
++        uint64_t last = retry_end ? retry_end : end;
++        uint64_t acquired = pc5_io_stamp();
++        pc5_io_complete(&private_read_time, start, end, got, bytes);
++        if (got != (ssize_t)bytes && r->count > 1)
++            pc5_io_complete(&private_read_time, end, retry_end, retry, PC5_CODEC_BYTES);
++#define PC5_PLUS(k,v) __atomic_store_n(&(k), __atomic_load_n(&(k), __ATOMIC_RELAXED) + (v), __ATOMIC_RELAXED)
++        if (acquired >= resume && resume) PC5_PLUS(pc5_reads.reacquire_ns, acquired - resume);
++        if (last >= start && start) {
++            uint64_t d = last - start;
++            PC5_PLUS(pc5_reads.elapsed_ns, d);
++            if (d >= 5000000) PRIVATE_TICK(pc5_reads.slow);
++            if (d > __atomic_load_n(&pc5_reads.max_ns, __ATOMIC_RELAXED))
++                __atomic_store_n(&pc5_reads.max_ns, d, __ATOMIC_RELAXED);
++        }
++        if (r->status) PRIVATE_TICK(pc5_reads.invalid);
++        if (!r->status && !r->retired && !pc5_lane_stop && r->count > 1 && got == (ssize_t)bytes) {
++            /* Writers invalidate this unpublished mask under vm, including
++             * any position that was reassigned while the read was in flight. */
++            unsigned valid = r->valid & ~(1u << pos);
++            pc5_window.valid = valid;
++            pc5_window.base = r->base;
++            PC5_PLUS(pc5_reads.prefetched, __builtin_popcount(valid));
++            for (; valid; valid &= valid - 1) {
++                unsigned n = __builtin_ctz(valid);
++                pc5_store_copy(pc5_read_pages[n], buf + n * PC5_CODEC_BYTES, PC5_CODEC_BYTES);
++            }
++        }
++#undef PC5_PLUS
++    }
++
++    /* Never deliver an old version to a reused address, even if a new
++     * page has exactly the same checksum and record ID. */
++    int rc = -EAGAIN;
++    link = pc5_store_find((uintptr_t)addr);
++    if (!pc5_lane_stop && !r->retired && r->addr == (uintptr_t)addr && link && *link == r->id &&
++        (rec = pc5_record(*link))->first == r->first && rec->crc == r->crc &&
++        rec->length == PC5_CODEC_BYTES && rec->kind == PC5_KIND_RW) {
++        rc = !joined ? -EIO : r->status;
++        if (!rc) {
++            pc5_store_copy(pc5_store.decoded, demanded, PC5_CODEC_BYTES);
++            pc5_handoff = 1;
++            pc5_fault_payload.addr = r->addr;
++            pc5_fault_payload.id = r->id;
++            pc5_fault_payload.first = r->first;
++            pc5_fault_payload.crc = r->crc;
++            pc5_fault_payload.length = PC5_CODEC_BYTES;
++            PRIVATE_TICK(private_reads);
++        }
++    } else PRIVATE_TICK(pc5_reads.stale);
++    if (!--r->refs) {
++        --pc5_lane_active;
++        if (r->retired) {
++            --pc5_read_retired;
++            pc5_disk_put(&pc5_store.disk, r->first);
++            pc5_close_if_idle();
++        }
++    }
++    errno = saved;
++    return rc;
++}
++#endif
++
+ /* Remove a buffered copy only after restoration, or an explicit VM
+  * discard. Never let a slot reused by another page see stale bytes. */
+ static void pc5_drop_private(const struct pc5_page_record *record)
+ {
+     uintptr_t addr = record->addr;
++#ifdef PC5_PARALLEL_READ
++    if (record->length == PC5_CODEC_BYTES) pc5_forget_read(record->first - 1);
++    if (pc5_retire_read(record)) return;
++#endif
+     if (!record->length) --pc5_live_zeros;
+ #ifdef PC5_SWAP_ASYNC
+     if (record->length == PC5_CODEC_BYTES) {
+@@ -675,7 +942,13 @@
+ void __wine_ps5_fault_scope(void *addr);
+ void __wine_ps5_fault_scope(void *addr)
+ {
++#ifdef PC5_PARALLEL_READ
++    int keep = pc5_handoff && addr && pc5_fault_payload.addr == (uintptr_t)addr;
++    pc5_handoff = 0;
++    if (!keep) pc5_fault_payload.id = 0;
++#else
+     pc5_fault_payload.id = 0;
++#endif
+     pc5_fault_payload.addr = (uintptr_t)addr;
+ }
+ 
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -232,6 +232,9 @@
+ {
+     int saved = errno;
+     struct pc5_aio_state *a = &pc5_aio;
++#ifdef PC5_PARALLEL_READ
++    if (!a->checked) pc5_read_setup();
++#endif
+     if (!a->checked || a->probing) pc5_aio_probe();
+     uint64_t now = pc5_io_stamp();
+     if ((!a->probing || a->disabled) && (!a->last_report ||
+@@ -266,6 +269,9 @@
+     int saved = errno;
+     pc5_aio.enabled = 0;
+     pc5_aio.disabled = 1;
++#ifdef PC5_PARALLEL_READ
++    pc5_lane_stop = 1;
++#endif
+     if (pc5_aio.probing) {
+         struct pc5_aio_job *job = &pc5_aio.jobs[0];
+         if (pc5_aio_done(job)) {
+@@ -278,6 +284,9 @@
+      * bounded shutdown poll for any other, independently trusted ID. */
+     for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i)
+         if (pc5_aio.jobs[i].pending && pc5_aio.jobs[i].id >= 0) return 1;
++#ifdef PC5_PARALLEL_READ
++    if (pc5_lane_active) return 1;
++#endif
+     return 0;
+ }
+ #endif
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1190,6 +1190,9 @@
+     u->staged = __builtin_popcountll(pc5_batch.mask);
+     pinned = __builtin_popcountll(pc5_batch.writing & ~pc5_batch.mask);
+ #endif
++#ifdef PC5_PARALLEL_READ
++    pinned += pc5_read_retired;
++#endif
+     if (pc5_store.disk.used < pinned + u->held + u->staged) return;
+     unsigned raw = pc5_store.disk.used - pinned;
+     if (u->saved < raw + u->zero) return;
+@@ -1200,6 +1203,9 @@
+                (uint64_t)pc5_store.bank_count * PC5_STORE_BANK * sizeof(struct pc5_page_record);
+ #ifdef PC5_SWAP_ASYNC
+     u->store += sizeof(pc5_banks) - sizeof(pc5_batch) + sizeof(pc5_aio);
++#ifdef PC5_PARALLEL_READ
++    u->store += sizeof(pc5_lane) + sizeof(pc5_read_buffer) + sizeof(pc5_reads);
++#endif
+ #endif
+     last = now;
+     __atomic_store_n(&pc5_usage_ready, 1, __ATOMIC_RELEASE);
+diff --git a/wine/patches/1270-pc5-concurrent-restore.patch b/wine/patches/1270-pc5-concurrent-restore.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1270-pc5-concurrent-restore.patch
+@@ -0,0 +1,72 @@
++Subject: [PATCH] ntdll: overlap demand reads outside the VM and revalidate the fault
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -8722,9 +8722,43 @@
++         }
++         if (view && vprot == PS5_ZERO_RW && is_view_valloc( view ) && ps5_has_backing_fault( page ))
++         {
++-            int saved_errno = errno;
+++            extern int __wine_ps5_fault_read( void *, pthread_mutex_t * );
+++            extern void __wine_ps5_fault_scope( void * );
+++            int saved_errno = errno, read_rc = 0;
+++            BOOL handoff = !ps5_walking && !process_exiting && !ps5_zero_pending( page ) &&
+++                           !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) &&
+++                           !is_inside_signal_stack( data, stack ) && ps5_first_touch_rw( page );
++             data->zero_retry_page = NULL;
++-            ret = ps5_fault_fill( page, min( (SIZE_T)0x40000, (SIZE_T)((char *)view->base + view->size - page) ) )
+++            if (handoff)
+++            {
+++                /* Only this outer fault may leave the VM. Internal range
+++                 * preparation, first touches and dirty replacement retain
+++                 * the caller's lock. No view or leaf survives a handoff. */
+++                view = NULL;
+++                read_rc = __wine_ps5_fault_read( page, &virtual_mutex );
+++                if (process_exiting || __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ))
+++                {
+++                    __wine_ps5_fault_scope( NULL );
+++                    errno = saved_errno;
+++                    pthread_mutex_unlock( &virtual_mutex );
+++                    rec->ExceptionCode = STATUS_SUCCESS;
+++                    return STATUS_SUCCESS;
+++                }
+++                view = find_view( page, host_page_size );
+++                if (read_rc == -EAGAIN || !view || !is_view_valloc( view ) ||
+++                    !ps5_first_touch_rw( page ) || !ps5_has_backing_fault( page ) || ps5_zero_pending( page ))
+++                {
+++                    /* A competing publication or a new mapping must see
+++                     * a fresh instruction retry and its own protection. */
+++                    __wine_ps5_fault_scope( NULL );
+++                    ret = find_view( addr, 1 ) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+++                    errno = saved_errno;
+++                    pthread_mutex_unlock( &virtual_mutex );
+++                    rec->ExceptionCode = ret;
+++                    return ret;
+++                }
+++            }
+++            ret = read_rc || ps5_fault_fill( page, min( (SIZE_T)0x40000, (SIZE_T)((char *)view->base + view->size - page) ) )
++                   ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
++             if (ret && ps5_lost_pages < ARRAY_SIZE(ps5_page_loss))
++             {
++@@ -8733,16 +8767,17 @@
++                 ps5_page_loss[i].pc = (ULONG_PTR)rec->ExceptionAddress;
++                 ps5_page_loss[i].tid = data->tid;
++                 ps5_page_loss[i].restored = !ps5_zero_pending( page );
++-                ps5_page_loss[i].cause = STATUS_NO_MEMORY;
+++                ps5_page_loss[i].cause = read_rc ? STATUS_IO_DEVICE_ERROR : STATUS_NO_MEMORY;
++                 __atomic_store_n( &ps5_page_loss[i].ready, 1, __ATOMIC_RELEASE );
++             }
++             errno = saved_errno;
++-            mutex_unlock( &virtual_mutex );
+++            if (handoff) pthread_mutex_unlock( &virtual_mutex );
+++            else mutex_unlock( &virtual_mutex );
++             rec->ExceptionCode = ret;
++             if (ret)
++             {
++                 rec->NumberParameters = 3;
++-                rec->ExceptionInformation[2] = STATUS_NO_MEMORY;
+++                rec->ExceptionInformation[2] = read_rc ? STATUS_IO_DEVICE_ERROR : STATUS_NO_MEMORY;
++             }
++             return ret;
++         }

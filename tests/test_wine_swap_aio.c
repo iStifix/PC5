@@ -2,6 +2,7 @@
 /* Use the existing VM fixture and a real unlinked file. The fake device
  * keeps the submitted pointers, doing its write only on completion. */
 #define PC5_TEST_SWAP_AIO 1
+#define PC5_TEST_PARALLEL_READ 1
 #define main synchronous_store_suite
 #include "test_wine_private_store.c"
 #undef main
@@ -117,6 +118,44 @@ static void initialize(int ok)
     assert(!pc5_aio.enabled);
     pc5_aio_probe();
     assert(!pc5_aio.pending && pc5_aio.enabled == (unsigned)ok && pc5_aio.disabled != (unsigned)ok);
+    empty();
+}
+
+static void restore_with_writers(void)
+{
+    pthread_mutex_t vm = PTHREAD_MUTEX_INITIALIZER;
+    initialize(1);
+    submit_run(3, 3);
+    paused = 3;
+    submit_run(6, 4);
+    submit_run(10, 4);
+    assert(pc5_aio.pending == 2);
+    unsigned calls = read_calls;
+    uint64_t issued = pc5_reads.issued;
+    assert(!pthread_mutex_lock(&vm));
+    /* A queued page is authoritative in either bank. Never start
+     * an SSD read against the partially written range. */
+    for (unsigned i = 6; i < 14; ++i) {
+        assert(!__wine_ps5_fault_read((void *)address[i], &vm));
+        assert(pc5_reads.issued == issued);
+        load_rw(i);
+    }
+    assert(read_calls == calls);
+    check_counts(0, 8);
+    pc5_window.high = 11;
+    for (unsigned i = 3; i < 6; ++i) {
+        assert(!__wine_ps5_fault_read((void *)address[i], &vm));
+        __wine_ps5_fault_scope((void *)address[i]);
+        load_rw(i);
+        __wine_ps5_fault_scope(NULL);
+    }
+    assert(read_calls == calls + 3 && pc5_reads.issued == issued + 3);
+    assert(pc5_reads.overlap_write == 3 && !pc5_window.valid);
+    assert(pc5_store.disk.used == 8 && pc5_swap_fd >= 0);
+    paused = 0;
+    assert(!__wine_ps5_swap_poll());
+    assert(!pthread_mutex_unlock(&vm));
+    assert(!pthread_mutex_destroy(&vm));
     empty();
 }
 
@@ -378,6 +417,7 @@ int main(void)
     }
     corrupt = 1; initialize(0); corrupt = 0;
     refused = 1; initialize(0); refused = 0;
+    restore_with_writers();
     flight_lifetime(17);
     flight_lifetime(64);
     for (unsigned i = 1; i <= 4; ++i) failure(i);

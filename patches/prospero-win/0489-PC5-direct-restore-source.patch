@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 02:21:00 +0700
+Subject: [PATCH] PC5: publish a verified read directly from its fault lane
+
+Use the VM-scoped demand buffer as the input of the native alias copy.
+Preserve the old checked decoded ticket on an actual publication shortage.
+Order the two adjacent slot fields to match the source record.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -96,14 +96,15 @@
+     pthread_mutex_t gate;
+     pthread_t owner;
+     uintptr_t addr;
+-    unsigned refs, first, crc, id, retired;
++    unsigned refs, crc, first, id, retired;
+     unsigned base, count, valid;
+     int status;
+ };
+ static struct pc5_read_lane pc5_lane[PC5_READ_LANES];
+ static unsigned char pc5_read_buffer[PC5_READ_LANES + PC5_READ_PAGES - 1][PC5_CODEC_BYTES]
+     __attribute__((aligned(16384)));
+-static unsigned pc5_lane_count, pc5_lane_stop, pc5_lane_active, pc5_read_retired, pc5_handoff;
++static unsigned pc5_lane_count, pc5_lane_stop, pc5_lane_active, pc5_read_retired;
++static const unsigned char *pc5_handoff;
+ static struct {
+     uint64_t issued, joined, busy, stale, invalid, peak, concurrent, elapsed_ns, reacquire_ns;
+     uint64_t overlap_write, slow, max_ns, prefetched;
+@@ -764,8 +765,10 @@
+         rec->length == PC5_CODEC_BYTES && rec->kind == PC5_KIND_RW) {
+         rc = !joined ? -EIO : r->status;
+         if (!rc) {
+-            pc5_store_copy(pc5_store.decoded, demanded, PC5_CODEC_BYTES);
+-            pc5_handoff = 1;
++            /* Already validated outside vm, now revalidated by record.
++             * Only a new VM owner could reuse this lane, and no new
++             * external read is admitted inside a fault scope. */
++            pc5_handoff = demanded;
+             pc5_fault_payload.addr = r->addr;
+             pc5_fault_payload.id = r->id;
+             pc5_fault_payload.first = r->first;
+@@ -944,8 +947,10 @@
+ {
+ #ifdef PC5_PARALLEL_READ
+     int keep = pc5_handoff && addr && pc5_fault_payload.addr == (uintptr_t)addr;
+-    pc5_handoff = 0;
+-    if (!keep) pc5_fault_payload.id = 0;
++    if (!keep) {
++        pc5_handoff = NULL;
++        pc5_fault_payload.id = 0;
++    }
+ #else
+     pc5_fault_payload.id = 0;
+ #endif
+@@ -957,12 +962,31 @@
+     const struct pc5_page_record *r = pc5_record(id);
+     uintptr_t addr = r->addr;
+     unsigned kind = r->kind;
+-    const unsigned char *buf = pc5_store_load(addr);
++    const unsigned char *buf;
++#ifdef PC5_PARALLEL_READ
++    const unsigned char *borrowed = pc5_handoff;
++    pc5_handoff = NULL;
++    if (borrowed && pc5_fault_payload.id == id && pc5_fault_payload.addr == addr &&
++        kind == PC5_KIND_RW && r->length == PC5_CODEC_BYTES &&
++        r->first == pc5_fault_payload.first && r->crc == pc5_fault_payload.crc) {
++        buf = borrowed;
++        pc5_fault_payload.id = 0;
++    } else
++#endif
++        buf = pc5_store_load(addr);
+     int rc = !buf ? -1 : kind == PC5_KIND_RW ? __wine_ps5_restore_commit((void *)addr, buf, PC5_CODEC_BYTES)
+                                              : __wine_ps5_closed_restore((void *)addr, buf);
+     if (rc) {
+         /* A failed publication has not consumed the saved record. */
+         if (rc == -ENOMEM) {
++#ifdef PC5_PARALLEL_READ
++            /* An exchange may need several attempts. Materialize a copy
++             * only on this branch and keep the standard retry checksum. */
++            if (borrowed && buf == borrowed) {
++                pc5_store_copy(pc5_store.decoded, buf, PC5_CODEC_BYTES);
++                buf = pc5_store.decoded;
++            }
++#endif
+             if (kind == PC5_KIND_RW && buf == pc5_store.decoded && pc5_fault_payload.addr == addr &&
+                 r->first && r->length && r->length <= PC5_CODEC_BYTES) {
+                 pc5_fault_payload.first = r->first;
