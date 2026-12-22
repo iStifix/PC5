@@ -1278,4 +1278,5 @@ int main(void)
     printf("Private staging: %u direct captures, no secondary page copy\n", staged);
     assert(!rmdir(directory));
     puts("Wine private store: real unlinked I/O, CRC, short reads/writes, range retry and reuse passed");
+    return 0;
 }

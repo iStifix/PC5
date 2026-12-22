@@ -37,6 +37,7 @@ COUNTERS = {
     "swap_io": ("pread_calls", "pread_bytes", "pread_us", "pread_bad", "pwrite_calls", "pwrite_bytes",
                 "pwrite_us", "pwrite_bad", "window_hits", "clock_bad"),
     "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
+    "swap_aio": ("submitted", "completed", "bytes", "fallbacks", "errors", "from_bank", "retired"),
     "cache": ("reads", "refaults", "evictions", "errors"),
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
@@ -81,9 +82,11 @@ GAUGES = {
                 "batch_max_calls", "batch_last_us", "batch_last_write_us", "unlocked_runs",
                 "unlocked_pages", "unlocked_retired", "batch_split", "disk_high", "disk_holes"),
     "cache": ("resident_kib", "worst_us"),
+    "swap_aio": ("enabled", "pending", "rc", "submitted", "completed", "bytes", "fallbacks",
+                 "errors", "from_bank", "retired", "max_observed_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|cs_failure)"
-                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|exchange|swap_io|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|exchange|swap_io|swap_aio|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (vk_live|vk_sizes|pso_cache|file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")

@@ -1,0 +1,463 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 22:16:00 +0700
+Subject: [PATCH] PC5: pipeline native SSD writeback behind a verified file round trip
+
+Keep the two immutable lifetimes separate across restore, discard, short
+completion and VA reuse. The existing pulse gate owns native requests.
+Current-generation admission always requires the original pool recount.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -33,13 +33,25 @@
+ /* The VM owner serializes capture, readback and slot reuse. An outstanding
+  * bit means this copy, not the file, is authoritative. A short pwrite
+  * retains the entire affected run including any successfully written prefix. */
+-static struct {
++#if defined(__PROSPERO__) || defined(PC5_TEST_SWAP_AIO)
++#define PC5_SWAP_ASYNC 1
++#endif
++struct pc5_stage_bank {
+     unsigned active, failed, base;
+     /* The writer pins disk slots and bytes even after a concurrent
+      * discard. Only the VM owner may change mask or writing. */
+     uint64_t mask, writing;
+     unsigned char pages[PC5_BATCH_PAGES][PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+-} pc5_batch;
++};
++#ifdef PC5_SWAP_ASYNC
++static struct pc5_stage_bank pc5_banks[2];
++static unsigned pc5_stage;
++static uint64_t pc5_from_bank;
++#define pc5_batch pc5_banks[pc5_stage]
++#define pc5_flight pc5_banks[pc5_stage ^ 1u]
++#else
++static struct pc5_stage_bank pc5_batch;
++#endif
+ 
+ /* A short run of three consecutive disk requests establishes direction.
+  * Window slots are borrowed once. A failed checksum must always fetch
+@@ -304,6 +316,14 @@
+ 
+ static int pc5_disk_read(unsigned slot, void *page)
+ {
++#ifdef PC5_SWAP_ASYNC
++    unsigned pending = slot - pc5_flight.base;
++    if (pending < PC5_BATCH_PAGES && (pc5_flight.mask & (UINT64_C(1) << pending))) {
++        memcpy(page, pc5_flight.pages[pending], PC5_CODEC_BYTES);
++        PRIVATE_TICK(pc5_from_bank);
++        return 0;
++    }
++#endif
+     unsigned i = slot - pc5_batch.base;
+     if (i < PC5_BATCH_PAGES && (pc5_batch.mask & (UINT64_C(1) << i))) {
+         memcpy(page, pc5_batch.pages[i], PC5_CODEC_BYTES);
+@@ -353,6 +373,9 @@
+ #define PC5_BATCHED_DISK
+ #include "pw_page_store.h"
+ #undef PC5_BATCHED_DISK
++#ifdef PC5_SWAP_ASYNC
++#include "pw_wine_swap_aio.h"
++#endif
+ 
+ /* Under the VM lock at batch completion. Both quantities count slots
+  * in the logical index, not allocated filesystem blocks. */
+@@ -484,6 +507,23 @@
+ {
+     uintptr_t addr = record->addr;
+     if (!record->length) --pc5_live_zeros;
++#ifdef PC5_SWAP_ASYNC
++    if (record->length == PC5_CODEC_BYTES && pc5_flight.mask) {
++        unsigned i = record->first - 1 - pc5_flight.base;
++        if (i < PC5_BATCH_PAGES && (pc5_flight.mask & (UINT64_C(1) << i))) {
++            pc5_invalidate_read(record->first - 1);
++            pc5_flight.mask &= ~(UINT64_C(1) << i);
++            if (pc5_flight.writing) {
++                /* Slots removed from the VM are quarantined until delete. */
++                pc5_store_unlink(pc5_store_find(addr));
++                return;
++            }
++            if (!pc5_flight.mask) pc5_flight.failed = 0;
++            pc5_store_drop(addr);
++            return;
++        }
++    }
++#endif
+     if (pc5_batch.mask || pc5_window.valid) {
+         uint32_t *link = pc5_store_find(addr);
+         if (link && *link) {
+@@ -514,6 +554,9 @@
+ int __wine_ps5_batch_gpu(void (*unlock)(void), void (*lock)(void));
+ int __wine_ps5_batch_gpu(void (*unlock)(void), void (*lock)(void))
+ {
++#ifdef PC5_SWAP_ASYNC
++    __wine_ps5_swap_poll();
++#endif
+     uint64_t mask = pc5_batch.mask;
+     if (!mask || (mask & (mask + 1)) || !pc5_batch.active || pc5_batch.writing ||
+         pc5_batch.failed || fault_recycling || pc5_swap_fd < 0)
+@@ -529,6 +572,27 @@
+     pc5_batch.active = 0;
+     pc5_batch.writing = mask;
+ 
++#ifdef PC5_SWAP_ASYNC
++    int queued = 0;
++    if (pc5_aio.enabled && !pc5_aio.pending && !pc5_flight.mask && count >= 2) {
++        /* While submitting, the existing synchronous ownership protocol
++         * protects the buffer and pins every slot, even after a discard. */
++        unlock();
++        queued = pc5_aio_post(fd, (off_t)base * PC5_CODEC_BYTES, pc5_batch.pages[0], bytes);
++        lock();
++        if (queued) {
++            pc5_batch_start.write_ns += __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) - prior_ns;
++            pc5_batch_start.calls += __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) - prior_calls;
++            pc5_batch_start.saves += __atomic_load_n(&private_saves, __ATOMIC_RELAXED) - prior_saves;
++            ++pc5_aio.submitted;
++            pc5_stage ^= 1u;
++            pc5_batch_complete(pc5_io_stamp());
++            errno = saved;
++            return 0;
++        }
++    }
++    if (count >= 2) ++pc5_aio.fallbacks;
++#endif
+     unlock();
+     uint64_t start = pc5_io_stamp();
+     ssize_t written = pwrite(fd, pc5_batch.pages[0], bytes, (off_t)base * PC5_CODEC_BYTES);
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1155,6 +1155,10 @@
+      * no longer represent a live page. A short write leaves the live
+      * mask authoritative in RAM, including its successfully written prefix. */
+     unsigned pinned = __builtin_popcountll(pc5_batch.writing & ~pc5_batch.mask);
++#ifdef PC5_SWAP_ASYNC
++    u->staged += __builtin_popcountll(pc5_flight.mask);
++    pinned += __builtin_popcountll(pc5_flight.writing & ~pc5_flight.mask);
++#endif
+     if (pc5_store.disk.used < pinned + u->held + u->staged) return;
+     unsigned raw = pc5_store.disk.used - pinned;
+     if (u->saved < raw + u->zero) return;
+@@ -1163,6 +1167,9 @@
+     u->cells = (uint64_t)pc5_store.ram.used * PC5_STORE_CELL;
+     u->store = sizeof(pc5_store) + sizeof(pc5_batch) + sizeof(pc5_read_pages) +
+                (uint64_t)pc5_store.bank_count * PC5_STORE_BANK * sizeof(struct pc5_page_record);
++#ifdef PC5_SWAP_ASYNC
++    u->store += sizeof(pc5_flight) + sizeof(pc5_aio);
++#endif
+     last = now;
+     __atomic_store_n(&pc5_usage_ready, 1, __ATOMIC_RELEASE);
+ }
+diff --git a/wine/patches/1267-pc5-swap-aio.patch b/wine/patches/1267-pc5-swap-aio.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1267-pc5-swap-aio.patch
+@@ -0,0 +1,64 @@
++Subject: [PATCH] ntdll: service native SSD writes from the existing pulse and quiesce gate
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4523,12 +4523,36 @@
++     return (ULONG64)ts.tv_sec * 1000000000 + ts.tv_nsec;
++ }
++ 
+++#ifdef __PROSPERO__
+++extern void __wine_ps5_swap_prepare(void);
+++extern int __wine_ps5_swap_poll(void);
+++extern int __wine_ps5_swap_stop(void);
+++#endif
+++
++ void ps5_private_quiesce(void)
++ {
++     __atomic_store_n( &ps5_closing, 1, __ATOMIC_RELEASE );
++-    /* Serialize with a possibly running title callback before Wine
++-     * changes its lock policy. No requests or I/O while holding it. */
+++    /* Stop new submissions before Wine changes its lock policy. The
+++     * pulse gate excludes both submitters. Never sleep with VM held.
+++     * An unconfirmed request retains its static bank, slots and fd until
+++     * process teardown, even if a scheduler or device stops responding. */
++     pthread_mutex_lock( &ps5_pulse_gate );
+++#ifdef __PROSPERO__
+++    {
+++        unsigned int step;
+++        for (step = 0; step < 64; ++step)
+++        {
+++            int pending = 1;
+++            if (!pthread_mutex_trylock( &virtual_mutex ))
+++            {
+++                pending = __wine_ps5_swap_stop();
+++                pthread_mutex_unlock( &virtual_mutex );
+++            }
+++            if (!pending) break;
+++            usleep( 1000 );
+++        }
+++    }
+++#endif
++     pthread_mutex_unlock( &ps5_pulse_gate );
++ }
++ 
++@@ -4566,6 +4590,9 @@
++     start = ps5_uma_now();
++     if (!start || start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED ) ||
++         pthread_mutex_trylock( &ps5_pulse_gate )) goto done;
+++#ifdef __PROSPERO__
+++    if (!__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) __wine_ps5_swap_prepare();
+++#endif
++     if (pthread_mutex_trylock( &virtual_mutex ))
++     {
++         pthread_mutex_unlock( &ps5_pulse_gate );
++@@ -4574,6 +4601,9 @@
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || ps5_walking || ps5_foreground ||
++         start < __atomic_load_n( &ps5_deadline_ns, __ATOMIC_RELAXED )) goto unlock;
++     __atomic_store_n( &ps5_deadline_ns, start + 16000000, __ATOMIC_RELAXED );
+++#ifdef __PROSPERO__
+++    __wine_ps5_swap_poll();
+++#endif
++     /* Keep snapshots available in Release even when no pages need eviction. */
++     if (start >= thread_report_at)
++     {
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -0,0 +1,238 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Process-local SCE file I/O. One pending write overlaps the next VM
++ * capture. The pulse gate owns request submission and retirement. Only
++ * the VM owner can publish or retire a bank. No stack storage is lent to
++ * the kernel. A response from the service is not a decompression event. */
++#ifndef PW_WINE_SWAP_AIO_H
++#define PW_WINE_SWAP_AIO_H
++#include <stddef.h>
++
++struct pc5_aio_result {
++    int64_t value;
++    unsigned state;
++};
++struct pc5_aio_request {
++    int64_t offset;
++    size_t nbyte;
++    void *buf;
++    struct pc5_aio_result *result;
++    int fd;
++};
++_Static_assert(sizeof(struct pc5_aio_result) == 16 && offsetof(struct pc5_aio_result, state) == 8,
++               "AIO completion layout");
++_Static_assert(sizeof(struct pc5_aio_request) == 40 && offsetof(struct pc5_aio_request, fd) == 32,
++               "AIO request layout");
++extern int sceKernelAioSubmitWriteCommands(struct pc5_aio_request *, int, int, int *);
++extern int sceKernelAioPollRequest(int, int *);
++extern int sceKernelAioDeleteRequest(int, int *);
++
++enum { PC5_AIO_COMPLETE = 3, PC5_AIO_ABORT = 4, PC5_AIO_NOTIFIED = 0x10000 };
++struct pc5_aio_state {
++    struct pc5_aio_request request;
++    struct pc5_aio_result result;
++    int id, terminal, rc;
++    unsigned checked, enabled, disabled, pending, probing, timeout, missed;
++    uint64_t start, submitted, completed, bytes, fallbacks, errors, retired;
++    uint64_t max_observed_ns, last_report;
++};
++static struct pc5_aio_state pc5_aio;
++static void pc5_close_if_idle(void);
++
++static void pc5_aio_fail(int rc)
++{
++    pc5_aio.enabled = 0;
++    pc5_aio.disabled = 1;
++    pc5_aio.rc = rc;
++    ++pc5_aio.errors;
++}
++
++/* Called outside the VM under the pulse gate. An ambiguous
++ * submission must never race a retry. Keep its immutable bank alive,
++ * without polling or deleting an untrusted ID. */
++static int pc5_aio_post(int fd, int64_t off, void *buf, size_t len)
++{
++    struct pc5_aio_state *a = &pc5_aio;
++    a->id = -1;
++    a->terminal = a->missed = a->timeout = 0;
++    a->result = (struct pc5_aio_result){0};
++    a->request = (struct pc5_aio_request){off, len, buf, &a->result, fd};
++    a->start = pc5_io_stamp();
++    int rc = sceKernelAioSubmitWriteCommands(&a->request, 1, 2, &a->id);
++    if (rc) {
++        pc5_aio_fail(rc);
++        if (a->id < 0) return 0;
++        a->id = -1;
++        a->pending = 1;
++        return 1;
++    }
++    a->pending = 1;
++    if (a->id < 0) pc5_aio_fail(-1);
++    return 1;
++}
++
++/* Never block on a completion while holding virtual_mutex. A timeout
++ * suppresses new submits but preserves the request and all of its pins.
++ * Only terminal status AND successful deletion release the kernel's lease.
++ * Deletion reports its own per-ID result, independently of the poll state. */
++static int pc5_aio_done(void)
++{
++    struct pc5_aio_state *a = &pc5_aio;
++    if (!a->pending || a->id < 0) return 0;
++    uint64_t now = pc5_io_stamp();
++    int state = -1, rc = 0;
++    if (!a->terminal) {
++        rc = sceKernelAioPollRequest(a->id, &state);
++        state &= ~PC5_AIO_NOTIFIED;
++        if (!rc && (state == PC5_AIO_COMPLETE || state == PC5_AIO_ABORT))
++            a->terminal = state;
++    }
++    if (a->terminal) {
++        int deleted = -1;
++        rc = sceKernelAioDeleteRequest(a->id, &deleted);
++        if (!rc && !deleted) {
++            a->pending = 0;
++            if (a->terminal != PC5_AIO_COMPLETE ||
++                (a->result.state & ~PC5_AIO_NOTIFIED) != PC5_AIO_COMPLETE ||
++                a->result.value != (int64_t)a->request.nbyte) {
++                pc5_aio_fail(-2);
++                return -1;
++            }
++            return 1;
++        }
++        if (!rc) rc = deleted;
++    }
++    if (!a->timeout && (++a->missed >= 256 || !a->start || now < a->start ||
++                        now - a->start >= UINT64_C(250000000))) {
++        a->timeout = 1;
++        pc5_aio_fail(rc ? rc : -3);
++    }
++    return 0;
++}
++
++/* Real round trip on a separate unlinked file before lending live pages.
++ * Never initialize or retune process-wide queues. The spare bank has no
++ * users until this check finishes. Poll from later pulses, never spin. */
++static void pc5_aio_probe(void)
++{
++    struct pc5_aio_state *a = &pc5_aio;
++    enum { bytes = 2 * PC5_CODEC_BYTES };
++    unsigned char *src = (unsigned char *)pc5_flight.pages, *dst = src + bytes;
++    if (!a->checked) {
++        const char path[] = "/data/prospero-win/.pc5-aio-test";
++        a->checked = 1;
++        int fd = __real_open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++        if (fd < 0) { pc5_aio_fail(-4); return; }
++        if (__real_unlink(path)) {
++            __real_close(fd);
++            pc5_aio_fail(-5);
++            return;
++        }
++        for (unsigned i = 0; i < bytes; ++i)
++            src[i] = (unsigned char)((i * 29u) ^ (i >> 7) ^ 0xa7u);
++        memset(dst, 0, bytes);
++        if (!pc5_aio_post(fd, PC5_CODEC_BYTES, src, bytes)) {
++            __real_close(fd);
++            return;
++        }
++        a->probing = 1;
++        return;
++    }
++    if (!a->probing) return;
++    int done = pc5_aio_done();
++    if (!done) return;
++    if (done > 0 && !a->disabled) {
++        if (pread(a->request.fd, dst, bytes, PC5_CODEC_BYTES) == bytes &&
++            !memcmp(src, dst, bytes)) a->enabled = 1;
++        else pc5_aio_fail(-6);
++    }
++    __real_close(a->request.fd);
++    a->probing = 0;
++}
++
++/* Called under both the gate and the VM. The original range can include
++ * addresses that have already been reused. The allocator still owns those
++ * disk bits, independently of the records currently bound to the VAs. */
++static void pc5_aio_reap(void)
++{
++    struct pc5_aio_state *a = &pc5_aio;
++    if (!a->pending || a->probing) return;
++    int done = pc5_aio_done();
++    if (!done) return;
++    uint64_t now = pc5_io_stamp();
++    if (a->start && now >= a->start && now - a->start > a->max_observed_ns)
++        a->max_observed_ns = now - a->start;
++    unsigned base = pc5_flight.base, count = (unsigned)(a->request.nbyte / PC5_CODEC_BYTES);
++    /* A speculative read of an adjacent slot can refill stale data after
++     * submission, even when every original page has already been dropped. */
++    if (pc5_window.valid)
++        for (unsigned i = 0; i < count; ++i) pc5_invalidate_read(base + i);
++    uint64_t retired = pc5_flight.writing & ~pc5_flight.mask;
++    for (; retired; retired &= retired - 1) {
++        pc5_disk_put(&pc5_store.disk, base + (unsigned)__builtin_ctzll(retired) + 1);
++        ++a->retired;
++    }
++    pc5_flight.writing = 0;
++    if (done > 0) {
++        ++a->completed;
++        a->bytes += a->request.nbyte;
++        if (base + count > pc5_window.high) pc5_window.high = base + count;
++        __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
++                         __ATOMIC_RELAXED);
++        pc5_flight.mask = 0;
++    } else {
++        /* Every live byte remains authoritative in the spare bank. */
++        pc5_flight.failed = !!pc5_flight.mask;
++        PRIVATE_TICK(private_errors);
++    }
++    pc5_close_if_idle();
++}
++
++void __wine_ps5_swap_prepare(void);
++void __wine_ps5_swap_prepare(void)
++{
++    int saved = errno;
++    struct pc5_aio_state *a = &pc5_aio;
++    if (!a->checked || a->probing) pc5_aio_probe();
++    uint64_t now = pc5_io_stamp();
++    if ((!a->probing || a->disabled) && (!a->last_report ||
++        (now > a->last_report && now - a->last_report >= UINT64_C(5000000000) &&
++         (a->submitted || a->fallbacks || a->pending)))) {
++        a->last_report = now ? now : 1;
++#define PC5_IO_U64(x) ((unsigned long long)(x))
++        fprintf(stderr, "wine-ps5: swap_aio enabled=%u pending=%u rc=%d submitted=%llu completed=%llu"
++                " bytes=%llu fallbacks=%llu errors=%llu from_bank=%llu retired=%llu max_observed_us=%llu\n",
++                a->enabled, a->pending, a->rc, PC5_IO_U64(a->submitted), PC5_IO_U64(a->completed),
++                PC5_IO_U64(a->bytes), PC5_IO_U64(a->fallbacks), PC5_IO_U64(a->errors),
++                PC5_IO_U64(__atomic_load_n(&pc5_from_bank, __ATOMIC_RELAXED)), PC5_IO_U64(a->retired),
++                PC5_IO_U64(a->max_observed_ns / 1000));
++#undef PC5_IO_U64
++    }
++    errno = saved;
++}
++
++int __wine_ps5_swap_poll(void);
++int __wine_ps5_swap_poll(void)
++{
++    int saved = errno;
++    pc5_aio_reap();
++    errno = saved;
++    return pc5_aio.pending;
++}
++/* Called under the VM and pulse gate after disabling all new submissions.
++ * No readahead or self-test reads during shutdown. */
++int __wine_ps5_swap_stop(void);
++int __wine_ps5_swap_stop(void)
++{
++    int saved = errno;
++    pc5_aio.enabled = 0;
++    pc5_aio.disabled = 1;
++    if (pc5_aio.probing) {
++        if (pc5_aio_done()) {
++            __real_close(pc5_aio.request.fd);
++            pc5_aio.probing = 0;
++        }
++    } else pc5_aio_reap();
++    errno = saved;
++    return pc5_aio.pending && pc5_aio.id >= 0;
++}
++#endif

@@ -367,6 +367,16 @@ class Probe(unittest.TestCase):
         self.assertEqual(r["last"]["bo_usage"]["driver"], 1 << 32)
         self.assertEqual(r["last"]["first_touch"]["stream"], 42)
 
+    def test_async_swap(self):
+        entry = ("wine-ps5: swap_aio enabled={} pending=0 rc={} submitted=2 completed=1 bytes=65536 "
+                 "fallbacks=1 errors={} from_bank=8 retired=1 max_observed_us=19000")
+        report = summarize(entry.format(1, 0, 0), entry.format(0, -2, 1))
+        last = report["last"]["swap_aio"]
+        self.assertEqual((last["rc"], last["errors"], last["retired"]), (-2, 1, 1))
+        self.assertEqual(last["max_observed_us"], 19000)
+        self.assertIn("swap_aio", report["deltas"])
+        self.assertNotIn("swap_io", report["deltas"])
+
     def test_mixed_reserve(self):
         report = summarize(
             "radv/ps5: host_heap mapped_kib=524288 upload_retired_kib=1024 gs_retired_kib=65536 "
