@@ -1,6 +1,10 @@
 --- a/platform/src/heap.c
 +++ b/platform/src/heap.c
-@@ -59,6 +59,31 @@
+@@ -53,2 +53,3 @@
+    int64_t direct_start;
++   bool quarantined;
+ };
+@@ -59,6 +60,37 @@
  static size_t mapped_bytes, peak_bytes;
  static unsigned long long libc_fallbacks;
  
@@ -8,6 +12,8 @@
 + * No allocation may return with ownership split across two mspaces. */
 +void *pc5_mspace_try_resident(mspace space, size_t bytes);
 +void *pc5_mspace_map_exact(mspace space, size_t bytes);
++static unsigned long long pc5_batch_calls, pc5_batch_ok, pc5_batch_parts;
++static unsigned long long pc5_batch_refused, pc5_batch_quarantine;
 +static unsigned long long pc5_peer, pc5_exact, pc5_split, pc5_parts, pc5_aborted, pc5_lost;
 +#define PC5_READ(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
 +#define PC5_ADD(v, n) __atomic_fetch_add(&(v), (n), __ATOMIC_RELAXED)
@@ -21,18 +27,22 @@
 +   const unsigned long long peer = PC5_READ(pc5_peer), exact = PC5_READ(pc5_exact);
 +   const unsigned long long aborted = PC5_READ(pc5_aborted), lost = PC5_READ(pc5_lost);
 +   const unsigned long long split = PC5_READ(pc5_split), parts = PC5_READ(pc5_parts);
-+   const unsigned long long total = peer + exact + aborted + lost + split + parts;
-+   if (total == last)
++   const unsigned long long calls = PC5_READ(pc5_batch_calls), ok = PC5_READ(pc5_batch_ok);
++   const unsigned long long batch_parts = PC5_READ(pc5_batch_parts);
++   const unsigned long long refused = PC5_READ(pc5_batch_refused), held = PC5_READ(pc5_batch_quarantine);
++   const unsigned long long total = peer + exact + aborted + lost + split + parts +
++                                    calls + ok + batch_parts + refused + held;
++   if (total == __atomic_exchange_n(&last, total, __ATOMIC_RELAXED))
 +      return;
-+   last = total;
-+   fprintf(stderr, "radv/ps5: heap_relief peer=%llu exact=%llu split=%llu parts=%llu aborted=%llu lost=%llu\n",
-+           peer, exact, split, parts, aborted, lost);
++   fprintf(stderr, "radv/ps5: heap_relief peer=%llu exact=%llu split=%llu parts=%llu aborted=%llu lost=%llu"
++                   " batch_calls=%llu batch_ok=%llu batch_parts=%llu batch_refused=%llu batch_quarantine=%llu\n",
++           peer, exact, split, parts, aborted, lost, calls, ok, batch_parts, refused, held);
 +}
 +
  static uintptr_t range_base;
  static size_t range_bytes;
  
-@@ -88,6 +113,93 @@
+@@ -88,6 +120,189 @@
     return false;
  }
  
@@ -52,6 +62,93 @@
 +   mapped_bytes += bytes;
 +   if (mapped_bytes > peak_bytes)
 +      peak_bytes = mapped_bytes;
++}
++
++/* Same 32-byte CPU mapping entry as the ntdll round-trip probe. These
++ * calls map real heap storage in the already reserved, fixed VA range.
++ * segment_lock serializes both the disable flag and all quarantined owners. */
++struct pc5_map_entry {
++   void *address;
++   int64_t physical;
++   size_t length;
++   uint8_t protection, memory_type;
++   uint16_t reserved;
++   uint32_t operation;
++};
++_Static_assert(sizeof(struct pc5_map_entry) == 32 && offsetof(struct pc5_map_entry, physical) == 8 &&
++               offsetof(struct pc5_map_entry, length) == 16 && offsetof(struct pc5_map_entry, protection) == 24 &&
++               offsetof(struct pc5_map_entry, operation) == 28, "PC5 direct mapping layout");
++extern int sceKernelBatchMap(void *, int, int *);
++static bool pc5_batch_disabled;
++
++/* Cover the entire interval. The kernel can coalesce adjacent entries
++ * or split them at a native page boundary. Never trust a stalled walk. */
++static bool
++pc5_access(uintptr_t start, size_t bytes, uint32_t expected)
++{
++   uintptr_t cursor = start, stop = start + bytes;
++   for (unsigned n = 0; n < bytes / PS5P_PAGE && cursor < stop; ++n) {
++      void *lo = NULL, *hi = NULL;
++      uint32_t prot = UINT32_MAX;
++      if (sceKernelQueryMemoryProtection((void *)cursor, &lo, &hi, &prot) ||
++          !lo || !hi || (uintptr_t)lo > cursor || (uintptr_t)hi <= cursor ||
++          (((uintptr_t)lo | (uintptr_t)hi) & (PS5P_PAGE - 1)) || prot != expected)
++         return false;
++      cursor = (uintptr_t)hi;
++   }
++   return cursor >= stop;
++}
++
++enum pc5_map_result { PC5_SCALAR, PC5_MAPPED, PC5_QUARANTINE };
++
++static enum pc5_map_result
++pc5_map_units(const struct heap_segment *plan, unsigned count, size_t bytes, int64_t limit)
++{
++   if (pc5_batch_disabled || count < 2 || count > PC5_MAX_PARTS || bytes != count * HEAP_UNIT)
++      return PC5_SCALAR;
++   const uintptr_t base = range_base + plan[0].offset;
++   struct pc5_map_entry entries[PC5_MAX_PARTS];
++   if (!base || base < range_base || base > UINTPTR_MAX - bytes || (base & (HEAP_UNIT - 1)) ||
++       limit < (int64_t)HEAP_UNIT)
++      goto quarantine;
++   for (unsigned i = 0; i < count; ++i) {
++      const int64_t physical = plan[i].direct_start;
++      if (plan[i].offset != plan[0].offset + i * HEAP_UNIT || plan[i].bytes != HEAP_UNIT ||
++          physical < 0 || (physical & (HEAP_UNIT - 1)) || physical > limit - (int64_t)HEAP_UNIT)
++         goto quarantine;
++      for (unsigned j = 0; j < i; ++j)
++         if (plan[j].direct_start == physical) goto quarantine;
++      entries[i] = (struct pc5_map_entry){(void *)(base + i * HEAP_UNIT), physical, HEAP_UNIT,
++                                           HEAP_PROTECTION, PS5_KERNEL_DIRECT_TYPE_CPU, 0, 0};
++   }
++   int processed = -1;
++   PC5_ADD(pc5_batch_calls, 1);
++   int rc = sceKernelBatchMap(entries, (int)count, &processed);
++   for (unsigned i = 0; i < count; ++i) {
++      const struct pc5_map_entry *e = &entries[i];
++      if (e->address != (void *)(base + i * HEAP_UNIT) || e->physical != plan[i].direct_start ||
++          e->length != HEAP_UNIT || e->protection != HEAP_PROTECTION ||
++          e->memory_type != PS5_KERNEL_DIRECT_TYPE_CPU || e->reserved || e->operation)
++         goto quarantine;
++   }
++   if (!rc && processed == (int)count && pc5_access(base, bytes, HEAP_PROTECTION)) {
++      PC5_ADD(pc5_batch_ok, 1);
++      PC5_ADD(pc5_batch_parts, count);
++      return PC5_MAPPED;
++   }
++   /* Permit a scalar retry only after an explicit zero-progress refusal
++    * with every original reservation still inaccessible. */
++   if (rc && !processed && pc5_access(base, bytes, 0)) {
++      pc5_batch_disabled = true;
++      PC5_ADD(pc5_batch_refused, 1);
++      return PC5_SCALAR;
++   }
++quarantine:
++   /* A count alone cannot identify which physical owners are live.
++    * Leave the original plan intact. Never unmap a returned address. */
++   pc5_batch_disabled = true;
++   PC5_ADD(pc5_batch_quarantine, count);
++   return PC5_QUARANTINE;
 +}
 +
 +static void * __attribute__((noinline, cold))
@@ -76,10 +173,19 @@
 +            goto fail;
 +         part = (part / HEAP_UNIT / 2) * HEAP_UNIT;
 +      }
-+      plan[count++] = (struct heap_segment){offset + done, part, start};
++      plan[count++] = (struct heap_segment){offset + done, part, start, false};
 +      done += part;
 +   }
 +
++   enum pc5_map_result result = pc5_map_units(plan, count, bytes, limit);
++   if (result == PC5_QUARANTINE) {
++      for (unsigned i = 0; i < count; ++i) plan[i].quarantined = true;
++      pc5_insert(slot, plan, count, bytes);
++      PC5_ADD(pc5_lost, count);
++      PC5_ADD(pc5_aborted, 1);
++      return (void *)-1;
++   }
++   if (result == PC5_MAPPED) mapped_count = count;
 +   for (; mapped_count < count; ++mapped_count) {
 +      struct heap_segment *s = plan + mapped_count;
 +      void *const at = (void *)(range_base + s->offset);
@@ -88,11 +194,8 @@
 +                                   s->direct_start, HEAP_UNIT) != 0)
 +         goto fail;
 +      if (mapped != at) {
-+         if (sceKernelMunmap(mapped, s->bytes)) {
-+            /* This unexpected alias still owns its physical allocation. */
-+            s->direct_start = -1;
-+            PC5_ADD(pc5_lost, 1);
-+         }
++         /* The reported address may belong to another live allocation. */
++         s->quarantined = true;
 +         goto fail;
 +      }
 +   }
@@ -103,21 +206,24 @@
 +
 +fail:
 +   while (count > mapped_count) {
-+      const struct heap_segment *s = plan + --count;
-+      if (s->direct_start >= 0 && sceKernelReleaseDirectMemory(s->direct_start, s->bytes))
++      struct heap_segment *s = plan + --count;
++      if (s->quarantined || sceKernelReleaseDirectMemory(s->direct_start, s->bytes)) {
++         s->quarantined = true;
++         pc5_insert(slot, s, 1, s->bytes);
 +         PC5_ADD(pc5_lost, 1);
++      }
 +   }
 +   while (mapped_count) {
-+      const struct heap_segment *s = plan + --mapped_count;
++      struct heap_segment *s = plan + --mapped_count;
 +      void *const at = (void *)(range_base + s->offset);
 +      void *reserved = at;
 +      if (sceKernelMunmap(at, s->bytes) ||
 +          sceKernelReserveVirtualRange(&reserved, s->bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE) ||
-+          reserved != at) {
++          reserved != at || sceKernelReleaseDirectMemory(s->direct_start, s->bytes)) {
++         s->quarantined = true;
 +         pc5_insert(slot, s, 1, s->bytes);
 +         PC5_ADD(pc5_lost, 1);
-+      } else if (sceKernelReleaseDirectMemory(s->direct_start, s->bytes))
-+         PC5_ADD(pc5_lost, 1);
++      }
 +   }
 +   PC5_ADD(pc5_aborted, 1);
 +   return (void *)-1;
@@ -126,7 +232,7 @@
  static void *
  heap_map_locked(size_t bytes)
  {
-@@ -106,9 +218,13 @@
+@@ -106,9 +321,13 @@
        return (void *)-1;
  
     int64_t start = -1;
@@ -142,7 +248,14 @@
     void *const at = (void *)(range_base + offset);
     void *mapped = at;
     if (sceKernelMapDirectMemory(&mapped, bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start,
-@@ -160,15 +276,27 @@
+@@ -154,21 +373,35 @@
+    size_t covered = 0;
+    while (last < segment_count && covered < bytes &&
+           segments[last].offset == offset + covered) {
++      if (segments[last].quarantined) return -1;
+       covered += segments[last].bytes;
+       last++;
+    }
     if (covered != bytes)
        return -1;
  
@@ -152,34 +265,34 @@
 -      sceKernelReserveVirtualRange(&at, segments[i].bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE);
 -      sceKernelReleaseDirectMemory(segments[i].direct_start, segments[i].bytes);
 -      mapped_bytes -= segments[i].bytes;
--   }
--   memmove(&segments[first], &segments[last], (segment_count - last) * sizeof(segments[0]));
--   segment_count -= last - first;
 +   /* From this point dlmalloc must retire the entire range. A failed
 +    * teardown may have released a prefix, so returning an error could
 +    * send the allocator back into unmapped memory. Quarantine the failed
 +    * owner in sorted order. It cannot be reused as a first-fit VA hole. */
 +   unsigned kept = first;
 +   for (unsigned i = first; i < last; ++i) {
-+      const struct heap_segment s = segments[i];
++      struct heap_segment s = segments[i];
 +      void *const at = (void *)(range_base + s.offset);
 +      void *reserved = at;
 +      if (sceKernelMunmap(at, s.bytes) ||
 +          sceKernelReserveVirtualRange(&reserved, s.bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE) ||
 +          reserved != at || sceKernelReleaseDirectMemory(s.direct_start, s.bytes)) {
++         s.quarantined = true;
 +         segments[kept++] = s;
 +         PC5_ADD(pc5_lost, 1);
 +         continue;
 +      }
 +      mapped_bytes -= s.bytes;
-+   }
+    }
+-   memmove(&segments[first], &segments[last], (segment_count - last) * sizeof(segments[0]));
+-   segment_count -= last - first;
 +   if (last < segment_count)
 +      memmove(segments + kept, segments + last, (segment_count - last) * sizeof(*segments));
 +   segment_count -= last - kept;
     return 0;
  }
  
-@@ -276,20 +404,64 @@
+@@ -276,20 +509,64 @@
     __atomic_fetch_add(&libc_fallbacks, 1, __ATOMIC_RELAXED);
  }
  

@@ -15,7 +15,7 @@
 enum { UNIT = 65536, STEP = 4 << 20, FILL = STEP - 8192, WORDS = 20480, PM4 = WORDS * 4 };
 static size_t limit = SIZE_MAX;
 static unsigned regular, compact, units, successes;
-static int64_t physical[2];
+static int64_t physical[17];
 static unsigned char *full, *peer, *record;
 static pthread_barrier_t sync_point;
 #ifndef BASELINE
@@ -39,7 +39,7 @@ int32_t __wrap_sceKernelAllocateDirectMemory(int64_t low, int64_t high, size_t b
         if (bytes == STEP) ++regular;
         if (bytes == 2 * UNIT) ++compact;
         if (bytes > limit) return (int32_t)UINT32_C(0x8002000c);
-        assert(bytes == UNIT && align == UNIT && kind == PS5_KERNEL_DIRECT_TYPE_CPU);
+        assert(bytes >= UNIT && !(bytes % UNIT) && align == UNIT && kind == PS5_KERNEL_DIRECT_TYPE_CPU);
         ++units;
         /* Deliberately separate the physical pages. A contiguous virtual
          * result must work across an actual discontinuity in the memfd. */
@@ -47,7 +47,7 @@ int32_t __wrap_sceKernelAllocateDirectMemory(int64_t low, int64_t high, size_t b
     }
     int32_t rc = __real_sceKernelAllocateDirectMemory(low, high, bytes, align, kind, at);
     if (!rc && limit != SIZE_MAX) {
-        assert(successes < 2);
+        assert(successes < 17);
         physical[successes++] = *at;
     }
     return rc;
@@ -59,10 +59,102 @@ static enum teardown teardown_fault;
 static unsigned unmaps, releases;
 static uintptr_t quarantine_va;
 static int64_t quarantine_physical;
+enum batch_fault {
+    BATCH_NORMAL, BATCH_REFUSE, BATCH_PARTIAL, BATCH_BAD_COUNT, BATCH_NO_COUNT,
+    BATCH_MOVED, BATCH_CHANGED, BATCH_ACCESS, BATCH_EXTRA, BATCH_QUERY, BATCH_STALLED,
+    BATCH_FALSE_REFUSAL, BATCH_COALESCED
+};
+static enum batch_fault fault;
+static unsigned batch_calls, batch_parts, queries, observed_unmaps, observed_releases;
+static uintptr_t submitted_base;
+static size_t submitted_bytes;
+static int track_cleanup;
+static unsigned mapped;
+static unsigned move_scalar;
+extern void pc5_heap_report(void);
+extern int ps5p_heap_unmap(void *, size_t);
+
+int32_t __real_sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, size_t);
+int32_t __wrap_sceKernelMapDirectMemory(void **address, size_t bytes, int prot, int flags,
+                                        int64_t physical_start, size_t align)
+{
+    int32_t rc = __real_sceKernelMapDirectMemory(address, bytes, prot, flags, physical_start, align);
+    if (!rc && move_scalar && !--move_scalar) *address = full;
+    return rc;
+}
+
+struct map_entry {
+    void *address;
+    int64_t physical;
+    size_t length;
+    uint8_t protection, memory_type;
+    uint16_t reserved;
+    uint32_t operation;
+};
+_Static_assert(sizeof(struct map_entry) == 32, "Batch map entry");
+
+/* The host kernel supplies the real direct allocations and fixed mappings.
+ * Model the native batch ABI with these same calls in reverse order so an
+ * incomplete result never implies a successfully mapped prefix. */
+int sceKernelBatchMap(void *raw, int count, int *processed)
+{
+    struct map_entry *entries = raw;
+    assert(count >= 2 && count <= 17 && (unsigned)count == successes);
+    assert(processed && *processed == -1);
+    ++batch_calls;
+    batch_parts += count;
+    submitted_base = (uintptr_t)entries[0].address;
+    submitted_bytes = count * UNIT;
+    assert(submitted_base && !(submitted_base % UNIT));
+    mapped = 0;
+    for (int i = 0; i < count; ++i) {
+        const struct map_entry *entry = &entries[i];
+        assert((uintptr_t)entry->address == submitted_base + i * UNIT && entry->length == UNIT);
+        assert(entry->physical == physical[i] && !(entry->physical % UNIT));
+        assert(entry->protection == (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE));
+        assert(entry->memory_type == PS5_KERNEL_DIRECT_TYPE_CPU && !entry->operation && !entry->reserved);
+    }
+    if (fault == BATCH_NO_COUNT) return -1;
+    *processed = 0;
+    if (fault == BATCH_REFUSE) return -1;
+    for (int i = count; i-- > 0;) {
+        struct map_entry *entry = &entries[i];
+        void *at = entry->address;
+        assert(!sceKernelMapDirectMemory(&at, UNIT, entry->protection, PS5_KERNEL_MAP_FIXED,
+                                         entry->physical, UNIT) && at == entry->address);
+        mapped |= 1u << i;
+        ++*processed;
+        if (fault == BATCH_PARTIAL) return -1;
+        if (fault == BATCH_FALSE_REFUSAL) { *processed = 0; return -1; }
+    }
+    if (fault == BATCH_BAD_COUNT) *processed = count + 1;
+    if (fault == BATCH_MOVED) entries[1].address = full;
+    if (fault == BATCH_CHANGED) entries[1].physical = entries[0].physical;
+    return 0;
+}
+
+int32_t __wrap_sceKernelQueryMemoryProtection(void *address, void **lo, void **hi, uint32_t *prot)
+{
+    uintptr_t delta = (uintptr_t)address - submitted_base;
+    assert(delta < submitted_bytes && !(delta % PS5_KERNEL_PAGE_SIZE));
+    ++queries;
+    *lo = address;
+    *hi = (unsigned char *)address + PS5_KERNEL_PAGE_SIZE;
+    *prot = (mapped & (1u << (delta / UNIT))) ? PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE : 0;
+    if (fault == BATCH_COALESCED) *hi = (void *)(submitted_base + submitted_bytes);
+    if (delta == submitted_bytes - PS5_KERNEL_PAGE_SIZE) {
+        if (fault == BATCH_QUERY) return -1;
+        if (fault == BATCH_ACCESS) *prot = PS5_KERNEL_PROT_CPU_READ;
+        if (fault == BATCH_EXTRA) *prot |= PS5_KERNEL_PROT_GPU_WRITE;
+        if (fault == BATCH_STALLED) *hi = address;
+    }
+    return 0;
+}
 
 int32_t __real_sceKernelMunmap(void *, size_t);
 int32_t __wrap_sceKernelMunmap(void *at, size_t length)
 {
+    if (track_cleanup) ++observed_unmaps;
     if (teardown_fault && ++unmaps == 2) {
         assert((uintptr_t)at == quarantine_va && length == UNIT);
         if (teardown_fault == FAIL_UNMAP) return (int32_t)UINT32_C(0x80020016);
@@ -73,6 +165,7 @@ int32_t __wrap_sceKernelMunmap(void *at, size_t length)
 int32_t __real_sceKernelReleaseDirectMemory(int64_t, size_t);
 int32_t __wrap_sceKernelReleaseDirectMemory(int64_t start, size_t length)
 {
+    if (track_cleanup) ++observed_releases;
     if (teardown_fault && ++releases == 2) {
         assert(teardown_fault == FAIL_RELEASE && start == quarantine_physical && length == UNIT);
         return (int32_t)UINT32_C(0x80020016);
@@ -198,6 +291,7 @@ static void test_fragmented(int failure)
 #ifndef BASELINE
     assert(!pc5_heap_try_growth(2 * PM4));
     assert(!regular && !compact && !units && !successes);
+    if (failure == HOST_CALL_MAP) fault = BATCH_REFUSE;
 #endif
     if (failure) {
         host_fail(failure, 2);
@@ -217,6 +311,7 @@ static void test_fragmented(int failure)
 #else
     fill_record(record);
     assert(regular && compact && units == 2 && successes == 2);
+    assert(batch_calls == 1 && batch_parts == 2 && queries == 8);
     assert(physical[1] >= physical[0] + 2 * UNIT);
     check_heap(1, 3, STEP + 2 * UNIT);
     check_record(record);
@@ -232,6 +327,7 @@ static void test_fragmented(int failure)
     for (size_t i = 0; i < PM4; ++i) assert(!record[i]);
     ps5_heap_free(record);
     check_heap(1, 1, STEP);
+    assert(batch_calls == (failure == HOST_CALL_MAP ? 1u : 2u));
     printf("Vulkan heap: 80 KiB across disjoint 64 KiB runs, injected failure %d and retry passed\n", failure);
 #endif
     ps5_heap_free(full);
@@ -392,6 +488,96 @@ static void test_teardown(enum teardown failure)
     printf("Vulkan heap: second teardown failure %d quarantined exactly one 64 KiB owner, no alias or reuse\n",
            (int)failure);
 }
+
+static void test_batch_sizes(void)
+{
+    fill_arena();
+    limit = UNIT;
+    for (unsigned count = 2; count <= 17; ++count) {
+        /* The 1 MiB upper limit needs one further unit for the footer. */
+        size_t size = count == 17 ? 16 * UNIT : count * UNIT - 8192;
+        successes = queries = 0;
+        fault = count == 17 ? BATCH_COALESCED : BATCH_NORMAL;
+        record = ps5_heap_malloc(size);
+        assert(record && ps5_heap_owns(record) && ps5_heap_usable_size(record) >= size);
+        assert(batch_calls == count - 1 && successes == count);
+        assert(queries == (count == 17 ? 1 : count * UNIT / PS5_KERNEL_PAGE_SIZE));
+        assert(test_heap_owner(record) == test_heap_owner(full));
+        check_heap(1, 1 + count, STEP + count * UNIT);
+        for (size_t i = 0; i < size; ++i) record[i] = value(i);
+        for (size_t i = 0; i < size; ++i) assert(record[i] == value(i));
+        ps5_heap_free(record);
+        check_heap(1, 1, STEP);
+    }
+    assert(batch_parts == 152);
+    pc5_heap_report();
+    ps5_heap_free(full);
+    puts("Vulkan heap: all 2..17 batch widths, fixed CPU mapping, owner footer and teardown passed");
+}
+
+static void test_batch_failure(enum batch_fault mode)
+{
+    fill_arena();
+    limit = UNIT;
+    fault = mode;
+    track_cleanup = 1;
+    record = ps5_heap_malloc(PM4);
+    assert(batch_calls == 1 && !observed_unmaps && !observed_releases);
+    if (mode == BATCH_REFUSE) {
+        fill_record(record);
+        check_record(record);
+        assert(queries == 8);
+        ps5_heap_free(record);
+        check_heap(1, 1, STEP);
+    } else {
+        assert(!record);
+        check_heap(1, 3, STEP + 2 * UNIT);
+        /* Even a direct request to tear down an apparently complete span
+         * may not remove any uncertain mapping, including the last page. */
+        assert(ps5p_heap_unmap((void *)submitted_base, submitted_bytes) < 0);
+        assert(ps5p_heap_unmap((void *)(submitted_base + UNIT), UNIT) < 0);
+        assert(!observed_unmaps && !observed_releases);
+    }
+    track_cleanup = 0;
+    successes = 0;
+    fault = BATCH_NORMAL;
+    record = ps5_heap_malloc(PM4);
+    assert(batch_calls == 1 && successes == 2);
+    if (mode != BATCH_REFUSE) assert((uintptr_t)record >= submitted_base + submitted_bytes);
+    fill_record(record);
+    check_record(record);
+    ps5_heap_free(record);
+    if (mode == BATCH_REFUSE) check_heap(1, 1, STEP);
+    else check_heap(1, 3, STEP + 2 * UNIT);
+    pc5_heap_report();
+    ps5_heap_free(full);
+    printf("Vulkan heap: batch status %u disables future submissions and preserves owners\n", (unsigned)mode);
+}
+
+static void test_scalar_only(void)
+{
+    fill_arena();
+    limit = 2 * UNIT;
+    /* Two 128 KiB extents fall outside the validated batch profile. */
+    record = ps5_heap_malloc(4 * UNIT - 8192);
+    assert(record && successes == 2 && !batch_calls);
+    check_heap(1, 3, STEP + 4 * UNIT);
+    ps5_heap_free(record);
+    check_heap(1, 1, STEP);
+    limit = UNIT;
+    successes = 0;
+    fault = BATCH_REFUSE;
+    move_scalar = 2;
+    track_cleanup = 1;
+    assert(!ps5_heap_malloc(PM4));
+    assert(batch_calls == 1 && observed_unmaps == 1 && observed_releases == 1);
+    assert(ps5p_heap_unmap((void *)(submitted_base + UNIT), UNIT) < 0);
+    assert(observed_unmaps == 1 && observed_releases == 1);
+    check_heap(1, 2, STEP + UNIT);
+    for (size_t i = 0; i < FILL; ++i) assert(full[i] == 0xa5);
+    ps5_heap_free(full);
+    puts("Vulkan heap: larger extents stay scalar and unexpected scalar address is never unmapped");
+}
 #endif
 
 int main(int argc, char **argv)
@@ -406,6 +592,19 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "reserve")) test_teardown(FAIL_RESERVE);
     else if (!strcmp(argv[1], "release")) test_teardown(FAIL_RELEASE);
     else if (!strcmp(argv[1], "stress")) test_stress();
+    else if (!strcmp(argv[1], "sizes")) test_batch_sizes();
+    else if (!strcmp(argv[1], "scalar")) test_scalar_only();
+    else if (!strcmp(argv[1], "refuse")) test_batch_failure(BATCH_REFUSE);
+    else if (!strcmp(argv[1], "partial")) test_batch_failure(BATCH_PARTIAL);
+    else if (!strcmp(argv[1], "bad_count")) test_batch_failure(BATCH_BAD_COUNT);
+    else if (!strcmp(argv[1], "no_count")) test_batch_failure(BATCH_NO_COUNT);
+    else if (!strcmp(argv[1], "moved")) test_batch_failure(BATCH_MOVED);
+    else if (!strcmp(argv[1], "changed")) test_batch_failure(BATCH_CHANGED);
+    else if (!strcmp(argv[1], "access")) test_batch_failure(BATCH_ACCESS);
+    else if (!strcmp(argv[1], "extra")) test_batch_failure(BATCH_EXTRA);
+    else if (!strcmp(argv[1], "query")) test_batch_failure(BATCH_QUERY);
+    else if (!strcmp(argv[1], "stalled")) test_batch_failure(BATCH_STALLED);
+    else if (!strcmp(argv[1], "false_refusal")) test_batch_failure(BATCH_FALSE_REFUSAL);
 #endif
     else return 2;
     return 0;

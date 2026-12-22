@@ -67,14 +67,29 @@ void test_heap_release(const void *owner)
             exe = work / ("r109" if baseline else "generated")
             options = ["-DBASELINE"] if baseline else []
             if not baseline:
-                options.extend(["-Wl,--wrap=sceKernelMunmap", "-Wl,--wrap=sceKernelReleaseDirectMemory"])
+                options.extend(["-Wl,--wrap=sceKernelMunmap", "-Wl,--wrap=sceKernelReleaseDirectMemory",
+                                "-Wl,--wrap=sceKernelMapDirectMemory", "-Wl,--wrap=sceKernelQueryMemoryProtection"])
             subprocess.run([*common, *warnings, *options, here.with_suffix(".c"), *objects,
                             "-Wl,--wrap=sceKernelAllocateDirectMemory", "-o", exe], check=True, timeout=30)
+            ambiguous = ("partial", "bad_count", "no_count", "moved", "changed", "access", "extra",
+                         "query", "stalled", "false_refusal")
             cases = ("peer", "split") if baseline else (
-                "peer", "split", "allocate", "map", "unmap", "reserve", "release", "stress")
+                "peer", "split", "allocate", "map", "unmap", "reserve", "release", "stress",
+                "sizes", "scalar", "refuse", *ambiguous)
             for case in cases:
                 # The external deadline also catches an allocator lock cycle.
-                subprocess.run([exe, case], check=True, timeout=30 if case == "stress" else 10)
+                run = subprocess.run([exe, case], stderr=subprocess.PIPE, timeout=30 if case == "stress" else 10)
+                if run.returncode:
+                    sys.stderr.buffer.write(run.stderr)
+                    run.check_returncode()
+                if case in ("sizes", "refuse", *ambiguous):
+                    lines = [line for line in run.stderr.splitlines() if line.startswith(b"radv/ps5: heap_relief ")]
+                    assert len(lines) == 1, run.stderr
+                    values = dict(item.split(b"=") for item in lines[0].split()[2:])
+                    counters = tuple(int(values[b"batch_" + key]) for key in
+                                     (b"calls", b"ok", b"parts", b"refused", b"quarantine"))
+                    expected = {"sizes": (16, 16, 152, 0, 0), "refuse": (1, 0, 0, 1, 0)}
+                    assert counters == expected.get(case, (1, 0, 0, 0, 2)), (case, counters)
 
 
 if __name__ == "__main__":
