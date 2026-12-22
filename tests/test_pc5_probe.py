@@ -550,6 +550,24 @@ class Probe(unittest.TestCase):
         self.assertEqual(report["last"]["host_heap"]["shader_fit_kib"], 64)
         self.assertEqual(report["last"]["host_heap"]["cmd_drop"], 77)
 
+    def test_vulkan_heap_pressure(self):
+        report = summarize(
+            "radv/ps5: heap_relief peer=11 exact=4 split=2 parts=6 aborted=0 lost=0",
+            "radv/ps5: host_heap mapped_kib=323584 peak_kib=323584 segments=79 fallbacks=784 "
+            "extent=114688 pressure=1 trims=14739 retries=747 arenas=8 cs_create_fail=0 cs_grow_fail=1 "
+            "cs_backoff=27 cs_limited=11 cs_reused=2 cs_shrink=9000",
+            "radv/ps5: cs_failure words=20480 required=20480 growth=1 requested=40960",
+            "PC5 vk_failure vr=-1",
+            "PC5 api_failure method=d3d12_command_list_Close stage=end hr=0x8007000e size=0 vr=-1",
+            "radv/ps5: heap_relief peer=16 exact=7 split=4 parts=12 aborted=1 lost=0")
+        self.assertEqual(report["last"]["host_heap"]["cs_backoff"], 27)
+        self.assertEqual(report["last"]["heap_relief"]["lost"], 0)
+        delta = report["deltas"]["heap_relief"]
+        self.assertEqual((delta["peer"], delta["exact"], delta["split"], delta["aborted"]), (5, 3, 2, 1))
+        cs, vk, api = report["memory_events"]
+        self.assertEqual((cs["growth"], cs["requested"], cs["required"]), (1, 40960, 20480))
+        self.assertEqual((vk["vr"], api["method"], api["stage"]), (-1, "d3d12_command_list_Close", "end"))
+
     def test_paging_pressure_samples(self):
         report = summarize(
             "wine-ps5: UMA skip bytes=8912896 reason=4",
