@@ -179,14 +179,14 @@
     return 0;
  }
  
-@@ -276,20 +404,51 @@
+@@ -276,20 +404,64 @@
     __atomic_fetch_add(&libc_fallbacks, 1, __ATOMIC_RELAXED);
  }
  
 +/* Only outer calls can change arenas. Nested memalign and realloc depend
 + * on dlmalloc's internal_malloc returning an object in the same mspace. */
 +static void * __attribute__((cold, noinline))
-+pc5_pressure_malloc(mspace local, size_t bytes)
++pc5_pressure_malloc(mspace local, size_t bytes, bool exact)
 +{
 +   if (bytes > PS5_HEAP_RANGE)
 +      return NULL;
@@ -195,16 +195,29 @@
 +         continue;
 +      void *block = pc5_mspace_try_resident(arenas[i], bytes);
 +      if (block) {
-+         PC5_ADD(pc5_peer, 1);
++         if (exact) PC5_ADD(pc5_peer, 1);
 +         return block;
 +      }
 +   }
-+   if (!local)
++   if (!local || !exact)
 +      return NULL;
 +   void *block = pc5_mspace_map_exact(local, bytes);
 +   if (block)
 +      PC5_ADD(pc5_exact, 1);
 +   return block;
++}
++
++/* A recorder may double its capacity only from existing space during
++ * pressure. No full-size physical map or libc fallback on this branch.
++ * The recording already has a heap-owned command object, but a new thread
++ * may not have a TLS slot yet. Do not initialize an arena for a probe. */
++void *pc5_heap_try_growth(size_t bytes);
++void *
++pc5_heap_try_growth(size_t bytes)
++{
++   if (__atomic_load_n(&range_state, __ATOMIC_ACQUIRE) != 2 || bytes > PS5_HEAP_RANGE)
++      return NULL;
++   return pc5_pressure_malloc(NULL, bytes, false);
 +}
 +
  /* ------------------------------------------------------------ the heap */
@@ -215,7 +228,7 @@
     const mspace space = title_heap();
 -   return space ? mspace_malloc(space, bytes) : NULL;
 +   void *block = space ? mspace_malloc(space, bytes) : NULL;
-+   return block ? block : pc5_pressure_malloc(space, bytes);
++   return block ? block : pc5_pressure_malloc(space, bytes, true);
  }
  
  void *
@@ -226,7 +239,7 @@
 +   void *block = space ? mspace_calloc(space, count, bytes) : NULL;
 +   if (block || (count && bytes > SIZE_MAX / count))
 +      return block;
-+   block = pc5_pressure_malloc(space, count * bytes);
++   block = pc5_pressure_malloc(space, count * bytes, true);
 +   if (block)
 +      memset(block, 0, count * bytes);
 +   return block;

@@ -1,0 +1,24 @@
+Subject: [PATCH] radv/ps5: spend only resident memory on speculative growth under pressure
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1008,7 +1008,15 @@
+       words = malloc((size_t)max_dw * sizeof(*words));
+    } else {
+ #ifdef __PROSPERO__
+-      words = ps5_heap_malloc((size_t)max_dw * sizeof(*words));
++      /* The PC5 Vulkan module can probe existing space without
++       * committing backing for a speculative doubling. An ordinary
++       * SDK link keeps the original allocation path. */
++      extern void *pc5_heap_try_growth(size_t bytes) __attribute__((weak));
++      if (max_dw > required && __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED) &&
++          pc5_heap_try_growth)
++         words = pc5_heap_try_growth((size_t)max_dw * sizeof(*words));
++      else
++         words = ps5_heap_malloc((size_t)max_dw * sizeof(*words));
+ #else
+       words = malloc((size_t)max_dw * sizeof(*words));
+ #endif

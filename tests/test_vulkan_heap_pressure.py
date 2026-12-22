@@ -34,6 +34,30 @@ def main():
                 script = here.parents[1] / "tools/build-vulkan-heap.sh"
                 subprocess.run(["bash", script, sdk, local], check=True, timeout=30)
                 heap, mspace = local / "heap.c", local / "mspace.c"
+                # Expose the true owning mspace to this host test only.
+                # Never wrap allocation/free or reproduce the footer layout.
+                with mspace.open("a") as out:
+                    out.write("""
+#if !FOOTERS
+#error Owner footers are required
+#endif
+const void *test_heap_owner(const void *mem)
+{
+    mchunkptr p = mem2chunk(mem);
+    mstate owner = get_mstate_for(p);
+    return ok_magic(owner) && is_inuse(p) ? owner : NULL;
+}
+int test_heap_hold(const void *owner)
+{
+    mstate ms = (mstate)owner;
+    return use_lock(ms) && TRY_LOCK(&ms->mutex);
+}
+void test_heap_release(const void *owner)
+{
+    mstate ms = (mstate)owner;
+    POSTACTION(ms);
+}
+""")
             objects = []
             for part in (mspace, heap, platform / "src/placement.c", platform / "tests/host_kernel.c"):
                 obj = work / (part.stem + ".o")
@@ -47,9 +71,10 @@ def main():
             subprocess.run([*common, *warnings, *options, here.with_suffix(".c"), *objects,
                             "-Wl,--wrap=sceKernelAllocateDirectMemory", "-o", exe], check=True, timeout=30)
             cases = ("peer", "split") if baseline else (
-                "peer", "split", "allocate", "map", "unmap", "reserve", "release")
+                "peer", "split", "allocate", "map", "unmap", "reserve", "release", "stress")
             for case in cases:
-                subprocess.run([exe, case], check=True, timeout=10)
+                # The external deadline also catches an allocator lock cycle.
+                subprocess.run([exe, case], check=True, timeout=30 if case == "stress" else 10)
 
 
 if __name__ == "__main__":

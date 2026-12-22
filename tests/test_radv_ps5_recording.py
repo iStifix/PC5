@@ -98,6 +98,11 @@ static struct radv_ps5_cs *radv_ps5_cs(struct ac_cmdbuf *base) { return (struct 
 #undef free
 #undef malloc
 enum { MIN_DW = RADV_PS5_CS_INITIAL_DW, MAX_DW = RADV_PS5_CS_MAX_CHUNK_DW };
+static unsigned probes;
+void *pc5_heap_try_growth(size_t n) {
+    ++probes;
+    return ps5_heap_malloc(n);
+}
 
 static struct radv_ps5_cs *create(void)
 {
@@ -139,6 +144,7 @@ static void shrinking(void)
     uint32_t *old = cs->base.buf;
     reset(cs, 16);
     assert(!cs->small_resets && !shrinks && cs->base.buf == old);
+    assert(!probes);
     radv_ps5_cs_pressure = 1;
     reset(cs, 7);
     cs->base.cdw = cs->base.max_dw;
@@ -225,6 +231,7 @@ static void refusals(void)
     size_t before = frees;
     reset(cs, 1);
     assert(cs->base.buf == first && cs->base.max_dw == MIN_DW && frees == before + 1);
+    assert(probes);
     assert(radv_ps5_cs_reused == 1 && cs->growth_hold == 8);
 
     /* Suppress exactly eight refusals. A large mandatory packet still

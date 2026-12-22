@@ -18,11 +18,23 @@ static unsigned regular, compact, units, successes;
 static int64_t physical[2];
 static unsigned char *full, *peer, *record;
 static pthread_barrier_t sync_point;
+#ifndef BASELINE
+/* A separate denial gate leaves the serial fault-injection counters
+ * untouched while the eight-worker stress test runs. */
+static unsigned no_growth, denied_growth;
+extern void *pc5_heap_try_growth(size_t bytes);
+#endif
 
 int32_t __real_sceKernelAllocateDirectMemory(int64_t, int64_t, size_t, size_t, int, int64_t *);
 int32_t __wrap_sceKernelAllocateDirectMemory(int64_t low, int64_t high, size_t bytes,
                                             size_t align, int kind, int64_t *at)
 {
+#ifndef BASELINE
+    if (__atomic_load_n(&no_growth, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&denied_growth, 1, __ATOMIC_RELAXED);
+        return (int32_t)UINT32_C(0x8002000c);
+    }
+#endif
     if (limit != SIZE_MAX) {
         if (bytes == STEP) ++regular;
         if (bytes == 2 * UNIT) ++compact;
@@ -117,6 +129,11 @@ static void *worker(void *unused)
     fill_arena();
     rendezvous();
     rendezvous();
+#ifndef BASELINE
+    record = pc5_heap_try_growth(2 * PM4);
+    assert(record && ps5_heap_usable_size(record) >= 2 * PM4 && !regular && !compact && !units);
+    ps5_heap_free(record);
+#endif
     record = ps5_heap_malloc(PM4);
 #ifdef BASELINE
     assert(!record && regular && !successes);
@@ -178,6 +195,10 @@ static void test_fragmented(int failure)
 {
     fill_arena();
     limit = UNIT;
+#ifndef BASELINE
+    assert(!pc5_heap_try_growth(2 * PM4));
+    assert(!regular && !compact && !units && !successes);
+#endif
     if (failure) {
         host_fail(failure, 2);
         assert(!ps5_heap_malloc(PM4));
@@ -217,6 +238,112 @@ static void test_fragmented(int failure)
 }
 
 #ifndef BASELINE
+/* Test-only access to the actual dlmalloc FOOTERS decoder in mspace.c.
+ * Never inspect a chunk while a peer can be changing the adjacent header. */
+extern const void *test_heap_owner(const void *mem);
+extern int test_heap_hold(const void *owner);
+extern void test_heap_release(const void *owner);
+enum { THREADS = 8, BORROWERS = 6, ROUNDS = 256 };
+static struct stress_lane {
+    unsigned char *anchor, *block;
+    const void *owner;
+    size_t size;
+    unsigned successes, refusals;
+} lanes[THREADS];
+
+static unsigned char tag(unsigned lane, unsigned round, size_t byte)
+{
+    return (unsigned char)(byte * 17u + (byte >> 13) + round * 23u + lane * 29u);
+}
+
+static void *stress_worker(void *arg)
+{
+    unsigned id = (unsigned)(uintptr_t)arg;
+    struct stress_lane *lane = &lanes[id];
+    lane->size = id < BORROWERS ? FILL : UNIT;
+    lane->anchor = ps5_heap_malloc(lane->size);
+    assert(lane->anchor && ps5_heap_owns(lane->anchor));
+    memset(lane->anchor, 0xc0 + id, lane->size);
+    rendezvous();
+    lane->owner = test_heap_owner(lane->anchor);
+    assert(lane->owner);
+    rendezvous();
+    if (!id) {
+        check_heap(THREADS, THREADS, THREADS * STEP);
+        for (unsigned i = 0; i < THREADS; ++i)
+            for (unsigned j = i + 1; j < THREADS; ++j)
+                assert(lanes[i].owner != lanes[j].owner);
+        __atomic_store_n(&no_growth, 1, __ATOMIC_RELEASE);
+    }
+    rendezvous();
+
+    /* Both donors hold their own arena while six borrowers make a
+     * nonblocking pass. A blocking fallback would strand the borrowers
+     * before the release barrier and trip the process watchdog. */
+    if (id >= BORROWERS) assert(test_heap_hold(lane->owner));
+    rendezvous();
+    if (id < BORROWERS) assert(!ps5_heap_malloc(PM4));
+    rendezvous();
+    if (id >= BORROWERS) test_heap_release(lane->owner);
+    rendezvous();
+
+    /* First give each borrower one uncontested turn. During subsequent
+     * waves a nonblocking peer attempt may fail if both owners are busy.
+     * No test lock spans a heap call. Barriers delimit each lifetime. */
+    for (unsigned round = 0; round < BORROWERS + ROUNDS; ++round) {
+        int attempt = round >= BORROWERS || round == id;
+        lane->block = attempt ? ps5_heap_malloc(PM4) : NULL;
+        if (lane->block) {
+            assert(!((uintptr_t)lane->block & 31) && ps5_heap_owns(lane->block));
+            for (size_t i = 0; i < PM4; ++i) lane->block[i] = tag(id, round, i);
+            ++lane->successes;
+        } else if (attempt) {
+            assert(round >= BORROWERS);
+            ++lane->refusals;
+        }
+        rendezvous();
+        unsigned from = (id + THREADS - 1) % THREADS;
+        unsigned char *received = lanes[from].block;
+        if (received) {
+            const void *owner = test_heap_owner(received);
+            assert(owner == lanes[BORROWERS].owner || owner == lanes[BORROWERS + 1].owner);
+            if (from < BORROWERS) assert(owner != lanes[from].owner);
+            assert(ps5_heap_usable_size(received) >= PM4);
+            for (size_t i = 0; i < PM4; ++i) assert(received[i] == tag(from, round, i));
+        }
+        rendezvous();
+        if (received) ps5_heap_free(received);
+        rendezvous();
+    }
+    for (size_t i = 0; i < lane->size; ++i) assert(lane->anchor[i] == (unsigned char)(0xc0 + id));
+    return NULL;
+}
+
+static void test_stress(void)
+{
+    pthread_t threads[THREADS];
+    assert(!pthread_barrier_init(&sync_point, NULL, THREADS));
+    for (uintptr_t i = 0; i < THREADS; ++i)
+        assert(!pthread_create(&threads[i], NULL, stress_worker, (void *)i));
+    for (unsigned i = 0; i < THREADS; ++i) assert(!pthread_join(threads[i], NULL));
+    assert(!pthread_barrier_destroy(&sync_point));
+    check_heap(THREADS, THREADS, THREADS * STEP);
+    unsigned borrowed = 0, misses = 0;
+    for (unsigned i = 0; i < THREADS; ++i) {
+        assert(lanes[i].successes + lanes[i].refusals == ROUNDS + (i < BORROWERS));
+        if (i < BORROWERS) {
+            assert(lanes[i].successes);
+            borrowed += lanes[i].successes;
+            misses += lanes[i].refusals;
+        }
+        ps5_heap_free(lanes[i].anchor);
+    }
+    unsigned denied = __atomic_load_n(&denied_growth, __ATOMIC_RELAXED);
+    assert(denied && borrowed > BORROWERS && !successes);
+    printf("Vulkan heap: 8 active arenas, six forced busy refusals, %u peer handoffs, %u other refusals, %u growth calls denied\n",
+           borrowed, misses, denied);
+}
+
 static void test_teardown(enum teardown failure)
 {
     fill_arena();
@@ -278,6 +405,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "unmap")) test_teardown(FAIL_UNMAP);
     else if (!strcmp(argv[1], "reserve")) test_teardown(FAIL_RESERVE);
     else if (!strcmp(argv[1], "release")) test_teardown(FAIL_RELEASE);
+    else if (!strcmp(argv[1], "stress")) test_stress();
 #endif
     else return 2;
     return 0;
