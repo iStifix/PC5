@@ -380,8 +380,13 @@ class Probe(unittest.TestCase):
             "wine-ps5: UMA placement bytes=8388608 direct=1540096 type=3",
             "wine-ps5: UMA recover bytes=1540096 before=1409024 clean=0 private=2097152 hot=0 "
             "after=2473984 largest=753664 scanned=1679 retry=1 us=43384 checks=2 valid=1 dips=1 "
-            "stop=0 peak=2473984 goal=3637248 cpu_zero=212992 cpu_restore=81 exchange_pages=80 joined_us=122000")
+            "stop=0 peak=2473984 goal=3637248 cpu_zero=212992 cpu_restore=81 exchange_pages=80 joined_us=122000 "
+            "waiters=4 demand=83886080 cohort=19 reserved=1540096")
         self.assertEqual(report["recovery"][0]["joined_us"], 122000)
+        self.assertEqual(report["recovery"][0]["waiters"], 4)
+        self.assertEqual(report["recovery"][0]["demand"], 83886080)
+        self.assertEqual(report["recovery"][0]["cohort"], 19)
+        self.assertEqual(report["recovery"][0]["reserved"], 1540096)
         self.assertEqual(report["page_tails"][0]["reserve_need"], 524288)
         self.assertEqual(report["page_tails"][0]["reprobes"], 8)
         self.assertEqual(report["refused"][0]["stage"], 6)

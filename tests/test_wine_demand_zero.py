@@ -19,6 +19,14 @@ def main():
     assert shutdown.index("SERVER_END_REQ;") < shutdown.index("ps5_private_stop();") < shutdown.index("process_exiting = TRUE;")
     assert "__wine_ps5_prepare_host_access( mapping, alloc_size )" in vulkan
     assert "__wine_ps5_prepare_host_access( pointer_info->pHostPointer" in vulkan
+    assert "static unsigned int ps5_joiner;" not in virtual
+    assert "ps5_recovery_join( bytes, start, &sigset, &joined )" in virtual
+    assert "ps5_retry_begin( now, bytes," in virtual
+    retry = vulkan[vulkan.index("if (!(ticket = __wine_ps5_gpu_recover( target )))"):]
+    assert retry.index("device->p_vkAllocateMemory(") < retry.index("__wine_ps5_gpu_retry_done( ticket )")
+    assert retry.index("__wine_ps5_gpu_retry_done( ticket )") < retry.index("if (res) host_device_memory")
+    preference = virtual[virtual.index("static inline BOOL ps5_transfer_active"):virtual.index("static unsigned int ps5_new_ticket")]
+    assert "__wine_ps5_gpu_retry_done" not in preference
     start = virtual.index("enum { HOST_PROT_LEAF_SHIFT")
     end = virtual.index("\n}", virtual.index("BOOL host_prot_matches(", start)) + 2
     cache = virtual[start:end].replace("sysconf( _SC_PAGESIZE )", "host_page_size")
@@ -32,7 +40,7 @@ def main():
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-pthread", "-Wall", "-Wextra", "-Werror",
                         *flags, "-UNDEBUG", "-I", tmp, str(Path(__file__).with_suffix(".c")),
                         "-o", str(work / "test")], check=True, timeout=20)
-        subprocess.run([work / "test"], check=True, timeout=15)
+        subprocess.run([work / "test"], check=True, timeout=30)
 
 
 if __name__ == "__main__":

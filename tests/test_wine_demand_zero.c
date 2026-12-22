@@ -180,10 +180,12 @@ int __wine_ps5_discard_private(void *p)
 static pthread_mutex_t virtual_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void mutex_unlock(pthread_mutex_t *mutex) { assert(!pthread_mutex_unlock(mutex)); }
 static void mutex_lock(pthread_mutex_t *mutex) { assert(!pthread_mutex_lock(mutex)); }
+static void (*on_acquire)(void);
 static void server_enter_uninterrupted_section(pthread_mutex_t *m, sigset_t *s)
 {
     (void)s;
     assert(!pthread_mutex_lock(m));
+    if (on_acquire) on_acquire();
 }
 static void (*on_release)(void);
 static void server_leave_uninterrupted_section(pthread_mutex_t *m, sigset_t *s)
@@ -226,7 +228,7 @@ int __wine_ps5_batch_end(void)
     }
     return batch_error ? -1 : 0;
 }
-static unsigned sleeps, finish_after;
+static unsigned sleeps, finish_after, release_every, threaded_sleep, freeze_clock;
 static int model_sleep(unsigned us);
 #define usleep model_sleep
 #define clock_gettime test_clock
@@ -236,15 +238,33 @@ static int model_sleep(unsigned us);
 
 static int model_sleep(unsigned us)
 {
+    if (threaded_sleep) return usleep(us);
     assert(!pthread_mutex_trylock(&virtual_mutex));
-    assert(ps5_joiner && ps5_foreground && ps5_owner && us == 1000);
-    model_clock += 1000ull * us;
-    if (++sleeps == finish_after) {
+    assert(ps5_wait_count && us == 1000);
+    if (!freeze_clock) model_clock += 1000ull * us;
+    else assert(sleeps < 1500); /* terminate a regression even with a frozen clock */
+    ++sleeps;
+    if (release_every && !(sleeps % release_every)) {
+        /* The model producer actually returns pages before publishing
+         * progress. This is input timing, not a PS5 I/O measurement. */
+        free_pool += 6u << 20;
+        ps5_recovery_progress(model_clock);
+    }
+    if (sleeps == finish_after) {
         ps5_owner = 0;
         ps5_foreground = 0;
     }
     assert(!pthread_mutex_unlock(&virtual_mutex));
     return 0;
+}
+
+/* Most cases model an immediate native return. Keep the actual helper's
+ * reservation alive only in the dedicated driver-completion tests. */
+static int recover_complete(SIZE_T bytes)
+{
+    int ticket = __wine_ps5_gpu_recover(bytes);
+    if (ticket > 1) __wine_ps5_gpu_retry_done(ticket);
+    return ticket;
 }
 
 static unsigned unlocked_batches, idle_batches;
@@ -739,7 +759,7 @@ static void test_verified_recovery(void)
         reclaim_spent = recount_calls = 0;
         clean_pool = 16 * mib;
         errno = EDOM;
-        assert(__wine_ps5_gpu_recover(request) && errno == EDOM);
+        assert(recover_complete(request) && errno == EDOM);
         assert(recount_calls == 2 && reclaim_spent <= 16 * mib && recovery_budget == budget);
     }
     /* R89 had 10 MiB free in aggregate for a failed 8 MiB allocation.
@@ -747,7 +767,7 @@ static void test_verified_recovery(void)
     recount_base = 10 * mib;
     clean_pool = 16 * mib;
     reclaim_spent = 0;
-    assert(__wine_ps5_gpu_recover(8 * mib));
+    assert(recover_complete(8 * mib));
     assert(reclaim_spent == 2 * mib && budget == recovery_budget);
     recount_base = 20643840;
     /* A concurrent allocator can consume a verified release. Do not
@@ -756,15 +776,15 @@ static void test_verified_recovery(void)
     clean_pool = 16 * mib;
     reclaim_spent = 0;
     competing = 1;
-    assert(!__wine_ps5_gpu_recover(request) && reclaim_spent > 0);
+    assert(!recover_complete(request) && reclaim_spent > 0);
     competing = 0;
     recount_calls = 0;
-    assert(!__wine_ps5_gpu_recover(request) && !recount_calls);
+    assert(!recover_complete(request) && !recount_calls);
     model_clock += 100000000;
     ps5_foreground = 1;
-    assert(!__wine_ps5_gpu_recover(request) && !recount_calls);
+    assert(!recover_complete(request) && !recount_calls);
     ps5_foreground = 0;
-    assert(!__wine_ps5_gpu_recover(0) && !recount_calls);
+    assert(!recover_complete(0) && !recount_calls);
     force_recount = 0;
     largest_extent = ~(SIZE_T)0;
     model_clock = 0;
@@ -813,7 +833,7 @@ static void test_uma_accounting(void)
     reclaim_spent = clean_pool = 0;
     recovery_budget = budget;
     on_release = consume_at_handoff;
-    assert(__wine_ps5_gpu_recover(request));
+    assert(recover_complete(request));
     assert(!on_release && (ps5_out - previous) * p == 5 * mib + 21 * p);
     assert(ps5_zero_prepare(start, 8192 * p) && live[0] && !ps5_urgent_out);
     force_recount = 0;
@@ -828,22 +848,254 @@ static void test_concurrent_leader(void)
     model_clock = 19800000000ULL;
     ps5_owner = model_clock - 40000000;
     ps5_foreground = 1;
-    finish_after = 122;
+    ps5_recovery_epoch(model_clock);
+    finish_after = 602;
+    release_every = 50;
     sleeps = 0;
-    free_pool = 72 * mib;
-    assert(__wine_ps5_gpu_recover(64 * mib));
-    assert(sleeps == finish_after && !ps5_joiner && !ps5_foreground && !ps5_owner);
+    free_pool = 0;
+    int ticket = __wine_ps5_gpu_recover(64 * mib);
+    assert(ticket > 1 && sleeps == finish_after && sleeps > 192);
+    assert(!ps5_wait_count && !ps5_wait_bytes && !ps5_foreground && !ps5_owner);
+    assert(ps5_retry_owner == (unsigned)ticket && ps5_retry_bytes == 64 * mib);
+    /* The advisory preference expires independently. A driver retry may
+     * still own native offsets or be returning an error at this point. */
+    model_clock += 250000000;
+    assert(!ps5_transfer_active() && ps5_retry_owner == (unsigned)ticket);
+    finish_after = release_every = sleeps = 0;
+    unsigned old = recount_calls;
+    assert(!__wine_ps5_gpu_recover(8 * mib) && sleeps == 192);
+    assert(recount_calls == old && !ps5_wait_count && !ps5_wait_bytes);
+    __wine_ps5_gpu_retry_done(ticket + 1);
+    assert(ps5_retry_owner == (unsigned)ticket);
+    __wine_ps5_gpu_retry_done(ticket);
+    assert(!ps5_retry_owner);
     ps5_owner = model_clock;
     ps5_foreground = 1;
-    finish_after = sleeps = 0;
-    unsigned old = recount_calls;
+    ps5_recovery_epoch(model_clock);
+    sleeps = 0;
     assert(!__wine_ps5_gpu_recover(48 * mib) && sleeps == 192);
-    assert(recount_calls == old && !ps5_joiner && ps5_foreground && ps5_owner);
-    ps5_joiner = 1;
-    assert(!__wine_ps5_gpu_recover(64 * mib) && sleeps == 192 && ps5_joiner);
-    ps5_foreground = ps5_joiner = ps5_owner = model_clock = 0;
+    assert(recount_calls == old && !ps5_wait_count && !ps5_wait_bytes);
+    ps5_foreground = ps5_owner = model_clock = 0;
     free_pool = 10ull << 30;
-    puts("Wine concurrent leader: 48/64 MiB handoff, unlocked waiting and stopped producer passed");
+    puts("Wine recovery: 602 ms progress, 192 ms stall, exact native completion and independent preference expiry passed");
+}
+
+static unsigned close_at_lock;
+static void close_during_lock(void)
+{
+    if (!--close_at_lock) {
+        __atomic_store_n(&ps5_closing, 1, __ATOMIC_RELEASE);
+        on_acquire = NULL;
+    }
+}
+
+static void test_recovery_shutdown_and_clock(void)
+{
+    const SIZE_T bytes = 8u << 20;
+    unsigned old = recount_calls;
+    model_clock = 26000000000ULL;
+    free_pool = bytes * 2;
+    /* First acquire races the pre-lock check. The second simulates
+     * shutdown while a queued caller re-enters the VM after a handoff. */
+    for (unsigned i = 1; i <= 2; ++i) {
+        close_at_lock = i;
+        on_acquire = close_during_lock;
+        sleeps = release_every = 0;
+        finish_after = 1;
+        if (i == 2) {
+            ps5_owner = model_clock;
+            ps5_foreground = 1;
+            ps5_recovery_epoch(model_clock);
+        }
+        errno = EDOM;
+        assert(!__wine_ps5_gpu_recover(bytes) && errno == EDOM);
+        assert(!on_acquire && ps5_closing && sleeps == i - 1);
+        assert(!ps5_foreground && !ps5_owner && !ps5_retry_owner);
+        assert(!ps5_wait_count && !ps5_wait_bytes && !ps5_wait_front);
+        assert(recount_calls == old);
+        ps5_closing = 0;
+    }
+    ps5_owner = model_clock;
+    ps5_foreground = 1;
+    ps5_recovery_epoch(model_clock);
+    freeze_clock = 1;
+    finish_after = sleeps = 0;
+    assert(!__wine_ps5_gpu_recover(bytes));
+    assert(sleeps == 192 && model_clock == ps5_owner && ps5_foreground);
+    assert(!ps5_wait_count && !ps5_wait_bytes && !ps5_wait_front && !ps5_retry_owner);
+    assert(recount_calls == old);
+    ps5_foreground = ps5_owner = freeze_clock = model_clock = 0;
+    free_pool = 10ull << 30;
+    puts("Wine recovery shutdown at both VM acquisitions and frozen nonzero clock passed");
+}
+
+static void test_recovery_queue_metadata(void)
+{
+    ps5_wait_serial = UINT32_MAX;
+    ps5_wait_count = 2;
+    ps5_waiting[0].id = 1;
+    ps5_waiting[0].bytes = host_page_size;
+    ps5_waiting[0].start = 1;
+    ps5_waiting[1].id = 2;
+    ps5_waiting[1].bytes = 2 * host_page_size;
+    ps5_waiting[1].start = 2000000000;
+    ps5_wait_bytes = 3 * host_page_size;
+    ps5_wait_front = 1;
+    assert(ps5_wait_new_id() == 3);
+    ps5_wait_prune(2000000000);
+    assert(ps5_wait_count == 1 && ps5_waiting[0].id == 2 && ps5_wait_front == 2);
+    assert(ps5_wait_bytes == 2 * host_page_size);
+    ps5_wait_prune(3500000000);
+    assert(!ps5_wait_count && !ps5_wait_bytes && !ps5_wait_front);
+    puts("Wine recovery queue metadata: ticket wrap and abandoned waiter expiry passed");
+}
+
+struct recovery_call {
+    SIZE_T bytes;
+    unsigned entered, admitted, release, returned, order;
+    int ticket;
+};
+static unsigned native_active, native_order;
+static ULONG64 real_now(void)
+{
+    struct timespec ts;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &ts));
+    return (ULONG64)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+static void *recovery_thread(void *arg)
+{
+    struct recovery_call *call = arg;
+    __atomic_store_n(&call->entered, 1, __ATOMIC_RELEASE);
+    call->ticket = __wine_ps5_gpu_recover(call->bytes);
+    if (call->ticket > 1) {
+        assert(!__atomic_fetch_add(&native_active, 1, __ATOMIC_ACQ_REL));
+        call->order = __atomic_fetch_add(&native_order, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&call->admitted, 1, __ATOMIC_RELEASE);
+        while (!__atomic_load_n(&call->release, __ATOMIC_ACQUIRE)) usleep(1000);
+        assert(__atomic_fetch_sub(&native_active, 1, __ATOMIC_ACQ_REL) == 1);
+        __wine_ps5_gpu_retry_done(call->ticket);
+    }
+    __atomic_store_n(&call->returned, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+static void wait_for_queued(unsigned n)
+{
+    ULONG64 begin = real_now();
+    for (;;) {
+        assert(!pthread_mutex_lock(&virtual_mutex));
+        unsigned count = ps5_wait_count;
+        assert(!pthread_mutex_unlock(&virtual_mutex));
+        if (count == n) return;
+        assert(real_now() - begin < 100000000);
+        usleep(100);
+    }
+}
+static void test_recovery_fifo(void)
+{
+    enum { COUNT = 4 };
+    const SIZE_T mib = 1u << 20;
+    struct recovery_call calls[COUNT] = {{0}};
+    pthread_t threads[COUNT];
+    model_clock = 0;
+    threaded_sleep = 1;
+    force_recount = 0;
+    free_pool = 0;
+    native_active = native_order = 0;
+    ps5_foreground = 1;
+    ps5_owner = real_now();
+    ps5_recovery_epoch(ps5_owner);
+    ULONG64 cohort = ps5_cohort;
+    for (unsigned i = 0; i < COUNT; ++i) {
+        calls[i].bytes = (i + 1) * 8 * mib;
+        assert(!pthread_create(&threads[i], NULL, recovery_thread, &calls[i]));
+        wait_for_queued(i + 1);
+    }
+    assert(ps5_wait_bytes == 80 * mib);
+    for (unsigned i = 0; i < 12; ++i) {
+        usleep(50000);
+        assert(!pthread_mutex_lock(&virtual_mutex));
+        free_pool += 8 * mib;
+        ps5_recovery_progress(real_now());
+        assert(ps5_wait_count == COUNT && ps5_cohort == cohort);
+        assert(!pthread_mutex_unlock(&virtual_mutex));
+    }
+    assert(!pthread_mutex_lock(&virtual_mutex));
+    ps5_foreground = 0;
+    __atomic_store_n(&ps5_owner, 0, __ATOMIC_RELEASE);
+    assert(!pthread_mutex_unlock(&virtual_mutex));
+    for (unsigned i = 0; i < COUNT; ++i) {
+        ULONG64 begin = real_now();
+        while (!__atomic_load_n(&calls[i].admitted, __ATOMIC_ACQUIRE)) {
+            assert(real_now() - begin < 300000000);
+            usleep(1000);
+        }
+        assert(calls[i].ticket > 1 && calls[i].order == i);
+        assert(ps5_retry_owner == (unsigned)calls[i].ticket && ps5_retry_bytes == calls[i].bytes);
+        usleep(5000);
+        assert(__atomic_load_n(&native_order, __ATOMIC_ACQUIRE) == i + 1);
+        assert(!pthread_mutex_lock(&virtual_mutex));
+        assert(free_pool >= calls[i].bytes);
+        free_pool -= calls[i].bytes; /* native allocation consumes real model pages */
+        assert(ps5_wait_bytes == (i == 0 ? 72 : i == 1 ? 56 : i == 2 ? 32 : 0) * mib);
+        assert(!pthread_mutex_unlock(&virtual_mutex));
+        __wine_ps5_gpu_retry_done(calls[i].ticket - 1);
+        assert(ps5_retry_owner == (unsigned)calls[i].ticket);
+        __atomic_store_n(&calls[i].release, 1, __ATOMIC_RELEASE);
+        assert(!pthread_join(threads[i], NULL));
+    }
+    assert(!ps5_wait_count && !ps5_wait_bytes && !ps5_wait_front && !ps5_retry_owner && !native_active);
+    assert(free_pool == 16 * mib && ps5_cohort == cohort);
+    threaded_sleep = 0;
+    free_pool = 10ull << 30;
+    puts("Wine recovery FIFO: four simultaneous refusals share one cohort, reserve distinct native turns and recount after each return");
+}
+static void test_recovery_limits(void)
+{
+    struct recovery_call calls[PS5_RECOVERY_WAITERS] = {{0}};
+    pthread_t threads[PS5_RECOVERY_WAITERS];
+    model_clock = 0;
+    threaded_sleep = 1;
+    ps5_foreground = 1;
+    ps5_owner = real_now();
+    ps5_recovery_epoch(ps5_owner);
+    for (unsigned i = 0; i < PS5_RECOVERY_WAITERS; ++i) {
+        calls[i].bytes = host_page_size;
+        assert(!pthread_create(&threads[i], NULL, recovery_thread, &calls[i]));
+    }
+    wait_for_queued(PS5_RECOVERY_WAITERS);
+    unsigned old = recount_calls;
+    assert(!__wine_ps5_gpu_recover(host_page_size));
+    assert(recount_calls == old && ps5_wait_count == PS5_RECOVERY_WAITERS);
+    __atomic_store_n(&ps5_closing, 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < PS5_RECOVERY_WAITERS; ++i) {
+        assert(!pthread_join(threads[i], NULL));
+        assert(!calls[i].ticket);
+    }
+    assert(!ps5_wait_count && !ps5_wait_bytes && !ps5_wait_front);
+    ps5_closing = 0;
+    struct recovery_call slow = { .bytes = host_page_size };
+    pthread_t thread;
+    ULONG64 begin = real_now();
+    ps5_owner = begin;
+    ps5_recovery_epoch(begin);
+    assert(!pthread_create(&thread, NULL, recovery_thread, &slow));
+    wait_for_queued(1);
+    /* Every event returns physical pages. Continued progress still
+     * cannot extend this refused request beyond the absolute ceiling. */
+    while (!__atomic_load_n(&slow.returned, __ATOMIC_ACQUIRE)) {
+        usleep(20000);
+        assert(real_now() - begin < 1900000000);
+        assert(!pthread_mutex_lock(&virtual_mutex));
+        free_pool += host_page_size;
+        ps5_recovery_progress(real_now());
+        assert(!pthread_mutex_unlock(&virtual_mutex));
+    }
+    assert(!pthread_join(thread, NULL) && !slow.ticket);
+    assert(real_now() - begin >= 1500000000 && recount_calls == old);
+    assert(!ps5_wait_count && !ps5_wait_bytes && !ps5_retry_owner);
+    ps5_foreground = ps5_owner = threaded_sleep = 0;
+    free_pool = 10ull << 30;
+    puts("Wine recovery bounds: 32 queued callers, overflow rejection, shutdown cancellation and 1.5 s hard ceiling passed");
 }
 
 static void test_recovery_after_stale_hints(void)
@@ -867,16 +1119,16 @@ static void test_recovery_after_stale_hints(void)
         ps5_queue_page(start + i * p);
     }
     unsigned before = batches;
-    assert(__wine_ps5_gpu_recover(request));
+    assert(recover_complete(request));
     assert(ps5_out && live[0] && !ps5_urgent_out && ps5_depth >= 512);
     assert(reclaim_spent == 10747904 && recount_base + reclaim_spent + ps5_out * p >= 36 * mib);
     assert(batches - before <= 32 && !batch_open);
     assert(ps5_zero_prepare(start, 2049 * p) && ps5_in == ps5_out);
     ps5_depth = ps5_recent_count = 0;
     reclaim_spent = 0;
-    assert(!__wine_ps5_gpu_recover(request));
+    assert(!recover_complete(request));
     clean_pool = 16 * mib;
-    assert(__wine_ps5_gpu_recover(16 * mib));
+    assert(recover_complete(16 * mib));
     force_recount = 0;
     model_clock = 0;
     puts("Wine R93 post-refusal budget recovered beyond 40000 stale hints and admitted a different request");
@@ -923,7 +1175,7 @@ static void test_empty_pool_recovery(void)
          * both heap attempts for the image and the subsequent buffer. */
         recovery_budget = budget;
         recount_calls = 0;
-        int retry = __wine_ps5_gpu_recover(requests[i]);
+        int retry = recover_complete(requests[i]);
         assert(!ps5_foreground && !batch_open && !ps5_fault_errors && live[0]);
         assert(recount_calls <= 16);
         assert(!retry || (recount_calls >= 2 && physical_free() >= requests[i]));
@@ -939,14 +1191,14 @@ static void test_empty_pool_recovery(void)
         recovery_budget = budget;
         recount_calls = 0;
         stolen_clean = lost * mib;
-        assert(__wine_ps5_gpu_recover(2 * mib));
+        assert(recover_complete(2 * mib));
         assert(recount_calls == 3 && budget > recovery_budget && physical_free() >= 2 * mib);
     }
     stolen_clean = reclaim_spent = 0;
     /* No usable release when another allocator takes every page. */
     competing = 1;
     recount_calls = 0;
-    assert(!__wine_ps5_gpu_recover(3 * mib) && !physical_free());
+    assert(!recover_complete(3 * mib) && !physical_free());
     assert(recount_calls >= 2 && recount_calls <= 16 && !ps5_foreground && !batch_open);
     competing = force_recount = 0;
     recovery_budget = 0;
@@ -989,7 +1241,7 @@ static void test_recovery_progress_deadline(void)
         recount_base = cases[i].initial;
         recount_calls = 0;
         assert(physical_free() == cases[i].initial);
-        int retry = __wine_ps5_gpu_recover(cases[i].request);
+        int retry = recover_complete(cases[i].request);
         assert(!batch_open && !ps5_foreground && !ps5_fault_errors && live[0]);
         assert(!drift_batches && !drift_pages && model_clock - begin >= 192000000);
         assert(!retry || (physical_free() >= cases[i].request && recount_calls >= 3));
@@ -1001,13 +1253,13 @@ static void test_recovery_progress_deadline(void)
     batch_ns = 3000000;
     unsigned prior = batches;
     unsigned released = unlocked_batches;
-    assert(__wine_ps5_gpu_recover(16u << 20));
+    assert(recover_complete(16u << 20));
     assert(batches - prior == 16 && physical_free() == (18u << 20));
     assert(unlocked_batches - released == 16);
     recovery_budget = budget;
     released = unlocked_batches;
     assert(!pthread_mutex_lock(&ps5_pulse_gate));
-    assert(__wine_ps5_gpu_recover(4u << 20));
+    assert(recover_complete(4u << 20));
     assert(unlocked_batches == released && !batch_open);
     assert(!pthread_mutex_unlock(&ps5_pulse_gate));
     assert(ps5_recovery_slice(1, 1u << 20, 5000000) == 16000000);
@@ -1019,21 +1271,21 @@ static void test_recovery_progress_deadline(void)
     recovery_budget = budget;
     batch_ns = 10000000;
     batch_stop = model_clock + 192000000;
-    assert(!__wine_ps5_gpu_recover(52u << 20));
+    assert(!recover_complete(52u << 20));
     assert(budget > recovery_budget && physical_free() == recount_base);
     competing = 0;
     recovery_budget = budget;
     /* Steady progress cannot extend recovery forever. There are still
      * eligible pages at the deadline, so exhaustion cannot mask a loop. */
     batch_stop = model_clock + 1500000000ULL;
-    assert(!__wine_ps5_gpu_recover(256u << 20));
+    assert(!recover_complete(256u << 20));
     assert(physical_free() > recount_base && ps5_depth > 512 && !ps5_foreground);
     recovery_budget = budget;
     /* One blocked batch exhausts even the hard limit despite progress. */
     batch_stop = model_clock + 1500000000ULL;
     batch_ns = 2100000000ULL;
     unsigned before = batches;
-    assert(!__wine_ps5_gpu_recover(53u << 20));
+    assert(!recover_complete(53u << 20));
     assert(batches == before + 1 && physical_free() > recount_base && !batch_open && !ps5_foreground);
     batch_ns = batch_stop = model_clock = 0;
     force_recount = recovery_budget = 0;
@@ -1197,7 +1449,7 @@ static void test_recovery_cpu_bursts(void)
         recount_extent = burst_case == 0 ? 753664 : 65536;
         recount_calls = burst_stage = 0;
         on_release = cpu_burst_at_handoff;
-        int retry = __wine_ps5_gpu_recover(request);
+        int retry = recover_complete(request);
         on_release = NULL;
         assert(!ps5_foreground && !ps5_walking && !batch_open && !ps5_fault_errors && live[0]);
         assert(burst_stage && recount_calls >= 2 && ps5_depth > 512);
@@ -1610,6 +1862,10 @@ int main(void)
     test_verified_recovery();
     test_uma_accounting();
     test_concurrent_leader();
+    test_recovery_shutdown_and_clock();
+    test_recovery_queue_metadata();
+    test_recovery_fifo();
+    test_recovery_limits();
     test_recovery_after_stale_hints();
     test_empty_pool_recovery();
     test_recovery_progress_deadline();

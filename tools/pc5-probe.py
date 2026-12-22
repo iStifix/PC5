@@ -530,7 +530,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 if tag == "UMA recover":
                     entry.update({k: data[k] for k in ("checks", "valid", "extensions", "wide", "limit_us", "dips",
                                                         "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages", "joined_us",
-                                                        "paired", "singles", "missed", "guard", "retained", "contended")
+                                                        "paired", "singles", "missed", "guard", "retained", "contended",
+                                                        "waiters", "demand", "cohort", "reserved")
                                   if k in data})
                 if tag in ("page_tail", "split refused"):
                     entry.update({k: data[k] for k in ("races", "reprobes", "shrinks", "stale") if k in data})

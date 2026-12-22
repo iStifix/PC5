@@ -1,0 +1,401 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 22:00:00 +0700
+Subject: [PATCH] PC5: coordinate competing UMA recoveries through native completion
+
+---
+diff --git a/wine/patches/1266-pc5-recovery-coordinator.patch b/wine/patches/1266-pc5-recovery-coordinator.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1266-pc5-recovery-coordinator.patch
+@@ -0,0 +1,390 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Tue, 22 Dec 2026 22:00:00 +0700
++Subject: [PATCH] ntdll: queue bounded recovery peers and retain native retry admission
++
++Keep one writer and serialize actual native retries through completion.
++Renew the original 192 ms waiting slice only after progress while keeping
++the original 1.5 s absolute ceiling. Every FIFO request re-counts the
++physical pool. Queued demand and a retry reservation are never free bytes.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3955,14 +3955,22 @@
++ static ULONG64 ps5_transfer_start, ps5_paired, ps5_paired_single, ps5_pair_misses;
++ static unsigned int ps5_cluster_held;
++ static ULONG64 ps5_single_cost;
+++/* The VM serializes admission. A native retry retains this reservation
+++ * until win32u returns from the driver and acknowledges its exact ticket.
+++ * Expiring the optional CPU preference must never release admission. */
+++static unsigned int ps5_retry_owner;
+++static SIZE_T ps5_retry_bytes;
++ extern unsigned int __wine_ps5_fault_draws(void);
++ extern void __wine_ps5_fault_recycle( int enable );
++ extern unsigned int __wine_ps5_fault_credits(void);
++ 
++ DECLSPEC_EXPORT void __wine_ps5_gpu_retry_done( unsigned int ticket )
++ {
++-    if (ticket > 1)
++-        __atomic_compare_exchange_n( &ps5_transfer, &ticket, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
+++    unsigned int expected = ticket;
+++    if (ticket <= 1) return;
+++    __atomic_compare_exchange_n( &ps5_transfer, &expected, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
+++    expected = ticket;
+++    __atomic_compare_exchange_n( &ps5_retry_owner, &expected, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
++ }
++ 
++ static inline BOOL ps5_transfer_active(void)
++@@ -3973,24 +3981,170 @@
++     if (!(ticket = __atomic_load_n( &ps5_transfer, __ATOMIC_RELAXED ))) return FALSE;
++     now = ps5_uma_now();
++     if (now >= ps5_transfer_start && now - ps5_transfer_start < 250000000) return TRUE;
++-    __wine_ps5_gpu_retry_done( ticket );
+++    /* Preference is advisory. The native call still owns admission. */
+++    __atomic_compare_exchange_n( &ps5_transfer, &ticket, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
++     return FALSE;
++ }
++ 
+++static unsigned int ps5_new_ticket(void)
+++{
+++    if (ps5_generation >= 0x7fffffff || !ps5_generation) ps5_generation = 1;
+++    return ++ps5_generation;
+++}
+++
++ static unsigned int ps5_transfer_begin( ULONG64 now )
++ {
++-    if (!now) return 1;
++-    if (ps5_generation >= 0x7fffffff || !ps5_generation) ps5_generation = 1;
+++    unsigned int ticket = ps5_new_ticket();
++     ps5_single_cost = 0;
++     ps5_transfer_start = now;
++-    __atomic_store_n( &ps5_transfer, ++ps5_generation, __ATOMIC_RELEASE );
++-    return ps5_generation;
++-}
++-/* Only a GPU budget or recovery publishes this generation. Faults
++- * never join. A refusal may follow one active producer, without any
++- * VM, allocator or graphics driver lock held by the waiting caller. */
++-static ULONG64 ps5_owner;
++-static unsigned int ps5_joiner;
+++    __atomic_store_n( &ps5_transfer, ticket, __ATOMIC_RELEASE );
+++    return ticket;
+++}
+++
+++/* Only an actual refused graphics allocation queues here. The fixed FIFO
+++ * holds demand, never physical free bytes. One recovery writer and one
+++ * admitted native retry can exist. Page faults cannot wait on this queue.
+++ * VM ownership protects the FIFO, demand sum and cohort generation. */
+++enum { PS5_RECOVERY_WAITERS = 32 };
+++static struct { unsigned int id; SIZE_T bytes; ULONG64 start; } ps5_waiting[PS5_RECOVERY_WAITERS];
+++static unsigned int ps5_wait_count, ps5_wait_serial, ps5_wait_front;
+++static SIZE_T ps5_wait_bytes;
+++static ULONG64 ps5_owner, ps5_cohort, ps5_owner_progress;
+++
+++static void ps5_recovery_epoch( ULONG64 now )
+++{
+++    if (!++ps5_cohort) ++ps5_cohort;
+++    __atomic_store_n( &ps5_owner_progress, now, __ATOMIC_RELEASE );
+++}
+++
+++/* Publish only after successful page release or a new FIFO owner. The
+++ * stamp grants waiting time, never permission to allocate physical pages.
+++ * A final native recount remains mandatory for every admitted request. */
+++static void ps5_recovery_progress( ULONG64 now )
+++{
+++    if (now > __atomic_load_n( &ps5_owner_progress, __ATOMIC_RELAXED ))
+++        __atomic_store_n( &ps5_owner_progress, now, __ATOMIC_RELEASE );
+++}
+++
+++static void ps5_wait_remove( unsigned int id )
+++{
+++    unsigned int i;
+++    for (i = 0; i < ps5_wait_count; ++i)
+++        if (ps5_waiting[i].id == id) break;
+++    if (i == ps5_wait_count) return;
+++    ps5_wait_bytes -= ps5_waiting[i].bytes;
+++    for (; i + 1 < ps5_wait_count; ++i) ps5_waiting[i] = ps5_waiting[i + 1];
+++    --ps5_wait_count;
+++    __atomic_store_n( &ps5_wait_front, ps5_wait_count ? ps5_waiting[0].id : 0, __ATOMIC_RELEASE );
+++}
+++
+++/* A terminated waiter must not retain the FIFO forever. Its slot can
+++ * be retired after its absolute deadline, but an admitted native retry
+++ * is never revoked while the driver may still own partial allocations. */
+++static void ps5_wait_prune( ULONG64 now )
+++{
+++    unsigned int i = 0;
+++    while (i < ps5_wait_count)
+++    {
+++        ULONG64 start = ps5_waiting[i].start;
+++        if (now >= start && now - start >= 1500000000)
+++            ps5_wait_remove( ps5_waiting[i].id );
+++        else ++i;
+++    }
+++}
+++
+++static unsigned int ps5_wait_new_id(void)
+++{
+++    unsigned int i;
+++    do
+++    {
+++        if (!++ps5_wait_serial) ++ps5_wait_serial;
+++        for (i = 0; i < ps5_wait_count; ++i)
+++            if (ps5_waiting[i].id == ps5_wait_serial) break;
+++    } while (i < ps5_wait_count);
+++    return ps5_wait_serial;
+++}
+++
+++/* Called and returned with the VM held. Wait outside all graphics,
+++ * allocator and VM locks. A stalled producer receives the original
+++ * 192 ms slice. Real progress can renew it within the original 1.5 s
+++ * absolute ceiling. New queue arrivals cannot extend either deadline. */
+++static unsigned int ps5_recovery_join( SIZE_T bytes, ULONG64 start, sigset_t *sigset, ULONG64 *joined )
+++{
+++    unsigned int id, reason = 0, polls = 0, last_progress = 0;
+++    ULONG64 cohort, now, progress = start;
+++    /* Shutdown can begin while we wait for either VM acquisition. */
+++    if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return 7;
+++    now = ps5_uma_now();
+++    if (!now || now < start || now - start >= 1500000000) return 6;
+++    ps5_wait_prune( now );
+++    if (!ps5_foreground && !ps5_walking && !ps5_wait_count &&
+++        !__atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ))
+++    {
+++        ps5_recovery_epoch( start );
+++        return 0;
+++    }
+++    if (ps5_wait_count == PS5_RECOVERY_WAITERS) return 5;
+++    id = ps5_wait_new_id();
+++    ps5_waiting[ps5_wait_count].id = id;
+++    ps5_waiting[ps5_wait_count].start = start;
+++    ps5_waiting[ps5_wait_count++].bytes = bytes;
+++    ps5_wait_bytes += bytes; /* <= 32 * 64 GiB on this x86-64 path */
+++    __atomic_store_n( &ps5_wait_front, ps5_waiting[0].id, __ATOMIC_RELEASE );
+++    cohort = ps5_cohort;
+++    server_leave_uninterrupted_section( &virtual_mutex, sigset );
+++    for (;;)
+++    {
+++        ULONG64 stamp = __atomic_load_n( &ps5_owner_progress, __ATOMIC_ACQUIRE );
+++        now = ps5_uma_now();
+++        if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) { reason = 7; break; }
+++        if (!now || now < start || now < progress) { reason = 8; break; }
+++        /* Independently bound polling if monotonic time stops advancing.
+++         * Interrupted sleeps can only shorten the wait, never extend it. */
+++        if (now - start >= 1500000000 || polls >= 1500) { reason = 6; break; }
+++        if (stamp > progress && stamp <= now)
+++        {
+++            progress = stamp;
+++            last_progress = polls;
+++        }
+++        if (now - progress >= 192000000 || polls - last_progress >= 192) { reason = 4; break; }
+++        if (__atomic_load_n( &ps5_wait_front, __ATOMIC_ACQUIRE ) == id &&
+++            !__atomic_load_n( &ps5_owner, __ATOMIC_ACQUIRE ) &&
+++            !__atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ))
+++        {
+++            server_enter_uninterrupted_section( &virtual_mutex, sigset );
+++            if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) reason = 7;
+++            else if (cohort != ps5_cohort) reason = 8;
+++            if (reason)
+++            {
+++                ps5_wait_remove( id );
+++                return reason;
+++            }
+++            if (ps5_wait_count && ps5_waiting[0].id == id && !ps5_foreground && !ps5_walking &&
+++                !__atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ))
+++            {
+++                *joined = now - start;
+++                ps5_wait_remove( id );
+++                ps5_recovery_progress( now );
+++                return 0;
+++            }
+++            server_leave_uninterrupted_section( &virtual_mutex, sigset );
+++        }
+++        ++polls;
+++        usleep( 1000 );
+++    }
+++    server_enter_uninterrupted_section( &virtual_mutex, sigset );
+++    ps5_wait_remove( id );
+++    return reason;
+++}
+++
+++static unsigned int ps5_retry_begin( ULONG64 now, SIZE_T bytes, BOOL protect )
+++{
+++    unsigned int ticket = protect ? ps5_transfer_begin( now ) : ps5_new_ticket();
+++    ps5_retry_bytes = bytes;
+++    __atomic_store_n( &ps5_retry_owner, ticket, __ATOMIC_RELEASE );
+++    return ticket;
+++}
++ static unsigned int ps5_touch_pages = 16, ps5_touch_left;
++ enum { PS5_CAPTURE_LOCKED, PS5_CAPTURE_GPU, PS5_CAPTURE_IDLE };
++ static pthread_mutex_t ps5_pulse_gate = PTHREAD_MUTEX_INITIALIZER;
++@@ -4719,7 +4873,8 @@
++     if (clock_gettime( CLOCK_MONOTONIC, &begin )) return;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++     free_bytes = __wine_ps5_pool_available( bytes, &pool, &extent );
++-    if (!pool || bytes >= pool || ps5_walking ||
+++    if (!pool || bytes >= pool || ps5_walking || ps5_wait_count ||
+++        __atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ) ||
++         __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) goto done;
++     ps5_gpu_seen = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec;
++     if (bytes >= ps5_peak_gpu) ps5_peak_until = ps5_gpu_seen + 120000000000ULL;
++@@ -4809,6 +4964,7 @@
++     if (free_bytes >= bytes && (ps5_cooldown || ps5_uma_now() < ps5_backoff_ns)) goto done;
++     if (ps5_uma_now() >= (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec + budget_ns) goto done;
++     ps5_foreground = 1;
+++    ps5_recovery_epoch( (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec );
++     __atomic_store_n( &ps5_owner, (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec, __ATOMIC_RELEASE );
++     goal = target - free_bytes;
++     hot_before = ps5_urgent_out;
++@@ -4828,6 +4984,7 @@
++         scanned += count;
++         attempts += count + 1;
++         reclaimed += n * host_page_size;
+++        if (n && ps5_fault_errors == errors) ps5_recovery_progress( ps5_uma_now() );
++         if (n) stalled = 0;
++         else if (++stalled == 256) break;
++         if (ps5_fault_errors != errors || clock_gettime( CLOCK_MONOTONIC, &now )) break;
++@@ -4888,9 +5045,10 @@
++  * The normal 512-query sample is a lower bound on a heavily fragmented
++  * pool. Do not add it to the bytes from a failed allocation.
++  *
++- * One leader, one bounded handoff on an actual refusal, no GPU calls under
++- * virtual_mutex. Advance by actual clean releases and eligible private
++- * pages only. A final native query decides whether to retry. */
+++ * One writer and a bounded FIFO of actual refusals. The admitted retry
+++ * owns its ticket until the driver returns. Advance by actual clean
+++ * releases and eligible private pages only. Every waiter re-counts the
+++ * physical pool after its FIFO turn, without borrowing a peer's bytes. */
++ DECLSPEC_EXPORT int __wine_ps5_gpu_recover( SIZE_T bytes )
++ {
++     sigset_t sigset;
++@@ -4903,14 +5061,15 @@
++     unsigned int dips = 0, stalled = 0, stop = 0, finishing = 0;
++     SIZE_T high = 0, prior, net;
++     ULONG64 first_zero, first_in, first_paired, first_single, first_miss;
++-    unsigned int guarded = 0, retained = 0;
+++    unsigned int guarded = 0, retained = 0, priority = 0;
++     unsigned int paired_base;
++     unsigned int first_exchange;
++     SIZE_T pool, extent = 0, before, after, clean = 0, moved = 0, target, margin;
++     SIZE_T base, checkpoint = 0, probe_stride;
++     unsigned int scanned = 0, reports_left, scan_limit, checks = 0, skipped = 0;
++-    unsigned int blocked = 0;
++-    ULONG64 joined = 0;
+++    unsigned int blocked = 0, waiting = 0;
+++    SIZE_T demand = 0, reserved = 0;
+++    ULONG64 joined = 0, cohort = 0;
++     static unsigned int skips;
++     int saved = errno, retry = 0;
++     if (!bytes || bytes > ((ULONG64)1 << 36) || !server_private_ready() ||
++@@ -4918,36 +5077,14 @@
++     start = ps5_uma_now();
++     if (!start) goto done;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-    if (ps5_foreground && !ps5_walking && !ps5_joiner)
++-    {
++-        ULONG64 owner = __atomic_load_n( &ps5_owner, __ATOMIC_ACQUIRE );
++-        if (owner && owner <= start && start - owner < 1500000000)
++-        {
++-            unsigned int polls;
++-            ps5_joiner = 1;
++-            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++-            /* No scheduling or waiter object in the success path.
++-             * Do not follow a second owner, or extend a stalled producer. */
++-            for (polls = 0; polls < 192; ++polls)
++-            {
++-                if (__atomic_load_n( &ps5_owner, __ATOMIC_ACQUIRE ) != owner ||
++-                    __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
++-                now = ps5_uma_now();
++-                if (now < start || now - start >= 192000000) break;
++-                usleep( 1000 );
++-            }
++-            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-            ps5_joiner = 0;
++-            now = ps5_uma_now();
++-            if (now < start || now - start >= 1500000000 || ps5_foreground || ps5_walking ||
++-                __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) { blocked = 4; goto unlock; }
++-            joined = now - start;
++-            allowance += joined;
++-            if (allowance > 1500000000) allowance = 1500000000;
++-        }
++-    }
++-    if (ps5_walking || ps5_foreground) { blocked = 1; goto unlock; }
++-    if (start < retry_after && retry_bytes == bytes && retry_out == ps5_out)
+++    blocked = ps5_recovery_join( bytes, start, &sigset, &joined );
+++    if (blocked) goto unlock;
+++    if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) { blocked = 7; goto unlock; }
+++    now = ps5_uma_now();
+++    if (!now || now < start || now - start >= 1500000000) { blocked = 6; goto unlock; }
+++    allowance += joined;
+++    if (allowance > 1500000000) allowance = 1500000000;
+++    if (!joined && start < retry_after && retry_bytes == bytes && retry_out == ps5_out)
++     {
++         blocked = 2;
++         goto unlock;
++@@ -5018,6 +5155,8 @@
++             scanned += count;
++             retained += ps5_cluster_held;
++             moved += (n - ps5_cluster_held) * host_page_size;
+++            if (n > ps5_cluster_held && ps5_fault_errors == errors)
+++                ps5_recovery_progress( ps5_uma_now() );
++             if (!count || ps5_fault_errors != errors ||
++                 base + (moved - checkpoint) >= target + consumed) break;
++             /* No I/O or publication during a stale hint run. Bound
++@@ -5068,7 +5207,11 @@
++         if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) { stop = 3; break; }
++         prior = checks == 1 ? before : base;
++         net = after > high ? after - high : 0;
++-        if (net) high = after;
+++        if (net)
+++        {
+++            high = after;
+++            ps5_recovery_progress( now );
+++        }
++         /* A real shortfall followed by a burst can leave exactly
++          * the driver's mandatory 32 pages. Give one final bounded
++          * pass to a growing pool, without evicting the hot queue. */
++@@ -5144,8 +5287,12 @@
++     }
++     guarded = ps5_contended;
++     ps5_contended = 0;
++-    if (retry && (guarded || (after <= target && extent < bytes)))
++-        retry = ps5_transfer_begin( now );
+++    if (retry)
+++    {
+++        priority = guarded || (after <= target && extent < bytes);
+++        retry = ps5_retry_begin( now, bytes, priority );
+++        reserved = ps5_retry_bytes;
+++    }
++     first_paired = ps5_paired - first_paired;
++     first_single = ps5_paired_single - first_single;
++     first_miss = ps5_pair_misses - first_miss;
++@@ -5160,6 +5307,9 @@
++         retry_bytes = bytes;
++         retry_out = ps5_out;
++     }
+++    waiting = ps5_wait_count;
+++    demand = ps5_wait_bytes;
+++    cohort = ps5_cohort;
++     reports_left = reports < 64;
++     if (reports_left) ++reports;
++     first_zero = zero_filled - first_zero;
++@@ -5167,7 +5317,7 @@
++     first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) - first_exchange;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (reports_left)
++-        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu paired=%llu singles=%llu missed=%llu guard=%u retained=%u contended=%u\n",
+++        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu paired=%llu singles=%llu missed=%llu guard=%u retained=%u contended=%u waiters=%u demand=%zu cohort=%llu reserved=%zu\n",
++                  (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
++                  (size_t)after, (size_t)extent, scanned, !!retry,
++                  (unsigned long long)(now >= start ? (now - start) / 1000 : 0), checks, !!pool,
++@@ -5175,7 +5325,8 @@
++                  (size_t)high, (size_t)target, (unsigned long long)first_zero,
++                  (unsigned long long)first_in, first_exchange, (unsigned long long)(joined / 1000),
++                  (unsigned long long)first_paired, (unsigned long long)first_single,
++-                 (unsigned long long)first_miss, retry > 1, retained, guarded );
+++                 (unsigned long long)first_miss, priority, retained, guarded,
+++                 waiting, (size_t)demand, (unsigned long long)cohort, (size_t)reserved );
++     goto done;
++ unlock:
++     reports_left = skips < 16;
