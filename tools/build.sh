@@ -603,6 +603,8 @@ radv_cache_revision() {
                 2ec794ccf5f584b61d744146ad6f83e4412eea27f8c46f4cfea97ec179bc3cae) ;; # 0111, host command chunk reuse and sizing
                 79a98e23a8976b7322cfbe8b36bf6ca86800d3c40671d07741a21cb38bccfa4a) ;; # 0112, speculative CPU recording growth
                 33f1ba5acce1f4b00c7262e9e013ce2e7fba5b55ce08eee4896aeb3de8040b0a) ;; # 0113, physical allocation progress and hints
+                f2408b551bae738d31535b4b3255a3d21c1aae123f0a95a3879d005790dd43c4) ;; # 0114, dense direct extents
+                968516439a7d9d56bd49476534e5e0c6364b2419c23786fdc8ecb6cfe163eaa1) ;; # 0115, grouped physical mapping
                 *) continue ;;
             esac
         fi

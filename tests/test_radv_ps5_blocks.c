@@ -15,8 +15,8 @@
 #define align64 align
 #define PS5_KERNEL_DIRECT_ALIGNMENT UINT64_C(0x10000)
 static uint64_t util_next_power_of_two64(uint64_t n) { assert(n && !(n & (n-1))); return n; }
-enum { PS5_KERNEL_PROT_CPU_READ = 1, PS5_KERNEL_PROT_CPU_WRITE = 2,
-       PS5_KERNEL_PROT_GPU_READ = 4, PS5_KERNEL_PROT_GPU_WRITE = 8, PS5_KERNEL_MAP_FIXED = 16 };
+enum { PS5_KERNEL_PROT_CPU_READ = 1, PS5_KERNEL_PROT_CPU_WRITE = 2, PS5_KERNEL_PROT_CPU_EXEC = 4,
+       PS5_KERNEL_PROT_GPU_READ = 16, PS5_KERNEL_PROT_GPU_WRITE = 32, PS5_KERNEL_MAP_FIXED = 16 };
 typedef bool simple_mtx_t;
 #define SIMPLE_MTX_INITIALIZER false
 #define simple_mtx_init(m, type) (*(m) = false)
@@ -24,7 +24,9 @@ static void simple_mtx_lock(bool *m) { assert(!*m); *m = true; }
 static void simple_mtx_unlock(bool *m) { assert(*m); *m = false; }
 #include "granules.inc"
 static struct radv_ps5_granules radv_ps5_window_replay;
+#ifndef PC5_TEST_BATCH_MAP
 #define sceKernelReserveVirtualRange(...) (abort(), -1)
+#endif
 
 #ifdef PC5_TEST_PAGE_EXTENTS
 /* R108 measured 70 MiB in large pieces and 918339584 additional bytes
@@ -33,11 +35,16 @@ static struct radv_ps5_granules radv_ps5_window_replay;
 #define REQUEST UINT64_C(1605763072)
 #define NO_MEMORY ((int32_t)0x8002000cu)
 enum scenario { STEADY, NATIVE, DIRECT, RESERVE_SHORT, STALLED, SLOW, EXPIRED, HARD_ERROR, LATE_MAP, SMALL, EARLY,
-                MIXED, QUERY_COST, DRIFT, PAUSE, DEPLETED, PRIOR };
+                MIXED, QUERY_COST, DRIFT, PAUSE, DEPLETED, PRIOR,
+                DENSE, SINGLES, PAIRS, TAIL_A, TAIL_B, DENSE_STOP, DENSE_EARLY, DENSE_CAP };
 static enum scenario mode;
-static struct { size_t length; void *va; } runs[9000];
-static unsigned count, released, unmapped, queries, rejected, reserves, last_probe;
+static struct { size_t length; void *va; } runs[32768];
+static unsigned count, released, unmapped, queries, rejected, reserves, last_probe, tiny_probes;
 static size_t mapped, request;
+#ifdef PC5_TEST_BATCH_MAP
+static unsigned group_calls, group_parts, group_reservations, scalar_maps;
+static size_t unit, reservation;
+#endif
 
 /* R111 at 3376 blocks: 313114624 direct bytes, including 4 MiB in
  * whole granules. Simulate a dip after the 200 ms throughput sample.
@@ -61,8 +68,38 @@ static uint64_t mixed_time(void)
     return UINT64_C(253496000) + (count - 3376) * (mode == DRIFT ? UINT64_C(200000) : UINT64_C(65000));
 }
 
+/* R112 checkpoint totals are measured. The individual lengths, temporary
+ * slowdown and time after each refusal are synthetic. A tail costs one
+ * allocation and map per fragment even if its size query was skipped. */
+static uint64_t dense_time(void)
+{
+    if (mode == TAIL_A || mode == TAIL_B) {
+        const unsigned checkpoint = mode == TAIL_A ? 6400 : 6432;
+        const uint64_t elapsed = mode == TAIL_A ? 452430000 : 500273000;
+        if (count <= checkpoint - 160)
+            return (elapsed - 50000000) * count / (checkpoint - 160);
+        if (count <= checkpoint)
+            return elapsed - (checkpoint - count) * UINT64_C(312500);
+        return elapsed + (count - checkpoint) * UINT64_C(50000);
+    }
+    if (mode == DENSE_EARLY) return count * UINT64_C(150000);
+    if (mode == DENSE || mode == DENSE_STOP || mode == DENSE_CAP) {
+        if (count <= 1792)
+            return count * UINT64_C(256018000) / 1792;
+        if (mode == DENSE_STOP) return UINT64_C(300000000);
+        if (mode == DENSE_CAP && count >= 5696) return UINT64_C(750000000);
+        return UINT64_C(256018000) + (count - 1792) * UINT64_C(100000);
+    }
+    return count * UINT64_C(100000) + queries * UINT64_C(50000);
+}
+
 uint64_t radv_ps5_now_ns(void)
 {
+#ifdef PC5_TEST_BATCH_MAP
+    if (unit) return count * UINT64_C(9000) + queries * UINT64_C(12000) +
+                     (group_calls + group_reservations + scalar_maps) * UINT64_C(8000);
+#endif
+    if (mode >= DENSE) return dense_time();
     if (mode >= MIXED) return mixed_time();
     if (mode == SMALL || mode == EARLY) return count >= 960 ? UINT64_C(250000000) : 0;
     if (mode == STALLED && count == 4800 && rejected > 1) return UINT64_C(300000000);
@@ -77,6 +114,10 @@ static bool native(unsigned i)
 }
 static int64_t physical(unsigned i)
 {
+#ifdef PC5_TEST_BATCH_MAP
+    if (unit) return i * UINT64_C(131072);
+#endif
+    if (mode >= DENSE) return (128 + i) * MiB + PS5_KERNEL_DIRECT_ALIGNMENT;
     if (mode >= MIXED) {
         if (i < 2) return i * 32 * MiB;
         if (i == 2) return 96 * MiB + PS5_KERNEL_DIRECT_ALIGNMENT;
@@ -87,6 +128,17 @@ static int64_t physical(unsigned i)
 }
 static size_t extent(unsigned i)
 {
+#ifdef PC5_TEST_BATCH_MAP
+    if (unit) return unit;
+#endif
+    if (mode == SINGLES || mode == DENSE_EARLY) return PAGE;
+    if (mode == PAIRS) return 2 * PAGE;
+    if (mode == TAIL_A || mode == TAIL_B) {
+        if (i < 4000) return 6 * PAGE;
+        if (i < (mode == TAIL_A ? 5964 : 6224)) return 2 * PAGE;
+        return PAGE;
+    }
+    if (mode >= DENSE) return (i < 800 ? 3 : i < 1682 ? 2 : 1) * PAGE;
     if (mode >= MIXED) {
         /* Synthetic descending hole sizes. 16 early changes correspond
          * to 97 predictions and 16 stale sizes in the old allocator. */
@@ -122,6 +174,14 @@ static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t ali
     last_probe = count;
     *start = physical(count);
     *bytes = extent(count);
+    if (mode >= DENSE) {
+        if (alignment == RADV_PS5_LARGE_BYTES) *bytes = 0;
+        else {
+            assert(alignment == PS5_KERNEL_DIRECT_ALIGNMENT);
+            if (count >= 512 && *bytes <= 2 * PAGE) ++tiny_probes;
+        }
+        return 0;
+    }
     if (mode >= MIXED) {
         if (mode == DEPLETED && count == 4000) return NO_MEMORY;
         if (alignment == RADV_PS5_LARGE_BYTES) {
@@ -140,10 +200,10 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes,
                                         size_t alignment, int type, int64_t *at)
 {
     assert(!lo && hi == sceKernelGetDirectMemorySize() && type == RADV_PS5_DIRECT_TYPE);
-    assert(count < 9000 && bytes && !(bytes % PAGE));
+    assert(count < sizeof(runs) / sizeof(runs[0]) && bytes && !(bytes % PAGE));
     if (bytes == request) return NO_MEMORY;
     if (mode >= MIXED) {
-        assert(alignment == (count < 2 ? RADV_PS5_LARGE_BYTES : PS5_KERNEL_DIRECT_ALIGNMENT));
+        assert(alignment == (mode < DENSE && count < 2 ? RADV_PS5_LARGE_BYTES : PS5_KERNEL_DIRECT_ALIGNMENT));
         if (bytes > extent(count) || (mode == DEPLETED && count == 4000)) {
             assert(last_probe != count);
             ++rejected;
@@ -176,6 +236,12 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes,
 static int sceKernelMapDirectMemory(void **at, size_t bytes, int prot, int flags,
                                     int64_t pa, size_t alignment)
 {
+#ifdef PC5_TEST_BATCH_MAP
+    if (unit) {
+        assert(!reservation && !runs[count - 1].va);
+        ++scalar_maps;
+    }
+#endif
     assert(prot == RADV_PS5_PROTECTION && !flags && !((uintptr_t)*at % alignment) && !(pa % alignment));
     assert((uintptr_t)*at == RADV_PS5_REGION_BASE + mapped && pa == physical(count - 1));
     assert(runs[count - 1].length == bytes);
@@ -183,7 +249,10 @@ static int sceKernelMapDirectMemory(void **at, size_t bytes, int prot, int flags
     runs[count - 1].va = *at;
     mapped += bytes;
     if (mode == PRIOR && count == 3968) assert(mapped == 299106304);
-    if (mode >= MIXED && mode != PRIOR && count == 3376) assert(mapped == 313114624);
+    if (mode >= MIXED && mode < PRIOR && count == 3376) assert(mapped == 313114624);
+    if ((mode == DENSE || mode == DENSE_STOP) && count == 1792) assert(mapped == 70025216);
+    if (mode == TAIL_A && count == 6400) assert(mapped == 464715776);
+    if (mode == TAIL_B && count == 6432) assert(mapped == 469499904);
     return 0;
 }
 static int sceKernelMunmap(void *at, size_t bytes)
@@ -201,16 +270,107 @@ static int sceKernelReleaseDirectMemory(int64_t pa, size_t bytes)
     return 0;
 }
 static int sceKernelAvailableFlexibleMemorySize(size_t *bytes) { *bytes = 96 * MiB; return 0; }
+#ifdef PC5_TEST_BATCH_MAP
+/* The ordinary virtual aperture is not a kernel reservation. Each batch
+ * must own precisely its next range before mapping any physical pages. */
+static int sceKernelReserveVirtualRange(void **address, size_t bytes, int flags, size_t alignment)
+{
+    assert(unit && !flags && alignment == PAGE && bytes && bytes % unit == 0 && !reservation);
+    assert((uintptr_t)*address == RADV_PS5_REGION_BASE + mapped && !((uintptr_t)*address % alignment));
+    assert(mapped + bytes <= request && mapped + bytes == count * unit);
+    for (size_t i = mapped / unit; i < count; ++i)
+        assert(runs[i].length == unit && !runs[i].va);
+    reservation = bytes;
+    ++group_reservations;
+    return 0;
+}
+
+struct map_entry {
+    void *address;
+    int64_t physical;
+    size_t length;
+    uint8_t protection, memory_type;
+    uint16_t reserved;
+    uint32_t operation;
+};
+_Static_assert(sizeof(struct map_entry) == 32 && offsetof(struct map_entry, physical) == 8 &&
+               offsetof(struct map_entry, length) == 16 && offsetof(struct map_entry, protection) == 24 &&
+               offsetof(struct map_entry, operation) == 28, "PC5 direct mapping ABI");
+
+int sceKernelBatchMap(void *raw, int n, int *processed)
+{
+    assert(raw && n >= 2 && n <= 16 && processed && *processed == -1 && reservation == n * unit);
+    assert((mapped / unit) / 16 == (count - 1) / 16);
+    *processed = 0;
+    for (int i = 0; i < n; ++i) {
+        struct map_entry e;
+        memcpy(&e, (char *)raw + i * sizeof(e), sizeof(e));
+        const unsigned index = mapped / unit;
+        assert(index < count && !runs[index].va && runs[index].length == unit);
+        assert((uintptr_t)e.address == RADV_PS5_REGION_BASE + mapped && e.length == unit);
+        assert(e.physical == physical(index) && e.protection == 0x33 && e.memory_type == RADV_PS5_DIRECT_TYPE);
+        assert(!e.operation && !e.reserved);
+        runs[index].va = e.address;
+        mapped += unit;
+        ++*processed;
+    }
+    ++group_calls;
+    group_parts += *processed;
+    reservation = 0;
+    return 0;
+}
+
+/* Production placement uses the verified mask. A per-page query would
+ * add a syscall for every mapping. Only the startup probe needs one. */
+int32_t sceKernelQueryMemoryProtection(void *at, void **lo, void **hi, uint32_t *prot)
+{
+    (void)at; (void)lo; (void)hi; (void)prot;
+    abort();
+}
+#endif
 #define mmap(...) (abort(), MAP_FAILED)
 #define sceKernelMprotect(at, bytes, prot) ((void)(at), (void)(bytes), abort(), -1)
 #include "blocks.inc"
 
+#ifdef PC5_TEST_BATCH_MAP
+static void batch(unsigned mib, unsigned pages, unsigned enabled)
+{
+    struct radv_ps5_memory mem = {0};
+    mode = SINGLES;
+    request = mib * MiB;
+    unit = pages * PAGE;
+    radv_ps5_batch_units = enabled;
+    count = released = unmapped = queries = rejected = reserves = last_probe = mapped = 0;
+    group_calls = group_parts = group_reservations = scalar_maps = 0;
+    assert(!reservation && radv_ps5_memory_alloc_bo(request, 65536, false, true, true, &mem));
+    assert(mem.bytes == request && mem.block_count == count && mapped == request && count == request / unit);
+    assert(mem.blocks && mem.physical == -1 && (uintptr_t)mem.cpu == RADV_PS5_REGION_BASE);
+    assert(reserves && !rejected && !reservation && group_reservations == group_calls);
+    assert(group_parts + scalar_maps == count);
+    if (enabled & pages) {
+        assert(group_calls > 1 && group_parts > count / 2);
+        assert(group_calls + group_reservations + scalar_maps < count / 2);
+    } else assert(!group_calls && scalar_maps == count);
+    for (unsigned i = 0; i < count; ++i) {
+        assert(runs[i].va == mem.cpu + i * unit && mem.blocks[i].end == (i + 1) * unit);
+        assert(mem.blocks[i].physical == physical(i));
+    }
+    radv_ps5_memory_free(&mem);
+    assert(!mem.cpu && !mem.blocks && !radv_ps5_flex_bytes && !radv_ps5_flex_lock);
+    assert(released == count && unmapped == count && radv_ps5_granules_free(&radv_ps5_region, 0, radv_ps5_region.count));
+    printf("RADV batch %u MiB, %u KiB: %u groups, %u scalar, %u parts, mask=%u\n",
+           mib, pages * 16, group_calls, scalar_maps, count, enabled);
+}
+#else
 static void stress(enum scenario test, bool success, unsigned expected)
 {
     struct radv_ps5_memory mem = {0};
     mode = test;
     request = mode >= MIXED ? 512 * MiB : mode == SMALL ? 256 * MiB : REQUEST;
+    if (mode == DENSE || mode == DENSE_STOP || mode == DENSE_CAP) request = 128 * MiB;
+    if (mode == SINGLES || mode == PAIRS || mode == DENSE_EARLY) request = 96 * MiB;
     count = released = unmapped = queries = rejected = reserves = last_probe = mapped = 0;
+    tiny_probes = 0;
     assert(radv_ps5_memory_alloc_bo(request, 65536, false, mode != DIRECT,
                                    mode == NATIVE || mode == DIRECT || mode >= MIXED, &mem)
            == success);
@@ -227,7 +387,14 @@ static void stress(enum scenario test, bool success, unsigned expected)
     assert(!mem.cpu && !mem.blocks && !radv_ps5_flex_bytes && !radv_ps5_flex_lock);
     assert(count == expected && released == count && unmapped + (mode == LATE_MAP) == count);
     assert(radv_ps5_granules_free(&radv_ps5_region, 0, radv_ps5_region.count));
-    if (mode >= MIXED) {
+    if (mode >= DENSE) {
+        assert(tiny_probes <= 2 + count / 128 && queries < 512 && rejected <= 2);
+        if (success) {
+            assert(reserves && dense_time() <= 750000000);
+            printf("RADV R112 dense: %u probes, %u mappings, %u tiny probes, simulated %" PRIu64 " us\n",
+                   queries, count, tiny_probes, dense_time() / 1000);
+        }
+    } else if (mode >= MIXED) {
         assert(queries < count / 4 && rejected > 16 && rejected <= 16 + count / 128);
         if (mode == QUERY_COST) assert(mixed_time() < 300000000);
         if (success)
@@ -242,9 +409,17 @@ static void stress(enum scenario test, bool success, unsigned expected)
                queries, count, rejected);
     }
 }
+#endif
 int main(void)
 {
     assert(radv_ps5_granules_init(&radv_ps5_region, RADV_PS5_REGION_BASE, 2048 * MiB, 2 * MiB));
+#ifdef PC5_TEST_BATCH_MAP
+    for (unsigned pages = 1; pages <= 4; pages *= 2) {
+        batch(128, pages, 7);
+        batch(512, pages, 7);
+        batch(128, pages, 7 ^ pages);
+    }
+#else
     stress(STEADY, true, 8208);
     stress(NATIVE, true, 8207);
     stress(DIRECT, true, 8207);
@@ -262,6 +437,15 @@ int main(void)
     stress(PAUSE, false, 3392);
     stress(DEPLETED, false, 4000);
     stress(PRIOR, true, 8806);
+    stress(DENSE, true, 5710);
+    stress(SINGLES, true, 6144);
+    stress(PAIRS, true, 3072);
+    stress(TAIL_A, true, 10804);
+    stress(TAIL_B, true, 10544);
+    stress(DENSE_STOP, false, 1808);
+    stress(DENSE_EARLY, false, 1680);
+    stress(DENSE_CAP, false, 5696);
+#endif
     free(radv_ps5_region.used);
     return 0;
 }

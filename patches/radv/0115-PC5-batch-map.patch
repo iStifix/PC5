@@ -1,0 +1,367 @@
+Subject: [PATCH] radv/ps5: map dense direct fragments in verified user-mode batches
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_batch.h b/src/amd/vulkan/winsys/ps5/radv_ps5_batch.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_batch.h
+@@ -0,0 +1,231 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * PC5: use the title's BatchMap only on exact, privately reserved VA.
++ * Never let the kernel's output array become an ownership ledger.
++ */
++#ifndef RADV_PS5_BATCH_H
++#define RADV_PS5_BATCH_H
++#include <stddef.h>
++
++struct radv_ps5_map_item {
++   void *address;
++   int64_t physical;
++   size_t length;
++   uint8_t protection, type;
++   uint16_t reserved;
++   uint32_t operation;
++};
++_Static_assert(sizeof(struct radv_ps5_map_item) == 32 &&
++               offsetof(struct radv_ps5_map_item, physical) == 8 &&
++               offsetof(struct radv_ps5_map_item, length) == 16 &&
++               offsetof(struct radv_ps5_map_item, protection) == 24 &&
++               offsetof(struct radv_ps5_map_item, operation) == 28, "BatchMap layout");
++extern int sceKernelBatchMap(void *, int, int *);
++
++enum { RADV_PS5_GROUP = 16 };
++static unsigned radv_ps5_batch_units;
++
++struct radv_ps5_batch_stats {
++   unsigned calls, mapped, fallback, misplaced, held;
++   uint64_t ns;
++};
++static inline unsigned
++radv_ps5_shape(uint64_t size)
++{
++   return size == RADV_PS5_PAGE_BYTES ? 1 : size == 2 * RADV_PS5_PAGE_BYTES ? 2 :
++          size == 4 * RADV_PS5_PAGE_BYTES ? 4 : 0;
++}
++
++static bool
++radv_ps5_map_items(uint8_t *base, const int64_t *offsets, unsigned n, size_t bytes, int *rc, int *processed,
++                   bool *changed)
++{
++   struct radv_ps5_map_item items[RADV_PS5_GROUP];
++   for (unsigned i = 0; i < n; ++i)
++      items[i] = (struct radv_ps5_map_item){base + i * bytes, offsets[i], bytes,
++                                            RADV_PS5_PROTECTION, RADV_PS5_DIRECT_TYPE, 0, 0};
++   *processed = -1;
++   *rc = sceKernelBatchMap(items, (int)n, processed);
++   for (unsigned i = 0; i < n; ++i) {
++      const struct radv_ps5_map_item *e = items + i;
++      if (e->address != base + i * bytes || e->physical != offsets[i] || e->length != bytes ||
++          e->protection != RADV_PS5_PROTECTION || e->type != RADV_PS5_DIRECT_TYPE ||
++          e->reserved || e->operation) {
++         *changed = true;
++         return false;
++      }
++   }
++   return !*rc && *processed == (int)n;
++}
++
++/* Initialize before publishing platform readiness. Use independent
++ * physical owners and a permutation so a contiguous-only mapping cannot
++ * pass. A CPU-visible mapping alone does not verify GPU permissions. */
++#if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_PROBE)
++static bool
++radv_ps5_batch_rights(void *base, size_t bytes)
++{
++   uintptr_t pos = (uintptr_t)base, end = pos + bytes;
++   for (unsigned i = 0; i < bytes / RADV_PS5_PAGE_BYTES && pos < end; ++i) {
++      void *lo = NULL, *hi = NULL;
++      uint32_t prot = 0;
++      if (sceKernelQueryMemoryProtection((void *)pos, &lo, &hi, &prot) ||
++          !lo || !hi || (uintptr_t)lo > pos || (uintptr_t)hi <= pos ||
++          (((uintptr_t)lo | (uintptr_t)hi) & (RADV_PS5_PAGE_BYTES - 1)) ||
++          (prot & RADV_PS5_PROTECTION) != RADV_PS5_PROTECTION || (prot & PS5_KERNEL_PROT_CPU_EXEC))
++         return false;
++      pos = (uintptr_t)hi;
++   }
++   return pos >= end;
++}
++
++static void
++radv_ps5_batch_probe(void)
++{
++   int64_t pool = sceKernelGetDirectMemorySize();
++   if (pool <= 0) return;
++   for (unsigned units = 1; units <= 4; units *= 2) {
++      const size_t bytes = RADV_PS5_PAGE_BYTES * units;
++      const size_t span = bytes * RADV_PS5_GROUP;
++      int64_t offsets[RADV_PS5_GROUP];
++      unsigned acquired = 0, stage = 1, held = 0;
++      bool changed = false;
++      void *area = NULL;
++      int rc = sceKernelReserveVirtualRange(&area, span, 0, PS5_KERNEL_DIRECT_ALIGNMENT), processed = -1;
++      if (rc || !area) goto report;
++      if ((uintptr_t)area & (PS5_KERNEL_DIRECT_ALIGNMENT - 1)) goto cleanup;
++      stage = 2;
++      for (; acquired < RADV_PS5_GROUP; ++acquired) {
++         rc = sceKernelAllocateDirectMemory(0, pool, bytes, RADV_PS5_PAGE_BYTES, RADV_PS5_DIRECT_TYPE,
++                                            &offsets[acquired]);
++         if (rc) goto cleanup;
++      }
++      stage = 3;
++      if (!radv_ps5_map_items(area, offsets, RADV_PS5_GROUP, bytes, &rc, &processed, &changed)) goto cleanup;
++      stage = 4;
++      if (!radv_ps5_batch_rights(area, span)) goto cleanup;
++      for (unsigned j = 0; j < span / 4; ++j)
++         ((volatile uint32_t *)area)[j] = j ^ UINT32_C(0x456789ab);
++      stage = 5;
++      rc = sceKernelMunmap(area, span);
++      if (rc) { held = acquired; goto report; }
++      area = NULL;
++      stage = 6;
++      rc = sceKernelReserveVirtualRange(&area, span, 0, PS5_KERNEL_DIRECT_ALIGNMENT);
++      if (rc || !area) { area = NULL; goto cleanup; }
++      if ((uintptr_t)area & (PS5_KERNEL_DIRECT_ALIGNMENT - 1)) goto cleanup;
++      for (unsigned j = 0; j < RADV_PS5_GROUP / 2; ++j) {
++         int64_t tmp = offsets[j];
++         offsets[j] = offsets[RADV_PS5_GROUP - 1 - j];
++         offsets[RADV_PS5_GROUP - 1 - j] = tmp;
++      }
++      stage = 7;
++      if (!radv_ps5_map_items(area, offsets, RADV_PS5_GROUP, bytes, &rc, &processed, &changed)) goto cleanup;
++      stage = 8;
++      if (!radv_ps5_batch_rights(area, span)) goto cleanup;
++      stage = 9;
++      for (unsigned j = 0; j < span / 4; ++j) {
++         unsigned word = (RADV_PS5_GROUP - 1 - j / (bytes / 4)) * (bytes / 4) + j % (bytes / 4);
++         if (((volatile uint32_t *)area)[j] != (word ^ UINT32_C(0x456789ab))) goto cleanup;
++      }
++      stage = 0;
++cleanup:
++      if ((area && sceKernelMunmap(area, span)) || changed) {
++         held = acquired;
++         if (!stage) stage = 10;
++      } else {
++         for (unsigned j = 0; j < acquired; ++j)
++            if (sceKernelReleaseDirectMemory(offsets[j], bytes)) ++held;
++      }
++      if (!stage && !held)
++         __atomic_fetch_or(&radv_ps5_batch_units, units, __ATOMIC_RELEASE);
++report:
++      fprintf(stderr, "radv/ps5: batch_probe unit=%zu count=%u processed=%d rc=%d stage=%u held=%u enabled=%u\n",
++              bytes, RADV_PS5_GROUP, processed, rc, stage, held, !stage && !held);
++      if (held || changed) break;
++   }
++}
++#endif
++
++/* One page was already acquired by the normal placement loop. Reuse a
++ * confirmed length for at most one deadline interval, never its PA.
++ * Return how many owners we published. On a failed group return zero
++ * with ALL pending owners either released or quarantined. */
++static unsigned __attribute__((noinline))
++radv_ps5_batch_tail(uint8_t *base, int64_t pool, uint64_t size, uint64_t alignment,
++                    int64_t physical, unsigned limit, struct radv_ps5_block *dest, uint64_t done,
++                    struct radv_ps5_batch_stats *stats, int32_t *rc)
++{
++   int64_t owners[RADV_PS5_GROUP];
++   owners[0] = physical;
++   unsigned n = 1;
++   for (; n < limit; ++n) {
++      if (sceKernelAllocateDirectMemory(0, pool, size, alignment, RADV_PS5_DIRECT_TYPE, &owners[n]))
++         break;
++   }
++   size_t span = n * size;
++   if (n > 1) {
++      uint8_t *target = base + done;
++      void *at = target;
++      uint64_t begin = radv_ps5_now_ns();
++      *rc = sceKernelReserveVirtualRange(&at, span, 0, RADV_PS5_PAGE_BYTES);
++      if (!*rc && at == target) {
++         bool changed = false;
++         int answer, processed;
++         ++stats->calls;
++         bool mapped = radv_ps5_map_items(target, owners, n, size, &answer, &processed, &changed);
++         uint64_t end = radv_ps5_now_ns();
++         if (begin && end >= begin) stats->ns += end - begin;
++         if (mapped) {
++            for (unsigned i = 0; i < n; ++i)
++               dest[i] = (struct radv_ps5_block){.physical = owners[i], .end = done + (i + 1) * size};
++            stats->mapped += n;
++            return n;
++         }
++         /* processed does not identify a prefix. The whole span was
++          * reserved by us. Never unmap through returned descriptors. */
++         __atomic_fetch_and(&radv_ps5_batch_units, ~radv_ps5_shape(size), __ATOMIC_RELAXED);
++         if (sceKernelMunmap(target, span) || changed) {
++            stats->held += n;
++            *rc = answer ? answer : -1;
++            return 0;
++         }
++      } else {
++         ++stats->misplaced;
++         if (!*rc && at && sceKernelMunmap(at, span)) {
++            ++stats->held;
++            *rc = -1;
++            goto discard;
++         }
++      }
++      ++stats->fallback;
++   }
++
++   /* Only flags=0 here. Even a competing allocation of this address
++    * cannot be overwritten by a retry. Never publish a partial group. */
++   for (unsigned i = 0; i < n; ++i) {
++      uint8_t *expected = base + done + i * size;
++      void *at = expected;
++      const size_t align = ((done + i * size) & (alignment - 1)) ? RADV_PS5_PAGE_BYTES : alignment;
++      *rc = sceKernelMapDirectMemory(&at, size, RADV_PS5_PROTECTION, 0, owners[i], align);
++      if (*rc || at != expected) {
++         if (!*rc && (!at || sceKernelMunmap(at, size))) { ++stats->held; owners[i] = -1; }
++         if (!*rc) *rc = -1;
++         for (unsigned j = 0; j < i; ++j) {
++            if (sceKernelMunmap(base + done + j * size, size)) {
++               ++stats->held;
++               owners[j] = -1;
++            }
++         }
++         goto discard;
++      }
++      dest[i] = (struct radv_ps5_block){.physical = owners[i], .end = done + (i + 1) * size};
++   }
++   return n;
++
++discard:
++   for (unsigned i = 0; i < n; ++i)
++      if (owners[i] >= 0 && sceKernelReleaseDirectMemory(owners[i], size)) ++stats->held;
++   return 0;
++}
++#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -205,6 +205,7 @@
+     PS5_KERNEL_PROT_GPU_WRITE)
+ 
+ static int32_t radv_ps5_agc_result = -1;
++static void radv_ps5_batch_probe(void);
+ 
+ /* The top of the window, kept for the replayable window buffers (a ray tracing
+  * pipeline's shader arenas when group handles are captured): the kernel
+@@ -254,8 +255,10 @@
+    radv_ps5_ready = radv_ps5_agc_result == 0 &&
+                     radv_ps5_granules_init(&radv_ps5_region, RADV_PS5_REGION_BASE, RADV_PS5_REGION_BYTES,
+                                            RADV_PS5_LARGE_BYTES);
+-   if (radv_ps5_ready)
++   if (radv_ps5_ready) {
+       radv_ps5_window_replay_init();
++      radv_ps5_batch_probe();
++   }
+ }
+ 
+ bool
+@@ -287,6 +290,9 @@
+  * 16 KiB pages), plus one slot for flexible memory. */
+ #define RADV_PS5_MAX_BLOCKS 32768
+ #define RADV_PS5_LARGE_BLOCKS 32
++#if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
++#include "radv_ps5_batch.h"
++#endif
+ 
+ /* Under direct-memory pressure, an ordinary buffer can use GPU-visible
+  * anonymous pages for the remainder or the whole buffer. No copy.
+@@ -591,6 +597,9 @@
+    size_t first_extent = 0;
+    struct radv_ps5_split_progress progress = {.limit_ns = RADV_PS5_SPLIT_NS};
+    unsigned batched = 0, misses = 0;
++#if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
++   struct radv_ps5_batch_stats group = {0};
++#endif
+    uint64_t elapsed_us = 0;
+    enum {
+       SPLIT_QUERY = 1, SPLIT_ALLOC, SPLIT_MAP, SPLIT_METADATA, SPLIT_TIMEOUT, SPLIT_RESERVE, SPLIT_LIMIT
+@@ -919,6 +928,53 @@
+ #endif
+             break;
+          }
++#if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
++         /* Keep flexible, first-placement and replay policy intact. A
++          * group cannot skip a 16/64-fragment clock or density check.
++          * Only the ordinary split path ever enters here. */
++         if (private_pages && count >= RADV_PS5_LARGE_BLOCKS && last_skip && !retry_cap &&
++             (require_direct || (flex_checked && !flex_fit)) &&
++             (__atomic_load_n(&radv_ps5_batch_units, __ATOMIC_ACQUIRE) & radv_ps5_shape(size))) {
++            unsigned hints = hinted ? batch_left : cursor.skip;
++            unsigned limit = RADV_PS5_GROUP - (count & (RADV_PS5_GROUP - 1));
++            if (limit > hints + 1) limit = hints + 1;
++            if (limit > capacity - count) limit = capacity - count;
++            if (limit > tail / size) limit = (unsigned)(tail / size);
++            if (limit >= 2 && group.misplaced < 2) {
++               unsigned taken = radv_ps5_batch_tail(base, pool, size, physical_align, physical, limit,
++                                                   blocks + count, done, &group, &last_rc);
++               if (!taken) {
++                  stage = SPLIT_MAP;
++                  last_align = physical_align;
++                  last_extent = largest;
++                  last_request = size;
++                  map_failed = true;
++                  break;
++               }
++               if (hinted) {
++                  batch_left -= taken - 1;
++                  batched += taken - 1;
++               } else {
++                  cursor.skip -= taken - 1;
++                  cursor.skipped += taken - 1;
++               }
++               if (taken < limit) {
++                  /* Forget the size after a failed speculative claim.
++                   * The next iteration obtains fresh evidence. */
++                  batch_left = 0;
++                  batch_size = 0;
++                  cursor.skip = 0;
++                  retry_query = true;
++               }
++               retry_page = false;
++               stage = SPLIT_LIMIT;
++               count += taken;
++               done += taken * size;
++               tail -= taken * size;
++               continue;
++            }
++         }
++#endif
+          void *address = base + done;
+          const uint64_t map_align = (done & (step - 1)) ? RADV_PS5_PAGE_BYTES : physical_align;
+          last_rc = sceKernelMapDirectMemory(&address, size, RADV_PS5_PROTECTION, 0, physical, map_align);
+@@ -983,6 +1039,16 @@
+    if (headroom_failed)
+       stage = SPLIT_RESERVE;
+ #endif
++#if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
++   if (group.calls || group.misplaced || group.held) {
++      static unsigned map_reports;
++      if (group.held || group.fallback || bytes >= (UINT64_C(128) << 20) ||
++          __atomic_fetch_add(&map_reports, 1, __ATOMIC_RELAXED) < 24)
++         fprintf(stderr, "radv/ps5: batch_tail bytes=%" PRIu64 " calls=%u mapped=%u fallback=%u"
++                         " misplaced=%u held=%u ns=%" PRIu64 " blocks=%u\n",
++                 bytes, group.calls, group.mapped, group.fallback, group.misplaced, group.held, group.ns, count);
++   }
++#endif
+    const uint64_t small = done - prefix;
+    if (flexible) {
+       blocks[count++] = (struct radv_ps5_block){.physical = -1, .end = done + tail};
+@@ -1028,7 +1094,11 @@
+                  small, timed_out, capacity, (unsigned)require_direct, flexible ? tail : 0,
+                  stage, last_align, last_extent, last_request, last_skip, races, reprobes, shrinks, stale,
+                  progress.limit_ns / 1000, elapsed_us, batched, misses);
+-      if (radv_ps5_blocks_give(base, blocks, count))
++      bool clean = radv_ps5_blocks_give(base, blocks, count);
++#if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
++      if (group.held) clean = false;
++#endif
++      if (clean)
+          radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       if (blocks != prefix_blocks)
+          free(blocks);

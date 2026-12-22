@@ -1,0 +1,148 @@
+Subject: [PATCH] radv/ps5: adapt split probes and progress to dense page tails
+
+A large heap with thousands of small mappings can lose its last slice
+at a transition to single pages. Even a smaller heap can incur as many
+probes. Detect fragmentation from actual backing, sample tiny runs less
+often and allow productive page tails to continue within the same cap.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -493,16 +493,17 @@
+ #define RADV_PS5_SPLIT_NS UINT64_C(250000000)
+ struct radv_ps5_split_progress {
+    uint64_t limit_ns, sample_ns, mapped;
++   uint32_t mapped_blocks;
+ };
+ 
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+-/* Only for large placements. At each deadline require at least half mapped
+- * and forward progress within the absolute cap. Neither a query nor a
+- * potential flexible suffix counts as progress.
++/* A large or densely fragmented placement needs sustained progress
++ * within the absolute cap. Neither a query nor a potential flexible
++ * suffix counts as progress.
+  * The 256 GiB VA region holds 2^24 pages. Both products fit in 64 bits. */
+ static bool
+ radv_ps5_split_continue(struct radv_ps5_split_progress *progress, uint64_t elapsed,
+-                        uint64_t bytes, uint64_t done)
++                        uint64_t bytes, uint64_t done, uint32_t count)
+ {
+    const uint64_t slice = UINT64_C(50000000), cap = 3 * RADV_PS5_SPLIT_NS;
+    if (elapsed < progress->limit_ns) {
+@@ -511,29 +512,40 @@
+           elapsed < RADV_PS5_SPLIT_NS - slice / 2) {
+          progress->sample_ns = elapsed;
+          progress->mapped = done;
++         progress->mapped_blocks = count;
+       }
+       return true;
+    }
+    if (elapsed >= cap || elapsed - progress->limit_ns >= slice ||
+-       done < bytes - done || done <= progress->mapped)
++       done <= progress->mapped)
+       return false;
+ 
+    const uint64_t gained = (done - progress->mapped) / RADV_PS5_PAGE_BYTES;
+    const uint64_t left = (bytes - done) / RADV_PS5_PAGE_BYTES;
+    const uint64_t interval = elapsed - progress->sample_ns;
+-   if (gained * (cap - elapsed) < left * interval) {
++   const uint64_t runs = count - progress->mapped_blocks;
++   const uint64_t total = done / RADV_PS5_PAGE_BYTES;
++   const bool busy = gained <= 2 * runs && runs * slice >= 96 * interval;
++   const bool on_track = total * (cap - elapsed) >= left * elapsed;
++   const bool recent = gained * (cap - elapsed) >= left * interval;
++   /* Before halfway, require a second measurement and both rates to
++    * cover the remaining pages. A single fast prefix cannot qualify. */
++   if (done < bytes - done && (!progress->sample_ns || !busy || !on_track || !recent))
++      return false;
++   if (!recent) {
+       /* A short dip while crossing a range of smaller holes can miss
+        * the recent-rate projection. Keep advancing only if the entire
+-       * BO is on schedule AND this interval still mapped at least
+-       * 4 MiB per slice. A fast prefix alone cannot renew the budget. */
++       * BO is on schedule AND this interval delivered 4 MiB per
++       * slice or sustained at least 96 mappings of tiny runs per slice.
++       * A fast prefix alone cannot renew the budget. */
+       const uint64_t floor_pages = (UINT64_C(4) << 20) / RADV_PS5_PAGE_BYTES;
+-      const uint64_t total = done / RADV_PS5_PAGE_BYTES;
+-      if (gained * slice < floor_pages * interval || total * (cap - elapsed) < left * elapsed)
++      if (!on_track || (!busy && gained * slice < floor_pages * interval))
+          return false;
+    }
+ 
+    progress->sample_ns = elapsed;
+    progress->mapped = done;
++   progress->mapped_blocks = count;
+    progress->limit_ns += slice;
+    return true;
+ }
+@@ -597,7 +609,7 @@
+ 
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+    const uint64_t recovery_ns = radv_ps5_now_ns();
+-   const bool large = bytes >= (UINT64_C(512) << 20);
++   bool large = bytes >= (UINT64_C(512) << 20), dense = false;
+    uint64_t planned_fit = 0;
+    unsigned plan = 0;
+    /* Contiguous allocation already failed. Only private, non-aliasing
+@@ -684,6 +696,7 @@
+    bool flex_checked = require_direct, headroom_failed = false;
+    const bool split_start = private_pages && !prefix &&
+                             (small_private || alignment == RADV_PS5_LARGE_BYTES || require_direct);
++   const uint32_t fragment_start = count;
+    uint64_t first_align = 0;
+    struct radv_ps5_extent_cursor cursor = {0};
+    /* The query is a snapshot. A CPU page-in may take the proposed run
+@@ -726,9 +739,20 @@
+           * Use one clock for a large split, including stale hints. */
+          bool expired;
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
++         /* A moderate request may have thousands of mappings. Detect
++          * a dense tail from the last 128 mapped extents, excluding
++          * the prefix. Do not renew a previously expired search. */
++         if (!dense && !(count & 63) && count - fragment_start >= 384 &&
++             done - blocks[count - 129].end <= 128 * step) {
++            dense = true;
++            if (!large) {
++               const uint64_t elapsed = radv_ps5_now_ns() - recovery_ns;
++               large = elapsed && elapsed < RADV_PS5_SPLIT_NS;
++            }
++         }
+          if (large)
+             expired = (!(count & 15) || retry_query || retry_cap) &&
+-                      !radv_ps5_split_continue(&progress, radv_ps5_now_ns() - start_ns, bytes, done);
++                      !radv_ps5_split_continue(&progress, radv_ps5_now_ns() - recovery_ns, bytes, done, count);
+          else
+ #endif
+             expired = count >= 192 && !(count & 63) && radv_ps5_now_ns() - start_ns >= RADV_PS5_SPLIT_NS;
+@@ -770,6 +794,10 @@
+             last_rc = 0;
+          } else {
+             last_rc = radv_ps5_extent_query(&cursor, pool, physical_align, done || split_start, &start, &largest);
++            /* Renew the single-page hint only on a real observation.
++             * The shortage path still invalidates it immediately. */
++            if (dense && !last_skip && cursor.skip)
++               cursor.skip = 127;
+          }
+ #else
+          last_rc = sceKernelAvailableDirectMemorySize(0, pool, physical_align, &start, &largest);
+@@ -916,7 +944,7 @@
+             if (count >= RADV_PS5_LARGE_BLOCKS && misses < max_hint_misses && misses < 16 + count / 128 &&
+                 !retry_cap && size == largest && size > RADV_PS5_PAGE_BYTES) {
+                if (size == batch_size && physical_align == batch_align)
+-                  batch_left = 31;
++                  batch_left = dense && size == 2 * RADV_PS5_PAGE_BYTES ? 127 : 31;
+                batch_size = size;
+                batch_align = physical_align;
+             } else {
+@@ -945,7 +973,7 @@
+    if ((plan == 1 || plan == 2 || cursor.native || (split_start && first_align)) && (!tail || flexible)) {
+       /* A completed direct prefix by itself needs no new search.
+        * Charge the required headroom check to the same budget. */
+-      if (large && !radv_ps5_split_continue(&progress, radv_ps5_now_ns() - recovery_ns, bytes, done)) {
++      if (large && !radv_ps5_split_continue(&progress, radv_ps5_now_ns() - recovery_ns, bytes, done, count)) {
+          stage = SPLIT_TIMEOUT;
+          timed_out = true;
+       } else {

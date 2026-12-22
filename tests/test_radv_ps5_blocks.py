@@ -34,7 +34,8 @@ def main():
                     Path(__file__).with_suffix(".c"), "-o", exe]
         subprocess.run(compiler, check=True, timeout=30)
         subprocess.run([exe], check=True, timeout=10)
-        subprocess.run([*compiler, "-DPC5_TEST_PAGE_EXTENTS", "-DPC5_TEST_ALLOC_CLOCK"], check=True, timeout=30)
+        placement = [*compiler, "-DPC5_TEST_PAGE_EXTENTS", "-DPC5_TEST_ALLOC_CLOCK"]
+        subprocess.run(placement, check=True, timeout=30)
         result = subprocess.run([exe], stderr=subprocess.PIPE, text=True, timeout=10)
         if result.returncode:
             sys.exit(result.stderr or f"large split test exited with {result.returncode}")
@@ -66,6 +67,26 @@ def main():
         assert any("blocks=3392 " in line and "stage=5 " in line and "budget_us=300000" in line for line in stopped)
         assert any("blocks=4000 " in line and "stage=1 " in line and "rc=0x8002000c" in line
                    and "timeout=0" in line for line in stopped)
+        # Dense direct heaps keep the same cap and cannot use flexible backing.
+        for blocks, budget in ((5710, 650000), (6144, 650000), (3072, 350000), (10804, 700000), (10544, 750000)):
+            assert any(f"taken in {blocks} blocks flex_bytes=0" in line
+                       and f"require_direct=1 budget_us={budget} " in line for line in lines)
+        assert any("blocks=6144 page_level=0 skipped=6087 " in line for line in lines)
+        assert any("blocks=3072 " in line and "batched=2666 misses=0" in line for line in lines)
+        for blocks, budget in ((1808, 300000), (1680, 250000)):
+            assert any(f"blocks={blocks} " in line and "stage=5 " in line
+                       and f"budget_us={budget} " in line for line in refused)
+        assert any("blocks=5696 " in line and "stage=5 " in line and "elapsed_us=750000" in line for line in refused)
+        subprocess.run([*placement, "-DPC5_TEST_BATCH_MAP"], check=True, timeout=30)
+        batch = subprocess.run([exe], text=True, capture_output=True, timeout=10)
+        if batch.returncode:
+            sys.exit(batch.stderr or f"batch placement test exited with {batch.returncode}")
+        groups = [line for line in batch.stderr.splitlines() if "batch_tail bytes=" in line]
+        assert len(groups) == 6 and batch.stdout.count("RADV batch ") == 9
+        assert all("fallback=0 misplaced=0 held=0" in line for line in groups)
+        for size in (128, 512):
+            assert sum(f"bytes={size << 20} " in line for line in groups) == 3
+        print(batch.stdout.strip())
 
 
 if __name__ == "__main__":
