@@ -31,14 +31,25 @@ int sceKernelAioSubmitWriteCommands(struct pc5_aio_request *q, int n, int prio, 
 {
     unsigned i = !!requests[0];
     assert(n == 1 && prio == 2 && !requests[i] && q->result && *id == -1);
-    assert(q->nbyte >= 2 * LEN && q->nbyte <= 64 * LEN && !(q->nbyte % LEN));
+    size_t minimum = 2 * LEN;
+#ifdef PC5_DEFERRED_WRITE
+    if (q->buf == pc5_banks[3].pages[0] || q->buf == pc5_banks[4].pages[0]) minimum = LEN;
+#endif
+    assert(q->nbyte >= minimum && q->nbyte <= 64 * LEN && !(q->nbyte % LEN));
     assert(q->offset >= 0 && q->offset + q->nbyte <= (uint64_t)DISK_SLOTS * LEN);
     assert(!((uintptr_t)q->buf % LEN) && !(q->offset % LEN));
     if (refused) {
         if (bad_id) *id = 7;
         return -9;
     }
-    if (q->fd == pc5_swap_fd) assert(unlocked && q->buf == pc5_batch.pages[0]);
+    if (q->fd == pc5_swap_fd) {
+        int valid = q->buf == pc5_batch.pages[0];
+#ifdef PC5_DEFERRED_WRITE
+        for (unsigned n = 3; n < 5; ++n)
+            if (q->buf == pc5_banks[n].pages[0] && pc5_banks[n].writing) valid = 1;
+#endif
+        assert(unlocked && valid);
+    }
     if (requests[i ^ 1]) {
         struct pc5_aio_request *other = requests[i ^ 1];
         assert(q != other && q->result != other->result && q->buf != other->buf && q->fd == other->fd);
@@ -121,6 +132,7 @@ static void initialize(int ok)
     empty();
 }
 
+#ifndef PC5_DEFERRED_SUITE
 static void restore_with_writers(void)
 {
     pthread_mutex_t vm = PTHREAD_MUTEX_INITIALIZER;
@@ -452,3 +464,4 @@ int main(void)
     puts("Wine SSD AIO: probe, 32 GiB boundary, dual writes, reuse, errors, quarantine and teardown passed");
     return 0;
 }
+#endif

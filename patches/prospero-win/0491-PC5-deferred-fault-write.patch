@@ -1,0 +1,414 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 03:22:00 +0700
+Subject: [PATCH] PC5: coalesce mandatory dirty CPU exchanges before native writeback
+
+Give demand faults their own two staging banks. Pin all retired slots
+until submit completion, allow readers to use the immutable snapshots
+and bound synchronous fallback when no native pulse can make progress.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -44,11 +44,44 @@
+     unsigned char pages[PC5_BATCH_PAGES][PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+ };
+ #ifdef PC5_SWAP_ASYNC
+-enum { PC5_AIO_DEPTH = 2, PC5_STAGE_BANKS = PC5_AIO_DEPTH + 1 };
++#if defined(__PROSPERO__) || defined(PC5_TEST_DEFERRED_WRITE)
++#define PC5_DEFERRED_WRITE 1
++enum { PC5_DEFER_BANKS = 2 };
++#else
++enum { PC5_DEFER_BANKS = 0 };
++#endif
++enum { PC5_AIO_DEPTH = 2, PC5_NORMAL_BANKS = PC5_AIO_DEPTH + 1,
++       PC5_STAGE_BANKS = PC5_NORMAL_BANKS + PC5_DEFER_BANKS };
+ static struct pc5_stage_bank pc5_banks[PC5_STAGE_BANKS];
+ static unsigned pc5_stage;
+ static uint64_t pc5_from_bank;
+ #define pc5_batch pc5_banks[pc5_stage]
++
++#ifdef PC5_DEFERRED_WRITE
++/* The first three banks still serve the ordinary submitter. Only the
++ * VM owner can append to the last two. A live prefix owns ALL its file
++ * positions, including positions dropped since capture. Once submitted,
++ * exactly the normal AIO lifetime and retirement protocol takes over. */
++static struct pc5_stage_bank *pc5_defer_capture;
++static unsigned pc5_defer_ready, pc5_defer_session;
++static uint64_t pc5_defer_stamp[PC5_STAGE_BANKS];
++static struct {
++    uint64_t pages, submitted, posted, flushes, flushed, blocked_ns, worst_ns;
++    uint64_t singles, cancelled, failed, blocked, breaks;
++} pc5_defer_stats;
++
++static int pc5_defer_room(const struct pc5_stage_bank *b);
++static void pc5_defer_begin(void);
++static void pc5_defer_select(void);
++static void pc5_defer_empty(struct pc5_stage_bank *b);
++static inline void pc5_defer_commit(struct pc5_stage_bank *b, unsigned i)
++{
++    /* Only contiguous claims can be submitted as one write. */
++    b->mask |= UINT64_C(1) << i;
++    b->writing |= UINT64_C(1) << i;
++    PRIVATE_TICK(pc5_defer_stats.pages);
++}
++#endif
+ 
+ /* The VM owns all masks. Even after a discard clears the last live bit,
+  * writing pins the original extent until its own request is deleted. */
+@@ -340,6 +373,18 @@
+                         PC5_U64(PC5_GET(pc5_reads.slow)), PC5_U64(PC5_GET(pc5_reads.max_ns) / 1000),
+                         PC5_U64(PC5_GET(pc5_reads.prefetched)));
+ #endif
++#ifdef PC5_DEFERRED_WRITE
++#define PC5_DEFER_STAT(field) PC5_U64(PC5_GET(pc5_defer_stats.field))
++            if (PC5_GET(pc5_defer_stats.pages) || PC5_GET(pc5_defer_stats.singles))
++                fprintf(stderr, "wine-ps5: deferred_write pages=%llu submitted=%llu posted=%llu flushes=%llu"
++                        " flushed=%llu blocked_us=%llu worst_us=%llu singles=%llu cancelled=%llu"
++                        " failed=%llu blocked=%llu breaks=%llu\n",
++                        PC5_DEFER_STAT(pages), PC5_DEFER_STAT(submitted), PC5_DEFER_STAT(posted),
++                        PC5_DEFER_STAT(flushes), PC5_DEFER_STAT(flushed), PC5_DEFER_STAT(blocked_ns) / 1000,
++                        PC5_DEFER_STAT(worst_ns) / 1000, PC5_DEFER_STAT(singles), PC5_DEFER_STAT(cancelled),
++                        PC5_DEFER_STAT(failed), PC5_DEFER_STAT(blocked), PC5_DEFER_STAT(breaks));
++#undef PC5_DEFER_STAT
++#endif
+ #undef PC5_U64
+         }
+     }
+@@ -350,6 +395,14 @@
+ 
+ void __wine_ps5_batch_begin(void)
+ {
++#ifdef PC5_DEFERRED_WRITE
++    /* Latch only an exchange that starts in recycling mode. An ordinary
++     * GPU spill can lend offsets in the middle of its own batch. */
++    if (fault_recycling && pc5_defer_ready && pc5_swap_fd >= 0) {
++        pc5_defer_begin();
++        return;
++    }
++#endif
+     /* A competing demand fault can use the original single-page path.
+      * It cannot stage into the immutable bank or flush the owner's data. */
+     if (pc5_batch.writing) return;
+@@ -369,6 +422,15 @@
+ 
+ int __wine_ps5_batch_end(void)
+ {
++#ifdef PC5_DEFERRED_WRITE
++    if (pc5_defer_session) {
++        if (pc5_defer_capture && !pc5_defer_capture->writing)
++            pc5_defer_capture->active = 0;
++        pc5_defer_capture = NULL;
++        pc5_defer_session = 0;
++        return 0;
++    }
++#endif
+     if (pc5_batch.writing) return 0;
+     int saved = errno;
+     pc5_batch.active = 0;
+@@ -381,6 +443,20 @@
+ static int pc5_disk_write(unsigned slot, const void *page)
+ {
+     pc5_invalidate_read(slot);
++#ifdef PC5_DEFERRED_WRITE
++    if (pc5_defer_capture) {
++        struct pc5_stage_bank *b = pc5_defer_capture;
++        unsigned i = slot - b->base;
++        if (i >= PC5_BATCH_PAGES || i != (unsigned)__builtin_popcountll(b->writing) ||
++            page != b->pages[i]) return -1;
++        pc5_defer_commit(b, i);
++        return 0;
++    }
++    if (pc5_defer_session) {
++        PRIVATE_TICK(pc5_defer_stats.singles);
++        return pc5_write_run(slot, page, 1);
++    }
++#endif
+     if (!pc5_batch.active) return pc5_write_run(slot, page, 1);
+     unsigned i = slot - pc5_batch.base;
+     if (i >= PC5_BATCH_PAGES || (pc5_batch.mask & (UINT64_C(1) << i))) return -1;
+@@ -527,11 +603,29 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_RECORD_BANKS)
+     pc5_prepare_records();
+ #endif
++#ifdef PC5_DEFERRED_WRITE
++    if (pc5_defer_session && !pc5_store.pending && kind == PC5_KIND_RW &&
++        (!pc5_defer_capture || !pc5_defer_room(pc5_defer_capture)))
++        pc5_defer_select();
++#endif
+     unsigned char *buf = pc5_store_begin((uintptr_t)addr, kind);
+-    if (!buf) return -1;
++    if (!buf) { errno = saved; return -1; }
+     const struct pc5_page_record *captured = pc5_record(pc5_store.pending);
+     unsigned slot = captured->first - 1;
+     pc5_invalidate_read(slot);
++#ifdef PC5_DEFERRED_WRITE
++    if (pc5_defer_capture) {
++        struct pc5_stage_bank *b = pc5_defer_capture;
++        if (!b->writing) b->base = slot;
++        unsigned i = slot - b->base;
++        if (i >= PC5_BATCH_PAGES || i != (unsigned)__builtin_popcountll(b->writing)) {
++            pc5_store_cancel((uintptr_t)addr);
++            errno = saved;
++            return -1;
++        }
++        buf = b->pages[i];
++    } else
++#endif
+     if (pc5_batch.active) {
+         /* Anchor at the first actual slot, including partial file tails.
+          * Never release the next page if flushing the old run failed. */
+@@ -586,6 +680,145 @@
+         pc5_window.high = pc5_window.valid = pc5_window.streak = 0;
+     }
+ }
++
++#ifdef PC5_DEFERRED_WRITE
++#define PC5_DEFER_ADD(field, n) __atomic_store_n(&pc5_defer_stats.field, \
++    __atomic_load_n(&pc5_defer_stats.field, __ATOMIC_RELAXED) + (n), __ATOMIC_RELAXED)
++
++/* A bank with active=1 is still ours, including its retired bits.
++ * A posted bank has active=0 and cannot be modified until retire. */
++static void pc5_defer_finish(struct pc5_stage_bank *b, int failed)
++{
++    uint64_t old = b->writing;
++    uint64_t holes = old & ~b->mask;
++    for (; holes; holes &= holes - 1)
++        pc5_disk_put(&pc5_store.disk, b->base + (unsigned)__builtin_ctzll(holes) + 1);
++    b->active = 0;
++    b->writing = 0;
++    if (failed) {
++        b->failed = !!b->mask;
++        PRIVATE_TICK(pc5_defer_stats.failed);
++        PRIVATE_TICK(private_errors);
++    } else b->mask = 0;
++    pc5_close_if_idle();
++}
++
++static void pc5_defer_empty(struct pc5_stage_bank *b)
++{
++    if (!b->active || b->mask || b < &pc5_banks[PC5_NORMAL_BANKS]) return;
++    PC5_DEFER_ADD(cancelled, __builtin_popcountll(b->writing));
++    pc5_defer_finish(b, 0);
++}
++
++static int pc5_defer_room(const struct pc5_stage_bank *b)
++{
++    if (!b->active || b->failed || b->writing == UINT64_MAX) return 0;
++    unsigned next = b->base + (unsigned)__builtin_popcountll(b->writing);
++    return next < PC5_STORE_DISK && (next == pc5_store.disk.high ||
++                                    pc5_disk_is_free(&pc5_store.disk, next));
++}
++
++static struct pc5_stage_bank *pc5_defer_oldest(void)
++{
++    unsigned first = PC5_STAGE_BANKS;
++    for (unsigned i = PC5_NORMAL_BANKS; i < PC5_STAGE_BANKS; ++i) {
++        if (!pc5_banks[i].active || !pc5_banks[i].writing) continue;
++        if (first == PC5_STAGE_BANKS || pc5_defer_stamp[i] < pc5_defer_stamp[first]) first = i;
++    }
++    return first < PC5_STAGE_BANKS ? &pc5_banks[first] : NULL;
++}
++
++static void pc5_defer_select(void)
++{
++    struct pc5_stage_bank *free_bank = NULL;
++    pc5_defer_capture = NULL;
++    for (unsigned i = PC5_NORMAL_BANKS; i < PC5_STAGE_BANKS; ++i) {
++        struct pc5_stage_bank *b = pc5_banks + i;
++        if (pc5_defer_room(b)) {
++            pc5_defer_capture = b;
++            return;
++        }
++        if (!free_bank && !b->writing && !b->failed && !b->mask) free_bank = b;
++    }
++    if (!free_bank) {
++        /* The pulse can be delayed indefinitely by a saturated VM.
++         * Flush one complete prefix, never wait on a pending native ID.
++         * The guest page that triggered this pass is still mapped. */
++        struct pc5_stage_bank *b = pc5_defer_oldest();
++        if (!b) {
++            PRIVATE_TICK(pc5_defer_stats.blocked);
++            return;
++        }
++        uint64_t start = pc5_io_stamp();
++        unsigned count = __builtin_popcountll(b->writing);
++        if (count < PC5_BATCH_PAGES) PRIVATE_TICK(pc5_defer_stats.breaks);
++        int failed = pc5_write_run(b->base, b->pages[0], count);
++        uint64_t end = pc5_io_stamp();
++        PRIVATE_TICK(pc5_defer_stats.flushes);
++        if (start && end >= start) {
++            PC5_DEFER_ADD(blocked_ns, end - start);
++            if (end - start > __atomic_load_n(&pc5_defer_stats.worst_ns, __ATOMIC_RELAXED))
++                __atomic_store_n(&pc5_defer_stats.worst_ns, end - start, __ATOMIC_RELAXED);
++        }
++        pc5_defer_finish(b, failed);
++        if (failed) return;
++        PC5_DEFER_ADD(flushed, count);
++        free_bank = b;
++    }
++    pc5_defer_capture = free_bank;
++    pc5_defer_stamp[free_bank - pc5_banks] = pc5_io_stamp();
++    free_bank->active = 1;
++}
++
++static void pc5_defer_begin(void)
++{
++    pc5_defer_session = 1;
++    pc5_defer_capture = NULL;
++}
++
++/* The caller owns the pulse gate and VM. Existing AIO completions have
++ * already been polled. Freeze the entire prefix while still holding VM.
++ * Any competing exchange has to take a different bank, even if every
++ * original address is discarded while the submit call is running. */
++int __wine_ps5_deferred_pump(void (*unlock)(void), void (*lock)(void));
++int __wine_ps5_deferred_pump(void (*unlock)(void), void (*lock)(void))
++{
++    if (!pc5_defer_ready || pc5_defer_session || !pc5_aio.enabled ||
++        pc5_aio.pending >= PC5_AIO_DEPTH || pc5_swap_fd < 0) return 0;
++    struct pc5_stage_bank *b = pc5_defer_oldest();
++    if (!b) return 0;
++    unsigned bank = b - pc5_banks, count = __builtin_popcountll(b->writing);
++    int saved = errno;
++    if (count < 8 && pc5_defer_room(b)) {
++        uint64_t now = pc5_io_stamp(), then = pc5_defer_stamp[bank];
++        if (then && now >= then && now - then < UINT64_C(16000000)) {
++            errno = saved;
++            return 0;
++        }
++    }
++    for (unsigned j = 0; j < PC5_AIO_DEPTH; ++j) {
++        struct pc5_aio_job *job = pc5_aio.jobs + j;
++        if (job->pending) continue;
++        int fd = pc5_swap_fd;
++        off_t offset = (off_t)b->base * PC5_CODEC_BYTES;
++        b->active = 0;
++        unlock();
++        int queued = pc5_aio_post(job, bank, fd, offset, (size_t)count * PC5_CODEC_BYTES);
++        lock();
++        if (queued) {
++            ++pc5_aio.submitted;
++            PRIVATE_TICK(pc5_defer_stats.submitted);
++            PC5_DEFER_ADD(posted, count);
++        } else pc5_defer_finish(b, 1);
++        pc5_defer_ready = !!pc5_aio.enabled;
++        errno = saved;
++        return queued;
++    }
++    errno = saved;
++    return 0;
++}
++#undef PC5_DEFER_ADD
++#endif
+ 
+ #ifdef PC5_PARALLEL_READ
+ /* An obsolete read can outlive the original address, record, and view.
+@@ -810,6 +1043,9 @@
+             if (bank->writing) {
+                 /* Slots removed from the VM are quarantined until delete. */
+                 pc5_store_unlink(pc5_store_find(addr));
++#ifdef PC5_DEFERRED_WRITE
++                pc5_defer_empty(bank);
++#endif
+                 return;
+             }
+             if (!bank->mask) bank->failed = 0;
+@@ -869,6 +1105,12 @@
+ #ifdef PC5_SWAP_ASYNC
+     unsigned spare = PC5_STAGE_BANKS;
+     struct pc5_aio_job *job = NULL;
++#ifdef PC5_DEFERRED_WRITE
++    /* A GPU recovery can monopolize the pulse gate. Lend at most one
++     * idle request to a sealed CPU bank while this buffer is pinned. */
++    if (!pc5_aio.pending && pc5_defer_ready)
++        __wine_ps5_deferred_pump(unlock, lock);
++#endif
+     if (count >= 2 && pc5_aio.enabled && pc5_aio.pending < PC5_AIO_DEPTH) {
+         spare = pc5_spare_bank();
+         for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -49,7 +49,7 @@
+  * VM, so it uses a fixed non-capture bank without inspecting VM state. */
+ static unsigned pc5_spare_bank(void)
+ {
+-    for (unsigned i = 0; i < PC5_STAGE_BANKS; ++i) {
++    for (unsigned i = 0; i < PC5_NORMAL_BANKS; ++i) {
+         const struct pc5_stage_bank *bank = &pc5_banks[i];
+         if (i != pc5_stage && !bank->writing && !bank->mask && !bank->failed && !bank->active)
+             return i;
+@@ -258,6 +258,9 @@
+ {
+     int saved = errno;
+     pc5_aio_reap();
++#ifdef PC5_DEFERRED_WRITE
++    pc5_defer_ready = !!pc5_aio.enabled;
++#endif
+     errno = saved;
+     return pc5_aio.pending;
+ }
+@@ -269,6 +272,9 @@
+     int saved = errno;
+     pc5_aio.enabled = 0;
+     pc5_aio.disabled = 1;
++#ifdef PC5_DEFERRED_WRITE
++    pc5_defer_ready = 0;
++#endif
+ #ifdef PC5_PARALLEL_READ
+     pc5_lane_stop = 1;
+ #endif
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -190,12 +190,21 @@
+     /* An isolated exchange takes the most recent hole. A burst uses
+      * the existing run index even for its first page. Only the first
+      * disk slot changes, never a page's physical owner. */
++#ifdef PC5_DEFERRED_WRITE
++    int deferred = pc5_defer_capture != NULL;
++    const struct pc5_stage_bank *dest = deferred ? pc5_defer_capture : &pc5_batch;
++    if (deferred || (dest->active && (fault_recycling != 1 || dest->mask))) {
++        uint64_t mask = deferred ? dest->writing : dest->mask;
++        unsigned base = dest->base;
++#else
+     if (pc5_batch.active && (fault_recycling != 1 || pc5_batch.mask)) {
+         uint64_t mask = pc5_batch.mask;
++        unsigned base = pc5_batch.base;
++#endif
+         if (mask && mask != UINT64_MAX) {
+             /* Prefer an interior slot freed while staging. Otherwise
+              * keep extending the run across arbitrary group boundaries. */
+-            unsigned gap = pc5_batch.base + __builtin_ctzll(~mask);
++            unsigned gap = base + __builtin_ctzll(~mask);
+             if (pc5_disk_is_free(list, gap)) {
+                 group = gap >> 5;
+                 bit = UINT32_C(1) << (gap & 31);
+diff --git a/wine/patches/1272-pc5-deferred-fault-write.patch b/wine/patches/1272-pc5-deferred-fault-write.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1272-pc5-deferred-fault-write.patch
+@@ -0,0 +1,22 @@
++Subject: [PATCH] ntdll: let the idle callback submit exchanged pages outside VM
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4730,6 +4730,16 @@
++     __atomic_store_n( &ps5_deadline_ns, start + 16000000, __ATOMIC_RELAXED );
++ #ifdef __PROSPERO__
++     __wine_ps5_swap_poll();
+++    {
+++        extern int __wine_ps5_deferred_pump( void (*unlock)(void), void (*lock)(void) );
+++        /* No VM pointer is live at this point. A reader may discard a
+++         * page during submission. Its file slot stays owned by the bank. */
+++        ps5_pulse_io = 1;
+++        __wine_ps5_deferred_pump( ps5_idle_unlock, ps5_idle_lock );
+++        ps5_pulse_io = 0;
+++        if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || ps5_walking || ps5_foreground)
+++            goto unlock;
+++    }
++ #endif
++     /* Keep snapshots available in Release even when no pages need eviction. */
++     if (start >= thread_report_at)

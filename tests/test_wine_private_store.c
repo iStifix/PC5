@@ -186,6 +186,17 @@ static void check_destination(void *contents)
 {
     assert(!((uintptr_t)contents % LEN));
     assert(pc5_store.pending && pc5_store.records[pc5_store.pending - 1].length == PC5_STORE_BUSY);
+#ifdef PC5_DEFERRED_WRITE
+    if (pc5_defer_capture) {
+        unsigned slot = pc5_store.records[pc5_store.pending - 1].first - 1;
+        unsigned i = slot - pc5_defer_capture->base;
+        assert(!pc5_batch.active && i < PC5_BATCH_PAGES);
+        assert(!(pc5_defer_capture->mask & (UINT64_C(1) << i)));
+        assert(contents == pc5_defer_capture->pages[i]);
+        ++staged;
+        return;
+    }
+#endif
     if (!pc5_batch.active) {
         assert(contents == pc5_store.capture);
         return;

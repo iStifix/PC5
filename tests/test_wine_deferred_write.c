@@ -1,0 +1,329 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Real unlinked swap file. The AIO fixture borrows the actual submitted
+ * buffer and performs the write only after the test unpauses completion. */
+#define PC5_TEST_DEFERRED_WRITE 1
+#define PC5_DEFERRED_SUITE 1
+#include "test_wine_swap_aio.c"
+
+static void deferred_unlock(void) { assert(!unlocked); unlocked = 1; }
+static void deferred_lock(void) { assert(unlocked); unlocked = 0; }
+
+static int pump(void)
+{
+    int rc = __wine_ps5_deferred_pump(deferred_unlock, deferred_lock);
+    assert(!unlocked);
+    return rc;
+}
+
+static void begin_test(void)
+{
+    initialize(1);
+    submit_run(3, 1); /* First raw write opens the private file. */
+    assert(pc5_swap_fd >= 0 && !pc5_aio.pending);
+    pc5_defer_ready = 1;
+}
+
+static void exchange_pages(unsigned first, unsigned count, int mode)
+{
+    assert(!fault_recycling && (mode == 1 || mode == 2));
+    fault_recycling = mode;
+    __wine_ps5_batch_begin();
+    for (unsigned i = first; i < first + count; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_end());
+    fault_recycling = 0;
+    assert(!pc5_defer_capture && !pc5_store.pending);
+}
+
+static unsigned slot_of(unsigned i)
+{
+    uint32_t *link = pc5_store_find(address[i]);
+    assert(link && *link && pc5_record(*link)->length == LEN);
+    return pc5_record(*link)->first - 1;
+}
+
+static void discard(unsigned i)
+{
+    assert(closed[i] && !__wine_ps5_drop_rw((void *)address[i]));
+    closed[i] = 0;
+}
+
+static void finish_test(void)
+{
+    for (unsigned i = 0; i < N; ++i) if (closed[i]) load_rw(i);
+    assert(!pc5_aio.pending && !pc5_store.pending && !pc5_store.disk.used);
+    check_counts(0, 0);
+    empty();
+}
+
+static void no_pulse(void)
+{
+    enum { TOTAL = 3000, LIVE = 144 };
+    begin_test();
+    paused = 3;
+    submit_run(4, 2);
+    submit_run(6, 2);
+    assert(pc5_aio.pending == 2);
+    unsigned before = write_calls, before_polls = polls, captures = staged;
+    uint64_t bytes = private_write_bytes;
+    uint64_t flushed = pc5_defer_stats.flushed, singles = pc5_defer_stats.singles;
+    /* More live pages than fit in the two banks. Restore every earlier
+     * generation before reusing its address and changing the pattern. */
+    for (unsigned n = 0; n < TOTAL; ++n) {
+        unsigned i = 8 + n % LIVE;
+        if (n >= LIVE) load_rw(i);
+        source[i][21] ^= 0x65;
+        source[i][LEN - 1] = (unsigned char)(n / LIVE);
+        exchange_pages(i, 1, 1);
+        assert(pc5_aio.pending == 2 && polls == before_polls);
+    }
+    unsigned calls = write_calls - before;
+    uint64_t pages = (private_write_bytes - bytes) / LEN;
+    assert(staged - captures == TOTAL);
+    assert(pages >= TOTAL - 2 * 64 && pages <= TOTAL && calls && calls <= TOTAL / 32);
+    assert(pages <= (uint64_t)calls * 64);
+    assert(pc5_defer_stats.flushed == flushed + pages && pc5_defer_stats.singles == singles);
+    assert(!pc5_aio.completed && !pc5_aio.fallbacks);
+    paused = 0;
+    assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 2);
+    finish_test();
+    printf("Deferred write: %u x 16 KiB, two busy AIO IDs, no pulse, %u synchronous writes for %llu pages\n",
+           TOTAL, calls, (unsigned long long)pages);
+}
+
+static void visibility_and_reuse(void)
+{
+    begin_test();
+    unsigned before = write_calls, reads = read_calls;
+    for (unsigned i = 4; i < 68; i += 8) exchange_pages(i, 8, 2);
+    assert(write_calls == before && !pc5_aio.pending);
+    check_counts(64, 0);
+    unsigned old = slot_of(9);
+    deny_read = 1;
+    load_rw(6);
+    discard(9);
+    assert(!pc5_disk_is_free(&pc5_store.disk, old));
+    check_counts(62, 2);
+    source[9][17] ^= 0x3d;
+    save_rw(9); /* An ordinary direct save must not consume the old slot. */
+    assert(slot_of(9) != old && !pc5_disk_is_free(&pc5_store.disk, old));
+    assert(write_calls == before + 1);
+    paused = 1;
+    assert(pump() == 1 && pc5_aio.pending == 1 && requests[0]->nbyte == 64 * LEN);
+    assert(flight(0) == &pc5_banks[3] || flight(0) == &pc5_banks[4]);
+    assert(flight(0)->writing == UINT64_MAX);
+    pthread_mutex_t vm = PTHREAD_MUTEX_INITIALIZER;
+    assert(!pthread_mutex_lock(&vm));
+    assert(!__wine_ps5_fault_read((void *)address[5], &vm));
+    load_rw(5);
+    assert(!pthread_mutex_unlock(&vm));
+    assert(!pthread_mutex_destroy(&vm));
+    assert(read_calls == reads && write_calls == before + 1);
+    check_counts(61, 3);
+    deny_read = 0;
+    paused = 0;
+    failed_delete = 1;
+    assert(__wine_ps5_swap_poll() == 1 && !pc5_disk_is_free(&pc5_store.disk, old));
+    failed_delete = 0;
+    assert(!__wine_ps5_swap_poll() && pc5_disk_is_free(&pc5_store.disk, old));
+    assert(pc5_aio.completed == 1 && pc5_aio.retired == 3);
+    check_counts(0, 0);
+    finish_test();
+}
+
+static void failed_completion(int abort_request)
+{
+    begin_test();
+    for (unsigned i = 4; i < 68; ++i) exchange_pages(i, 1, 1);
+    assert(pump() == 1);
+    discard(10);
+    aborted = abort_request;
+    partial = !abort_request;
+    assert(!__wine_ps5_swap_poll() && pc5_aio.disabled && !pc5_aio.completed);
+    assert(flight(0)->failed && !flight(0)->writing && pc5_aio.retired == 1);
+    check_counts(63, 0);
+    partial = aborted = 0;
+    /* Even the successfully written prefix still belongs to this bank. */
+    deny_read = 1;
+    for (unsigned i = 4; i < 68; ++i) if (closed[i]) load_rw(i);
+    deny_read = 0;
+    finish_test();
+}
+
+static void small_batches(void)
+{
+    begin_test();
+    unsigned before = write_calls;
+    /* An aborted capture retains the original mapping and cannot add a
+     * bit to the published prefix. The next capture can use its slot. */
+    fail_spill = 4;
+    fault_recycling = 1;
+    __wine_ps5_batch_begin();
+    assert(__wine_ps5_save_rw((void *)address[4]) == -1 && !closed[4]);
+    assert(!__wine_ps5_batch_end());
+    fault_recycling = 0;
+    fail_spill = -1;
+    check_counts(0, 0);
+    exchange_pages(4, 8, 2);
+    assert(pump() == 1 && requests[0]->nbyte == 8 * LEN);
+    assert(!__wine_ps5_swap_poll());
+    exchange_pages(12, 1, 1);
+    usleep(25000);
+    assert(pump() == 1 && requests[0]->nbyte == LEN);
+    assert(!__wine_ps5_swap_poll());
+    assert(write_calls == before && pc5_aio.completed == 2 && pc5_aio.bytes == 9 * LEN);
+    finish_test();
+}
+
+static void failed_flush(int hard_error)
+{
+    begin_test();
+    for (unsigned i = 4; i < 132; ++i) exchange_pages(i, 1, 1);
+    check_counts(128, 0);
+    unsigned before = write_calls;
+    fail_write = hard_error;
+    if (!hard_error) short_call = write_calls + 1;
+    fault_recycling = 1;
+    __wine_ps5_batch_begin();
+    int saved = __wine_ps5_save_rw((void *)address[132]);
+    int status = __wine_ps5_batch_end();
+    fault_recycling = fail_write = short_call = 0;
+    assert(!saved && !status && closed[132] && write_calls == before + 2);
+    assert(!!pc5_store.pending == hard_error);
+    assert(pc5_banks[3].failed || pc5_banks[4].failed);
+    deny_read = 1;
+    for (unsigned i = 4; i < 132; ++i) load_rw(i);
+    deny_read = 0;
+    finish_test();
+}
+
+static void failed_submit(void)
+{
+    begin_test();
+    unsigned before = write_calls;
+    exchange_pages(4, 8, 2);
+    discard(6);
+    check_counts(7, 1);
+    refused = 1;
+    assert(!pump());
+    refused = 0;
+    assert(pc5_aio.disabled && !pc5_aio.pending && !pc5_aio.submitted && write_calls == before);
+    assert(pc5_banks[3].failed && !pc5_banks[3].writing);
+    check_counts(7, 0);
+    deny_read = 1;
+    for (unsigned i = 4; i < 12; ++i) if (closed[i]) load_rw(i);
+    deny_read = 0;
+    finish_test();
+}
+
+static void discard_during_submit(void)
+{
+    deferred_unlock();
+    for (unsigned i = 4; i < 12; ++i) discard(i);
+    load_rw(3);
+    /* All original addresses have gone away. The kernel can still use
+     * the descriptor and the entire submitted range until deletion. */
+    assert(!pc5_store_active() && pc5_swap_fd >= 0 && pc5_store.disk.used == 8);
+    check_counts(0, 8);
+    assert(!pc5_banks[3].active && !pc5_banks[3].mask && pc5_banks[3].writing == 255);
+}
+
+static void retire_empty_bank(int fail)
+{
+    begin_test();
+    exchange_pages(4, 8, 2);
+    refused = fail;
+    int posted = __wine_ps5_deferred_pump(discard_during_submit, deferred_lock);
+    refused = 0;
+    assert(!unlocked && posted == !fail);
+    if (!fail) {
+        assert(pc5_aio.pending == 1 && pc5_swap_fd >= 0);
+        failed_delete = 2;
+        assert(__wine_ps5_swap_poll() == 1 && pc5_swap_fd >= 0 && pc5_store.disk.used == 8);
+        failed_delete = 0;
+        assert(!__wine_ps5_swap_poll() && pc5_aio.retired == 8 && pc5_aio.completed == 1);
+    } else assert(pc5_aio.disabled && !pc5_aio.pending);
+    finish_test();
+}
+
+static void gpu_pumps_deferred(void)
+{
+    begin_test();
+    unsigned stage = pc5_stage, before = write_calls;
+    exchange_pages(4, 8, 2);
+    paused = 3;
+    submit_run(12, 8);
+    assert(pc5_aio.pending == 2 && pc5_aio.jobs[0].bank == 3 && pc5_aio.jobs[1].bank == stage);
+    assert(!pump() && write_calls == before);
+    check_counts(16, 0);
+    paused = 1;
+    assert(__wine_ps5_swap_poll() == 1 && !flight(1)->writing && flight(0)->writing);
+    deny_read = 1;
+    load_rw(4);
+    deny_read = paused = 0;
+    assert(!__wine_ps5_swap_poll() && pc5_aio.retired == 1 && pc5_aio.bytes == 16 * LEN);
+    finish_test();
+}
+
+static void nested_exchange_unlock(void)
+{
+    assert(pc5_batch.writing == 0xff && !unlocked);
+    unlocked = 1;
+    /* A mandatory exchange arriving during the regular submit must use
+     * independent storage. The GPU writer still owns all eight slots. */
+    void *original = pc5_batch.pages[0];
+    exchange_pages(20, 1, 1);
+    assert(original == pc5_batch.pages[0] && pc5_batch.writing == 0xff);
+}
+
+static void gpu_lending(void)
+{
+    begin_test();
+    unsigned before = write_calls, stage = pc5_stage;
+    __wine_ps5_batch_begin();
+    save_rw(4);
+    /* Lending physical offsets in the middle of a GPU batch changes
+     * recycling, but must never change the batch's destination. */
+    fault_recycling = 1;
+    for (unsigned i = 5; i < 10; ++i) save_rw(i);
+    fault_recycling = 0;
+    save_rw(10); save_rw(11);
+    assert(!pc5_defer_capture && pc5_batch.mask == 0xff);
+    assert(!__wine_ps5_batch_gpu(nested_exchange_unlock, enter_vm));
+    assert(!unlocked && pc5_aio.pending == 1 && pc5_aio.jobs[0].bank == stage);
+    assert(requests[0]->nbyte == 8 * LEN && write_calls == before);
+    check_counts(9, 0);
+    assert(!__wine_ps5_swap_poll());
+    deny_read = 1;
+    load_rw(20);
+    deny_read = 0;
+    finish_test();
+}
+
+int main(void)
+{
+    char directory[] = "/tmp/pc5-deferred-XXXXXX";
+    assert(mkdtemp(directory));
+    assert(snprintf(name, sizeof(name), "%s/pages", directory) > 0);
+    for (unsigned i = 0; i < N; ++i) {
+        address[i] = UINT64_C(0x230000000) + i * LEN;
+        for (unsigned j = 0; j < LEN; ++j) source[i][j] = (unsigned char)(j * 29 + i);
+    }
+    alarm(30);
+    no_pulse();
+    visibility_and_reuse();
+    small_batches();
+    failed_completion(0);
+    failed_completion(1);
+    failed_flush(0);
+    failed_flush(1);
+    failed_submit();
+    retire_empty_bank(0);
+    retire_empty_bank(1);
+    gpu_pumps_deferred();
+    gpu_lending();
+    alarm(0);
+    assert(submits == deletes && !duplicate_copies);
+    assert(!rmdir(directory));
+    puts("Deferred write: visibility, reuse, short and failed writes, GPU lending and nested fault passed");
+    return 0;
+}
