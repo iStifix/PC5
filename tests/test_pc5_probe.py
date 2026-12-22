@@ -601,6 +601,21 @@ class Probe(unittest.TestCase):
         self.assertEqual(fail["last"]["batch_map"]["rc"], -12)
         self.assertEqual(fail["last"]["batch_map"]["held_kib"], 128)
 
+    def test_separate_batch_probe_sizes_and_observed_calls(self):
+        r = summarize("radv/ps5: batch_probe unit=16384 count=16 processed=16 rc=0 stage=0 held=0 enabled=1",
+                      "radv/ps5: batch_probe unit=65536 count=16 processed=1 rc=-3 stage=3 held=0 enabled=0",
+                      "radv/ps5: batch_tail bytes=33554432 calls=5 mapped=75 fallback=1 misplaced=1 held=0 ns=341 blocks=130",
+                      "radv/ps5: batch_tail bytes=134217728 calls=6 mapped=81 fallback=0 misplaced=0 held=0 ns=412 blocks=97",
+                      "radv/ps5: batch_tail bytes=16384 calls=1 mapped=17 fallback=0 misplaced=0 held=0 ns=4 blocks=20",
+                      "radv/ps5: heap_relief peer=29 exact=5 split=2 parts=5 aborted=0 lost=0 batch_calls=2 "
+                      "batch_ok=1 batch_parts=2 batch_refused=1 batch_quarantine=0")
+        self.assertEqual(r["last"]["batch_probe_16384"]["enabled"], 1)
+        self.assertEqual(r["last"]["batch_probe_65536"]["rc"], -3)
+        self.assertNotIn("batch_probe_32768", r["last"])
+        self.assertEqual((r["batch_samples"], r["sampled_batch_calls"], r["sampled_batch_mapped"]), (2, 11, 156))
+        self.assertEqual(r["last"]["heap_relief"]["batch_parts"], 2)
+        self.assertEqual(r["last"]["batch_tail"]["bytes"], 134217728)
+
     def test_paging_pressure_samples(self):
         report = summarize(
             "wine-ps5: UMA skip bytes=8912896 reason=4",
