@@ -598,6 +598,7 @@ radv_cache_revision() {
                 3a5d5c4998d42927bb9f77334d86f3a30236c34d90fbe4c130476ba883ee32f5) ;; # 0106, private sub-granule backing
                 15e09c5a442526f432364d074225fd7e75c01b9073c7039ea47ba7739e412512) ;; # 0107, ownership counters
                 c9b508f70109cb0c6d504957274aed8bd45b69a6451b6ed0effbfa786333e06b) ;; # 0108, upload page lifetime
+                3b320c5ca313677c5dc6a8dba4c3ecfd402a61a487d468a25b7f0f4ba9fa4769) ;; # 0109, private split recovery target
                 *) continue ;;
             esac
         fi

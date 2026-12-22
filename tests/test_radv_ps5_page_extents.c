@@ -145,7 +145,7 @@ static int64_t physical(unsigned index)
     /* Every extent starts between 2 MiB boundaries. The end cannot
      * extend to the next boundary except for the single-span case. */
     if (large_prefix && !index) return 2 * MiB;
-    if (requested_mib == 1 || requested_mib == 8 || requested_mib == 16)
+    if (requested_mib == 1 || requested_mib == 2 || requested_mib == 8 || requested_mib == 16)
         return 2 * MiB + PS5_KERNEL_DIRECT_ALIGNMENT + 16 * MiB * index + (index >= aligned ? PAGE : 0);
     if (index == 0) return 2 * MiB;
     return 32 * MiB + index * 4 * PAGE + (index >= aligned ? PAGE : 0);
@@ -153,6 +153,7 @@ static int64_t physical(unsigned index)
 static size_t length(unsigned index)
 {
     if (large_prefix) return (index ? first_pages_r89 - 128 : 128) * PAGE;
+    if (requested_mib == 2) return index < 2 ? MiB : PAGE;
     if (requested_mib == 1 || requested_mib == 8) return (index ? 1 : first_pages_r89) * PAGE;
     if (requested_mib == 16) return (index < 23 ? 26 : index < 32 ? 25 : 1) * PAGE;
     return (index < first_pages - aligned ? 2 : 1) * PAGE;
@@ -178,7 +179,8 @@ static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t ali
             return 0;
         }
     }
-    if ((requested_mib == 8 || requested_mib == 16) && alignment == 2 * MiB) return NO_MEMORY;
+    if ((requested_mib == 2 || requested_mib == 8 || requested_mib == 16) && alignment == 2 * MiB)
+        return NO_MEMORY;
     if (alignment == 2 * MiB && (!count ? forced : 1)) return NO_MEMORY;
     if (count >= aligned && alignment > PAGE) return NO_MEMORY;
     for (unsigned i = count; i < aligned + extra_pages; ++i) {
@@ -206,7 +208,7 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes, s
             return TRY_AGAIN;
         }
         if (!count) first_alignment = alignment;
-    } else if (requested_mib == 1 || requested_mib == 8 || requested_mib == 16) {
+    } else if (requested_mib == 1 || requested_mib == 2 || requested_mib == 8 || requested_mib == 16) {
         if (alignment == 2 * MiB && (!large_prefix || count)) return NO_MEMORY;
         if (alignment == PS5_KERNEL_DIRECT_ALIGNMENT && count == reject_after && reject_status) {
             ++short_attempts;
@@ -733,8 +735,40 @@ static void test_r103(void)
     puts("RADV R103 private sub-granule placement, 999424-byte extent, CPU reserve and exact cleanup passed");
 }
 
+/* R106 mapped two runs for the whole 2 MiB image, then failed stage 6.
+ * Model the two physical runs as equal and move just the last free page
+ * across the reserve threshold. Both placements must unwind exactly. */
+static void test_r106(void)
+{
+    const unsigned flags[] = {0x644, 0x643};
+    for (unsigned i = 0; i < sizeof(flags)/sizeof(*flags); ++i) {
+        for (unsigned spare = 31; spare <= 32; ++spare) {
+            struct radv_ps5_memory mem = {0};
+            const bool allow = radv_ps5_private_page_layout(flags[i]);
+            requested_mib = 2;
+            aligned = 2;
+            extra_pages = spare;
+            count = released = unmapped = queries = page_calls = gaps = flex_calls = flex_queries = 0;
+            mapped = 0;
+            flex_free = 96 * MiB;
+            assert(allow && radv_ps5_memory_alloc_split(2 * MiB, 2 * MiB, allow, false, &mem) == (spare == 32));
+            assert(count == 2 && mapped == 2 * MiB && !flex_calls && !radv_ps5_flex_bytes);
+            if (spare == 32) {
+                assert(mem.bytes == mapped && mem.block_count == 2 && mem.granules == 1);
+                assert(mem.blocks[0].end == MiB && mem.blocks[1].end == mapped);
+                assert(radv_ps5_blocks_give(mem.cpu, mem.blocks, mem.block_count));
+                radv_ps5_granules_give(&radv_ps5_region, mem.granule, mem.granules);
+                free(mem.blocks);
+            } else assert(!mem.cpu && !mem.blocks && !mem.block_count);
+            assert(!va_busy && !flex_va && released == 2 && unmapped == 2);
+        }
+    }
+    puts("RADV R106 2 MiB image in two runs passed stage 6 rejection at 31 pages and acceptance at 32");
+}
+
 int main(void)
 {
+    test_r106();
     test_r103();
     test_flex_plan();
     test_r102();

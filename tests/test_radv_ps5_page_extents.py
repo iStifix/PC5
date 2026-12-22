@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise private layout admission and fragmented allocations through R103."""
+"""Exercise private layout admission and fragmented allocations through R106."""
 import os
 from pathlib import Path
 import shlex
@@ -32,6 +32,12 @@ def main():
         result = subprocess.run([folder / "test"], stderr=subprocess.PIPE, text=True, timeout=15)
         if result.returncode:
             sys.exit(result.stderr or f"page extent test exited with {result.returncode}")
+        image = [line for line in result.stderr.splitlines() if "page_tail bytes=2097152 blocks=2 " in line]
+        for failed in (0, 1):
+            assert sum(f"reserve_failed={failed} failed={failed} rc=0 " in line and
+                       "direct=2097152 flex=0 reserve_need=524288" in line for line in image) == 2
+        assert sum("split refused bytes=2097152 direct=2097152 blocks=2 map_failed=0 " in line and
+                   "stage=6 " in line for line in result.stderr.splitlines()) == 2
         small = [line for line in result.stderr.splitlines() if "page_tail bytes=1048576 " in line]
         assert sum("blocks=4 page_level=1" in line and "reserve_failed=0 failed=0" in line and
                    "first_align=65536" in line and "direct=1048576 flex=0 reserve_need=524288" in line

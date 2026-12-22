@@ -1,0 +1,30 @@
+Subject: [PATCH] radv/ps5: include mandatory split headroom in private retry targets
+
+Two direct runs could back a 2 MiB image, then placement failed the
+32-page reserve check. Always include that reserve for eligible private
+retries, even if flexible memory cannot cover it. Keep the original
+allocation size, placement checks and all exclusion rules.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -76,11 +76,14 @@
+    const uint64_t page = RADV_PS5_PAGE_BYTES;
+    const uint64_t reserve = 32 * page;
+    const uint64_t fit = radv_ps5_flex_capacity();
+-   if (fit <= reserve || fit > (UINT64_C(128) << 20) || (fit & (page - 1)))
+-      return 0;
+    const uint64_t rounded = (info->allocationSize + page - 1) & ~(page - 1);
+-   const uint64_t need = (fit >= rounded ? 0 : rounded - fit) + reserve;
+-   return need < info->allocationSize ? need : 0;
++   /* A zero or unusable flexible sample earns no credit. A split still
++    * needs the CPU reserve after placing the last page. Report this
++    * requirement even when it exceeds the logical allocation size.
++    * Actual mapping revalidates both the quota and shared headroom. */
++   if (fit > (UINT64_C(128) << 20) || (fit & (page - 1)))
++      return rounded + reserve;
++   return (fit >= rounded ? 0 : rounded - fit) + reserve;
+ }
+ #endif
+ 

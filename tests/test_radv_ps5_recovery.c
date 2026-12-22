@@ -64,7 +64,8 @@ static void check(uint64_t expected, unsigned samples)
     const VkMemoryAllocateInfo original = request;
     uint64_t target = radv_ps5_recovery_target((VkDevice)(void *)&device, &request);
     assert(target == expected && credits == before + samples && !radv_ps5_flex_lock);
-    assert(!target || (target >= RESERVE && target < request.allocationSize && !(target % PAGE)));
+    assert(!target || (target >= RESERVE && !(target % PAGE) &&
+                       target <= ((request.allocationSize + PAGE - 1) / PAGE) * PAGE + RESERVE));
     assert(original.allocationSize == request.allocationSize && original.memoryTypeIndex == request.memoryTypeIndex &&
            original.sType == request.sType && original.pNext == request.pNext);
 }
@@ -148,6 +149,43 @@ static void extensions(void)
     request.pNext = NULL;
 }
 
+static void r106_image(void)
+{
+    /* After a 2 MiB allocation in two runs, R106 failed the remaining
+     * 32-page test. Exercise the physical type behind both 0x644 and
+     * 0x643, without modifying either the image or the Vulkan size. */
+    VkMemoryDedicatedAllocateInfo image = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = (VkImage)(uintptr_t)1,
+    };
+    VkMemoryAllocateFlagsInfo flags = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &image,
+        .flags = VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT,
+    };
+    const unsigned requests[] = {0x644, 0x643};
+    request.allocationSize = 2097152;
+    request.pNext = &flags;
+    for (unsigned i = 0; i < sizeof(requests)/sizeof(requests[0]); ++i) {
+        const uint32_t base = requests[i] & ~(RADEON_FLAG_NO_INTERPROCESS_SHARING |
+                                              RADEON_FLAG_PREFER_LOCAL_BO | RADEON_FLAG_ZERO_VRAM);
+        device.physical.memory_flags[3] = base;
+        available = 96 * MIB;
+        check(2621440, 1);
+        available += PAGE;
+        check(2621440 - PAGE, 1);
+        available = 96 * MIB + RESERVE - PAGE;
+        check(2097152 + PAGE, 1);
+        available += PAGE;
+        check(2097152, 1);
+        available += PAGE;
+        check(2097152 - PAGE, 1);
+        available = 98 * MIB;
+        check(RESERVE, 1);
+        assert(image.image == (VkImage)(uintptr_t)1 && flags.pNext == &image);
+    }
+    request.pNext = NULL;
+    request.allocationSize = 8 * MIB;
+}
+
 static void capacities(void)
 {
     const VkDeviceSize bad[] = {0, 1, PAGE, 2 * MIB - 1, 128 * MIB + 1, UINT64_MAX};
@@ -170,23 +208,23 @@ static void capacities(void)
     check(1015808 + RESERVE, 1);
     unsigned before = queries;
     radv_ps5_flex_bytes = 128 * MIB;
-    check(0, 1);
+    check(8 * MIB + RESERVE, 1);
     radv_ps5_flex_bytes = UINT64_MAX;
-    check(0, 1);
+    check(8 * MIB + RESERVE, 1);
     assert(queries == before);
     radv_ps5_flex_bytes = 0;
     result = (int32_t)0x8002000c;
-    check(0, 1);
+    check(8 * MIB + RESERVE, 1);
     result = 0;
     available = SIZE_MAX;
-    check(0, 1);
+    check(8 * MIB + RESERVE, 1);
     available = 96 * MIB + RESERVE;
-    check(0, 1);
+    check(8 * MIB, 1);
     inject = true;
-    const uint64_t malformed[] = {0, PAGE, RESERVE, RESERVE + 1, 8 * MIB - 1, 128 * MIB + PAGE, UINT64_MAX};
+    const uint64_t malformed[] = {RESERVE + 1, 8 * MIB - 1, 128 * MIB + PAGE, UINT64_MAX};
     for (unsigned i = 0; i < sizeof(malformed)/sizeof(*malformed); ++i) {
         corrupt = malformed[i];
-        check(0, 1);
+        check(8 * MIB + RESERVE, 1);
     }
     inject = false;
     /* Sweep unaligned requests and both boundaries. Derive the target
@@ -198,7 +236,7 @@ static void capacities(void)
         for (uint64_t n = 0; n <= 8192; ++n) {
             available = 96 * MIB + n * PAGE + PAGE - 1;
             uint64_t direct = n >= pages ? 0 : pages - n;
-            check(n <= 32 ? 0 : (direct + 32) * PAGE, 1);
+            check((direct + 32) * PAGE, 1);
         }
     }
 }
@@ -207,7 +245,8 @@ int main(void)
 {
     eligibility();
     extensions();
+    r106_image();
     capacities();
-    puts("RADV private mixed retry passed R101, direct-only, imports, chain bounds, page rounding and both reserves");
+    puts("RADV private retry passed R106 image headroom, R101 mixed, direct-only, imports, chain bounds and rounding");
     return 0;
 }
