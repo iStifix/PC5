@@ -6,14 +6,30 @@
 #include "test_wine_private_store.c"
 #undef main
 
-static struct pc5_aio_request *request;
+static struct pc5_aio_request *requests[2];
 static unsigned submits, deletes, polls, unlocked;
 static int paused, refused, bad_id, failed_poll, failed_delete, failed_result;
-static int aborted, partial, corrupt, terminal, restore_on_post;
+static int aborted, partial, corrupt, terminal[2], restore_on_post;
+
+static struct pc5_stage_bank *flight(unsigned i)
+{
+    assert(i < PC5_AIO_DEPTH);
+    return &pc5_banks[pc5_aio.jobs[i].bank];
+}
+
+static void check_counts(unsigned live, unsigned retired)
+{
+    unsigned staged_pages, pinned;
+    pc5_stage_counts(&staged_pages, &pinned);
+    assert(staged_pages == live && pinned == retired);
+    assert(pc5_store.disk.used == pc5_store_active() + pinned);
+    assert(pc5_aio.pending == pc5_aio.jobs[0].pending + pc5_aio.jobs[1].pending);
+}
 
 int sceKernelAioSubmitWriteCommands(struct pc5_aio_request *q, int n, int prio, int *id)
 {
-    assert(n == 1 && prio == 2 && !request && q->result && *id == -1);
+    unsigned i = !!requests[0];
+    assert(n == 1 && prio == 2 && !requests[i] && q->result && *id == -1);
     assert(q->nbyte >= 2 * LEN && q->nbyte <= 64 * LEN && !(q->nbyte % LEN));
     assert(q->offset >= 0 && q->offset + q->nbyte <= (uint64_t)DISK_SLOTS * LEN);
     assert(!((uintptr_t)q->buf % LEN) && !(q->offset % LEN));
@@ -21,24 +37,32 @@ int sceKernelAioSubmitWriteCommands(struct pc5_aio_request *q, int n, int prio, 
         if (bad_id) *id = 7;
         return -9;
     }
-    assert(q->fd != pc5_swap_fd || unlocked);
+    if (q->fd == pc5_swap_fd) assert(unlocked && q->buf == pc5_batch.pages[0]);
+    if (requests[i ^ 1]) {
+        struct pc5_aio_request *other = requests[i ^ 1];
+        assert(q != other && q->result != other->result && q->buf != other->buf && q->fd == other->fd);
+        assert(q->offset + (int64_t)q->nbyte <= other->offset ||
+               other->offset + (int64_t)other->nbyte <= q->offset);
+    }
     if (restore_on_post) {
         assert(pc5_batch.writing && pc5_batch.mask && q->buf == pc5_batch.pages[0]);
         load_rw(4);
         restore_on_post = 0;
     }
-    request = q;
+    requests[i] = q;
     ++submits;
-    *id = 0;
+    *id = i ? 27 : 0;
     return 0;
 }
 
 int sceKernelAioPollRequest(int id, int *state)
 {
-    assert(id == 0 && request && !terminal);
+    unsigned i = id == 27;
+    struct pc5_aio_request *request = requests[i];
+    assert((!id || i) && request && !terminal[i]);
     ++polls;
     if (failed_poll) return -1;
-    if (paused) { *state = 2; return 0; }
+    if (paused & (1 << i)) { *state = 2; return 0; }
     struct stat st;
     assert(!fstat(request->fd, &st) && !st.st_nlink);
     ssize_t written = -1;
@@ -54,19 +78,20 @@ int sceKernelAioPollRequest(int id, int *state)
     request->result->value = written;
     request->result->state = aborted || failed_result ? 4 : 3;
     *state = (aborted ? 4 : 3) | 0x10000;
-    terminal = 1;
+    terminal[i] = 1;
     return 0;
 }
 
 int sceKernelAioDeleteRequest(int id, int *result)
 {
-    assert(id == 0 && terminal && request);
+    unsigned i = id == 27;
+    assert((!id || i) && terminal[i] && requests[i]);
     if (failed_delete == 1) return -1;
     *result = failed_delete == 2 ? -7 : 0;
     if (*result) return 0;
     ++deletes;
-    terminal = 0;
-    request = NULL;
+    terminal[i] = 0;
+    requests[i] = NULL;
     return 0;
 }
 
@@ -82,7 +107,10 @@ static void submit_run(unsigned first, unsigned count)
 static void initialize(int ok)
 {
     empty();
-    assert(!request && !pc5_flight.mask && !pc5_flight.writing && !pc5_batch.mask);
+    assert(!requests[0] && !requests[1] && !pc5_aio.pending);
+    for (unsigned i = 0; i < PC5_STAGE_BANKS; ++i)
+        assert(!pc5_banks[i].mask && !pc5_banks[i].writing && !pc5_banks[i].failed);
+    pc5_stage = 0;
     memset(&pc5_aio, 0, sizeof(pc5_aio));
     memset(&pc5_store.disk, 0, sizeof(pc5_store.disk));
     pc5_aio_probe();
@@ -99,29 +127,47 @@ static void flight_lifetime(unsigned count)
     paused = restore_on_post = 1;
     unsigned stage = pc5_stage;
     submit_run(4, count);
-    assert(pc5_stage != stage && pc5_aio.pending && request->buf == pc5_flight.pages[0]);
-    assert(pc5_flight.writing == UINT64_MAX >> (64 - count));
+    assert(pc5_stage != stage && pc5_aio.pending == 1 && requests[0]->buf == flight(0)->pages[0]);
+    assert(flight(0)->writing == UINT64_MAX >> (64 - count));
     assert(!pc5_disk_is_free(&pc5_store.disk, 1));
     unsigned old_reads = read_calls;
     load_rw(5);
     assert(read_calls == old_reads && !pc5_disk_is_free(&pc5_store.disk, 2));
-    /* The same VAs are now backed by different contents. A busy bank
-     * cannot be recycled or released by this synchronous second write. */
+    /* Reuse the same VAs twice while both older generations are pinned. */
     source[4][3] ^= 0x4d;
     source[5][LEN - 1] ^= 0xd2;
     submit_run(4, 2);
-    assert(pc5_stage != stage && pc5_aio.fallbacks == 1 && pc5_aio.pending);
+    assert(pc5_aio.pending == 2 && !pc5_aio.fallbacks && requests[1]->buf == flight(1)->pages[0]);
+    assert(&pc5_batch != flight(0) && &pc5_batch != flight(1));
+    check_counts(count, 2);
+    load_rw(4); load_rw(5);
+    assert(read_calls == old_reads && !flight(1)->mask && flight(1)->writing == 3);
+    check_counts(count - 2, 4);
+    source[4][41] ^= 0xf9;
+    source[5][63] ^= 0xee;
+    paused = 3;
+    unsigned before = write_calls, before_polls = polls;
+    submit_run(4, 2);
+    assert(write_calls == before + 1 && polls == before_polls + 2 && last_write == 2 * LEN);
+    assert(pc5_stage != stage && pc5_aio.fallbacks == 1 && pc5_aio.pending == 2);
+    check_counts(count - 2, 4);
     failed_poll = 1;
-    assert(__wine_ps5_swap_poll() && pc5_flight.writing);
+    assert(__wine_ps5_swap_poll() == 2 && flight(0)->writing && flight(1)->writing);
+    failed_poll = 0;
+    paused = 1;
+    assert(__wine_ps5_swap_poll() == 1 && !flight(1)->writing && flight(0)->writing);
+    assert(pc5_aio.retired == 2 && pc5_aio.completed == 1 && pc5_aio.bytes == 2 * LEN);
+    check_counts(count - 2, 2);
     paused = failed_poll = 0;
     failed_delete = 1;
-    assert(__wine_ps5_swap_poll() && pc5_flight.writing && !pc5_disk_is_free(&pc5_store.disk, 2));
+    assert(__wine_ps5_swap_poll() && flight(0)->writing && !pc5_disk_is_free(&pc5_store.disk, 2));
     unsigned after_poll = polls;
     failed_delete = 2;
     assert(__wine_ps5_swap_poll() && polls == after_poll);
     failed_delete = 0;
-    assert(!__wine_ps5_swap_poll() && polls == after_poll && !pc5_flight.writing);
-    assert(pc5_aio.completed == 1 && pc5_aio.bytes == count * LEN && pc5_aio.retired == 2);
+    assert(!__wine_ps5_swap_poll() && polls == after_poll && !flight(0)->writing);
+    assert(pc5_aio.completed == 2 && pc5_aio.bytes == (count + 2) * LEN && pc5_aio.retired == 4);
+    check_counts(0, 0);
     for (unsigned i = 3; i < 4 + count; ++i) load_rw(i);
     empty();
 }
@@ -136,10 +182,10 @@ static void failure(unsigned mode)
     refused = mode == 4;
     submit_run(4, 8);
     if (refused) {
-        assert(!pc5_aio.pending && pc5_aio.fallbacks == 1 && !pc5_flight.mask);
+        assert(!pc5_aio.pending && pc5_aio.fallbacks == 1 && !flight(0)->mask);
     } else {
         load_rw(6);
-        assert(!__wine_ps5_swap_poll() && pc5_flight.failed && !pc5_flight.writing);
+        assert(!__wine_ps5_swap_poll() && flight(0)->failed && !flight(0)->writing);
         deny_read = 1;
     }
     assert(pc5_aio.disabled && !pc5_aio.enabled && pc5_aio.errors == 1 && !pc5_aio.completed);
@@ -160,10 +206,10 @@ static void reuse_after_drop(void)
     }
     load_rw(3);
     assert(!pc5_store_active() && pc5_store.disk.used == 4 && pc5_swap_fd >= 0);
-    assert(!pc5_flight.mask && pc5_flight.writing == 15);
+    assert(!flight(0)->mask && flight(0)->writing == 15);
     paused = 1;
     for (unsigned i = 0; i < 260; ++i) assert(__wine_ps5_swap_poll());
-    assert(pc5_aio.disabled && pc5_aio.timeout && __wine_ps5_swap_stop());
+    assert(pc5_aio.disabled && pc5_aio.jobs[0].timeout && __wine_ps5_swap_stop());
     assert(pc5_swap_fd >= 0 && pc5_store.disk.used == 4);
     paused = 0;
     assert(!__wine_ps5_swap_stop() && !pc5_store.disk.used && pc5_aio.retired == 4);
@@ -208,12 +254,79 @@ static void high_offset(void)
     submit_run(3, 1);
     pc5_store.disk.high = pc5_store.disk.used = DISK_SLOTS - 2;
     submit_run(4, 2);
-    assert(request && request->offset == (int64_t)(DISK_SLOTS - 2) * LEN);
+    assert(requests[0] && requests[0]->offset == (int64_t)(DISK_SLOTS - 2) * LEN);
     assert(!__wine_ps5_swap_poll());
     load_rw(4); load_rw(5);
     pc5_store.disk.used = 1;
     load_rw(3);
     empty();
+}
+
+static void replace_completed(unsigned keep)
+{
+    initialize(1);
+    submit_run(3, 1);
+    paused = 3;
+    submit_run(4, 64);
+    submit_run(68, 64);
+    check_counts(128, 0);
+    struct pc5_aio_request *old = requests[keep];
+    void *buf = old->buf;
+    paused = 1 << keep;
+    submit_run(132, 4);
+    assert(pc5_aio.pending == 2 && pc5_aio.submitted == 3 && pc5_aio.completed == 1);
+    assert(pc5_aio.bytes == 64 * LEN && !pc5_aio.fallbacks && requests[keep] == old && old->buf == buf);
+    check_counts(68, 0);
+    paused = 3;
+    errno = EDOM;
+    assert(__wine_ps5_swap_stop() && errno == EDOM && !pc5_aio.enabled);
+    for (unsigned i = 3; i < 136; ++i) load_rw(i);
+    check_counts(0, 68);
+    assert(!pc5_store_active() && pc5_swap_fd >= 0);
+    paused = 1 << keep;
+    assert(__wine_ps5_swap_stop() && pc5_aio.pending == 1 && pc5_swap_fd >= 0);
+    check_counts(0, 64);
+    paused = 0;
+    assert(!__wine_ps5_swap_stop() && !pc5_aio.pending && pc5_aio.retired == 68);
+    assert(pc5_aio.completed == 3 && pc5_aio.bytes == 132 * LEN);
+    empty();
+}
+
+static void independent_failure(void)
+{
+    initialize(1);
+    submit_run(3, 1);
+    paused = 1;
+    submit_run(4, 8);
+    submit_run(12, 8);
+    partial = 1;
+    assert(__wine_ps5_swap_poll() == 1 && pc5_aio.disabled && pc5_aio.errors == 1);
+    assert(flight(1)->failed && !flight(1)->writing && flight(0)->writing);
+    check_counts(16, 0);
+    paused = partial = 0;
+    assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 1 && pc5_aio.bytes == 8 * LEN);
+    check_counts(8, 0);
+    deny_read = 1;
+    for (unsigned i = 12; i < 20; ++i) load_rw(i);
+    deny_read = 0;
+    for (unsigned i = 3; i < 12; ++i) load_rw(i);
+    empty();
+}
+
+static void duplicate_id(void)
+{
+    /* Model two uncertain leases using only fake descriptors. Neither
+     * request may be polled, deleted or retried synchronously. */
+    unsigned before = polls;
+    memset(&pc5_aio, 0, sizeof(pc5_aio));
+    pc5_aio.jobs[0].id = 7;
+    pc5_aio.pending = pc5_aio.jobs[0].pending = 1;
+    refused = bad_id = 1;
+    assert(pc5_aio_post(&pc5_aio.jobs[1], 1, -1, 0, 2 * LEN));
+    assert(pc5_aio.disabled && pc5_aio.pending == 2 && !__wine_ps5_swap_stop());
+    assert(pc5_aio.jobs[0].id < 0 && pc5_aio.jobs[1].id < 0 && polls == before);
+    refused = bad_id = 0;
+    memset(&pc5_aio, 0, sizeof(pc5_aio));
 }
 
 int main(void)
@@ -233,19 +346,30 @@ int main(void)
     reuse_after_drop();
     stale_window();
     high_offset();
+    replace_completed(0);
+    replace_completed(1);
+    independent_failure();
+    duplicate_id();
     assert(submits == deletes && !duplicate_copies && pc5_from_bank);
     /* Ambiguous error with a nonnegative ID never authorizes reuse or
      * deletion. This last static request is intentionally quarantined. */
     initialize(1);
     submit_run(3, 1);
+    paused = 1;
+    submit_run(6, 2);
     refused = bad_id = 1;
     submit_run(4, 2);
     unsigned prior = polls;
-    assert(pc5_aio.pending && pc5_aio.disabled && pc5_aio.id < 0 && !__wine_ps5_swap_stop());
-    assert(pc5_flight.writing == 3 && polls == prior);
-    load_rw(4); load_rw(5); load_rw(3);
+    assert(pc5_aio.pending == 2 && pc5_aio.disabled && pc5_aio.jobs[1].id < 0);
+    assert(__wine_ps5_swap_stop() && polls == prior + 1 && pc5_aio.pending == 2);
+    load_rw(4); load_rw(5); load_rw(3); load_rw(6); load_rw(7);
+    check_counts(0, 4);
+    paused = 0;
+    assert(!__wine_ps5_swap_stop() && pc5_aio.pending == 1 && polls == prior + 2);
+    assert(flight(1)->writing == 3 && !flight(0)->writing && !__wine_ps5_swap_stop());
+    assert(polls == prior + 2 && submits == deletes);
     assert(pc5_store.disk.used == 2 && !pc5_store_active() && pc5_swap_fd >= 0);
     assert(!rmdir(directory));
-    puts("Wine SSD AIO: probe, 32 GiB boundary, overlap, reuse, errors, quarantine and teardown passed");
+    puts("Wine SSD AIO: probe, 32 GiB boundary, dual writes, reuse, errors, quarantine and teardown passed");
     return 0;
 }
