@@ -1,0 +1,70 @@
+--- a/platform/src/dlmalloc/malloc.c
++++ b/platform/src/dlmalloc/malloc.c
+@@ -5503,13 +5503,10 @@
+   versions. This is not so nice but better than the alternatives.
+ */
+ 
+-void* mspace_malloc(mspace msp, size_t bytes) {
+-  mstate ms = (mstate)msp;
+-  if (!ok_magic(ms)) {
+-    USAGE_ERROR_ACTION(ms,ms);
+-    return 0;
+-  }
+-  if (!PREACTION(ms)) {
++/* PC5: the same bins, victim and top for both paths. A peer must
++   never enter sys_alloc or acquire a second arena lock. */
++static FORCEINLINE void* pc5_locked_alloc(mstate ms, size_t bytes, int grow) {
++  {
+     void* mem;
+     size_t nb;
+     if (bytes <= MAX_SMALL_REQUEST) {
+@@ -5607,14 +5604,47 @@
+       goto postaction;
+     }
+ 
+-    mem = sys_alloc(ms, nb);
++    mem = grow ? sys_alloc(ms, nb) : 0;
+ 
+   postaction:
+     POSTACTION(ms);
+     return mem;
+   }
+-
++}
++
++void* mspace_malloc(mspace msp, size_t bytes) {
++  mstate ms = (mstate)msp;
++  if (!ok_magic(ms)) {
++    USAGE_ERROR_ACTION(ms,ms);
++    return 0;
++  }
++  if (!PREACTION(ms))
++    return pc5_locked_alloc(ms, bytes, 1);
+   return 0;
++}
++
++#if !FOOTERS || !USE_LOCKS || !HAVE_MMAP
++#error "PC5 requires locked arenas and owner footers"
++#endif
++
++void* pc5_mspace_try_resident(mspace msp, size_t bytes) {
++  mstate ms = (mstate)msp;
++  if (!use_lock(ms) || !TRY_LOCK(&ms->mutex))
++    return 0;
++  return pc5_locked_alloc(ms, bytes, 0);
++}
++
++/* Make a directly releasable chunk, including the normal offset, fence
++   and owner footer. Limit this path to substantial host allocations.
++   A burst of tiny objects must never pin a whole page per object. */
++void* pc5_mspace_map_exact(mspace msp, size_t bytes) {
++  mstate ms = (mstate)msp;
++  void* mem = 0;
++  if (bytes >= 32768 && bytes <= 1048576 && use_lock(ms) && TRY_LOCK(&ms->mutex)) {
++    mem = mmap_alloc(ms, pad_request(bytes));
++    POSTACTION(ms);
++  }
++  return mem;
+ }
+ 
+ void mspace_free(mspace msp, void* mem) {

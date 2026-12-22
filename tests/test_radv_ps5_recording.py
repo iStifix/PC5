@@ -10,20 +10,29 @@ import tempfile
 
 
 def main():
-    src = (Path(sys.argv[1]) / "src/amd/vulkan/winsys/ps5/radv_ps5_cs.c").read_text()
+    ps5 = Path(sys.argv[1]) / "src/amd/vulkan/winsys/ps5"
+    src = (ps5 / "radv_ps5_cs.c").read_text()
+    ws = (ps5 / "radv_ps5_winsys.h").read_text()
     initial = src.index("#define RADV_PS5_CS_INITIAL_DW")
     start = src.index("unsigned radv_ps5_cs_pressure;")
     reset = src.index("static void\nradv_ps5_cs_reset(")
-    parts = [src[initial:src.index("/* The most words", initial)],
-             src[start:src.index("static struct ac_cmdbuf *", start)],
+    parts = [ws[ws.index("struct radv_ps5_cs_chunk {"):ws.index("/* Pressure sampled by")],
+             src[initial:src.index("/* The most words", initial)],
+             src[start:src.index("static enum radeon_bo_domain", start)],
+             src[src.index("static void\nradv_ps5_cs_grow("):src.index("static void\nradv_ps5_cs_emit_nops(")],
              src[reset:src.index("static bool\nradv_ps5_cs_chain", reset)]]
+    assert "cs_create_fail=%u cs_grow_fail=%u cs_backoff=%u cs_limited=%u cs_reused=%u cs_shrink=%u" in src
     with tempfile.TemporaryDirectory(prefix="pc5-record-") as tmp:
         exe = Path(tmp) / "record"
         flags = shlex.split(os.getenv("CFLAGS", "-O2"))
         subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                         *flags, "-UNDEBUG", "-x", "c", "-", "-o", exe],
-                       input=FIXTURE.replace("@SOURCE@", "\n".join(parts)), text=True, check=True)
-        subprocess.run([exe], check=True, timeout=10)
+                       input=FIXTURE.replace("@SOURCE@", "\n".join(parts)), text=True, check=True, timeout=30)
+        result = subprocess.run([exe], text=True, stderr=subprocess.PIPE, timeout=10)
+        if result.returncode:
+            sys.exit(result.stderr or f"recording test exited with {result.returncode}")
+        assert "cs_failure words=20480 required=20480 growth=0 requested=20480" in result.stderr
+        assert "cs_failure words=20480 required=20480 growth=1 requested=81920" in result.stderr
 
 
 FIXTURE = r"""
@@ -35,64 +44,219 @@ FIXTURE = r"""
 #define __PROSPERO__ 1
 #define PC5_TRACE 0
 #define VK_SUCCESS 0
+#define VK_ERROR_OUT_OF_HOST_MEMORY (-1)
+#define MAX2(a,b) ((a) > (b) ? (a) : (b))
+#define MIN2(a,b) ((a) < (b) ? (a) : (b))
+typedef int VkResult;
+enum amd_ip_type { IP };
 struct ac_cmdbuf { uint32_t *buf, max_dw, cdw, reserved_dw; };
-struct radv_ps5_barriers { unsigned first; };
-struct radv_ps5_cs {
-   struct ac_cmdbuf base;
-   struct radv_ps5_barriers barriers;
-   uint64_t words_in_chunks, split_at;
-   uint8_t small_resets;
-   bool buf_starts_submission;
-   int status;
-};
-static size_t available, requested, calls;
-static bool no_libc;
+struct radv_ps5_barriers { unsigned first, last; };
+struct radeon_winsys;
+#define radv_ps5_winsys(ws) ((struct radv_ps5_winsys *)(ws))
+struct util_dynarray { struct radv_ps5_cs_chunk *data; unsigned n; };
+static bool refuse_slot;
+#define util_dynarray_init(a,ctx) (*(a) = (struct util_dynarray){0})
+#define util_dynarray_fini(a) free((a)->data)
+#define util_dynarray_clear(a) ((a)->n = 0)
+#define util_dynarray_num_elements(a,t) ((a)->n)
+#define util_dynarray_element(a,t,i) (&(a)->data[i])
+#define util_dynarray_grow(a,t,nr) (refuse_slot || (a)->n == 16 ? NULL : \
+    ((a)->data ? (void)0 : (void)((a)->data = calloc(16, sizeof(t))), &(a)->data[(a)->n++]))
+#define util_dynarray_pop(a,t) ((a)->data[--(a)->n])
+
+/* The SDK wrapper owns both direct and libc words. A failed shrink
+ * preserves the old allocation. No caller may resize a borrowed block. */
+static size_t available, requested, calls, shrinks, wrapped, frees;
+static bool no_libc, refuse_shrink;
+static void *borrowed;
 static void *ps5_heap_malloc(size_t n) {
     ++calls;
     return n <= available ? malloc(n) : NULL;
 }
+static bool ps5_heap_owns(void *p) { return p && p != borrowed; }
+static void *ps5_heap_realloc(void *p, size_t n) {
+    assert(ps5_heap_owns(p) && n == 81920);
+    ++shrinks;
+    return refuse_shrink ? NULL : realloc(p, n);
+}
 static void *fallback(size_t n) {
+    ++wrapped;
     requested = n;
-    return no_libc ? NULL : malloc(n);
+    if (n <= available) return malloc(n);
+    assert(!borrowed || no_libc);
+    return no_libc ? NULL : (borrowed = malloc(n));
+}
+static void release(void *p) {
+    if (p == borrowed) borrowed = NULL;
+    ++frees;
+    free(p);
 }
 static struct radv_ps5_cs *radv_ps5_cs(struct ac_cmdbuf *base) { return (struct radv_ps5_cs *)base; }
-static void radv_ps5_cs_free_chunks(struct radv_ps5_cs *cs) { cs->words_in_chunks = 0; }
 #define malloc fallback
+#define free release
 @SOURCE@
+#undef free
 #undef malloc
+enum { MIN_DW = RADV_PS5_CS_INITIAL_DW, MAX_DW = RADV_PS5_CS_MAX_CHUNK_DW };
+
+static struct radv_ps5_cs *create(void)
+{
+    struct ac_cmdbuf *base = radv_ps5_cs_create(NULL, IP, false);
+    assert(base && base->buf && base->max_dw == MIN_DW);
+    return radv_ps5_cs(base);
+}
+static void reset(struct radv_ps5_cs *cs, unsigned n)
+{
+    for (unsigned i = 0; i < n; ++i) {
+        radv_ps5_cs_reset(&cs->base);
+        assert(!cs->base.cdw && !cs->base.reserved_dw && !cs->words_in_chunks && !cs->chunks.n);
+        assert(!cs->barriers.first && !cs->buf_starts_submission && !cs->split_at && !cs->status);
+    }
+}
+
+static void grow(struct radv_ps5_cs *cs, unsigned min)
+{
+    uint32_t *before = cs->base.buf;
+    unsigned last = cs->base.max_dw - 1;
+    before[last] = last;
+    cs->base.cdw = last + 1;
+    cs->barriers = (struct radv_ps5_barriers){1, 29};
+    cs->buf_starts_submission = true;
+    radv_ps5_cs_grow(&cs->base, min);
+    assert(!cs->status && cs->base.buf && cs->base.buf != before && cs->base.max_dw >= min + 16);
+    assert(cs->base.max_dw >= MIN_DW && !cs->base.cdw && !cs->base.reserved_dw);
+    struct radv_ps5_cs_chunk *old = &cs->chunks.data[cs->chunks.n - 1];
+    assert(old->words == before && old->words[last] == last && old->cdw == last + 1);
+    assert(old->starts_submission && old->barriers.first == 1 && old->barriers.last == 29);
+    assert(!cs->buf_starts_submission && !cs->barriers.first);
+}
+
+static void shrinking(void)
+{
+    available = MAX_DW * 4;
+    struct radv_ps5_cs *cs = create();
+    grow(cs, 0);
+    uint32_t *old = cs->base.buf;
+    reset(cs, 16);
+    assert(!cs->small_resets && !shrinks && cs->base.buf == old);
+    radv_ps5_cs_pressure = 1;
+    reset(cs, 7);
+    cs->base.cdw = cs->base.max_dw;
+    reset(cs, 1);
+    assert(!cs->small_resets && !shrinks);
+    size_t before = calls;
+    available = 0;
+    refuse_shrink = true;
+    reset(cs, 8);
+    assert(cs->base.buf == old && cs->base.max_dw == 2 * MIN_DW && shrinks == 1);
+    refuse_shrink = false;
+    reset(cs, 8);
+    assert(cs->base.max_dw == MIN_DW && shrinks == 2 && !wrapped && calls == before);
+    assert(radv_ps5_cs_shrink == 1 && !radv_ps5_cs_trims);
+    radv_ps5_cs_destroy(&cs->base);
+
+    /* The wrapped libc owner is replaced only after a fresh allocation. */
+    available = MIN_DW * 4;
+    cs = create();
+    available = 0;
+    grow(cs, MIN_DW + 1);
+    assert(borrowed == cs->base.buf && requested == (MIN_DW + 17) * 4);
+    reset(cs, 9);
+    assert(cs->base.buf == borrowed && shrinks == 2);
+    available = MIN_DW * 4;
+    reset(cs, 8);
+    assert(!borrowed && cs->base.max_dw == MIN_DW && shrinks == 2 && radv_ps5_cs_trims == 1);
+    radv_ps5_cs_destroy(&cs->base);
+}
+
+static void cycles(void)
+{
+    available = MAX_DW * 4;
+    struct radv_ps5_cs *cs = create();
+    size_t before = shrinks;
+    /* Each cycle originally doubled then trimmed at eight small resets. */
+    for (unsigned i = 0; i < 14739; ++i) {
+        if (cs->base.max_dw == MIN_DW)
+            grow(cs, 1);
+        else
+            cs->base.cdw = MIN_DW + 1;
+        reset(cs, 9);
+    }
+    assert(shrinks == before + 1 && cs->trim_shift == 1 && cs->base.max_dw == 2 * MIN_DW);
+    reset(cs, 8);
+    assert(shrinks == before + 2 && cs->base.max_dw == MIN_DW);
+    for (unsigned i = 2; i <= 5; ++i) {
+        grow(cs, 0);
+        unsigned shift = MIN2(i, 4u);
+        assert(cs->trim_shift == shift);
+        reset(cs, 8u << shift);
+        assert(cs->base.max_dw == 2 * MIN_DW);
+        reset(cs, 1);
+        assert(cs->base.max_dw == MIN_DW);
+    }
+    assert(radv_ps5_cs_backoff == 4);
+    reset(cs, 32);
+    assert(!cs->trim_shift && !cs->trim_window);
+    grow(cs, 1);
+    reset(cs, 9);
+    grow(cs, 1);
+    radv_ps5_cs_pressure = 0;
+    reset(cs, 1);
+    assert(!cs->trim_shift && !cs->trim_window && !cs->growth_hold);
+    radv_ps5_cs_destroy(&cs->base);
+}
+
+static void refusals(void)
+{
+    radv_ps5_cs_pressure = 1;
+    no_libc = true;
+    available = 0;
+    assert(!radv_ps5_cs_create(NULL, IP, false) && radv_ps5_cs_create_fail == 1);
+    available = MAX_DW * 4;
+    struct radv_ps5_cs *cs = create();
+    uint32_t *first = cs->base.buf;
+    grow(cs, 0);
+    uint32_t *second = cs->base.buf;
+    second[0] = 42;
+    available = 0;
+    radv_ps5_cs_grow(&cs->base, 8);
+    assert(cs->status == VK_ERROR_OUT_OF_HOST_MEMORY && cs->base.buf == second && second[0] == 42);
+    assert(radv_ps5_cs_grow_fail == 1 && cs->chunks.n == 1 && cs->base.max_dw == 2 * MIN_DW);
+    size_t before = frees;
+    reset(cs, 1);
+    assert(cs->base.buf == first && cs->base.max_dw == MIN_DW && frees == before + 1);
+    assert(radv_ps5_cs_reused == 1 && cs->growth_hold == 8);
+
+    /* Suppress exactly eight refusals. A large mandatory packet still
+     * gets all its words plus padding, including the last dword. */
+    before = calls;
+    for (unsigned i = 0; i < 8; ++i) {
+        available = (MIN_DW + i + 16) * 4;
+        grow(cs, MIN_DW + i);
+        assert(cs->base.max_dw == MIN_DW + i + 16 && requested == available && calls == before);
+        reset(cs, 1);
+    }
+    assert(!cs->growth_hold && radv_ps5_cs_limited == 8);
+    available = MAX_DW * 4;
+    grow(cs, 1);
+    assert(calls == before + 1 && cs->base.max_dw > 2 * MIN_DW);
+    reset(cs, 1);
+    refuse_slot = true;
+    before = calls;
+    uint32_t *tail = cs->base.buf;
+    radv_ps5_cs_grow(&cs->base, 1);
+    assert(cs->status == VK_ERROR_OUT_OF_HOST_MEMORY && tail == cs->base.buf && !cs->chunks.n);
+    assert(calls == before);
+    reset(cs, 1);
+    radv_ps5_cs_destroy(&cs->base);
+}
+
 int main(void)
 {
-    struct radv_ps5_cs cs = {0};
-    const unsigned big = RADV_PS5_CS_MAX_CHUNK_DW, small = RADV_PS5_CS_INITIAL_DW;
-    available = big * 4;
-    assert(radv_ps5_cs_alloc(&cs, big, small) && calls == 1 && !requested);
-    uint32_t *old = cs.base.buf;
-    for (unsigned i = 0; i < 16; ++i) radv_ps5_cs_reset(&cs.base);
-    assert(!cs.small_resets && calls == 1 && cs.base.buf == old);
-    radv_ps5_cs_pressure = 1;
-    for (unsigned i = 0; i < 7; ++i) radv_ps5_cs_reset(&cs.base);
-    cs.words_in_chunks = 1;
-    radv_ps5_cs_reset(&cs.base);
-    assert(!cs.small_resets && calls == 1 && cs.base.buf == old);
-    cs.base.cdw = big;
-    radv_ps5_cs_reset(&cs.base);
-    assert(!cs.small_resets && calls == 1);
-    available = 0;
-    for (unsigned i = 0; i < 8; ++i) radv_ps5_cs_reset(&cs.base);
-    assert(cs.base.buf == old && cs.base.max_dw == big && calls == 2 && !requested);
-    available = small * 4;
-    for (unsigned i = 0; i < 8; ++i) radv_ps5_cs_reset(&cs.base);
-    assert(cs.base.buf && cs.base.max_dw == small && calls == 3 && !requested && radv_ps5_cs_trims == 1);
-    free(cs.base.buf);
-    assert(radv_ps5_cs_alloc(&cs, big, small + 3));
-    assert(requested == (small + 3) * 4 && cs.base.max_dw == small + 3 && radv_ps5_cs_retries == 1);
-    cs.base.buf[small+2] = 1234;
-    old = cs.base.buf;
-    no_libc = true;
-    assert(!radv_ps5_cs_alloc(&cs, big, big));
-    assert(cs.base.buf == old && old[small+2] == 1234 && requested == big * 4);
-    free(cs.base.buf);
-    puts("RADV command storage passed delayed trim, active growth and failure preservation");
+    shrinking();
+    cycles();
+    refusals();
+    puts("RADV recording passed both heap owners, 14739 trim cycles, growth backoff, reuse and rollback");
 }
 """
 

@@ -1,0 +1,228 @@
+Subject: [PATCH] radv/ps5: shrink cold command storage in place and back off rapid regrowth
+
+A fragmented title heap may have no room for an additional 80 KiB
+allocation during reset. Shrink owned buffers through their allocator,
+reuse retired storage on failed recordings and keep a larger buffer
+longer if a trim was immediately followed by growth. Preserve every
+active packet, split and barrier, including the minimum chunk size.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -226,6 +226,7 @@
+    /* The current chunk starts at a split, and where in the stream the last
+     * split (or the start) is. */
+    bool buf_starts_submission;
++   uint8_t trim_shift, trim_window, growth_hold;
+    uint64_t split_at;
+ #if PC5_TRACE
+    /* Immutable during submission, including simultaneous and replay use. */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -898,61 +898,142 @@
+  * every part after the first starts with the preamble again. A stream asks for
+  * a split once it holds this many words past the last one. */
+ 
+-/* Release samples pressure in the HUD, never on a recording thread.
+- * Use hysteresis, and retire a disproportionate high-water mark only
+- * after eight underfilled recordings. The old buffer stays usable if
+- * shrinking fails. Never move a recording before the caller resets it. */
++/* The HUD samples pressure. A stream that grew soon after shrinking
++ * needs a longer history of small resets before another trim. */
+ unsigned radv_ps5_cs_pressure;
+ uint64_t radv_ps5_upload_retired, radv_ps5_gs_retired;
+ static unsigned radv_ps5_cs_trims, radv_ps5_cs_retries;
++static unsigned radv_ps5_cs_shrink, radv_ps5_cs_reused, radv_ps5_cs_backoff, radv_ps5_cs_limited;
++static unsigned radv_ps5_cs_create_fail, radv_ps5_cs_grow_fail;
+ 
+-static inline void
+-radv_ps5_cs_trim(struct radv_ps5_cs *cs)
++/* Only reset can discard the packet boundaries and local barrier links.
++ * Prefer a retired chunk if it already has the required capacity.
++ * Swap the pointers so ordinary chunk cleanup frees the displaced tail. */
++static bool
++radv_ps5_cs_reuse(struct radv_ps5_cs *cs)
+ {
+-   if (cs->base.max_dw <= RADV_PS5_CS_INITIAL_DW || cs->words_in_chunks ||
+-       cs->base.cdw > RADV_PS5_CS_INITIAL_DW / 2 || !__atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
+-      cs->small_resets = 0;
++   const unsigned count = util_dynarray_num_elements(&cs->chunks, struct radv_ps5_cs_chunk);
++   struct radv_ps5_cs_chunk *best = NULL;
++   for (unsigned i = 0; i < count; ++i) {
++      struct radv_ps5_cs_chunk *chunk = util_dynarray_element(&cs->chunks, struct radv_ps5_cs_chunk, i);
++      if (chunk->max_dw >= RADV_PS5_CS_INITIAL_DW && chunk->max_dw < cs->base.max_dw &&
++          (!best || chunk->max_dw < best->max_dw)) {
++         best = chunk;
++         if (best->max_dw == RADV_PS5_CS_INITIAL_DW)
++            break;
++      }
++   }
++   if (!best)
++      return false;
++   uint32_t *old = cs->base.buf;
++   cs->base.buf = best->words;
++   cs->base.max_dw = best->max_dw;
++   best->words = old;
++   __atomic_fetch_add(&radv_ps5_cs_reused, 1, __ATOMIC_RELAXED);
++   return true;
++}
++
++static void
++radv_ps5_cs_shrink_reset(struct radv_ps5_cs *cs)
++{
++   if (radv_ps5_cs_reuse(cs)) {
++      cs->trim_window = 32;
+       return;
+    }
+-   if (++cs->small_resets < 8)
++   if (cs->status != VK_SUCCESS)
+       return;
+-   cs->small_resets = 0;
++   uint32_t *old = cs->base.buf;
++   const size_t bytes = RADV_PS5_CS_INITIAL_DW * sizeof(*old);
+ #ifdef __PROSPERO__
+-   uint32_t *next = ps5_heap_malloc(RADV_PS5_CS_INITIAL_DW * sizeof(*next));
++   const bool owned = ps5_heap_owns(old);
++   uint32_t *next = owned ? ps5_heap_realloc(old, bytes) : ps5_heap_malloc(bytes);
+ #else
+-   uint32_t *next = malloc(RADV_PS5_CS_INITIAL_DW * sizeof(*next));
++   const bool owned = false;
++   uint32_t *next = malloc(bytes);
+ #endif
+-   if (next) {
+-      free(cs->base.buf);
+-      cs->base.buf = next;
+-      cs->base.max_dw = RADV_PS5_CS_INITIAL_DW;
+-      __atomic_fetch_add(&radv_ps5_cs_trims, 1, __ATOMIC_RELAXED);
++   if (!next)
++      return;
++   if (!owned)
++      free(old);
++   cs->base.buf = next;
++   cs->base.max_dw = RADV_PS5_CS_INITIAL_DW;
++   cs->trim_window = 32;
++   __atomic_fetch_add(owned ? &radv_ps5_cs_shrink : &radv_ps5_cs_trims, 1, __ATOMIC_RELAXED);
++}
++
++static inline void
++radv_ps5_cs_trim(struct radv_ps5_cs *cs)
++{
++   if (!__atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
++      cs->small_resets = cs->trim_shift = cs->trim_window = cs->growth_hold = 0;
++      return;
++   }
++   if (cs->trim_window && !--cs->trim_window)
++      cs->trim_shift = 0;
++   if (cs->base.max_dw <= RADV_PS5_CS_INITIAL_DW) {
++      cs->small_resets = 0;
++      return;
++   }
++   /* A failed stream is being discarded. It can donate a smaller chunk
++    * without allocating. Do not do this on every multi-chunk reset. */
++   if (cs->status == VK_ERROR_OUT_OF_HOST_MEMORY) {
++      cs->small_resets = 0;
++      radv_ps5_cs_shrink_reset(cs);
++      return;
++   }
++   if (cs->words_in_chunks || cs->base.cdw > RADV_PS5_CS_INITIAL_DW / 2) {
++      cs->small_resets = 0;
++      return;
+    }
++   if (++cs->small_resets < (8u << cs->trim_shift))
++      return;
++   cs->small_resets = 0;
++   radv_ps5_cs_shrink_reset(cs);
+ }
+ 
+ static bool
+ radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw, uint32_t required)
+ {
++   const bool growth = cs->base.buf != NULL;
++   const uint32_t requested = max_dw;
+    uint32_t *words;
++   /* A refused doubling predicts little space for the next few chunks.
++    * Still allocate the full packet and keep the standard libc fallback.
++    * Probe normal growth again after eight attempts or pressure relief. */
++   if (cs->growth_hold && max_dw > required &&
++       __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
++      --cs->growth_hold;
++      max_dw = required;
++      __atomic_fetch_add(&radv_ps5_cs_limited, 1, __ATOMIC_RELAXED);
++      words = malloc((size_t)max_dw * sizeof(*words));
++   } else {
+ #ifdef __PROSPERO__
+-   /* The platform heap normally hands a failed large growth straight
+-    * to libc. Try the mandatory recording capacity before that fallback.
+-    * The SDK free wrapper recognizes either owner. */
+-   words = ps5_heap_malloc((size_t)max_dw * sizeof(*words));
++      words = ps5_heap_malloc((size_t)max_dw * sizeof(*words));
+ #else
+-   words = malloc((size_t)max_dw * sizeof(*words));
++      words = malloc((size_t)max_dw * sizeof(*words));
+ #endif
+-   if (!words) {
+-      if (required < max_dw) {
+-         max_dw = required;
+-         __atomic_fetch_add(&radv_ps5_cs_retries, 1, __ATOMIC_RELAXED);
++      if (!words) {
++         if (required < max_dw) {
++            max_dw = required;
++            cs->growth_hold = 8;
++            __atomic_fetch_add(&radv_ps5_cs_retries, 1, __ATOMIC_RELAXED);
++         }
++         words = malloc((size_t)max_dw * sizeof(*words));
+       }
+-      words = malloc((size_t)max_dw * sizeof(*words));
+    }
+    if (!words) {
+-      fprintf(stderr, "radv/ps5: cs_failure words=%u required=%u\n", max_dw, required);
++      __atomic_fetch_add(growth ? &radv_ps5_cs_grow_fail : &radv_ps5_cs_create_fail, 1, __ATOMIC_RELAXED);
++      fprintf(stderr, "radv/ps5: cs_failure words=%u required=%u growth=%u requested=%u\n",
++              max_dw, required, (unsigned)growth, requested);
+       return false;
+    }
++   if (cs->trim_window && max_dw > cs->base.max_dw) {
++      cs->trim_window = 0;
++      if (cs->trim_shift < 4) {
++         ++cs->trim_shift;
++         __atomic_fetch_add(&radv_ps5_cs_backoff, 1, __ATOMIC_RELAXED);
++      }
++   }
+    cs->base.buf = words;
+    cs->base.max_dw = max_dw;
+    cs->base.cdw = 0;
+@@ -1424,12 +1505,15 @@
+    else if (extent >= 4 * RADV_PS5_RING_BYTES && heap.segments < 768)
+       pressure = 0;
+    __atomic_store_n(&radv_ps5_cs_pressure, pressure, __ATOMIC_RELAXED);
+-   if (pressure || heap.libc_fallbacks)
++   if (pressure || heap.libc_fallbacks) {
++      const unsigned shrink = __atomic_load_n(&radv_ps5_cs_shrink, __ATOMIC_RELAXED);
++      const unsigned reused = __atomic_load_n(&radv_ps5_cs_reused, __ATOMIC_RELAXED);
+       fprintf(stderr, "radv/ps5: host_heap mapped_kib=%zu peak_kib=%zu segments=%u fallbacks=%llu"
+                       " extent=%llu pressure=%u trims=%u retries=%u upload_retired_kib=%llu gs_retired_kib=%llu"
+-                      " arenas=%u cmd_drop=%llu cmd_trim=%llu shader_fit=%llu shader_fit_kib=%llu shader_grow=%llu\n",
++                      " arenas=%u cmd_drop=%llu cmd_trim=%llu shader_fit=%llu shader_fit_kib=%llu shader_grow=%llu"
++                      " cs_create_fail=%u cs_grow_fail=%u cs_backoff=%u cs_limited=%u cs_reused=%u cs_shrink=%u\n",
+               heap.mapped_bytes >> 10, heap.peak_bytes >> 10, heap.segments, heap.libc_fallbacks,
+-              (unsigned long long)extent, pressure, __atomic_load_n(&radv_ps5_cs_trims, __ATOMIC_RELAXED),
++              (unsigned long long)extent, pressure, __atomic_load_n(&radv_ps5_cs_trims, __ATOMIC_RELAXED) + shrink + reused,
+               __atomic_load_n(&radv_ps5_cs_retries, __ATOMIC_RELAXED),
+               (unsigned long long)(__atomic_load_n(&radv_ps5_upload_retired, __ATOMIC_RELAXED) >> 10),
+               (unsigned long long)(__atomic_load_n(&radv_ps5_gs_retired, __ATOMIC_RELAXED) >> 10), heap.arenas,
+@@ -1437,7 +1521,12 @@
+               (unsigned long long)__atomic_load_n(&vk_ps5_cmd_trim, __ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&radv_ps5_shader_fit, __ATOMIC_RELAXED),
+               (unsigned long long)(__atomic_load_n(&radv_ps5_shader_fit_bytes, __ATOMIC_RELAXED) >> 10),
+-              (unsigned long long)__atomic_load_n(&radv_ps5_shader_grow, __ATOMIC_RELAXED));
++              (unsigned long long)__atomic_load_n(&radv_ps5_shader_grow, __ATOMIC_RELAXED),
++              __atomic_load_n(&radv_ps5_cs_create_fail, __ATOMIC_RELAXED),
++              __atomic_load_n(&radv_ps5_cs_grow_fail, __ATOMIC_RELAXED),
++              __atomic_load_n(&radv_ps5_cs_backoff, __ATOMIC_RELAXED),
++              __atomic_load_n(&radv_ps5_cs_limited, __ATOMIC_RELAXED), reused, shrink);
++   }
+    const unsigned long long ns = os_time_get_nano();
+    radv_ps5_bo_report(ns);
+    const unsigned long long completed = p_atomic_read(&queue->completed_seq);

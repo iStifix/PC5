@@ -600,6 +600,7 @@ radv_cache_revision() {
                 c9b508f70109cb0c6d504957274aed8bd45b69a6451b6ed0effbfa786333e06b) ;; # 0108, upload page lifetime
                 3b320c5ca313677c5dc6a8dba4c3ecfd402a61a487d468a25b7f0f4ba9fa4769) ;; # 0109, private split recovery target
                 f76e4d42cadad62de89db53619d0f8d437d4ed2723d27ccede50f81a2a3e32a5) ;; # 0110, split placement progress and extent selection
+                2ec794ccf5f584b61d744146ad6f83e4412eea27f8c46f4cfea97ec179bc3cae) ;; # 0111, host command chunk reuse and sizing
                 *) continue ;;
             esac
         fi
@@ -683,6 +684,8 @@ step_wineps5() {
     stage "TLS for Wine's schannel"
     tools/build_tls_ps5.sh --sdk "$sdk" --jobs "$jobs"
     stage "Wine for the PS5"
+    bash "$here/tools/build-vulkan-heap.sh" "$B/PS5_PayloadSDK" "$B/vulkan-heap"
+    PC5_HEAP_DIR="$B/vulkan-heap" PC5_PLATFORM_SRC="$B/PS5_PayloadSDK/platform/src" \
     PATH="$B/venv/bin:$PATH" tools/build_wine_ps5.sh --source "$PW/.deps/wine/source" \
         --host-tools "$PW/.deps/wine-tools/build" --prx-foundation "$B/prx-foundation" \
         --radv "$B/PS5_Vulkan" --ffmpeg-source "$PW/.deps/ffmpeg/source" --framegen "$B/ps5-framegen" --jobs "$jobs" ||
@@ -697,6 +700,9 @@ step_wineps5() {
     done
     grep -q '"framegen": "[0-9a-f]\{40\}"' "$work/report.json" ||
         { echo "libvulkan.prx was linked without frame generation: see .deps/wine-ps5/prx/libvulkan.link.log" >&2; return 1; }
+    /usr/lib/llvm-18/bin/llvm-nm --defined-only "$work/prx/libvulkan.shared.elf" |
+        grep -E ' [tT] pc5_heap_report$' >/dev/null ||
+        { echo "libvulkan.prx lacks the PC5 Vulkan heap" >&2; return 1; }
     ls "$work/prx/sce_module"
     # The native WoW64 CPU's PS5 module, against this Wine, with the title's import stubs less
     # the two WebKit libraries it must not import.
@@ -1058,6 +1064,7 @@ key_of() { # piece
     tools) hash=$(printf '%s\n' "$WINE_URL" "$(pwid wine)" "$(pwid tools)" "$(commands step_tools)") ;;
     hostwine) hash=$(printf '%s\n' "$WINE_URL" "$(pwid wine)" "$(pwid tools)" "$(commands step_hostwine)") ;;
     wineps5) hash=$(printf '%s\n' "$WINE_URL" "$(pwid wine)" "$(pwid tools)" "$(key_of radv)" "$(key_of tools)" \
+                    "$(patches_id vulkan-heap)" "$(sha256sum "$here/tools/build-vulkan-heap.sh" | cut -c1-64)" \
                     "$BOILERPLATE_URL" "$(commands step_wineps5 need_sdk need_native_tool)") ;;
     dxvk) hash=$(printf '%s\n' "$DXVK_URL" "$DXVK_COMMIT" "$DXVK_NAME" "$(patches_id dxvk)" "$OPENAL_URL" "$OPENAL_COMMIT" \
                  "$(pwid tools/mesa_zink_requirements.txt)" "$(commands step_dxvk)") ;;

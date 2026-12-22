@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 01:16:00 +0700
+Subject: [PATCH] PC5: bind the Vulkan module to its pressure-aware title heap
+
+Keep the default SDK platform archive for every other module. Sample
+allocator recovery from the existing once-per-second HUD callback.
+---
+diff --git a/tools/link_radv_prx.sh b/tools/link_radv_prx.sh
+--- a/tools/link_radv_prx.sh
++++ b/tools/link_radv_prx.sh
+@@ -59,7 +59,17 @@
+     "$sdk/bin/prospero-lld" --shared -soname "$name.prx" -o "$work/stubs/$name.so" "$work/obj/${name}_stub.o"
+ done
+ "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$install/include" -I"$root/wine/ps5" \
+-    -DPC5_TRACE="${PC5_TRACE:-0}" -c "$root/wine/ps5/pw_vulkan_radv.c" -o "$work/obj/pw_vulkan_radv.o"
++    -DPC5_TRACE="${PC5_TRACE:-0}" ${PC5_HEAP_DIR:+-DPC5_VULKAN_HEAP} -c "$root/wine/ps5/pw_vulkan_radv.c" -o "$work/obj/pw_vulkan_radv.o"
++# PC5 changes only the allocator in this module. Supply its definitions
++# before the SDK archive, keeping heap_wrap, placement and all its callers.
++heap_objects=()
++if [[ -n ${PC5_HEAP_DIR:-} ]]; then
++    flags=(-std=c11 -O2 -fPIC -fno-plt -fno-stack-protector -femulated-tls
++           -I"${PC5_PLATFORM_SRC:?}" -Wall -Wextra -Werror)
++    "$sdk/bin/prospero-clang" "${flags[@]}" -c "$PC5_HEAP_DIR/heap.c" -o "$work/obj/pc5_heap.o"
++    "$sdk/bin/prospero-clang" "${flags[@]}" -w -c "$PC5_HEAP_DIR/mspace.c" -o "$work/obj/pc5_mspace.o"
++    heap_objects=("$work/obj/pc5_heap.o" "$work/obj/pc5_mspace.o")
++fi
+ # The entry-point profile behind the shim (wine/ps5/pw_vk_radv_profile.h).
+ for unit in pw_vk_radv_profile pw_vk_radv_profile_wrap; do
+     "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$install/include" -I"$root/wine/ps5" \
+@@ -115,7 +125,7 @@
+     --wrap=sceVideoOutUnregisterBuffers --wrap=sceVideoOutSubmitFlip \
+     --warn-unresolved-symbols -o "$prx/libvulkan.shared.elf" \
+     "$work/obj/pw_vulkan_radv.o" "$work/obj/pw_vk_radv_profile.o" "$work/obj/pw_vk_radv_profile_wrap.o" \
+-    "${framegen_objects[@]}" "$work/obj/libvulkan_desc.o" \
++    "${heap_objects[@]}" "${framegen_objects[@]}" "$work/obj/libvulkan_desc.o" \
+     "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so" \
+     "${radv_link_flags[@]}" "${radv_link_inputs[@]}" \
+     --as-needed "$sdk"/target/lib/*.so > "$log" 2>&1
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -641,6 +641,12 @@
+     pc5_unlock();
+     /* Query the driver's cumulative counters once per second outside the lock. */
+     stats.gpu_percent = second ? pc5_gpu_percent(now, second == 2) : -1;
++#ifdef PC5_VULKAN_HEAP
++    if (second == 1) {
++        extern void pc5_heap_report(void);
++        pc5_heap_report();
++    }
++#endif
+ #if PC5_TRACE
+     if (second == 1) {
+         uint64_t created, pages, maps, fallbacks, other, submits;

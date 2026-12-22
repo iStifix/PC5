@@ -1,0 +1,235 @@
+--- a/platform/src/heap.c
++++ b/platform/src/heap.c
+@@ -59,6 +59,31 @@
+ static size_t mapped_bytes, peak_bytes;
+ static unsigned long long libc_fallbacks;
+ 
++/* PC5: one cold, nonblocking pass over already initialized peers.
++ * No allocation may return with ownership split across two mspaces. */
++void *pc5_mspace_try_resident(mspace space, size_t bytes);
++void *pc5_mspace_map_exact(mspace space, size_t bytes);
++static unsigned long long pc5_peer, pc5_exact, pc5_split, pc5_parts, pc5_aborted, pc5_lost;
++#define PC5_READ(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
++#define PC5_ADD(v, n) __atomic_fetch_add(&(v), (n), __ATOMIC_RELAXED)
++
++/* Sample outside the allocator and GPU locks, never from a failed malloc. */
++void pc5_heap_report(void);
++void
++pc5_heap_report(void)
++{
++   static unsigned long long last;
++   const unsigned long long peer = PC5_READ(pc5_peer), exact = PC5_READ(pc5_exact);
++   const unsigned long long aborted = PC5_READ(pc5_aborted), lost = PC5_READ(pc5_lost);
++   const unsigned long long split = PC5_READ(pc5_split), parts = PC5_READ(pc5_parts);
++   const unsigned long long total = peer + exact + aborted + lost + split + parts;
++   if (total == last)
++      return;
++   last = total;
++   fprintf(stderr, "radv/ps5: heap_relief peer=%llu exact=%llu split=%llu parts=%llu aborted=%llu lost=%llu\n",
++           peer, exact, split, parts, aborted, lost);
++}
++
+ static uintptr_t range_base;
+ static size_t range_bytes;
+ 
+@@ -88,6 +113,93 @@
+    return false;
+ }
+ 
++/* The SDK range is already reserved and segment_lock is held. Obtain
++ * the physical owners before mapping anything. A failed plan publishes
++ * no segment. A failed unwind quarantines the VA instead of making it
++ * available to a later MAP_FIXED over a potentially unrelated mapping. */
++#define PC5_MAX_PARTS 17
++static void
++pc5_insert(unsigned slot, const struct heap_segment *plan, unsigned count, size_t bytes)
++{
++   if (slot < segment_count)
++      memmove(segments + slot + count, segments + slot,
++              (segment_count - slot) * sizeof(*segments));
++   memcpy(segments + slot, plan, count * sizeof(*plan));
++   segment_count += count;
++   mapped_bytes += bytes;
++   if (mapped_bytes > peak_bytes)
++      peak_bytes = mapped_bytes;
++}
++
++static void * __attribute__((noinline, cold))
++pc5_fragmented_map(unsigned slot, size_t offset, size_t bytes, int64_t limit)
++{
++   struct heap_segment plan[PC5_MAX_PARTS];
++   unsigned count = 0, mapped_count = 0;
++   size_t done = 0, part = bytes;
++   void *const base = (void *)(range_base + offset);
++   while (done < bytes) {
++      if (segment_count + count >= HEAP_MAX_SEGMENTS || count >= PC5_MAX_PARTS)
++         goto fail;
++      if (part > bytes - done)
++         part = bytes - done;
++      int64_t start;
++      /* The complete extent already failed. Descend monotonically,
++       * each failed size is tried only once per request. */
++      while (part == bytes ||
++             sceKernelAllocateDirectMemory(0, limit, part, HEAP_UNIT,
++                                           PS5_KERNEL_DIRECT_TYPE_CPU, &start) != 0) {
++         if (part == HEAP_UNIT)
++            goto fail;
++         part = (part / HEAP_UNIT / 2) * HEAP_UNIT;
++      }
++      plan[count++] = (struct heap_segment){offset + done, part, start};
++      done += part;
++   }
++
++   for (; mapped_count < count; ++mapped_count) {
++      struct heap_segment *s = plan + mapped_count;
++      void *const at = (void *)(range_base + s->offset);
++      void *mapped = at;
++      if (sceKernelMapDirectMemory(&mapped, s->bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED,
++                                   s->direct_start, HEAP_UNIT) != 0)
++         goto fail;
++      if (mapped != at) {
++         if (sceKernelMunmap(mapped, s->bytes)) {
++            /* This unexpected alias still owns its physical allocation. */
++            s->direct_start = -1;
++            PC5_ADD(pc5_lost, 1);
++         }
++         goto fail;
++      }
++   }
++   pc5_insert(slot, plan, count, bytes);
++   PC5_ADD(pc5_split, 1);
++   PC5_ADD(pc5_parts, count);
++   return base;
++
++fail:
++   while (count > mapped_count) {
++      const struct heap_segment *s = plan + --count;
++      if (s->direct_start >= 0 && sceKernelReleaseDirectMemory(s->direct_start, s->bytes))
++         PC5_ADD(pc5_lost, 1);
++   }
++   while (mapped_count) {
++      const struct heap_segment *s = plan + --mapped_count;
++      void *const at = (void *)(range_base + s->offset);
++      void *reserved = at;
++      if (sceKernelMunmap(at, s->bytes) ||
++          sceKernelReserveVirtualRange(&reserved, s->bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE) ||
++          reserved != at) {
++         pc5_insert(slot, s, 1, s->bytes);
++         PC5_ADD(pc5_lost, 1);
++      } else if (sceKernelReleaseDirectMemory(s->direct_start, s->bytes))
++         PC5_ADD(pc5_lost, 1);
++   }
++   PC5_ADD(pc5_aborted, 1);
++   return (void *)-1;
++}
++
+ static void *
+ heap_map_locked(size_t bytes)
+ {
+@@ -106,9 +218,13 @@
+       return (void *)-1;
+ 
+    int64_t start = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, HEAP_UNIT,
+-                                     PS5_KERNEL_DIRECT_TYPE_CPU, &start) != 0)
++   const int64_t limit = sceKernelGetDirectMemorySize();
++   if (sceKernelAllocateDirectMemory(0, limit, bytes, HEAP_UNIT,
++                                     PS5_KERNEL_DIRECT_TYPE_CPU, &start) != 0) {
++      if (bytes > HEAP_UNIT && bytes <= HEAP_UNIT * PC5_MAX_PARTS)
++         return pc5_fragmented_map(slot, offset, bytes, limit);
+       return (void *)-1;
++   }
+    void *const at = (void *)(range_base + offset);
+    void *mapped = at;
+    if (sceKernelMapDirectMemory(&mapped, bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start,
+@@ -160,15 +276,27 @@
+    if (covered != bytes)
+       return -1;
+ 
+-   for (unsigned i = first; i < last; i++) {
+-      void *at = (void *)(range_base + segments[i].offset);
+-      sceKernelMunmap(at, segments[i].bytes);
+-      sceKernelReserveVirtualRange(&at, segments[i].bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE);
+-      sceKernelReleaseDirectMemory(segments[i].direct_start, segments[i].bytes);
+-      mapped_bytes -= segments[i].bytes;
+-   }
+-   memmove(&segments[first], &segments[last], (segment_count - last) * sizeof(segments[0]));
+-   segment_count -= last - first;
++   /* From this point dlmalloc must retire the entire range. A failed
++    * teardown may have released a prefix, so returning an error could
++    * send the allocator back into unmapped memory. Quarantine the failed
++    * owner in sorted order. It cannot be reused as a first-fit VA hole. */
++   unsigned kept = first;
++   for (unsigned i = first; i < last; ++i) {
++      const struct heap_segment s = segments[i];
++      void *const at = (void *)(range_base + s.offset);
++      void *reserved = at;
++      if (sceKernelMunmap(at, s.bytes) ||
++          sceKernelReserveVirtualRange(&reserved, s.bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE) ||
++          reserved != at || sceKernelReleaseDirectMemory(s.direct_start, s.bytes)) {
++         segments[kept++] = s;
++         PC5_ADD(pc5_lost, 1);
++         continue;
++      }
++      mapped_bytes -= s.bytes;
++   }
++   if (last < segment_count)
++      memmove(segments + kept, segments + last, (segment_count - last) * sizeof(*segments));
++   segment_count -= last - kept;
+    return 0;
+ }
+ 
+@@ -276,20 +404,51 @@
+    __atomic_fetch_add(&libc_fallbacks, 1, __ATOMIC_RELAXED);
+ }
+ 
++/* Only outer calls can change arenas. Nested memalign and realloc depend
++ * on dlmalloc's internal_malloc returning an object in the same mspace. */
++static void * __attribute__((cold, noinline))
++pc5_pressure_malloc(mspace local, size_t bytes)
++{
++   if (bytes > PS5_HEAP_RANGE)
++      return NULL;
++   for (unsigned i = 0; i < HEAP_ARENAS; ++i) {
++      if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) != 2 || arenas[i] == local)
++         continue;
++      void *block = pc5_mspace_try_resident(arenas[i], bytes);
++      if (block) {
++         PC5_ADD(pc5_peer, 1);
++         return block;
++      }
++   }
++   if (!local)
++      return NULL;
++   void *block = pc5_mspace_map_exact(local, bytes);
++   if (block)
++      PC5_ADD(pc5_exact, 1);
++   return block;
++}
++
+ /* ------------------------------------------------------------ the heap */
+ 
+ void *
+ ps5_heap_malloc(size_t bytes)
+ {
+    const mspace space = title_heap();
+-   return space ? mspace_malloc(space, bytes) : NULL;
++   void *block = space ? mspace_malloc(space, bytes) : NULL;
++   return block ? block : pc5_pressure_malloc(space, bytes);
+ }
+ 
+ void *
+ ps5_heap_calloc(size_t count, size_t bytes)
+ {
+    const mspace space = title_heap();
+-   return space ? mspace_calloc(space, count, bytes) : NULL;
++   void *block = space ? mspace_calloc(space, count, bytes) : NULL;
++   if (block || (count && bytes > SIZE_MAX / count))
++      return block;
++   block = pc5_pressure_malloc(space, count * bytes);
++   if (block)
++      memset(block, 0, count * bytes);
++   return block;
+ }
+ 
+ void *
