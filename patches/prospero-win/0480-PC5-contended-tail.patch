@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 12:45:00 +0700
+Subject: [PATCH] PC5: keep a coalesced tail while a CPU stream uses donated offsets
+
+A small tail can alternate lending and consuming 16 pages while 32
+more touches arrive at every handoff. After a real loan was redeemed,
+use the same 64-page staging window down to the physical threshold.
+Never widen into the protected queue just to amortize a final write.
+---
+diff --git a/wine/patches/1265-pc5-contended-tail.patch b/wine/patches/1265-pc5-contended-tail.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1265-pc5-contended-tail.patch
+@@ -0,0 +1,18 @@
++Subject: [PATCH] ntdll: keep a coalesced tail while a CPU stream uses donated offsets
++
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -5007,8 +5007,11 @@
++             /* Up to half of a contested batch can stay private. Keep
++              * one contiguous write and cap the cluster at the 64-page
++              * staging capacity, even for a one-page physical deficit. */
++-            if (ps5_contended && !finishing && pages >= 2 * PS5_CLUSTER && !ps5_pulse_io)
+++            if (ps5_contended && !finishing && !ps5_pulse_io && pages >= 2 * PS5_CLUSTER)
++                 n = ps5_capture_batch( 2 * PS5_CLUSTER, 512, &count, TRUE, 0, PS5_CAPTURE_GPU );
+++            else if (ps5_contended && !finishing && !ps5_pulse_io && ps5_paired != first_paired &&
+++                     ps5_depth > 4096 + 2 * PS5_CLUSTER && scan_limit - scanned >= 8 * PS5_CLUSTER)
+++                n = ps5_capture_batch( 2 * PS5_CLUSTER, 4096, &count, FALSE, 0, PS5_CAPTURE_GPU );
++             else
++                 n = ps5_capture_batch( pages < width ? pages : width, 512, &count, !finishing, 0, PS5_CAPTURE_GPU );
++             if (n > PS5_CLUSTER) ++wide;

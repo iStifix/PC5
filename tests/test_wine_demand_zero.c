@@ -1104,7 +1104,7 @@ static void test_paired_recovery(void)
     enum { cold = 12288, fresh = 4096 };
     const SIZE_T p = host_page_size;
     const unsigned old_budget = budget;
-    const SIZE_T requests[] = {160 * p, 288 * p, 515 * p};
+    const SIZE_T requests[] = {160 * p, 288 * p, 544 * p};
     for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
         ps5_head = ps5_depth = ps5_recent_count = ps5_recent_head = 0;
         ps5_fault_errors = ps5_urgent_out = ps5_out = ps5_in = 0;
@@ -1112,7 +1112,10 @@ static void test_paired_recovery(void)
         model_clock = 82000000000ULL + 2000000000ULL * i;
         force_recount = pairing_model = 1;
         clean_pool = reclaim_spent = stolen_clean = recount_base = 0;
-        batch_ns = 0;
+        /* Slow completion prevents the normal fast-batch ramp.
+         * Simulated times are input conditions, not PS5 timings. */
+        batch_ns = 4900000;
+        capture_ns = 14000;
         pair_next = cold;
         pair_stop = cold + fresh;
         host_prot_record(start, cold * p, PS5_ZERO_READY);
@@ -1132,8 +1135,11 @@ static void test_paired_recovery(void)
         on_release = NULL;
         assert(ticket > 1 && !ps5_foreground && !ps5_contended && !recycling);
         assert(physical_free() >= requests[i] && pair_turns > 1 && paired_draws > 32);
+        assert(pair_turns == 9 + (requests[i] / p - 160) / 32);
         assert(ps5_transfer_active());
         SIZE_T before = physical_free();
+        assert(paired_credits == 32);
+        while (paired_credits) assert(!ps5_fault_fill(start + pair_next++ * p, 16 * p));
         assert(!ps5_fault_fill(start + pair_next++ * p, 16 * p));
         assert(before == physical_free() && ps5_zero_pending(start + pair_next * p));
         assert(ps5_paired_single > single);
@@ -1158,7 +1164,7 @@ static void test_paired_recovery(void)
     }
     budget = old_budget;
     ps5_head = ps5_depth = ps5_recent_head = ps5_recent_count = 0;
-    model_clock = 0;
+    model_clock = batch_ns = capture_ns = 0;
 }
 
 static void test_recovery_cpu_bursts(void)

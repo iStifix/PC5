@@ -18,7 +18,13 @@ typedef unsigned char BYTE;
 enum { FALSE, TRUE, VPROT_READ = 1, VPROT_WRITE = 2, VPROT_WRITECOPY = 8,
        VPROT_GUARD = 16, VPROT_COMMITTED = 32, PAGE_NOACCESS = 1, PAGE_READWRITE = 4, PAGE_WRITECOPY = 8,
        STATUS_SUCCESS = 0, STATUS_NO_MEMORY, STATUS_ACCESS_DENIED, STATUS_COMMITMENT_LIMIT, FALLBACK,
-       host_page_size = 16384, host_page_mask = 16383, P = host_page_size, SUB = 4096, N = 40 };
+       host_page_size = 16384, host_page_mask = 16383, P = host_page_size, SUB = 4096 };
+/* Keep all size expressions wide, including the 3 GiB stress run. */
+#ifdef PC5_RECOMMIT_STRESS
+#define N 196608ul
+#else
+#define N 40ul
+#endif
 #define __PROSPERO__ 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
 #define ROUND_SIZE(p,n,m) (((uintptr_t)(p) + (uintptr_t)(n) + (m)) & ~(uintptr_t)(m))
@@ -145,7 +151,7 @@ int main(void)
     BYTE before[N];
     SIZE_T kept = 0;
     dmem.ops.page = P;
-    dmem.run_capacity = 128;
+    dmem.run_capacity = 1048576;
     dmem.regions = 1;
     dmem.region_low[0] = (uintptr_t)base;
     dmem.region_high[0] = (uintptr_t)base + N * P;
@@ -202,5 +208,6 @@ int main(void)
     ps5_demand_mode = 0; rejected(base, N * P, PAGE_READWRITE); ps5_demand_mode = -1;
     test_budget();
     assert(!allocations && !zero_filled);
-    puts("Wine recommit preserved 40 mixed runs, two leaves, saved and pinned states, cumulative DMEM budget");
+    printf("Wine recommit: %lu mixed runs, %zu KiB fresh, %zu KiB previously saved or pending, intact pins and cumulative DMEM budget\n",
+           N, N * P / 2048, kept / 1024);
 }

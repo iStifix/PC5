@@ -21,13 +21,13 @@ def extract(src):
     return cache + "\n" + helpers + "\n" + src[first:last] + "\n"
 
 
-def run(src, dmem_dir, dmem):
+def run(src, dmem_dir, dmem, extra=()):
     with tempfile.TemporaryDirectory(prefix="pc5-recommit-") as tmp:
         work = Path(tmp)
         (work / "recommit.inc").write_text(extract(src))
         flags = shlex.split(os.environ.get("CFLAGS", "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"))
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                        "-Wno-unused-variable", *flags, "-UNDEBUG", "-I", tmp, "-I", str(dmem_dir),
+                        "-Wno-unused-variable", *flags, *extra, "-UNDEBUG", "-I", tmp, "-I", str(dmem_dir),
                         str(Path(__file__).with_suffix(".c")), "-x", "c", "-", "-o", str(work / "test")],
                        input=dmem, text=True, check=True, timeout=20)
         subprocess.run([work / "test"], check=True, timeout=15)
@@ -36,4 +36,7 @@ def run(src, dmem_dir, dmem):
 if __name__ == "__main__":
     source = Path(sys.argv[1]).resolve()
     dmem_dir = source.parents[2] / "wine/ps5"
-    run((source / "dlls/ntdll/unix/virtual.c").read_text(), dmem_dir, (dmem_dir / "pw_wine_dmem.c").read_text())
+    vm = (source / "dlls/ntdll/unix/virtual.c").read_text()
+    dmem = (dmem_dir / "pw_wine_dmem.c").read_text()
+    run(vm, dmem_dir, dmem)
+    run(vm, dmem_dir, dmem, ["-DPC5_RECOMMIT_STRESS"])
