@@ -364,7 +364,7 @@ check_pc5_wine() {
     local check
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_flip_probes.py "$PW"
-    for check in direct_fd fd_cache demand_zero vulkan_import server_io direct_submit pthread_report wait_targets select_client; do
+    for check in direct_fd fd_cache demand_zero recommit vulkan_import server_io direct_submit pthread_report wait_targets select_client; do
         python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
     done
     bash tests/test_wine_dialog_view.sh "$PW/.deps/wine-ps5/source"

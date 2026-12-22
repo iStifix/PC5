@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 05:01:00 +0700
+Subject: [PATCH] PC5: defer fresh private holes without restoring committed RW pages
+
+Report newly deferred holes and repeated commitments of pending or saved
+host pages separately from actual first touches and physical usage.
+---
+diff --git a/wine/patches/1264-pc5-private-recommit.patch b/wine/patches/1264-pc5-private-recommit.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1264-pc5-private-recommit.patch
+@@ -0,0 +1,231 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Tue, 22 Dec 2026 05:01:00 +0700
++Subject: [PATCH] ntdll: retain private backing across exact and mixed RW commits
++
++Validate all host pages under virtual_mutex before publishing a single
++hole. Existing private states retain their data and residency. Keep the
++full rollback path for partial pages or protection transitions.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3714,6 +3714,7 @@
++ static ULONG64 ps5_denied, ps5_rejected, ps5_pins;
++ #ifdef __PROSPERO__
++ static ULONG64 ps5_private_new, ps5_private_fresh, ps5_private_tiny;
+++static ULONG64 ps5_mixed_bytes, ps5_kept_bytes;
++ #endif
++ static int ps5_zero_level;
++ /* A direct-mapped hint is not ownership. A stale match can at most
++@@ -3748,11 +3749,12 @@
++     return ps5_zero_level && ps5_private_size( bytes );
++ }
++ 
++-static BOOL ps5_zero_mark( struct file_view *view, void *base, SIZE_T size )
+++/* A mixed commit may contain smaller, complete holes. Check the
+++ * admission threshold once for the request, then each hole separately. */
+++static BOOL ps5_zero_validate( struct file_view *view, void *base, SIZE_T size )
++ {
++     struct host_prot_range pages;
++-    static unsigned int reports, small_reports;
++-    if (host_page_size != 16384 || !ps5_private_size( size ) || (((UINT_PTR)base | size) & host_page_mask) ||
+++    if (host_page_size != 16384 || !size || (((UINT_PTR)base | size) & host_page_mask) ||
++         !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
++         (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)) ||
++         (UINT_PTR)base < 0x100000000ULL || mmap_is_in_reserved_area( base, size ) != 1)
++@@ -3761,11 +3763,20 @@
++         return FALSE;
++     }
++     pages = host_prot_pages( base, size );
++-    if (!host_prot_matches( pages, PROT_NONE ) || !__wine_ps5_can_defer( base, size ))
+++    if (!host_prot_matches( pages, PROT_NONE ))
++     {
++         ps5_denied += size;
++         return FALSE;
++     }
+++    return TRUE;
+++}
+++
+++/* Validation proved that all cache leaves already exist. The VM owner
+++ * cannot lose or replace them between the two passes. */
+++static void ps5_zero_publish( void *base, SIZE_T size )
+++{
+++    struct host_prot_range pages = host_prot_pages( base, size );
+++    static unsigned int reports, small_reports;
++     /* Publish a conservative envelope for I/O probes. Only the VM owner
++      * widens it. Ordinary buffers outside it need no mutex or cache walk. */
++     if ((UINT_PTR)base < __atomic_load_n( &ps5_private_low, __ATOMIC_RELAXED ))
++@@ -3795,6 +3806,17 @@
++         fprintf( stderr, "wine-ps5: private demand-zero bytes=%zu issued_mib=%llu filled_mib=%llu\n",
++                  (size_t)size, (unsigned long long)(zero_deferred >> 20), (unsigned long long)(zero_filled >> 20) );
++     }
+++}
+++
+++static BOOL ps5_zero_mark( struct file_view *view, void *base, SIZE_T size )
+++{
+++    if (!ps5_private_size( size ) || !ps5_zero_validate( view, base, size )) return FALSE;
+++    if (!__wine_ps5_can_defer( base, size ))
+++    {
+++        ps5_denied += size;
+++        return FALSE;
+++    }
+++    ps5_zero_publish( base, size );
++     return TRUE;
++ }
++ 
++@@ -4323,7 +4345,7 @@
++ #ifdef __PROSPERO__
++     ULONG64 singles = 0, streams = 0, backed = 0, committed = 0, filled = 0;
++     ULONG64 file_copy = 0, image_copy = 0, file_paged = 0, pins = 0, rejected = 0, denied = 0;
++-    ULONG64 fresh = 0, mapped = 0, small = 0, tiny = 0;
+++    ULONG64 fresh = 0, mapped = 0, small = 0, tiny = 0, mixed = 0, kept = 0;
++     static ULONG64 stream_report_at;
++     BOOL report_streams = FALSE;
++ #endif
++@@ -4368,6 +4390,8 @@
++             fresh = ps5_private_fresh;
++             mapped = ps5_private_new;
++             tiny = ps5_private_tiny;
+++            mixed = ps5_mixed_bytes;
+++            kept = ps5_kept_bytes;
++         }
++ #endif
++     }
++@@ -4524,12 +4548,13 @@
++                  (unsigned long long)singles, (unsigned long long)streams, (unsigned long long)(backed >> 10),
++                  (unsigned long long)(filled >> 10), (unsigned long long)(committed >> 10) );
++     if (report_streams)
++-        fprintf( stderr, "wine-ps5: vm_routes new_kib=%llu fresh_kib=%llu tiny_kib=%llu small_kib=%llu private_denied_kib=%llu invalid_kib=%llu file_copy_kib=%llu image_copy_kib=%llu file_paged_kib=%llu pins=%llu\n",
+++        fprintf( stderr, "wine-ps5: vm_routes new_kib=%llu fresh_kib=%llu tiny_kib=%llu small_kib=%llu private_denied_kib=%llu invalid_kib=%llu file_copy_kib=%llu image_copy_kib=%llu file_paged_kib=%llu pins=%llu mixed_kib=%llu kept_kib=%llu\n",
++                  (unsigned long long)(mapped >> 10), (unsigned long long)(fresh >> 10),
++                  (unsigned long long)(tiny >> 10), (unsigned long long)(small >> 10),
++                  (unsigned long long)(denied >> 10), (unsigned long long)(rejected >> 10),
++                  (unsigned long long)(file_copy >> 10), (unsigned long long)(image_copy >> 10),
++-                 (unsigned long long)(file_paged >> 10), (unsigned long long)pins );
+++                 (unsigned long long)(file_paged >> 10), (unsigned long long)pins,
+++                 (unsigned long long)(mixed >> 10), (unsigned long long)(kept >> 10) );
++ #endif
++     if (report_threads && !log) pc5_pthread_report();
++     if (log)
++@@ -5382,6 +5407,75 @@
++ }
++ #endif
++ 
+++struct ps5_commit_run { char *base; SIZE_T size; BYTE vprot; };
+++
+++#ifdef __PROSPERO__
+++/* virtual_mutex is held throughout. Recommit changes no existing RW
+++ * byte, including any saved payload, device pin or hot-page marker.
+++ * On rejection leave the complete original protection vector available
+++ * to set_protection and its normal error/rollback path. */
+++static BOOL ps5_recommit( struct file_view *view, const struct ps5_commit_run *runs,
+++                          SIZE_T count, SIZE_T size )
+++{
+++    extern int __wine_ps5_can_defer_total( void *, size_t, size_t );
+++    SIZE_T i, fresh = 0, kept = 0;
+++
+++    if (host_page_size != 16384 || (UINT_PTR)runs[0].base < 0x100000000ULL ||
+++        (((UINT_PTR)runs[0].base | size) & host_page_mask) ||
+++        !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
+++        (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED))) return FALSE;
+++    if (count > 1 && !ps5_defer_commit( size )) return FALSE;
+++
+++    for (i = 0; i < count; ++i)
+++    {
+++        const struct ps5_commit_run *r = &runs[i];
+++        struct host_prot_range pages;
+++
+++        if (r->size & host_page_mask) return FALSE;
+++        if (!(r->vprot & VPROT_COMMITTED))
+++        {
+++            if ((r->vprot & ~(VPROT_READ | VPROT_WRITE)) ||
+++                (ps5_saved_pages && __wine_ps5_closed_range( r->base, r->size, 3 )) ||
+++                !ps5_zero_validate( view, r->base, r->size )) return FALSE;
+++            /* Check ownership of this hole and the cumulative record
+++             * budget in a single DMEM lock acquisition per hole. */
+++            fresh += r->size;
+++            if (!__wine_ps5_can_defer_total( r->base, r->size, fresh ))
+++            {
+++                ps5_denied += r->size;
+++                return FALSE;
+++            }
+++            continue;
+++        }
+++        if (r->vprot != PS5_ZERO_RW) return FALSE;
+++        pages = host_prot_pages( r->base, r->size );
+++        while (pages.first < pages.last)
+++        {
+++            const unsigned char *entry = host_prot_entry( pages.first, 0 );
+++            SIZE_T j, n = host_prot_span( pages.first, pages.last );
+++            if (!entry) return FALSE;
+++            for (j = 0; j < n; ++j)
+++            {
+++                if (entry[j] == PS5_ZERO_PENDING || entry[j] == PS5_ZERO_SAVED)
+++                    kept += host_page_size;
+++                else if (entry[j] != PS5_ZERO_READY && entry[j] != PS5_ZERO_HOT &&
+++                         entry[j] != PS5_ZERO_PINNED &&
+++                         entry[j] != (HOST_PROT_KNOWN | PROT_READ | PROT_WRITE)) return FALSE;
+++            }
+++            pages.first += n;
+++        }
+++    }
+++
+++    /* No fallible validation, host mapping or restore after this point. */
+++    for (i = 0; i < count; ++i)
+++        if (!(runs[i].vprot & VPROT_COMMITTED))
+++            ps5_zero_publish( runs[i].base, runs[i].size );
+++    ps5_mixed_bytes += fresh;
+++    ps5_kept_bytes += kept;
+++    return TRUE;
+++}
+++#endif
+++
++ /***********************************************************************
++  *           commit_pages
++  *
++@@ -5391,7 +5485,7 @@
++  */
++ static NTSTATUS commit_pages( struct file_view *view, void *base, SIZE_T size, ULONG protect )
++ {
++-    struct { char *base; SIZE_T size; BYTE vprot; } stack_runs[16], *runs = stack_runs, *grown;
+++    struct ps5_commit_run stack_runs[16], *runs = stack_runs, *grown;
++     SIZE_T done, count = 0, max = ARRAY_SIZE(stack_runs), i;
++     char *start, *end;
++     NTSTATUS status;
++@@ -5416,22 +5510,6 @@
++     }
++ 
++ #ifdef __PROSPERO__
++-    if (count == 1 && runs[0].vprot == PS5_ZERO_RW && protect == PAGE_READWRITE &&
++-        size >= PS5_PRIVATE_MIN && !(((UINT_PTR)base | size) & host_page_mask) &&
++-        is_view_valloc( view ) && !force_exec_prot && !use_kernel_writewatch &&
++-        !(view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)))
++-    {
++-        /* Recommit of an unchanged private range keeps its original
++-         * bytes and commitment. Never fault in an untouched reservation. */
++-        for (done = 0; done < size; done += host_page_size)
++-        {
++-            const unsigned char *entry = host_prot_entry( ((UINT_PTR)base + done) / host_page_size, 0 );
++-            if (!entry || (*entry != PS5_ZERO_PENDING && *entry != PS5_ZERO_READY &&
++-                           *entry != PS5_ZERO_PINNED && *entry != PS5_ZERO_SAVED &&
++-                           *entry != PS5_ZERO_HOT)) break;
++-        }
++-        if (done == size) return STATUS_SUCCESS;
++-    }
++     if (is_view_valloc( view ) && !(protect & PAGE_NOACCESS))
++     {
++         SIZE_T fresh = 0;
++@@ -5448,6 +5526,12 @@
++     if (count == 1 && !(runs[0].vprot & VPROT_COMMITTED) && protect == PAGE_READWRITE &&
++         !(((UINT_PTR)base | size) & host_page_mask) && ps5_defer_commit( size ) &&
++         ps5_zero_mark( view, base, size )) return STATUS_SUCCESS;
+++    if (protect == PAGE_READWRITE && (count > 1 || (count && runs[0].vprot == PS5_ZERO_RW)) &&
+++        ps5_recommit( view, runs, count, size ))
+++    {
+++        if (runs != stack_runs) free( runs );
+++        return STATUS_SUCCESS;
+++    }
++ #endif
++     errno = 0;
++     status = set_protection( view, base, size, protect );
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -797,22 +797,28 @@
+  * reservation from a committed anonymous or imported NOACCESS run.
+  * The caller serializes VM changes under virtual_mutex. Check the
+  * run table over the whole interval, including a run crossing low. */
+-static int can_defer_locked(const PwWineDmem *d, uintptr_t address, size_t bytes, uint32_t capacity)
+-{
+-    if (!valid(d, address, bytes) || d->run_count >= capacity) return 0;
+-    uint32_t available = capacity - d->run_count;
+-    /* Budget for one isolated fault per page and leave room for an
+-     * unrelated split. This is an admission check for this range. */
+-    if (available <= SPLIT_BATCH || bytes / d->ops.page > available - SPLIT_BATCH) return 0;
++static int can_defer_locked(const PwWineDmem *d, uintptr_t address, size_t bytes, size_t total)
++{
++    if (!valid(d, address, bytes) || d->run_count >= d->run_capacity || total < bytes) return 0;
++    uint32_t available = d->run_capacity - d->run_count;
++    /* Ownership is local to the current hole. Budget the whole request
++     * across holes, retaining one split reserve, without rounding down. */
++    if (available <= SPLIT_BATCH || total % d->ops.page || total / d->ops.page > available - SPLIT_BATCH) return 0;
+     uint32_t i = first_after(d, address);
+     return i == d->run_count || run_at(d, i)->address >= address + bytes;
+ }
+ 
++int pw_wine_dmem_can_defer_total(PwWineDmem *d, uintptr_t address, size_t bytes, size_t total);
++int pw_wine_dmem_can_defer_total(PwWineDmem *d, uintptr_t address, size_t bytes, size_t total)
++{
++    lock_runs(d);
++    int ok = can_defer_locked(d, address, bytes, total);
++    unlock(d);
++    return ok;
++}
++
+ int pw_wine_dmem_can_defer(PwWineDmem *d, uintptr_t address, size_t bytes);
+ int pw_wine_dmem_can_defer(PwWineDmem *d, uintptr_t address, size_t bytes)
+ {
+-    lock_runs(d);
+-    int ok = can_defer_locked(d, address, bytes, d->run_capacity);
+-    unlock(d);
+-    return ok;
+-}
++    return pw_wine_dmem_can_defer_total(d, address, bytes, bytes);
++}
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1456,6 +1456,14 @@
+     return result;
+ }
+ 
++extern int pw_wine_dmem_can_defer_total(PwWineDmem *, uintptr_t, size_t, size_t);
++
++int __wine_ps5_can_defer_total(void *addr, size_t bytes, size_t total);
++int __wine_ps5_can_defer_total(void *addr, size_t bytes, size_t total)
++{
++    return state > 0 && addr && pw_wine_dmem_can_defer_total(&dmem, (uintptr_t)addr, bytes, total);
++}
++
+ extern int pw_wine_dmem_can_defer(PwWineDmem *, uintptr_t, size_t);
+ 
+ int __wine_ps5_can_defer(void *addr, size_t bytes)
