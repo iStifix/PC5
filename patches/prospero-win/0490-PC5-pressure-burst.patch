@@ -1,0 +1,334 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 04:20:00 +0700
+Subject: [PATCH] PC5: rebuild measured CPU and GPU burst headroom on idle pulses
+
+Track actual shortages independently from cumulative refault traffic,
+without summing repeated attempts for the same request. Protect HOT and
+pinned pages and limit speculative work on flat partial pool samples.
+---
+diff --git a/wine/patches/1271-pc5-pressure-burst.patch b/wine/patches/1271-pc5-pressure-burst.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1271-pc5-pressure-burst.patch
+@@ -0,0 +1,320 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Wed, 23 Dec 2026 04:20:00 +0700
++Subject: [PATCH] PC5: rebuild measured CPU and GPU burst headroom on idle pulses
++
++Track actual shortages independently from cumulative refault traffic,
++without summing repeated attempts for the same request. Protect HOT and
++pinned pages and limit speculative work on flat partial pool samples.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4506,3 +4506,115 @@
+++/* Train only on an empty physical pool, a verified GPU shortage or
+++ * successful mandatory CPU replacements. Neither speculative page
+++ * captures nor extra offsets lent to future faults are observations.
+++ * The VM owns all state. No new operations in the fault handler. */
+++static struct
+++{
+++    ULONG64 gpu_stamp[4], sample, cpu_stamp, hold, pulses, saved, wide;
+++    SIZE_T gpu_bytes[4], gpu, cpu, low, high, allowance;
+++    unsigned int cursor, previous, pages, fast;
+++    BOOL active, refill;
+++} ps5_burst;
+++
+++static void ps5_burst_request( SIZE_T bytes, ULONG64 now )
+++{
+++    unsigned int slot;
+++    if (!now || bytes < (16u << 20) || bytes > (128u << 20) + (512u << 10)) return;
+++    slot = ps5_burst.cursor++ & 3;
+++    ps5_burst.gpu_stamp[slot] = now;
+++    ps5_burst.gpu_bytes[slot] = bytes;
+++    /* A probe and a driver refusal for the same allocation can both
+++     * report it. Store a bounded peak, never add those two amounts. */
+++    ps5_burst.allowance = 0;
+++    ps5_check_ns = 0;
+++}
+++
+++/* Observe a quarter second or more on the existing pulse. A single
+++ * CPU exchange represents one needed page, even if the controller
+++ * captured eight or a previously staged copy avoided disk access. */
+++static BOOL ps5_burst_sample( ULONG64 now )
+++{
+++    SIZE_T gpu = 0, cpu = 0;
+++    unsigned int i;
+++    unsigned int total = __atomic_load_n( &ps5_exchange_zero, __ATOMIC_RELAXED ) +
+++                         __atomic_load_n( &ps5_exchange_restore, __ATOMIC_RELAXED );
+++    BOOL fresh = FALSE;
+++    if (!ps5_burst.sample || now < ps5_burst.sample || now - ps5_burst.sample > 1000000000)
+++    {
+++        ps5_burst.sample = now;
+++        ps5_burst.previous = total;
+++        ps5_burst.pages = 0;
+++        ps5_burst.cpu_stamp = 0;
+++    }
+++    else if (now - ps5_burst.sample >= 250000000)
+++    {
+++        unsigned int pages = total - ps5_burst.previous;
+++        ULONG64 elapsed = now - ps5_burst.sample;
+++        ps5_burst.previous = total;
+++        ps5_burst.sample = now;
+++        /* A decrease or a stale counter reset cannot train the reserve.
+++         * Over a million replacements per second exceeds the entire pool. */
+++        if (pages >= 2 * PS5_CLUSTER && pages <= PS5_HISTORY)
+++        {
+++            ps5_burst.cpu_stamp = now;
+++            ps5_burst.pages = pages;
+++            ps5_burst.cpu = ((ULONG64)pages * 1000000000 / elapsed) * host_page_size;
+++            if (ps5_burst.cpu > (32u << 20)) ps5_burst.cpu = 32u << 20;
+++            fresh = TRUE;
+++        }
+++    }
+++    if (ps5_burst.cpu_stamp && now >= ps5_burst.cpu_stamp && now - ps5_burst.cpu_stamp < 1000000000)
+++        cpu = ps5_burst.cpu;
+++    else ps5_burst.pages = 0;
+++    for (i = 0; i < 4; ++i)
+++    {
+++        ULONG64 stamp = ps5_burst.gpu_stamp[i];
+++        if (!stamp) continue;
+++        if (now < stamp || now - stamp >= 3000000000ULL) ps5_burst.gpu_stamp[i] = 0;
+++        else if (ps5_burst.gpu_bytes[i] > gpu) gpu = ps5_burst.gpu_bytes[i];
+++    }
+++    if (gpu != ps5_burst.gpu || cpu != ps5_burst.cpu || fresh)
+++    {
+++        ps5_check_ns = 0;
+++        ps5_idle_debt = 0;
+++        if (!ps5_burst.active || gpu > ps5_burst.gpu || fresh) ps5_burst.allowance = 0;
+++        ps5_burst.gpu = gpu;
+++        ps5_burst.cpu = cpu;
+++    }
+++    ps5_burst.active = !!(gpu || cpu);
+++    if (!ps5_burst.active)
+++    {
+++        ps5_burst.low = ps5_burst.high = ps5_burst.allowance = 0;
+++        ps5_burst.fast = 0;
+++        ps5_burst.refill = FALSE;
+++    }
+++    return ps5_burst.active;
+++}
+++
+++/* Rebuild only a recent physical shortfall on the idle path. The last
+++ * 4096 READY hints and every HOT page stay protected. Hysteresis is the
+++ * same as the quiet guard. A bounded allowance prevents an unchanged
+++ * partial physical sample from scheduling the same release forever. */
+++static SIZE_T ps5_burst_target( SIZE_T pool, SIZE_T available )
+++{
+++    SIZE_T floor = pool / 768, cap = pool / 96;
+++    SIZE_T low = floor + ps5_burst.gpu + ps5_burst.cpu;
+++    SIZE_T high = low + floor / 2;
+++    if (high > cap) high = cap;
+++    if (low > high - floor / 2) low = high - floor / 2;
+++    ps5_burst.low = low;
+++    ps5_burst.high = high;
+++    if (available < low) ps5_burst.refill = TRUE;
+++    else if (available >= high) ps5_burst.refill = FALSE;
+++    if (!ps5_burst.refill) return low;
+++    if (ps5_burst.allowance >= high) return available;
+++    /* This is an upper bound on additional work, not free physical
+++     * memory. Re-sample after each short interval and never add it to
+++     * the measured pool when deciding whether a real allocation fits. */
+++    if (high - ps5_burst.allowance < high - available)
+++        return available + (high - ps5_burst.allowance);
+++    return high;
+++}
+++
++ /* Batch observation outside the first-touch path. Net growth also
++  * sees eager copies, ordinary small commits and private ranges that
++  * had to fall back. Never add these bytes to demand-fault traffic. */
++@@ -4699,6 +4811,7 @@
++     ULONG64 start, now, elapsed, errors, available, goal, depth;
++     SIZE_T pool, moved;
++     int saved = errno, log = 0;
+++    BOOL rebuild = FALSE;
++     ULONG64 saved_kib = 0, restored = 0, worst = 0, calls = 0, protected_depth = 0, urgent = 0;
++     ULONG64 commit_kib = 0, closed_kib = 0, service_us = 0, skipped = 0;
++     ULONG64 small_kib = 0, clean_kib = 0, burst_kib = 0;
++@@ -4712,6 +4825,9 @@
++     BOOL report_streams = FALSE, guard_active = FALSE;
++     ULONG64 guard_in = 0, guard_out = 0, guard_idle = 0, guard_commit = 0, guard_budget = 0;
++     SIZE_T guard_ceiling = 0;
+++    SIZE_T burst_gpu = 0, burst_low = 0, burst_high = 0;
+++    unsigned int burst_pages = 0;
+++    ULONG64 burst_pulses = 0, burst_saved = 0, burst_wide = 0;
++ #endif
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || !server_private_ready()) return;
++     start = ps5_uma_now();
++@@ -4766,17 +4882,20 @@
++ #endif
++     }
++     ps5_cold_sample( start );
+++    rebuild = ps5_burst_sample( start );
++     if (ps5_small_pressure( start ) || (ps5_cold.extra && ps5_cold.sample == start)) ps5_check_ns = 0;
++     /* Even when private pages just refaulted we can still return clean
++      * file blocks. Never perform a speculative write during backoff. */
++-    if ((!ps5_peak_gpu && !ps5_small_peak && !ps5_cold.extra) || !ps5_pressure_due( start )) goto unlock;
++-    if (!ps5_small_peak && (ps5_depth <= 4096 || start < ps5_backoff_ns)) goto unlock;
+++    if ((!rebuild && !ps5_peak_gpu && !ps5_small_peak && !ps5_cold.extra) || !ps5_pressure_due( start )) goto unlock;
+++    if (rebuild && (start < ps5_burst.hold || ps5_wait_count ||
+++        __atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ))) goto unlock;
+++    if (!rebuild && !ps5_small_peak && (ps5_depth <= 4096 || start < ps5_backoff_ns)) goto unlock;
++     ps5_refault_feedback();
++-    if (!ps5_small_peak && start < ps5_backoff_ns) goto unlock;
+++    if (!rebuild && !ps5_small_peak && start < ps5_backoff_ns) goto unlock;
++     if (start >= ps5_check_ns)
++     {
++         SIZE_T reserve;
++-        ps5_check_ns = start + 250000000;
+++        ps5_check_ns = start + (rebuild ? 64000000 : 250000000);
++         ps5_idle_debt = 0;
++         ps5_idle_available = __wine_ps5_pool_available( ps5_peak_gpu + ((SIZE_T)2 << 30), &pool, NULL );
++         if (!pool) goto unlock;
++@@ -4821,18 +4940,37 @@
++             }
++         }
++         ps5_idle_target = ps5_cold_target( pool, ps5_idle_target, start );
++-        ps5_idle_target = ps5_churn_target( pool, ps5_idle_available, ps5_idle_target, start, TRUE );
+++        if (rebuild)
+++        {
+++            ps5_cold.keep = 0;
+++            ps5_idle_target = ps5_burst_target( pool, ps5_idle_available );
+++        }
+++        else ps5_idle_target = ps5_churn_target( pool, ps5_idle_available, ps5_idle_target, start, TRUE );
++         if (ps5_idle_available < ps5_idle_target)
++             ps5_idle_debt = ps5_idle_target - ps5_idle_available;
++         now = ps5_uma_now();
++         if (!now || now - start >= 2000000) goto unlock;
++     }
++-    if (!ps5_idle_debt || ps5_depth <= 4096 || start < ps5_backoff_ns) goto unlock;
+++    if (!ps5_idle_debt || ps5_depth <= 4096 || (!rebuild && start < ps5_backoff_ns)) goto unlock;
++     errors = ps5_fault_errors;
++     /* Keep a slow I/O batch off the next heartbeat. A scan can skip
++      * stale or pinned hints without counting them as physical progress. */
++-    if (ps5_cold.keep && !ps5_slow_streak && start >= ps5_cold.backoff &&
++-        ps5_idle_debt >= 16 * host_page_size && (ps5_cold.extra || ps5_small_peak))
+++    if (rebuild)
+++    {
+++        unsigned int width = ps5_burst.fast >= 2 ? 2 * PS5_CLUSTER : PS5_CLUSTER;
+++        if (width > ps5_idle_debt / host_page_size) width = ps5_idle_debt / host_page_size;
+++        if (!width) goto unlock;
+++        moved = ps5_idle_batch( width, 4096, start ) * host_page_size;
+++        ++ps5_burst.pulses;
+++        ps5_burst.saved += moved;
+++        ps5_burst.allowance += moved;
+++        now = ps5_uma_now();
+++        if (now <= start || now - start > 4000000 || moved < width * host_page_size || errors != ps5_fault_errors)
+++            ps5_burst.fast = 0;
+++        else if (ps5_burst.fast < 2) ++ps5_burst.fast;
+++    }
+++    else if (ps5_cold.keep && !ps5_slow_streak && start >= ps5_cold.backoff &&
+++             ps5_idle_debt >= 16 * host_page_size && (ps5_cold.extra || ps5_small_peak))
++     {
++         unsigned int width = ps5_cold.width, n;
++         if (width > ps5_idle_debt / host_page_size) width = ps5_idle_debt / host_page_size;
++@@ -4862,6 +5000,7 @@
++     {
++         ps5_idle_misses = 0;
++         ps5_backoff_ns = start + 250000000;
+++        ps5_burst.hold = ps5_backoff_ns;
++     }
++     ps5_refault_feedback();
++     now = ps5_uma_now();
++@@ -4880,7 +5019,11 @@
++     if (elapsed > 4000000)
++         __atomic_store_n( &ps5_deadline_ns, now + (elapsed > 12000000 ? 64000000 : 32000000),
++                           __ATOMIC_RELAXED );
++-    if (errors != ps5_fault_errors) ps5_backoff_ns = start + 1000000000;
+++    if (errors != ps5_fault_errors)
+++    {
+++        ps5_backoff_ns = start + 1000000000;
+++        ps5_burst.hold = ps5_backoff_ns;
+++    }
++     if (start >= ps5_idle_report)
++     {
++         ps5_idle_report = start + 5000000000ULL;
++@@ -4916,11 +5059,23 @@
++         guard_idle = ps5_churn.idle;
++         guard_commit = ps5_churn.commit;
++         guard_budget = ps5_churn.budget;
+++        burst_pages = ps5_burst.pages;
+++        burst_gpu = ps5_burst.gpu;
+++        burst_low = ps5_burst.low;
+++        burst_high = ps5_burst.high;
+++        burst_pulses = ps5_burst.pulses;
+++        burst_saved = ps5_burst.saved;
+++        burst_wide = ps5_burst.wide;
++     }
++ #endif
++     pthread_mutex_unlock( &virtual_mutex );
++     pthread_mutex_unlock( &ps5_pulse_gate );
++ #ifdef __PROSPERO__
+++    if (report_streams && (burst_pages || burst_gpu || burst_pulses || burst_wide))
+++        fprintf( stderr, "wine-ps5: pressure_burst cpu_pages=%u gpu_kib=%zu low_kib=%zu high_kib=%zu pulses=%llu saved_kib=%llu wide=%llu\n",
+++                 burst_pages, (size_t)(burst_gpu >> 10), (size_t)(burst_low >> 10), (size_t)(burst_high >> 10),
+++                 (unsigned long long)burst_pulses, (unsigned long long)(burst_saved >> 10),
+++                 (unsigned long long)burst_wide );
++     if (report_streams && (guard_active || guard_idle || guard_commit || guard_budget))
++         fprintf( stderr, "wine-ps5: refault_guard sample_in=%llu sample_out=%llu active=%u ceiling_kib=%zu idle=%llu commit=%llu budget=%llu\n",
++                  (unsigned long long)guard_in, (unsigned long long)guard_out, (unsigned int)guard_active,
++@@ -5027,7 +5182,9 @@
++     ULONG64 budget_ns, filled, consumed = 0;
++     BOOL urgent, tight, report = FALSE;
++     static unsigned int probes;
++-    unsigned int stalled = 0, n, count, keep = 4096;
+++    unsigned int stalled = 0, n, count, keep = 4096, fast = 0;
+++    ULONG64 prior_elapsed = 0;
+++    BOOL adaptive = FALSE;
++     int saved = errno;
++     if (bytes < (16u << 20))
++     {
++@@ -5099,6 +5256,11 @@
++     }
++     tight = free_bytes >= bytes && extent < bytes && free_bytes - bytes < pool / 768;
++     if (bytes > free_bytes) deficit = bytes - free_bytes;
+++    /* Only a completely empty pool proves a shortage on the cheap
+++     * capped sample. A positive short sample can miss other ranges. */
+++    if (!free_bytes) ps5_burst_request( bytes, ps5_gpu_seen );
+++    adaptive = deficit >= (8u << 20) && bytes <= (128u << 20) &&
+++               (!free_bytes || ps5_churn_active( ps5_gpu_seen ));
++     if (!deficit) { urgent = FALSE; keep = 4096; }
++     if (!deficit && ps5_in >= 512)
++     {
++@@ -5160,9 +5322,13 @@
++         /* An actual large deficit can fill the complete staging bank.
++          * Avoid doubling the final partial capture or taking extra HOT
++          * pages. The pulse and small allocations keep their usual width. */
++-        if (deficit && bytes >= (512u << 20) && ps5_depth >= keep + 2 * PS5_CLUSTER &&
+++        if (deficit && (bytes >= (512u << 20) || (adaptive && fast >= 2)) &&
+++            ps5_depth >= keep + 2 * PS5_CLUSTER &&
++             goal + consumed - reclaimed >= 2 * PS5_CLUSTER * host_page_size)
+++        {
++             n = ps5_capture_batch( 2 * PS5_CLUSTER, keep, &count, FALSE, 0, PS5_CAPTURE_GPU );
+++            if (adaptive && n > PS5_CLUSTER) ++ps5_burst.wide;
+++        }
++         else
++             n = ps5_capture_batch( PS5_CLUSTER, keep, &count, urgent, 0, PS5_CAPTURE_GPU );
++         scanned += count;
++@@ -5174,6 +5340,15 @@
++         if (ps5_fault_errors != errors || clock_gettime( CLOCK_MONOTONIC, &now )) break;
++         elapsed = (now.tv_sec - begin.tv_sec) * 1000000000ULL + now.tv_nsec - begin.tv_nsec;
++         if (elapsed >= budget_ns) break;
+++        if (adaptive)
+++        {
+++            /* Coalesce only after two complete and fast cold groups.
+++             * A slow group immediately restores the original width. */
+++            if (elapsed <= prior_elapsed || elapsed - prior_elapsed > 4000000 ||
+++                n < (fast >= 2 ? 2 * PS5_CLUSTER : PS5_CLUSTER)) fast = 0;
+++            else if (fast < 2) ++fast;
+++            prior_elapsed = elapsed;
+++        }
++         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++         consumed = zero_filled - filled + (ps5_in - restored) * host_page_size;
++@@ -5282,6 +5457,7 @@
++     before = __wine_ps5_pool_recount_ex( target, &pool, &extent, &first_flags, &queries );
++     walk_calls = queries;
++     if (!pool || bytes >= pool) { blocked = 3; goto unlock; }
+++    if (!first_flags && before < bytes) ps5_burst_request( bytes, start + joined );
++     if (large)
++     {
++         now = ps5_uma_now();
