@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 04:45:00 +0700
+Subject: [PATCH] PC5: compare native scalar and batch mappings on private scratch pages
+
+One process-local sample on the native title pulse. Verify the complete
+CPU mapping before access and retain uncertain ownership on teardown.
+Nothing in this probe changes production mappings or driver selection.
+---
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -227,11 +227,18 @@
+         pc5_aio_retire(&pc5_aio.jobs[i]);
+ }
+ 
++#ifdef __PROSPERO__
++#include "pw_wine_batch_probe.h"
++#endif
++
+ void __wine_ps5_swap_prepare(void);
+ void __wine_ps5_swap_prepare(void)
+ {
+     int saved = errno;
+     struct pc5_aio_state *a = &pc5_aio;
++#ifdef __PROSPERO__
++    if (!a->checked) pc5_probe_batch();
++#endif
+ #ifdef PC5_PARALLEL_READ
+     if (!a->checked) pc5_read_setup();
+ #endif
+diff --git a/wine/ps5/pw_wine_batch_probe.h b/wine/ps5/pw_wine_batch_probe.h
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_wine_batch_probe.h
+@@ -0,0 +1,165 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Small user-mode mapping probe. Called once under the title pulse gate,
++ * outside virtual_mutex and the DMEM lock. No guest mappings or GPU access.
++ * The entry layout and map operation follow native/pw_agc_ps5.c. Validate
++ * the two-entry CPU-only case locally. Never enable a live mapping path. */
++#ifndef PW_WINE_BATCH_PROBE_H
++#define PW_WINE_BATCH_PROBE_H
++#include <stddef.h>
++#include <stdint.h>
++
++struct pc5_map_entry {
++    void *address;
++    int64_t physical;
++    size_t length;
++    uint8_t protection, memory_type;
++    uint16_t reserved;
++    uint32_t operation;
++};
++_Static_assert(sizeof(struct pc5_map_entry) == 32 && offsetof(struct pc5_map_entry, physical) == 8 &&
++               offsetof(struct pc5_map_entry, length) == 16 && offsetof(struct pc5_map_entry, protection) == 24 &&
++               offsetof(struct pc5_map_entry, operation) == 28, "PC5 direct mapping layout");
++extern int sceKernelBatchMap(void *, int, int *);
++/* ps5platform/kernel.h. Query every span before touching its contents. */
++extern int32_t sceKernelQueryMemoryProtection(void *, void **, void **, uint32_t *);
++
++enum { PC5_MAP_COUNT = 2, PC5_MAP_UNIT = 65536, PC5_MAP_SPAN = PC5_MAP_UNIT * PC5_MAP_COUNT };
++
++static int pc5_probe_access(void *address)
++{
++    uintptr_t cursor = (uintptr_t)address;
++    const uintptr_t stop = cursor + PC5_MAP_UNIT;
++    /* Bound inconsistent replies. A 64 KiB range contains four native
++     * pages. Coalesced ranges may cover both entries. */
++    for (unsigned n = 0; n < PC5_MAP_UNIT / PAGE && cursor < stop; ++n) {
++        void *lo = NULL, *hi = NULL;
++        uint32_t prot = 0;
++        int32_t rc = sceKernelQueryMemoryProtection((void *)cursor, &lo, &hi, &prot);
++        if (rc) return rc;
++        if (!lo || !hi || (uintptr_t)lo > cursor || (uintptr_t)hi <= cursor ||
++            (((uintptr_t)lo | (uintptr_t)hi) & (PAGE - 1)) ||
++            (prot & CPU_READ_WRITE) != CPU_READ_WRITE) return -1;
++        cursor = (uintptr_t)hi;
++    }
++    return cursor >= stop ? 0 : -1;
++}
++
++static uint32_t pc5_probe_pattern(unsigned i)
++{
++    return UINT32_C(0xa35f0061) ^ (uint32_t)i * UINT32_C(0x9e3779b9);
++}
++
++static void __attribute__((cold, noinline)) pc5_probe_batch(void)
++{
++    static unsigned checked;
++    if (checked) return;
++    checked = 1;
++    const int saved = errno;
++    void *scalar = NULL, *batch = NULL;
++    struct pc5_map_entry entries[PC5_MAP_COUNT];
++    int64_t physical = -1;
++    size_t pool = 0;
++    uint64_t begin, end, scalar_ns = 0, batch_ns = 0;
++    int rc = 0, processed = -1, uncertain = 0;
++    unsigned stage = 1, acquired = 0, allocated = 0, cleanup = 0;
++    if (state <= 0) { rc = -1; goto done; }
++    pool = sceKernelGetDirectMemorySize();
++    if (pool < PC5_MAP_SPAN || pool > INT64_MAX) { rc = -1; goto done; }
++
++    /* Independent, non-fixed reservations. There is no interval between
++     * removing one mapping and installing another at the same address. */
++    for (unsigned i = 0; i < 2; ++i) {
++        void **out = i ? &batch : &scalar;
++        stage = 2 + i;
++        rc = sceKernelReserveVirtualRange(out, PC5_MAP_SPAN, 0, PC5_MAP_UNIT);
++        if (rc) goto done;
++        if (!*out || (uintptr_t)*out > UINTPTR_MAX - PC5_MAP_SPAN ||
++            ((uintptr_t)*out & (PC5_MAP_UNIT - 1))) { rc = -1; goto done; }
++        if (i && (uintptr_t)batch < (uintptr_t)scalar + PC5_MAP_SPAN &&
++            (uintptr_t)scalar < (uintptr_t)batch + PC5_MAP_SPAN) { rc = -1; goto done; }
++        acquired |= 1u << i;
++    }
++
++    stage = 4;
++    rc = sceKernelAllocateMainDirectMemory(PC5_MAP_SPAN, PC5_MAP_UNIT, MEMORY_TYPE, &physical);
++    if (rc) goto done;
++    allocated = 1;
++    if (physical < 0 || (physical & (PC5_MAP_UNIT - 1)) || (uint64_t)physical > pool - PC5_MAP_SPAN) {
++        uncertain = 1;
++        rc = -1;
++        goto done;
++    }
++    for (unsigned i = 0; i < PC5_MAP_COUNT; ++i)
++        entries[i] = (struct pc5_map_entry){(char *)batch + i * PC5_MAP_UNIT,
++                     physical + (int64_t)i * PC5_MAP_UNIT, PC5_MAP_UNIT, CPU_READ_WRITE, MEMORY_TYPE, 0, 0};
++
++    stage = 5;
++    begin = pc5_io_stamp();
++    if (!begin) { rc = -1; goto done; }
++    for (unsigned i = 0; i < PC5_MAP_COUNT; ++i) {
++        void *expected = (char *)scalar + i * PC5_MAP_UNIT;
++        void *at = expected;
++        rc = sceKernelMapDirectMemory(&at, PC5_MAP_UNIT, CPU_READ_WRITE, KERNEL_FIXED,
++                                      entries[i].physical, PC5_MAP_UNIT);
++        if (at != expected) { uncertain = 1; if (!rc) rc = -1; }
++        if (rc) goto done;
++    }
++    end = pc5_io_stamp();
++    if (end <= begin) { rc = -1; goto done; }
++    scalar_ns = end - begin;
++    stage = 6;
++    for (unsigned i = 0; i < PC5_MAP_COUNT; ++i)
++        if ((rc = pc5_probe_access((char *)scalar + i * PC5_MAP_UNIT))) goto done;
++    for (unsigned i = 0; i < PC5_MAP_SPAN / sizeof(uint32_t); ++i)
++        ((volatile uint32_t *)scalar)[i] = pc5_probe_pattern(i);
++
++    /* Complete the scalar lifetime before asking for batch aliases. */
++    stage = 7;
++    rc = sceKernelMunmap(scalar, PC5_MAP_SPAN);
++    acquired &= ~1u;
++    if (rc) { cleanup |= 1; uncertain = 1; goto done; }
++
++    stage = 8;
++    begin = pc5_io_stamp();
++    if (!begin) { rc = -1; goto done; }
++    rc = sceKernelBatchMap(entries, PC5_MAP_COUNT, &processed);
++    end = pc5_io_stamp();
++    if (end > begin) batch_ns = end - begin;
++    for (unsigned i = 0; i < PC5_MAP_COUNT; ++i)
++        if (entries[i].address != (char *)batch + i * PC5_MAP_UNIT ||
++            entries[i].physical != physical + (int64_t)i * PC5_MAP_UNIT ||
++            entries[i].length != PC5_MAP_UNIT || entries[i].protection != CPU_READ_WRITE ||
++            entries[i].memory_type != MEMORY_TYPE || entries[i].reserved || entries[i].operation) uncertain = 1;
++    if (rc || processed != PC5_MAP_COUNT || uncertain || !batch_ns) {
++        if (!rc) rc = -1;
++        goto done;
++    }
++
++    stage = 9;
++    for (unsigned i = 0; i < PC5_MAP_COUNT; ++i)
++        if ((rc = pc5_probe_access((char *)batch + i * PC5_MAP_UNIT))) goto done;
++    stage = 10;
++    for (unsigned i = 0; i < PC5_MAP_SPAN / sizeof(uint32_t); ++i) {
++        if (((const volatile uint32_t *)batch)[i] != pc5_probe_pattern(i)) {
++            rc = -1;
++            goto done;
++        }
++    }
++    stage = 0;
++done:
++    /* Never release physical memory after a failed/unconfirmed unmap.
++     * The maximum quarantine is one 128 KiB allocation per process. */
++    if ((acquired & 1) && sceKernelMunmap(scalar, PC5_MAP_SPAN)) cleanup |= 1;
++    if ((acquired & 2) && sceKernelMunmap(batch, PC5_MAP_SPAN)) cleanup |= 2;
++    if (allocated && !cleanup && !uncertain) {
++        if (sceKernelReleaseDirectMemory(physical, PC5_MAP_SPAN)) cleanup |= 4;
++        else allocated = 0;
++    }
++    fprintf(stderr, "wine-ps5: batch_map ok=%u count=%u size=%u scalar_ns=%llu batch_ns=%llu"
++            " processed=%d stage=%u rc=%d held_kib=%u cleanup=%u\n",
++            (unsigned)(!stage && !cleanup && !allocated), (unsigned)PC5_MAP_COUNT, (unsigned)PC5_MAP_UNIT,
++            (unsigned long long)scalar_ns, (unsigned long long)batch_ns,
++            processed, stage, rc, allocated ? (unsigned)PC5_MAP_SPAN >> 10 : 0, cleanup);
++    errno = saved;
++}
++#endif

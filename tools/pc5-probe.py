@@ -51,6 +51,9 @@ COUNTERS = {
     "fault_read": ("issued", "joined", "busy", "stale", "invalid", "concurrent", "read_us", "relock_us",
                    "during_write", "slow", "prefetched"),
     "refault_guard": ("idle", "commit", "budget"),
+    "pressure_burst": ("pulses", "saved_kib", "wide"),
+    "deferred_write": ("pages", "submitted", "posted", "flushes", "flushed", "blocked_us", "singles",
+                       "cancelled", "failed", "blocked", "breaks"),
     "cache": ("reads", "refaults", "evictions", "errors"),
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
 }
@@ -88,6 +91,9 @@ GAUGES = {
     "heap_relief": COUNTERS["heap_relief"],
     "fault_read": COUNTERS["fault_read"] + ("peak", "max_us"),
     "refault_guard": COUNTERS["refault_guard"] + ("sample_in", "sample_out", "active", "ceiling_kib"),
+    "pressure_burst": COUNTERS["pressure_burst"] + ("cpu_pages", "gpu_kib", "low_kib", "high_kib"),
+    "deferred_write": COUNTERS["deferred_write"] + ("worst_us",),
+    "batch_map": ("ok", "count", "size", "scalar_ns", "batch_ns", "processed", "stage", "rc", "held_kib", "cleanup"),
     "pthread_failure": ("stage", "rc", "active"),
     "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib",
              "reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
@@ -103,7 +109,7 @@ GAUGES = {
                  "errors", "from_bank", "retired", "max_observed_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|split refused|bo_failure|upload growth=|budget |host_heap|heap_relief|cs_failure)"
-                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|refault_guard|exchange|swap_io|swap_aio|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (vk_live|vk_sizes|pso_cache|file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")

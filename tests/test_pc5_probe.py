@@ -584,6 +584,23 @@ class Probe(unittest.TestCase):
         self.assertEqual(report["deltas"]["fault_read"]["relock_us"], 210)
         self.assertNotIn("swap_io", report["deltas"])
 
+    def test_deferred_write_and_batch_map(self):
+        report = summarize(
+            "wine-ps5: batch_map ok=1 count=2 size=65536 scalar_ns=3150 batch_ns=2320 processed=2 stage=0 rc=0 held_kib=0 cleanup=0",
+            "wine-ps5: pressure_burst cpu_pages=100 gpu_kib=65536 low_kib=81920 high_kib=90112 pulses=64 saved_kib=32256 wide=41",
+            "wine-ps5: deferred_write pages=900 submitted=21 posted=675 flushes=3 flushed=192 blocked_us=4531 worst_us=1922 singles=0 cancelled=2 failed=0 blocked=0 breaks=0",
+            "wine-ps5: pressure_burst cpu_pages=0 gpu_kib=0 low_kib=0 high_kib=0 pulses=68 saved_kib=36352 wide=42",
+            "wine-ps5: deferred_write pages=910 submitted=22 posted=710 flushes=3 flushed=192 blocked_us=4531 worst_us=1922 singles=0 cancelled=4 failed=0 blocked=0 breaks=0")
+        self.assertEqual(report["last"]["batch_map"]["processed"], 2)
+        self.assertEqual(report["last"]["deferred_write"]["worst_us"], 1922)
+        self.assertEqual(report["deltas"]["pressure_burst"]["saved_kib"], 4096)
+        self.assertEqual(report["deltas"]["deferred_write"]["pages"], 10)
+        self.assertEqual(report["deltas"]["deferred_write"]["posted"], 35)
+        self.assertNotIn("swap_aio", report["deltas"])
+        fail = summarize("wine-ps5: batch_map ok=0 count=2 size=65536 scalar_ns=3101 batch_ns=0 processed=-1 stage=8 rc=-12 held_kib=128 cleanup=2")
+        self.assertEqual(fail["last"]["batch_map"]["rc"], -12)
+        self.assertEqual(fail["last"]["batch_map"]["held_kib"], 128)
+
     def test_paging_pressure_samples(self):
         report = summarize(
             "wine-ps5: UMA skip bytes=8912896 reason=4",
