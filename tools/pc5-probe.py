@@ -4,10 +4,15 @@
 
     python tools/pc5-probe.py --samples 3 --interval 5
     python tools/pc5-probe.py --local /path/to/logs
+    python tools/pc5-probe.py --local /path/to/logs --archive log-2026-12-22_10-00_game.zip --archive-klog
 
 The first sample covers the retained session, later samples only new records.
 A generation change resets the baseline. A local session-N.log selects a slot
 directly. Use a directory with next.txt for the same selection as on FTP.
+Kernel counts cover the sampled stream or archived parts independently of
+the session time filters. appswap_lines counts explicit mentions across all
+processes. pid_appswap requires a single matching PID on the same line.
+These markers alone establish neither an operation nor its outcome.
 """
 import argparse
 import io
@@ -25,6 +30,10 @@ import zipfile
 PERF = runpy.run_path(str(Path(__file__).with_name("pc5-perf.py")))
 NS = 1_000_000_000
 MAX_BYTES = 16 << 20
+KERNEL_MAX = 4 << 20  # Per archive part, as in title/pc5_logs.c.
+KERNEL_PID = re.compile(rb"\bpid(?:[ \t]*[=:][ \t]*|[ \t]+)(\d{1,10})(?=$|[ \t,;:)\]}])", re.I)
+KERNEL_PID_TAG = re.compile(rb"\bpid\b", re.I)
+APPSWAP = re.compile(rb"\b(?:sceappswap(?:io|comp\d{1,3})?|appswap(?:_swap|_flush_raw|_get_saved_mem_size|_delete)?)\b", re.I)
 IDENTITY = re.compile(rb"PW_REPORT/1 build=\S+ profile=.+ cycle=(\d+) pid=(\d+) time=(\d+)")
 NAME = re.compile(r"session-([0-7])(?:\.(?:start|previous))?\.log")
 ARCHIVE = re.compile(r"(?:log|issue)-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}_[a-zA-Z0-9_-]{1,160}\.zip")
@@ -104,15 +113,25 @@ DEVICE_LOSS = re.compile(rb"err:vkd3d-proton:[^\r\n]*, vr -4\.\r?$")
 
 def kernel_summary(data, pid):
     """Only keep counters. The kernel feed can include past events and unrelated titles."""
-    pid_tag = re.compile(rb"\bpid\s*[=: ]\s*" + str(int(pid)).encode() + rb"\b", re.I)
+    target = str(pid).encode()
     result = {"bytes": len(data), "title_lines": 0, "pid_lines": 0, "pid_exit": 0,
-              "pid_memory": 0, "pid_fault": 0, "pid_gpu": 0}
-    for line in data[:data.rfind(b"\n") + 1].splitlines():
+              "pid_memory": 0, "pid_fault": 0, "pid_gpu": 0, "appswap_lines": 0, "pid_appswap": 0}
+    for line in io.BytesIO(data):
+        if not line.endswith(b"\n") or len(line) > 65536:
+            continue
+        line = line.rstrip(b"\r\n")
+        if b"\r" in line or b"\0" in line:
+            continue
         if b"PPSA11018" in line:
             result["title_lines"] += 1
-        if not pid_tag.search(line):
+        marker = bool(APPSWAP.search(line))
+        result["appswap_lines"] += marker
+        # Do not attribute a multi-process message, even when one PID matches.
+        match = KERNEL_PID.search(line)
+        if not match or match[1] != target or pid <= 0 or len(KERNEL_PID_TAG.findall(line)) != 1:
             continue
         result["pid_lines"] += 1
+        result["pid_appswap"] += marker
         for key, pattern in (("pid_exit", rb"terminating|processterm|sessionkilled"),
                              ("pid_memory", rb"memory|allocat|ENOMEM|0x800200(?:23|0c)"),
                              ("pid_fault", rb"fault|exception|signal 11|coredump"),
@@ -202,7 +221,27 @@ def merge(parts):
     return identity, records
 
 
-def snapshot(args):
+def archive_kernel_summary(archive, names, pid):
+    parts = [item for item in archive.infolist() if item.filename in names]
+    if (len(parts) != len({item.filename for item in parts}) or
+            any(item.file_size > KERNEL_MAX or item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                for item in parts)):
+        raise ValueError("Некорректный набор системных журналов PC5")
+    result = kernel_summary(b"", pid)
+    for item in parts:
+        # Process the two rotated files separately. Never join partial lines.
+        with archive.open(item) as source:
+            data = source.read(KERNEL_MAX + 1)
+        if len(data) != item.file_size:
+            raise ValueError("Некорректный размер системного журнала PC5")
+        sample = kernel_summary(data, pid)
+        for key, value in sample.items():
+            result[key] += value
+    result["parts"] = len(parts)
+    return result
+
+
+def snapshot(args, kernel_archive=None):
     if getattr(args, "archive", None):
         blob = read_file(args, args.archive)
         if not blob:
@@ -217,6 +256,9 @@ def snapshot(args):
                 if not 1 <= len(parts) <= 4 or sum(i.file_size for i in parts) > MAX_BYTES * 3:
                     raise ValueError("Некорректный набор частей журнала PC5")
                 identity, records = merge([archive.read(i) for i in parts])
+                if kernel_archive is not None and identity:
+                    pid = int(IDENTITY.fullmatch(identity)[2])
+                    kernel_archive.update(archive_kernel_summary(archive, kernel, pid))
         except (zipfile.BadZipFile, EOFError, RuntimeError) as exc:
             raise ValueError("Не удалось прочитать архив PC5") from exc
         if not identity:
@@ -711,12 +753,16 @@ def main(argv=None):
     parser.add_argument("--samples", type=int, default=1)
     parser.add_argument("--klog", action="store_true",
                         help="Дополнительно читать 5 секунд журнала ps5debug-NG. Только сводные счётчики")
+    parser.add_argument("--archive-klog", action="store_true",
+                        help="С --archive считать маркеры во всех частях системного журнала ZIP без опроса потока")
     parser.add_argument("--interval", type=float, default=5.0)
     parser.add_argument("--since-t", type=float, help="Начало по времени t, с. Включать только полные интервалы HUD")
     parser.add_argument("--until-t", type=float, help="Конец по времени t, с")
     args = parser.parse_args(argv)
     if args.klog and (args.archive or args.local):
-        parser.error("Системный журнал можно сопоставить только с текущим сеансом на консоли")
+        parser.error("--klog читает текущий поток на консоли. Для архива укажите --archive-klog")
+    if args.archive_klog and not args.archive:
+        parser.error("Для --archive-klog требуется --archive")
     if args.archive and (not ARCHIVE.fullmatch(args.archive) or args.samples != 1
                          or (args.local and not args.local.is_dir())):
         parser.error("Для архива укажите одно имя отчёта PC5 и один снимок")
@@ -732,7 +778,8 @@ def main(argv=None):
     for i in range(args.samples):
         if i:
             time.sleep(args.interval)
-        slot, identity, records = snapshot(args)
+        kernel_archive = {} if args.archive_klog else None
+        slot, identity, records = snapshot(args, kernel_archive)
         changed = (slot, identity) != generation
         if changed:
             generation, after, baseline = (slot, identity), 0, {}
@@ -742,6 +789,8 @@ def main(argv=None):
         summary["scope"] = "session" if changed else "new"
         if args.klog:
             summary["kernel"] = read_kernel_sample(args.host, summary["pid"])
+        if kernel_archive is not None:
+            summary["kernel_archive"] = kernel_archive
         print(json.dumps(summary, ensure_ascii=False, sort_keys=True), flush=True)
         after = max(records, default=after)
 

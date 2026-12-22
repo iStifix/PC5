@@ -161,6 +161,82 @@ class Probe(unittest.TestCase):
         with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("curl", 6)):
             self.assertEqual(PROBE["read_kernel_sample"]("127.0.0.1", 461)["status"], "unavailable")
 
+    def test_klog_appswap_pid(self):
+        raw = (b"AppSwap AppSwap [PID: 461] PrivateMarker\r\n"
+               b"(pid 461) SceAppSwap failed\npid=461 appswap\n"
+               b"pid=4610 AppSwap\npid=72 AppSwap pid=461\nPPSA11018 AppSwap\n"
+               b"ppid=461 AppSwap\nAppSwap pid=461.5\nAppSwap pid=461child\n"
+               b"pid=461 pwrite swap_aio PC5 private disk_out=12\n"
+               b"pid=461 fakeAppSwap AppSwapper my_appswap AppSwap2\n"
+               b"pid=461\rpid=72 AppSwap\npid=461\0AppSwap\npid=461 AppSwap")
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 28, stdout=raw)):
+            result = PROBE["read_kernel_sample"]("127.0.0.1", 461)
+        self.assertEqual((result["appswap_lines"], result["pid_appswap"], result["pid_lines"]), (9, 3, 5))
+        self.assertNotIn("PrivateMarker", json.dumps(result))
+        self.assertEqual(PROBE["kernel_summary"](b"pid=0 AppSwap\n", 0)["pid_appswap"], 0)
+        oversized = b"pid=461 AppSwap " + b"x" * 65536 + b"\n"
+        self.assertEqual(PROBE["kernel_summary"](oversized, 461)["appswap_lines"], 0)
+        workers = (b"SceAppswapIo pid=461\nSceAppswapComp7 pid=15\nappswap_swap pid=461\n"
+                   b"swap_aio pid=461\nswap_ssd_write pid=461\nSceAppswapCompany pid=461\n")
+        totals = PROBE["kernel_summary"](workers, 461)
+        self.assertEqual((totals["appswap_lines"], totals["pid_appswap"]), (3, 2))
+
+    def test_archive_klog_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            stem = "issue-2026-12-20_21-08_sample-kernel"
+            name = stem + ".zip"
+            earlier = b"PrivateMarker AppSwap pid=8\nAppSwap pid=80\npid=8 "
+            current = b"AppSwap\npid=8 swap_aio pwrite\nAppSwap pid=8 pid=80\n"
+            with zipfile.ZipFile(folder / name, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(stem + ".log", ID + rec(1, "AppSwap pid=8"))
+                archive.writestr(stem + "-kernel-earlier.log", earlier)
+                archive.writestr(stem + "-kernel.log", current)
+                archive.writestr("attachments/" + stem + "-kernel.log", "AppSwap pid=8\n")
+                archive.writestr("about.txt", "AppSwap pid=8\n")
+            cmd = [sys.executable, "-B", TOOL, "--local", folder, "--archive", name]
+            default = json.loads(subprocess.check_output(cmd, timeout=10))
+            self.assertNotIn("kernel_archive", default)
+            out = subprocess.check_output(cmd + ["--archive-klog"], timeout=10)
+            self.assertNotIn(b"PrivateMarker", out)
+            report = json.loads(out)
+            kernel = report.pop("kernel_archive")
+            self.assertEqual(report, default)
+            self.assertTrue(all(type(v) is int for v in kernel.values()))
+            self.assertEqual((kernel["parts"], kernel["bytes"]), (2, len(earlier) + len(current)))
+            self.assertEqual((kernel["appswap_lines"], kernel["pid_appswap"], kernel["pid_lines"]), (4, 1, 2))
+            self.assertEqual(list(folder.iterdir()), [folder / name])
+            response = subprocess.CompletedProcess([], 0, stdout=(folder / name).read_bytes())
+            with patch("subprocess.run", return_value=response) as run, patch("builtins.print") as output:
+                PROBE["main"](["--archive", name, "--archive-klog"])
+            self.assertEqual(run.call_count, 1)
+            self.assertTrue(run.call_args.args[0][-1].endswith("/logs/" + name))
+            self.assertEqual(json.loads(output.call_args.args[0])["kernel_archive"], kernel)
+
+    def test_archive_klog_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            stem = "log-2026-12-20_03-20_sample"
+            args = argparse.Namespace(local=folder, archive=stem + ".zip")
+            with zipfile.ZipFile(folder / args.archive, "w") as archive:
+                archive.writestr(stem + ".log", ID + rec(1, "tick"))
+            kernel = {}
+            PROBE["snapshot"](args, kernel)
+            self.assertEqual((kernel["parts"], kernel["appswap_lines"]), (0, 0))
+            with zipfile.ZipFile(folder / args.archive, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(stem + ".log", ID + rec(1, "tick"))
+                archive.writestr(stem + "-kernel.log", b"x" * (PROBE["KERNEL_MAX"] + 1))
+            self.assertEqual(PROBE["snapshot"](args)[1], ID.strip())
+            with self.assertRaisesRegex(ValueError, "системных журналов"):
+                PROBE["snapshot"](args, {})
+            with zipfile.ZipFile(folder / args.archive, "w") as archive:
+                archive.writestr(stem + ".log", ID + rec(1, "tick"))
+                archive.writestr(stem + "-kernel.log", "AppSwap pid=8\n")
+                with self.assertWarns(UserWarning):
+                    archive.writestr(stem + "-kernel.log", "AppSwap pid=8\n")
+            with self.assertRaisesRegex(ValueError, "системных журналов"):
+                PROBE["snapshot"](args, {})
+
     def test_native_faults_and_owner_samples(self):
         lock = "WINE 0134:err:sync: wait timed out in thread 0134, blocked by 0028, retrying"
         parked = "wine-ps5: parked tid4=.........R"
