@@ -568,6 +568,22 @@ class Probe(unittest.TestCase):
         self.assertEqual((cs["growth"], cs["requested"], cs["required"]), (1, 40960, 20480))
         self.assertEqual((vk["vr"], api["method"], api["stage"]), (-1, "d3d12_command_list_Close", "end"))
 
+    def test_concurrent_restore_and_refault_window(self):
+        first = "wine-ps5: fault_read issued=50 joined=8 busy=2 stale=1 invalid=0 peak=4 concurrent=27 "
+        report = summarize(
+            first + "read_us=3000 relock_us=300 during_write=17 slow=0 max_us=990 prefetched=7",
+            "wine-ps5: refault_guard sample_in=120 sample_out=350 active=1 ceiling_kib=24576 idle=61 commit=7 budget=4",
+            "wine-ps5: fault_read issued=68 joined=9 busy=2 stale=2 invalid=0 peak=5 concurrent=37 "
+            "read_us=5000 relock_us=510 during_write=19 slow=0 max_us=1000 prefetched=18",
+            "wine-ps5: refault_guard sample_in=3 sample_out=130 active=0 ceiling_kib=0 idle=63 commit=8 budget=4")
+        self.assertEqual(report["last"]["fault_read"]["peak"], 5)
+        self.assertEqual(report["last"]["refault_guard"]["sample_in"], 3)
+        self.assertEqual(report["deltas"]["refault_guard"]["idle"], 2)
+        self.assertEqual(report["deltas"]["fault_read"]["issued"], 18)
+        self.assertEqual(report["deltas"]["fault_read"]["concurrent"], 10)
+        self.assertEqual(report["deltas"]["fault_read"]["relock_us"], 210)
+        self.assertNotIn("swap_io", report["deltas"])
+
     def test_paging_pressure_samples(self):
         report = summarize(
             "wine-ps5: UMA skip bytes=8912896 reason=4",
