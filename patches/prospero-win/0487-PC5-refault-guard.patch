@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 03:20:00 +0700
+Subject: [PATCH] PC5: decouple refault traffic from speculative UMA growth
+
+Keep the direct allocator and all mandatory recovery paths intact. Sample
+private page returns outside the fault handler. Apply pressure hysteresis
+after speculative growth to protect the current working set.
+---
+diff --git a/wine/patches/1269-pc5-refault-guard.patch b/wine/patches/1269-pc5-refault-guard.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1269-pc5-refault-guard.patch
+@@ -0,0 +1,206 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Wed, 23 Dec 2026 03:20:00 +0700
++Subject: [PATCH] PC5: decouple refault traffic from speculative UMA growth
++
++Keep the direct allocator and all mandatory recovery paths intact. Sample
++private page returns outside the fault handler. Apply pressure hysteresis
++after speculative growth to protect the current working set.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4400,3 +4400,109 @@
+++/* Capture actual page traffic on the existing 250 ms heartbeat. These
+++ * counters are successful private restores and captures, not hints or
+++ * unique resident bytes. Four recent samples tolerate uneven frame times.
+++ * The VM lock protects this state. Faults do not read it or take clocks. */
+++static struct
+++{
+++    ULONG64 prev_in, prev_out, in[4], out[4], stamp[4];
+++    ULONG64 sample_in, sample_out, until, idle, commit, budget;
+++    unsigned int next;
+++    BOOL refill;
+++    SIZE_T ceiling;
+++} ps5_churn;
+++
+++static inline BOOL ps5_churn_active( ULONG64 now )
+++{
+++    return now && now >= ps5_cold.sample && now < ps5_churn.until;
+++}
+++
+++static void ps5_churn_reset(void)
+++{
+++    unsigned int i;
+++    ps5_churn.prev_in = ps5_in;
+++    ps5_churn.prev_out = ps5_out;
+++    ps5_churn.next = 0;
+++    ps5_churn.sample_in = ps5_churn.sample_out = ps5_churn.until = 0;
+++    ps5_churn.refill = FALSE;
+++    ps5_churn.ceiling = 0;
+++    for (i = 0; i < 4; ++i) ps5_churn.stamp[i] = 0;
+++}
+++
+++static void ps5_churn_sample( ULONG64 now )
+++{
+++    ULONG64 restored, saved;
+++    unsigned int i, slot;
+++    if (now - ps5_cold.sample > 1000000000 || ps5_in < ps5_churn.prev_in || ps5_out < ps5_churn.prev_out)
+++    {
+++        ps5_churn_reset();
+++        return;
+++    }
+++
+++    restored = ps5_in - ps5_churn.prev_in;
+++    saved = ps5_out - ps5_churn.prev_out;
+++    ps5_churn.prev_in = ps5_in;
+++    ps5_churn.prev_out = ps5_out;
+++    slot = ps5_churn.next++ & 3;
+++    ps5_churn.in[slot] = restored;
+++    ps5_churn.out[slot] = saved;
+++    ps5_churn.stamp[slot] = now;
+++    ps5_churn.sample_in = ps5_churn.sample_out = 0;
+++    for (i = 0; i < 4; ++i)
+++    {
+++        if (!ps5_churn.stamp[i] || now - ps5_churn.stamp[i] >= 1000000000) continue;
+++        ps5_churn.sample_in += ps5_churn.in[i];
+++        ps5_churn.sample_out += ps5_churn.out[i];
+++    }
+++
+++    /* A restored page may have come from the pre-paid CPU bank. Never
+++     * charge these bytes to the pool. Merely avoid predicting the same
+++     * page-in as another burst of NEW commitments. Explicit first touches
+++     * below still contribute their full independent demand. */
+++    if (restored > ps5_cold.growth / host_page_size) ps5_cold.growth = 0;
+++    else ps5_cold.growth -= restored * host_page_size;
+++
+++    if (restored && ps5_churn.sample_in >= PS5_CLUSTER &&
+++        ps5_churn.sample_in > ps5_churn.sample_out / 4)
+++    {
+++        if (!ps5_churn_active( now ))
+++        {
+++            /* Recheck old goals against a fresh physical sample. */
+++            ps5_goal = 0;
+++            ps5_idle_debt = 0;
+++            ps5_check_ns = 0;
+++            ps5_churn.refill = FALSE;
+++        }
+++        ps5_churn.until = now + 2000000000ULL;
+++    }
+++    else if (!ps5_churn_active( now ))
+++    {
+++        ps5_churn.refill = FALSE;
+++        ps5_churn.ceiling = 0;
+++    }
+++}
+++
+++/* Final cap after historical GPU peaks, small-BO traffic AND the cold
+++ * expansion. At 12 GiB stop voluntary eviction above 16 MiB. Once below
+++ * it, allow rebuilding to 24 MiB before idling again. Recount on the
+++ * normal schedule. The mandatory GPU and CPU paths never use this cap. */
+++static SIZE_T ps5_churn_target( SIZE_T pool, SIZE_T available, SIZE_T target, ULONG64 now, BOOL idle )
+++{
+++    SIZE_T low, high;
+++    if (!pool || !ps5_churn_active( now )) return target;
+++    low = pool / 768;
+++    high = low + low / 2;
+++    if (available < low) ps5_churn.refill = TRUE;
+++    else if (available >= high) ps5_churn.refill = FALSE;
+++    ps5_churn.ceiling = ps5_churn.refill ? high : low;
+++    if (target <= ps5_churn.ceiling) return target;
+++    if (idle)
+++    {
+++        ++ps5_churn.idle;
+++        ps5_cold.keep = 0;
+++    }
+++    else ++ps5_churn.commit;
+++    return ps5_churn.ceiling;
+++}
+++
++ /* Batch observation outside the first-touch path. Net growth also
++  * sees eager copies, ordinary small commits and private ranges that
++  * had to fall back. Never add these bytes to demand-fault traffic. */
++@@ -4416,6 +4522,7 @@
++         ps5_cold.width = 16;
++         ps5_cold.fast = ps5_cold.keep = 0;
++         ps5_cold.until = ps5_cold.backoff = ps5_cold.extra = 0;
+++        ps5_churn_reset();
++         return;
++     }
++     if (ps5_cold.until <= now) ps5_cold.extra = 0;
++@@ -4424,6 +4531,7 @@
++     ps5_cold.growth = current > ps5_cold.previous && ps5_cold.previous &&
++                       now - ps5_cold.sample <= 1000000000 ? current - ps5_cold.previous : 0;
++     ps5_cold.previous = current;
+++    ps5_churn_sample( now );
++     delta = zero_filled - ps5_cold.filled;
++     if (delta < ps5_cold.growth) delta = ps5_cold.growth;
++     if (now - ps5_cold.sample <= 1000000000 && delta >= (8u << 20))
++@@ -4601,7 +4709,9 @@
++     ULONG64 file_copy = 0, image_copy = 0, file_paged = 0, pins = 0, rejected = 0, denied = 0;
++     ULONG64 fresh = 0, mapped = 0, small = 0, tiny = 0, mixed = 0, kept = 0;
++     static ULONG64 stream_report_at;
++-    BOOL report_streams = FALSE;
+++    BOOL report_streams = FALSE, guard_active = FALSE;
+++    ULONG64 guard_in = 0, guard_out = 0, guard_idle = 0, guard_commit = 0, guard_budget = 0;
+++    SIZE_T guard_ceiling = 0;
++ #endif
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || !server_private_ready()) return;
++     start = ps5_uma_now();
++@@ -4711,6 +4821,7 @@
++             }
++         }
++         ps5_idle_target = ps5_cold_target( pool, ps5_idle_target, start );
+++        ps5_idle_target = ps5_churn_target( pool, ps5_idle_available, ps5_idle_target, start, TRUE );
++         if (ps5_idle_available < ps5_idle_target)
++             ps5_idle_debt = ps5_idle_target - ps5_idle_available;
++         now = ps5_uma_now();
++@@ -4795,9 +4906,26 @@
++         checks = ps5_small_checks;
++     }
++ unlock:
+++#ifdef __PROSPERO__
+++    if (report_streams)
+++    {
+++        guard_in = ps5_churn.sample_in;
+++        guard_out = ps5_churn.sample_out;
+++        guard_active = ps5_churn_active( start );
+++        if (guard_active) guard_ceiling = ps5_churn.ceiling;
+++        guard_idle = ps5_churn.idle;
+++        guard_commit = ps5_churn.commit;
+++        guard_budget = ps5_churn.budget;
+++    }
+++#endif
++     pthread_mutex_unlock( &virtual_mutex );
++     pthread_mutex_unlock( &ps5_pulse_gate );
++ #ifdef __PROSPERO__
+++    if (report_streams && (guard_active || guard_idle || guard_commit || guard_budget))
+++        fprintf( stderr, "wine-ps5: refault_guard sample_in=%llu sample_out=%llu active=%u ceiling_kib=%zu idle=%llu commit=%llu budget=%llu\n",
+++                 (unsigned long long)guard_in, (unsigned long long)guard_out, (unsigned int)guard_active,
+++                 (size_t)(guard_ceiling >> 10), (unsigned long long)guard_idle,
+++                 (unsigned long long)guard_commit, (unsigned long long)guard_budget );
++     if (report_threads)
++     {
++         extern void __wine_ps5_usage_report(void);
++@@ -4861,6 +4989,7 @@
++          * buffer. Charge only a modest reserve under physical pressure. */
++         available = __wine_ps5_pool_available( (SIZE_T)512 << 20, &pool, NULL );
++         target = ps5_pressure_target( pool, available, pool / 64, start );
+++        target = ps5_churn_target( pool, available, target, start, FALSE );
++         if (!pool || available >= target) { ps5_goal = 0; return; }
++         ps5_commit_available = available;
++         ps5_goal = target - available;
++@@ -4978,6 +5107,13 @@
++          * actual clean releases first and include the query in the cap. */
++         target = bytes + 4 * PS5_CLUSTER * host_page_size;
++         if (!tight || free_bytes >= target) goto done;
+++        /* Preserve the 32-page native placement reserve. Existing clean
+++         * releases and the real post-refusal recovery remain available. */
+++        if (free_bytes - bytes >= PS5_CLUSTER * host_page_size && ps5_churn_active( ps5_gpu_seen ))
+++        {
+++            ++ps5_churn.budget;
+++            goto done;
+++        }
++         budget_ns = 8000000;
++     }
++     else if (bytes <= pool / 64)
