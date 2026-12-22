@@ -43,7 +43,8 @@ COUNTERS = {
 GAUGES = {
     "upload_reserve": ("pages", "used", "hits"),
     "vm_routes": ("new_kib", "fresh_kib", "tiny_kib", "small_kib", "private_denied_kib",
-                  "invalid_kib", "file_copy_kib", "image_copy_kib", "file_paged_kib", "pins"),
+                  "invalid_kib", "file_copy_kib", "image_copy_kib", "file_paged_kib", "pins",
+                  "mixed_kib", "kept_kib"),
     "vk_live": ("ns", "bytes", "chunks", "slices", "pool_valid", "scratch", "images", "buffers", "heaps",
                 "staged", "mirror", "placed_mirror", "imports", "allocated", "freed", "balanced", "failure"),
     "vk_sizes": ("ns", "sparse", "small", "s2", "s8", "s16", "s32", "s48", "s64", "mid", "big"),
@@ -528,7 +529,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 entry = dict(seq=n, t=round(tick / NS, 6), **{k: data[k] for k in keys})
                 if tag == "UMA recover":
                     entry.update({k: data[k] for k in ("checks", "valid", "extensions", "wide", "limit_us", "dips",
-                                                        "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages", "joined_us")
+                                                        "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages", "joined_us",
+                                                        "paired", "singles", "missed", "guard", "retained", "contended")
                                   if k in data})
                 if tag in ("page_tail", "split refused"):
                     entry.update({k: data[k] for k in ("races", "reprobes", "shrinks", "stale") if k in data})
@@ -599,6 +601,14 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     if recovery:
         report.update(recovery_count=len(recovery), recovery=recovery[-4:],
                       max_recovery_us=max(r["us"] for r in recovery))
+        # Capture per-attempt observations before truncating the displayed
+        # history. Counters are in pages and may describe the same offset.
+        # Never count a CPU offset as additional free driver memory.
+        fields = ("paired", "singles", "missed", "guard", "retained", "contended")
+        complete = [r for r in recovery if all(k in r for k in fields)]
+        if complete:
+            report["recovery_sharing"] = dict(samples=len(complete),
+                                              **{k: sum(r[k] for r in complete) for k in fields})
     if retries:
         report.update(retries=len(retries), retry_success=sum(r["result"] == 0 for r in retries),
                       retry_results=retries[-4:])

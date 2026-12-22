@@ -326,6 +326,20 @@ class Probe(unittest.TestCase):
         self.assertEqual((report["recovery"][0]["valid"], report["recovery"][0]["checks"]), (1, 2))
         self.assertEqual(report["recovery"][0]["limit_us"], 192000)
 
+    def test_shared_recovery(self):
+        base = ("wine-ps5: UMA recover bytes=2621440 before=0 clean=0 private=5242880 hot=0 "
+                "after=4718592 largest=65536 scanned=609 retry=1 us=57512")
+        loan = base + " paired=256 singles=0 missed=0 guard=1 retained=288 contended=1"
+        routes = "wine-ps5: vm_routes fresh_kib=3072 mixed_kib=1536 kept_kib=512"
+        report = summarize(base, *([loan] * 5), base + " paired=5 singles=2", routes)
+        self.assertEqual(report["recovery_count"], 7)
+        self.assertEqual(len(report["recovery"]), 4)
+        self.assertEqual(report["recovery"][-1]["singles"], 2)
+        self.assertEqual(report["recovery_sharing"], dict(samples=5, paired=1280, singles=0,
+                                                         missed=0, guard=5, retained=1440, contended=5))
+        self.assertEqual(report["last"]["vm_routes"], dict(fresh_kib=3072, mixed_kib=1536, kept_kib=512))
+        self.assertNotIn("recovery_sharing", summarize(base))
+
     def test_vulkan_ownership(self):
         live = "PC5 vk_live ns=500 bytes=134217728 balanced=1 chunks=4096 slices=4000 mirror=1024"
         sizes = "PC5 vk_sizes ns=500 sparse={} small=0 s2=0 s8=0 s16=0 s32=0 s48=0 s64=67108864 mid=0 big=0"
