@@ -32,14 +32,38 @@ static struct radv_ps5_granules radv_ps5_window_replay;
 #define PAGE RADV_PS5_PAGE_BYTES
 #define REQUEST UINT64_C(1605763072)
 #define NO_MEMORY ((int32_t)0x8002000cu)
-enum scenario { STEADY, NATIVE, DIRECT, RESERVE_SHORT, STALLED, SLOW, EXPIRED, HARD_ERROR, LATE_MAP, SMALL, EARLY };
+enum scenario { STEADY, NATIVE, DIRECT, RESERVE_SHORT, STALLED, SLOW, EXPIRED, HARD_ERROR, LATE_MAP, SMALL, EARLY,
+                MIXED, QUERY_COST, DRIFT, PAUSE, DEPLETED, PRIOR };
 static enum scenario mode;
 static struct { size_t length; void *va; } runs[9000];
 static unsigned count, released, unmapped, queries, rejected, reserves, last_probe;
 static size_t mapped, request;
 
+/* R111 at 3376 blocks: 313114624 direct bytes, including 4 MiB in
+ * whole granules. Simulate a dip after the 200 ms throughput sample.
+ * Keep syscall time independent of probe savings in the first replay. */
+static uint64_t mixed_time(void)
+{
+    if (mode == QUERY_COST)
+        return count * UINT64_C(30000) + queries * UINT64_C(46000);
+    if (mode == PRIOR) {
+        if (count <= 3712) return count * UINT64_C(200000000) / 3712;
+        if (count <= 3968) return UINT64_C(200000000) + (count - 3712) * UINT64_C(50925000) / 256;
+        return UINT64_C(250925000) + (count - 3968) * UINT64_C(65000);
+    }
+    if (count <= 3120)
+        return count * UINT64_C(200000000) / 3120;
+    if (count <= 3360)
+        return UINT64_C(200000000) + (count - 3120) * UINT64_C(49000000) / 240;
+    if (count <= 3376)
+        return UINT64_C(249000000) + (count - 3360) * UINT64_C(4496000) / 16;
+    if (mode == PAUSE) return UINT64_C(300000000);
+    return UINT64_C(253496000) + (count - 3376) * (mode == DRIFT ? UINT64_C(200000) : UINT64_C(65000));
+}
+
 uint64_t radv_ps5_now_ns(void)
 {
+    if (mode >= MIXED) return mixed_time();
     if (mode == SMALL || mode == EARLY) return count >= 960 ? UINT64_C(250000000) : 0;
     if (mode == STALLED && count == 4800 && rejected > 1) return UINT64_C(300000000);
     if (mode == SLOW && count >= 4816) return UINT64_C(300000000);
@@ -53,11 +77,31 @@ static bool native(unsigned i)
 }
 static int64_t physical(unsigned i)
 {
+    if (mode >= MIXED) {
+        if (i < 2) return i * 32 * MiB;
+        if (i == 2) return 96 * MiB + PS5_KERNEL_DIRECT_ALIGNMENT;
+        return (128 + i) * MiB + PS5_KERNEL_DIRECT_ALIGNMENT;
+    }
     if (i < 3) return i * 32 * MiB;
     return (128 + i) * MiB + PS5_KERNEL_DIRECT_ALIGNMENT + (native(i) ? PAGE : 0);
 }
 static size_t extent(unsigned i)
 {
+    if (mode >= MIXED) {
+        /* Synthetic descending hole sizes. 16 early changes correspond
+         * to 97 predictions and 16 stale sizes in the old allocator. */
+        if (i < 2) return 2 * MiB;
+        if (i == 2) return 110 * PAGE;
+        if (i < 32) return 36 * PAGE;
+        if (i < 145) return (35 - (i - 32) * 16 / 113) * PAGE;
+        if (mode == PRIOR) {
+            if (i < 401) return (19 - (i - 145) / 16) * PAGE;
+            return (i < 487 ? 4 : 3) * PAGE;
+        }
+        if (i < 705) return (19 - (i - 145) / 35) * PAGE;
+        if (i < 838) return 4 * PAGE;
+        return 3 * PAGE;
+    }
     if (i < 3) return (i < 2 ? 24 : 22) * MiB;
     return (i < 3287 ? 12 : 11) * PAGE;
 }
@@ -78,6 +122,14 @@ static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t ali
     last_probe = count;
     *start = physical(count);
     *bytes = extent(count);
+    if (mode >= MIXED) {
+        if (mode == DEPLETED && count == 4000) return NO_MEMORY;
+        if (alignment == RADV_PS5_LARGE_BYTES) {
+            if (!count) *bytes = 3899392;
+            else if (count >= 2) *bytes = 0;
+        } else assert(alignment == PS5_KERNEL_DIRECT_ALIGNMENT);
+        return 0;
+    }
     if (count == 4800) assert(mapped == UINT64_C(991739904));
     if (alignment == RADV_PS5_LARGE_BYTES && count >= 3) *bytes = 0;
     else if (native(count) && alignment > PAGE) return NO_MEMORY;
@@ -90,7 +142,14 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes,
     assert(!lo && hi == sceKernelGetDirectMemorySize() && type == RADV_PS5_DIRECT_TYPE);
     assert(count < 9000 && bytes && !(bytes % PAGE));
     if (bytes == request) return NO_MEMORY;
-    if (count == 4800) {
+    if (mode >= MIXED) {
+        assert(alignment == (count < 2 ? RADV_PS5_LARGE_BYTES : PS5_KERNEL_DIRECT_ALIGNMENT));
+        if (bytes > extent(count) || (mode == DEPLETED && count == 4000)) {
+            assert(last_probe != count);
+            ++rejected;
+            return NO_MEMORY;
+        }
+    } else if (count == 4800) {
         assert(mapped == UINT64_C(991739904));
         if (mode == HARD_ERROR || mode == STALLED) {
             assert(last_probe != count);
@@ -103,13 +162,13 @@ static int sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t bytes,
         ++rejected;
         return mode == DIRECT ? (int32_t)0x80020023u : NO_MEMORY;
     }
-    if (count == 3287) assert(last_probe == count && alignment == PS5_KERNEL_DIRECT_ALIGNMENT);
+    if (mode < MIXED && count == 3287) assert(last_probe == count && alignment == PS5_KERNEL_DIRECT_ALIGNMENT);
     *at = physical(count);
     assert(!(*at % alignment) && *at + (int64_t)bytes < hi);
     assert(!count || physical(count - 1) + (int64_t)runs[count - 1].length < *at);
     /* A private flexible suffix is probed again at the 128 MiB quota. */
     size_t left = request - mapped;
-    if (mode != NATIVE && mode != DIRECT && left > 128 * MiB) left -= 128 * MiB;
+    if (mode < MIXED && mode != NATIVE && mode != DIRECT && left > 128 * MiB) left -= 128 * MiB;
     assert(bytes == (extent(count) < left ? extent(count) : left));
     runs[count++].length = bytes;
     return 0;
@@ -123,6 +182,8 @@ static int sceKernelMapDirectMemory(void **at, size_t bytes, int prot, int flags
     if (mode == LATE_MAP && count == 5003) return -1;
     runs[count - 1].va = *at;
     mapped += bytes;
+    if (mode == PRIOR && count == 3968) assert(mapped == 299106304);
+    if (mode >= MIXED && mode != PRIOR && count == 3376) assert(mapped == 313114624);
     return 0;
 }
 static int sceKernelMunmap(void *at, size_t bytes)
@@ -148,9 +209,10 @@ static void stress(enum scenario test, bool success, unsigned expected)
 {
     struct radv_ps5_memory mem = {0};
     mode = test;
-    request = mode == SMALL ? 256 * MiB : REQUEST;
+    request = mode >= MIXED ? 512 * MiB : mode == SMALL ? 256 * MiB : REQUEST;
     count = released = unmapped = queries = rejected = reserves = last_probe = mapped = 0;
-    assert(radv_ps5_memory_alloc_bo(request, 65536, false, mode != DIRECT, mode == NATIVE || mode == DIRECT, &mem)
+    assert(radv_ps5_memory_alloc_bo(request, 65536, false, mode != DIRECT,
+                                   mode == NATIVE || mode == DIRECT || mode >= MIXED, &mem)
            == success);
     if (success) {
         assert(mem.bytes == request && mapped == request && mem.block_count == count);
@@ -165,7 +227,13 @@ static void stress(enum scenario test, bool success, unsigned expected)
     assert(!mem.cpu && !mem.blocks && !radv_ps5_flex_bytes && !radv_ps5_flex_lock);
     assert(count == expected && released == count && unmapped + (mode == LATE_MAP) == count);
     assert(radv_ps5_granules_free(&radv_ps5_region, 0, radv_ps5_region.count));
-    if (mode == SMALL) assert(queries >= count && !rejected);
+    if (mode >= MIXED) {
+        assert(queries < count / 4 && rejected > 16 && rejected <= 16 + count / 128);
+        if (mode == QUERY_COST) assert(mixed_time() < 300000000);
+        if (success)
+            printf("RADV R111 mixed: %u probes, %u mappings, %u misses, simulated %" PRIu64 " us\n",
+                   queries, count, rejected, mixed_time() / 1000);
+    } else if (mode == SMALL) assert(queries >= count && !rejected);
     else assert(queries < count / 10);
     if (mode == NATIVE || mode == RESERVE_SHORT) assert(reserves && rejected == 2);
     if (mode == STEADY) {
@@ -188,6 +256,12 @@ int main(void)
     stress(LATE_MAP, false, 5003);
     stress(SMALL, false, 960);
     stress(EARLY, false, 960);
+    stress(MIXED, true, 7929);
+    stress(QUERY_COST, true, 7929);
+    stress(DRIFT, false, 4864);
+    stress(PAUSE, false, 3392);
+    stress(DEPLETED, false, 4000);
+    stress(PRIOR, true, 8806);
     free(radv_ps5_region.used);
     return 0;
 }

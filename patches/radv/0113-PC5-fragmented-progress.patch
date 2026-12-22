@@ -1,0 +1,76 @@
+Subject: [PATCH] radv/ps5: resume useful extent batches and tolerate short rate dips
+
+A 512 MiB direct-only heap reached 313114624 bytes before the first
+deadline. Its last sample was slower than projected despite sustained
+progress, and early hint misses had disabled batching for the tail.
+Require real mapping progress and keep one fixed absolute cap. Budget
+stale hints separately from retries on fresh kernel queries.
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -497,8 +497,8 @@
+ 
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+ /* Only for large placements. At each deadline require at least half mapped
+- * and recent throughput sufficient to finish within the absolute cap.
+- * Neither a query nor a potential flexible suffix counts as progress.
++ * and forward progress within the absolute cap. Neither a query nor a
++ * potential flexible suffix counts as progress.
+  * The 256 GiB VA region holds 2^24 pages. Both products fit in 64 bits. */
+ static bool
+ radv_ps5_split_continue(struct radv_ps5_split_progress *progress, uint64_t elapsed,
+@@ -520,8 +520,17 @@
+ 
+    const uint64_t gained = (done - progress->mapped) / RADV_PS5_PAGE_BYTES;
+    const uint64_t left = (bytes - done) / RADV_PS5_PAGE_BYTES;
+-   if (gained * (cap - elapsed) < left * (elapsed - progress->sample_ns))
+-      return false;
++   const uint64_t interval = elapsed - progress->sample_ns;
++   if (gained * (cap - elapsed) < left * interval) {
++      /* A short dip while crossing a range of smaller holes can miss
++       * the recent-rate projection. Keep advancing only if the entire
++       * BO is on schedule AND this interval still mapped at least
++       * 4 MiB per slice. A fast prefix alone cannot renew the budget. */
++      const uint64_t floor_pages = (UINT64_C(4) << 20) / RADV_PS5_PAGE_BYTES;
++      const uint64_t total = done / RADV_PS5_PAGE_BYTES;
++      if (gained * slice < floor_pages * interval || total * (cap - elapsed) < left * elapsed)
++         return false;
++   }
+ 
+    progress->sample_ns = elapsed;
+    progress->mapped = done;
+@@ -680,7 +689,7 @@
+    /* The query is a snapshot. A CPU page-in may take the proposed run
+     * before the allocator does. Allow only a bounded number of fresh
+     * queries for the entire BO, including stale single-page hints. */
+-   enum { max_reprobes = 32 };
++   enum { max_reprobes = 32, max_hint_misses = 128 };
+    uint64_t batch_size = 0, batch_align = 0;
+    unsigned batch_left = 0;
+    uint64_t retry_cap = 0;
+@@ -856,7 +865,6 @@
+                /* A stale size says nothing about the current alignment.
+                 * Refresh it here before changing levels or shrinking. */
+                ++misses;
+-               ++reprobes;
+                retry_query = true;
+                continue;
+             }
+@@ -901,9 +909,12 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+          if (!done) first_align = physical_align;
+          if (large && !hinted) {
+-            /* Keep half the existing retry allowance for actual races. */
+-            if (count >= RADV_PS5_LARGE_BLOCKS && reprobes < max_reprobes / 2 && !retry_cap &&
+-                size == largest && size > RADV_PS5_PAGE_BYTES) {
++            /* Each change of run length may cost one stale prediction.
++             * Restore a hint attempt only after another 128 real mappings.
++             * This keeps batching useful past the first 16 size changes
++             * without consuming the allowance for races on fresh queries. */
++            if (count >= RADV_PS5_LARGE_BLOCKS && misses < max_hint_misses && misses < 16 + count / 128 &&
++                !retry_cap && size == largest && size > RADV_PS5_PAGE_BYTES) {
+                if (size == batch_size && physical_align == batch_align)
+                   batch_left = 31;
+                batch_size = size;

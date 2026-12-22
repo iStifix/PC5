@@ -53,6 +53,19 @@ def main():
         assert any("blocks=5002 map_failed=1" in line and "stage=3 " in line for line in refused)
         assert any("bytes=268435456 " in line and "stage=5 " in line and "budget_us=250000" in line
                    and "batched=0" in line for line in refused)
+        # Both R111 checkpoints must clear the first deadline. The second
+        # mixed replay separately charges 46 us per query and 30 per mapping.
+        direct = [line for line in lines if "536870912 bytes of device memory taken" in line
+                  and "flex_bytes=0" in line and "require_direct=1" in line]
+        assert any("7929 blocks" in line and "budget_us=550000 elapsed_us=549441" in line
+                   and "batched=7088 misses=22" in line for line in direct)
+        assert any("7929 blocks" in line and "budget_us=300000 elapsed_us=277614" in line for line in direct)
+        assert any("8806 blocks" in line and "budget_us=600000 elapsed_us=565395" in line for line in direct)
+        stopped = [line for line in refused if "bytes=536870912 " in line and "require_direct=1 flex=0" in line]
+        assert any("blocks=4864 " in line and "stage=5 " in line and "budget_us=550000" in line for line in stopped)
+        assert any("blocks=3392 " in line and "stage=5 " in line and "budget_us=300000" in line for line in stopped)
+        assert any("blocks=4000 " in line and "stage=1 " in line and "rc=0x8002000c" in line
+                   and "timeout=0" in line for line in stopped)
 
 
 if __name__ == "__main__":

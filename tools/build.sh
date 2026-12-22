@@ -602,6 +602,7 @@ radv_cache_revision() {
                 f76e4d42cadad62de89db53619d0f8d437d4ed2723d27ccede50f81a2a3e32a5) ;; # 0110, split placement progress and extent selection
                 2ec794ccf5f584b61d744146ad6f83e4412eea27f8c46f4cfea97ec179bc3cae) ;; # 0111, host command chunk reuse and sizing
                 79a98e23a8976b7322cfbe8b36bf6ca86800d3c40671d07741a21cb38bccfa4a) ;; # 0112, speculative CPU recording growth
+                33f1ba5acce1f4b00c7262e9e013ce2e7fba5b55ce08eee4896aeb3de8040b0a) ;; # 0113, physical allocation progress and hints
                 *) continue ;;
             esac
         fi
