@@ -242,6 +242,59 @@ class Probe(unittest.TestCase):
         current, _ = PROBE["summarize"](6, ID.strip(), {2: rec(2, FLIP)}, 1, state)
         self.assertEqual(current["flip_samples"], 3)
 
+    def test_gap_after_complete_flips(self):
+        logs = {1: rec(1, HUD.format(1, 3, 1000000000, 3, 0)), 2: rec(2, FLIP),
+                4: rec(4, HUD.format(2, 1, 1000000000, 1, 0)),
+                5: rec(5, "WINESERVER pw_pc5_hud: flips hud=2 first=0 us=15000")}
+        report, _ = PROBE["summarize"](6, ID.strip(), logs)
+        self.assertEqual((report["missing"], report["missing_hud"]), (1, 0))
+        self.assertEqual((report["presented"], report["flip_samples"], report["flip_p99_us"]), (4, 4, 40000))
+
+    def test_gap_inside_flips(self):
+        logs = {1: rec(1, HUD.format(1, 11, 1000000000, 11, 0)),
+                2: rec(2, "WINESERVER pw_pc5_hud: flips hud=1 first=0 us=1,2,3,4,5,6,7,8,9,10"),
+                4: rec(4, "WINESERVER pw_pc5_hud: flips hud=1 first=10 us=11")}
+        for until in (None, 2125000000):
+            with self.subTest(until=until):
+                report, _ = PROBE["summarize"](6, ID.strip(), logs, until=until)
+                self.assertEqual(report["presented"], 11)
+                self.assertNotIn("flip_samples", report)
+
+    def test_until_finishes_only_selected_hud(self):
+        logs = {1: rec(1, HUD.format(1, 3, 1000000000, 3, 0)),
+                2: rec(2, "radv/ps5: allocation bytes=128 type=6 flags=0x342 result=-2"),
+                3: rec(3, FLIP), 4: rec(4, HUD.format(2, 3, 1000000000, 3, 0)),
+                5: rec(5, FLIP.replace("hud=1", "hud=2"))}
+        report, state = PROBE["summarize"](6, ID.strip(), logs, since=125000000, until=1125000000)
+        self.assertEqual((report["records"], report["last_seq"], report["last_t"]), (1, 1, 1.125))
+        self.assertEqual((report["hud"], report["presented"], report["failed_reports"]), (1, 3, 0))
+        self.assertEqual((report["flip_samples"], report["flip_p99_us"]), (3, 40000))
+        self.assertEqual((state["last_hud"], state["last_tick"]), (1, 1125000000))
+        self.assertIsNone(state["first_failure"])
+
+    def test_until_keeps_partial_flips_across_reads(self):
+        logs = {1: rec(1, HUD.format(1, 11, 1000000000, 11, 0))}
+        run = PROBE["summarize"]
+        prior, state = run(6, ID.strip(), logs, until=1125000000)
+        self.assertNotIn("flip_samples", prior)
+        logs[2] = rec(2, "WINESERVER pw_pc5_hud: flips hud=1 first=0 us=1,2,3,4,5,6,7,8,9,10")
+        partial, state = run(6, ID.strip(), logs, 1, state, until=1125000000)
+        self.assertNotIn("flip_samples", partial)
+        logs[3] = rec(3, "WINESERVER pw_pc5_hud: flips hud=1 first=10 us=11")
+        final, state = run(6, ID.strip(), logs, 2, state, until=1125000000)
+        self.assertEqual((final["records"], final["flip_samples"], final["flip_p99_us"]), (0, 11, 11))
+        self.assertNotIn("presented", final)
+        repeat, _ = run(6, ID.strip(), logs, 3, state, until=1125000000)
+        self.assertNotIn("flip_samples", repeat)
+
+    def test_until_stops_at_next_hud(self):
+        logs = {1: rec(1, HUD.format(1, 3, 1000000000, 3, 0)),
+                2: rec(2, HUD.format(2, 3, 1000000000, 3, 0)), 3: rec(3, FLIP)}
+        report, state = PROBE["summarize"](6, ID.strip(), logs, until=1125000000)
+        self.assertEqual(report["hud"], 1)
+        self.assertNotIn("flip_samples", report)
+        self.assertIsNone(state["pacing"].header)
+
     def test_interval_and_live_stall(self):
         logs = {i: rec(i, HUD.format(i, 0, 1000000000, 0, 0)) for i in range(1, 6)}
         report, _ = PROBE["summarize"](6, ID.strip(), logs, since=1500000000, until=4200000000)

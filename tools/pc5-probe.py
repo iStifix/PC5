@@ -280,15 +280,45 @@ def record_time(line):
     return int(header[2]) * NS + int((header[3] or b"").ljust(9, b"0"))
 
 
+def report_flips(report, pacing, records, last, until):
+    # The HUD header dates the interval. Its chunks can be logged after
+    # the cutoff. Read only that burst, without advancing any other metric.
+    if until is not None and pacing.header is not None:
+        for n in range(last + 1, max(records, default=last) + 1):
+            line = records.get(n)
+            if line is None:
+                pacing.finish()
+                break
+            if b"pw_pc5_hud:" not in line:
+                continue
+            for tick, _, tag, data in PERF["records"](io.BytesIO(line + b"\n")):
+                if tag == b"pw_pc5_hud: second":
+                    pacing.finish()
+                elif tag == b"pw_pc5_hud: flips":
+                    pacing.chunk(tick, n, data)
+            if pacing.header is None:
+                break
+    # A snapshot may end mid-burst. Keep incomplete samples for the next
+    # snapshot, and drain accepted intervals exactly once.
+    if pacing.header is not None and len(pacing.samples) == pacing.header["flip_count"]:
+        pacing.finish()
+    flips = [x for group in pacing.by_second.values() for x in group]
+    pacing.by_second.clear()
+    if flips:
+        report.update(PERF["flip_stats"](flips))
+
+
 def summarize(slot, identity, records, after=0, baseline=None, since=None, until=None):
     cycle, pid, epoch = map(int, IDENTITY.fullmatch(identity).groups())
     seqs = sorted(records)
     new = [n for n in seqs if n > after and (since is None or record_time(records[n]) >= since)
            and (until is None or record_time(records[n]) <= until)]
     report = dict(slot=slot, cycle=cycle, pid=pid, time=epoch, records=len(new))
-    if not new:
-        return report, baseline or {}
     base = baseline or {}
+    if not new:
+        if "pacing" in base:
+            report_flips(report, base["pacing"], records, after, until)
+        return report, base
     counters = {k: [base[k]] if k in base else [] for k in COUNTERS}
     last, failed, descriptors, windows, probes = {}, [], [], [], []
     # The title samples DMEM and cumulative first touches on the same
@@ -332,7 +362,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             gaps += 1
             misses += n - prev - 1
             streak = 0
-            pacing.header = None
+            pacing.finish()
             park = None
             objects = None
         prev = n
@@ -631,14 +661,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             report["gpu_percent"] = round(gpu / gpu_ns, 2)
         if cpu_ns:
             report["hud_cpu_percent"] = round(cpu / cpu_ns, 2)
-    # A read may stop between the header and its final chunk. Retain only
-    # the numeric parser state, and never accept an incomplete interval.
-    if pacing.header is not None and len(pacing.samples) == pacing.header["flip_count"]:
-        pacing.finish()
-    flips = [x for group in pacing.by_second.values() for x in group]
-    pacing.by_second.clear()
-    if flips:
-        report.update(PERF["flip_stats"](flips))
+    report_flips(report, pacing, records, new[-1], until)
     # Both size rows partition one VkDeviceMemory sample. A duplicate
     # mapping, an imported pointer or a different timestamp is not additive.
     live = last.get("vk_live", {})
