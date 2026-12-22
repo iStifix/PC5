@@ -6,7 +6,18 @@
 #define __real_open open
 #define __real_close close
 #define __real_unlink unlink
+#include <time.h>
+static unsigned long long sampled_ns = 1, query_cost;
+static int pool_clock(clockid_t id, struct timespec *ts)
+{
+    assert(id == CLOCK_MONOTONIC);
+    ts->tv_sec = sampled_ns / 1000000000;
+    ts->tv_nsec = sampled_ns % 1000000000;
+    return 0;
+}
+#define clock_gettime pool_clock
 #include "pw_wine_dmem_ps5.c"
+#undef clock_gettime
 
 #define NO_MEMORY ((int32_t)0x8002000cu)
 #define TRY_AGAIN ((int32_t)0x80020023u)
@@ -16,8 +27,12 @@ static unsigned size_calls, polls;
 static int status;
 static int64_t first;
 static size_t length;
-enum layout { SINGLE, ISOLATED, MALFORMED, TRANSIENT };
+enum layout { SINGLE, ISOLATED, MALFORMED, TRANSIENT, FRAGMENTS };
 static enum layout layout;
+enum { FRAGMENT_COUNT = 12000 };
+static struct { unsigned page, count; } holes[FRAGMENT_COUNT];
+static unsigned hole_count, found, reverse_order;
+static unsigned char seen[FRAGMENT_COUNT];
 
 /* ASan keeps the adapter's operations table alive. Sampling may never
  * allocate, alter mappings or release a single page through this table. */
@@ -53,6 +68,34 @@ int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t align, int
     /* No second root query. A competing allocation could change the result. */
     assert((!lo && (size_t)hi == pool) == !polls);
     ++polls;
+    sampled_ns += query_cost;
+    if (layout == FRAGMENTS) {
+        unsigned left = 0, right = hole_count;
+        while (left < right) {
+            unsigned mid = (left + right) / 2;
+            if (holes[mid].page < (unsigned)(lo / PAGE)) left = mid + 1;
+            else right = mid;
+        }
+        if (left == hole_count || holes[left].page >= (unsigned)(hi / PAGE)) return NO_MEMORY;
+        /* The generated physical runs are monotonically non-increasing
+         * in count from the selected end, so the first is the largest. */
+        if (reverse_order) {
+            right = hole_count;
+            while (left < right) {
+                unsigned mid = (left + right) / 2;
+                if (holes[mid].page < (unsigned)(hi / PAGE)) left = mid + 1;
+                else right = mid;
+            }
+            --left;
+        }
+        assert(!seen[left] && holes[left].page >= (unsigned)(lo / PAGE));
+        assert(holes[left].page + holes[left].count <= (unsigned)(hi / PAGE));
+        seen[left] = 1;
+        ++found;
+        *at = (int64_t)holes[left].page * PAGE;
+        *bytes = (size_t)holes[left].count * PAGE;
+        return 0;
+    }
     if (layout == ISOLATED) {
         int64_t page = (lo / PAGE + 1) & ~INT64_C(1);
         if (page * PAGE >= hi) return NO_MEMORY;
@@ -94,6 +137,103 @@ static void all_paths(size_t cap, unsigned sizes, unsigned calls)
 {
     for (unsigned i = PULSE; i <= RECOUNT; ++i)
         check(i, 2u << 20, 0, cap, 0, sizes, calls);
+}
+
+static size_t build_fragments(unsigned count, unsigned reverse)
+{
+    assert(count <= FRAGMENT_COUNT);
+    layout = FRAGMENTS;
+    hole_count = count;
+    reverse_order = reverse;
+    unsigned cursor = 0, total = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned rank = reverse ? count - i - 1 : i;
+        unsigned pages = !rank ? 1536 : rank < 2954 ? 9 : 8;
+        holes[i].page = cursor;
+        holes[i].count = pages;
+        total += pages;
+        cursor += pages + 1;
+    }
+    assert((size_t)cursor * PAGE <= pool);
+    return (size_t)total * PAGE;
+}
+
+static size_t sample_extended(size_t target, size_t expected_pool, size_t expected_largest,
+                              unsigned expect_flags, unsigned expected_queries)
+{
+    size_t capacity = SIZE_MAX, largest = SIZE_MAX;
+    unsigned flags = UINT32_MAX, queries = UINT32_MAX;
+    polls = size_calls = found = 0;
+    memset(seen, 0, sizeof(seen));
+    errno = EDOM;
+    size_t got = __wine_ps5_pool_recount_ex(target, &capacity, &largest, &flags, &queries);
+    assert(errno == EDOM && flags == expect_flags && queries == polls);
+    assert(capacity == expected_pool && largest == expected_largest);
+    if (expected_queries != UINT32_MAX) assert(queries == expected_queries);
+    return got;
+}
+
+static void test_fragmented_recovery(void)
+{
+    const size_t request = UINT64_C(1605763072), largest = 24u << 20;
+    size_t capacity, extent;
+    /* A synthetic layout reproducing the measured first 4097 hits
+     * and largest extent. It makes no claim about unobserved PS5 runs. */
+    size_t total = build_fragments(FRAGMENT_COUNT, 0);
+    polls = found = 0;
+    memset(seen, 0, sizeof(seen));
+    size_t legacy = __wine_ps5_pool_recount(request, &capacity, &extent);
+    assert(legacy == 610418688 && extent == largest && polls == 8192 && found == 4097);
+    query_cost = 3000;
+    size_t got = sample_extended(request, pool, largest, 0, UINT32_MAX);
+    assert(got >= request && got <= total && found > 10000);
+    printf("Wine fragmented pool model: %zu bytes in 8192 calls, then %zu bytes in %u calls for %zu\n",
+           legacy, got, polls, request);
+    /* The same capped prefix can hide an 18.5 MiB net release at the
+     * other end. The new recount must see that difference exactly once. */
+    total = build_fragments(11000, 0);
+    assert(sample_extended(request, pool, largest, 0, 22000) == total && found == 11000);
+    /* Append another disjoint run after the old measurement boundary. */
+    for (unsigned i = 11000; i < 11148; ++i) {
+        holes[i].page = holes[i - 1].page + holes[i - 1].count + 1;
+        holes[i].count = 8;
+    }
+    hole_count = 11148;
+    polls = found = 0;
+    memset(seen, 0, sizeof(seen));
+    assert(__wine_ps5_pool_recount(request, &capacity, &extent) == legacy);
+    assert(sample_extended(request, pool, largest, 0, 22296) == total + 19398656 && found == 11148);
+    total = build_fragments(FRAGMENT_COUNT, 1);
+    assert(sample_extended(pool, pool, largest, 0, UINT32_MAX) == total && found == FRAGMENT_COUNT);
+    /* Both independent limits leave a useful lower bound. Never mix
+     * the previous walk's bytes into a new sample. */
+    layout = ISOLATED;
+    query_cost = 0;
+    got = sample_extended(pool, pool, PAGE, PC5_POOL_QUERY_LIMIT, 65537);
+    assert(got == 32769u * (size_t)PAGE);
+    query_cost = 100000;
+    got = sample_extended(request, pool, PAGE, PC5_POOL_DEADLINE, 1280);
+    assert(got == 641u * (size_t)PAGE);
+    got = sample_extended(128u << 20, pool, PAGE, PC5_POOL_DEADLINE, 320);
+    assert(got == 161u * (size_t)PAGE);
+    query_cost = 0;
+    layout = MALFORMED;
+    first = PAGE;
+    length = PAGE;
+    status = 0;
+    assert(sample_extended(pool, pool, PAGE, PC5_POOL_INCOMPLETE, 3) == PAGE);
+    layout = TRANSIENT;
+    assert(sample_extended(pool, pool, PAGE, PC5_POOL_INCOMPLETE, 3) == PAGE);
+    status = TRY_AGAIN;
+    assert(!sample_extended(pool, 0, 0, PC5_POOL_INCOMPLETE, 1));
+    status = NO_MEMORY;
+    assert(!sample_extended(pool, pool, 0, 0, 1));
+    polls = size_calls = 0;
+    assert(!__wine_ps5_pool_recount_ex(pool, &capacity, NULL, NULL, NULL) && capacity == pool);
+    state = -1;
+    assert(!sample_extended(pool, 0, 0, 0, 0));
+    state = 1;
+    puts("Wine extended recount: 12000 disjoint runs, later progress, both limits and invalid replies passed");
 }
 
 int main(void)
@@ -162,6 +302,7 @@ int main(void)
     check(RECOUNT, PAGE * 7, PAGE * 7, pool, PAGE, 1, 12);
     pool = DIRECT_BYTES;
     check(RECOUNT, pool, 4097u * PAGE, pool, PAGE, 1, 8192);
+    test_fragmented_recovery();
     puts("Wine direct pool recovery passed ENOMEM, transient and malformed replies, guards and bounded recount");
     return 0;
 }

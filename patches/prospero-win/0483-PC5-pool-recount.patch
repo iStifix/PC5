@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Tue, 22 Dec 2026 23:10:00 +0700
+Subject: [PATCH] PC5: distinguish truncated direct pool walks from measured exhaustion
+
+A single root observation is shared with the disjoint extent walk. Only
+post-refusal callers may request the wider, time-limited search. Expose
+the number of kernel observations and any incomplete search to recovery.
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -81,10 +81,22 @@
+            !(((uint64_t)start | size) & (PAGE - 1));
+ }
+ 
++static uint64_t native_split_clock(void);
++
++/* Incomplete samples are lower bounds. A complete sample either reached
++ * the caller's threshold or visited every subrange. Never combine bytes
++ * observed by different walks, or charge a gap without a kernel answer. */
++enum { PC5_POOL_QUERY_LIMIT = 1, PC5_POOL_INCOMPLETE = 2, PC5_POOL_DEADLINE = 4 };
++struct pc5_pool_walk {
++    unsigned truncated, queries;
++    uint64_t started, budget;
++};
++
+ /* Count only disjoint, page-aligned intervals. The pager already knows
+  * the first extent. Reuse it instead of racing a second full-pool query
+  * that could fail after the first one established a valid capacity. */
+-static size_t pc5_sum_extents(size_t pool, size_t threshold, unsigned limit, int64_t first, size_t length)
++static size_t pc5_sum_extents(size_t pool, size_t threshold, unsigned limit, int64_t first, size_t length,
++                              struct pc5_pool_walk *walk)
+ {
+     struct range { int64_t low, high; } waiting[64], now = { 0, (int64_t)pool };
+     const size_t alignment = PAGE;
+@@ -94,21 +106,36 @@
+     for (;;) {
+         int64_t start = -1;
+         size_t size = 0;
+-        if (now.high - now.low >= (int64_t)alignment && questions < limit) {
++        int valid = 0;
++        if (now.high - now.low >= (int64_t)alignment) {
++            int rc = 0;
++            if (questions >= limit) {
++                if (walk) walk->truncated |= PC5_POOL_QUERY_LIMIT;
++                break;
++            }
++            if (walk && walk->budget && questions && !(questions & 63)) {
++                uint64_t stamp = native_split_clock();
++                if (!walk->started || stamp < walk->started || stamp - walk->started >= walk->budget) {
++                    walk->truncated |= PC5_POOL_DEADLINE;
++                    break;
++                }
++            }
+             if (!questions && length) {
+                 start = first;
+                 size = length;
+-            } else if (sceKernelAvailableDirectMemorySize(now.low, now.high, alignment, &start, &size))
+-                size = 0;
++            } else rc = sceKernelAvailableDirectMemorySize(now.low, now.high, alignment, &start, &size);
+             ++questions;
++            valid = !rc && pc5_valid_extent(now.low, now.high, start, size);
++            if (walk && !valid && (uint32_t)rc != UINT32_C(0x8002000c))
++                walk->truncated |= PC5_POOL_INCOMPLETE;
+         }
+-        if (pc5_valid_extent(now.low, now.high, start, size)) {
++        if (valid) {
+             struct range after = { start + (int64_t)size, now.high };
+ 
+             free_bytes += size;
+             /* Once the pager knows enough space remains, the sizes of
+              * hundreds of smaller holes cannot affect its decision. */
+-            if (free_bytes >= threshold) return free_bytes;
++            if (free_bytes >= threshold) break;
+             /* Visit the smaller side first. The stack then grows only
+              * logarithmically even when every hole is at one edge. */
+             now.high = start;
+@@ -117,20 +144,23 @@
+                 after = now;
+                 now = swap;
+             }
+-            if (after.high - after.low >= (int64_t)alignment && count < sizeof(waiting) / sizeof(waiting[0]))
+-                waiting[count++] = after;
++            if (after.high - after.low >= (int64_t)alignment) {
++                if (count < sizeof(waiting) / sizeof(waiting[0])) waiting[count++] = after;
++                else if (walk) walk->truncated |= PC5_POOL_INCOMPLETE;
++            }
+             continue;
+         }
+         if (!count) break;
+         now = waiting[--count];
+     }
++    if (walk) walk->queries = questions;
+     return free_bytes;
+ }
+ 
+ static size_t pc5_free_bytes_bounded(size_t pool, size_t threshold, unsigned limit)
+ {
+     if (!pool || pool > INT64_MAX || (pool & (PAGE - 1))) return 0;
+-    return pc5_sum_extents(pool, threshold, limit, 0, 0);
++    return pc5_sum_extents(pool, threshold, limit, 0, 0, NULL);
+ }
+ 
+ static size_t free_bytes_until(size_t pool, size_t threshold)
+@@ -1558,7 +1588,8 @@
+  * still has its full capacity and the VM can release cold pages into it.
+  * Only classify ENOMEM on this full-range, minimum-alignment query.
+  * In particular, EAGAIN from the kernel is not an empty-pool sample. */
+-static size_t pc5_pool_sample(size_t threshold, size_t *capacity, size_t *extent, int recount)
++static size_t pc5_pool_sample(size_t threshold, size_t *capacity, size_t *extent, int recount,
++                              struct pc5_pool_walk *walk)
+ {
+     PwWineDmemStats usage;
+     *capacity = 0;
+@@ -1572,12 +1603,16 @@
+     if (!pool || pool > INT64_MAX || (pool & (PAGE - 1))) return 0;
+     int64_t start = -1;
+     size_t largest = 0;
++    if (walk) {
++        walk->queries = 1;
++        if (walk->budget) walk->started = native_split_clock();
++    }
+     const int rc = sceKernelAvailableDirectMemorySize(0, (int64_t)pool, PAGE, &start, &largest);
+-    if (rc) {
++    if (rc || !pc5_valid_extent(0, (int64_t)pool, start, largest)) {
+         if ((uint32_t)rc == UINT32_C(0x8002000c)) *capacity = pool;
++        else if (walk) walk->truncated |= PC5_POOL_INCOMPLETE;
+         return 0;
+     }
+-    if (!pc5_valid_extent(0, (int64_t)pool, start, largest)) return 0;
+     *capacity = pool;
+     if (extent) {
+         *extent = largest;
+@@ -1586,17 +1621,47 @@
+         if (!recount) threshold = threshold > pool - pool / 192 ? pool : threshold + pool / 192;
+     }
+     if (largest >= threshold) return largest;
+-    return pc5_sum_extents(pool, threshold, recount ? 8192 : 512, start, largest);
++    unsigned questions = recount ? 8192 : 512;
++    if (walk && threshold > (64u << 20)) {
++        /* A successful range splits the tree into at most two children.
++         * N disjoint extents therefore need at most 2*N+1 calls, including
++         * empty subranges. Stop at the PS5 split allocator's 32768 blocks.
++         * Avoid rounding overflow on thresholds greater than the pool. */
++        size_t need = threshold < pool ? threshold : pool;
++        size_t pages = (need + PAGE - 1) / PAGE;
++        unsigned bound = (unsigned)(pages < 32768 ? pages : 32768) * 2 + 1;
++        if (bound > questions) questions = bound;
++    }
++    return pc5_sum_extents(pool, threshold, questions, start, largest, walk);
+ }
+ 
+ size_t __wine_ps5_pool_available(size_t threshold, size_t *capacity, size_t *extent)
+ {
+-    return pc5_pool_sample(threshold, capacity, extent, 0);
++    return pc5_pool_sample(threshold, capacity, extent, 0, NULL);
+ }
+ 
+ /* A 32 MiB request may need 2048 isolated pages and an equal number
+  * of empty subranges. Use the higher bound only on a real refusal. */
+ size_t __wine_ps5_pool_recount(size_t threshold, size_t *capacity, size_t *extent)
+ {
+-    return pc5_pool_sample(threshold, capacity, extent, 1);
+-}
++    return pc5_pool_sample(threshold, capacity, extent, 1, NULL);
++}
++
++/* Only for a definite native refusal. Keep routine foreground and pulse
++ * budgets unchanged. The VM is held, so do not wait, allocate, log, or
++ * let a long query sequence multiply the recovery deadline unchecked. */
++size_t __wine_ps5_pool_recount_ex(size_t threshold, size_t *capacity, size_t *extent,
++                                  unsigned *truncated, unsigned *queries);
++size_t __wine_ps5_pool_recount_ex(size_t threshold, size_t *capacity, size_t *extent,
++                                  unsigned *truncated, unsigned *queries)
++{
++    struct pc5_pool_walk walk = {0};
++    int saved = errno;
++    if (threshold >= (512u << 20)) walk.budget = UINT64_C(128000000);
++    else if (threshold > (64u << 20)) walk.budget = UINT64_C(32000000);
++    size_t available = pc5_pool_sample(threshold, capacity, extent, 1, &walk);
++    if (truncated) *truncated = walk.truncated;
++    if (queries) *queries = walk.queries;
++    errno = saved;
++    return available;
++}
