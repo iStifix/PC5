@@ -63,7 +63,7 @@ GAUGES = {
     "UMA skip": ("bytes", "reason"),
     "budget": ("extent", "measured", "calls", "us"),
     "fault_bank": ("reserve_kib", "drawn_zero", "drawn_load", "empty", "flex_zero"),
-    "exchange": ("zero", "restore", "failed", "saved"),
+    "exchange": ("zero", "restore", "failed", "saved", "groups", "extra"),
     "flexible_gap": ("mapped", "total_kib", "failed"),
     "iocp exhausted": ("count",),
     "timeline": ("created", "freed", "errors"),
@@ -327,6 +327,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     vm_previous = base.get("vm_previous")
     vm_burst = None
     recovery, retries, tails, refused = [], [], [], []
+    skips, skip_counts = [], {}
     memory_events = []
     hw = base.get("pending_hw", {})
     elapsed = frames = zero = longest = samples = 0
@@ -480,6 +481,16 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 for x in NUMBER.finditer(line, m.start())}
         if tag in GAUGES:
             row = {k: data[k] for k in GAUGES[tag] if k in data}
+            if tag == "swap_aio":
+                if (len(row) != len(GAUGES[tag]) or row["enabled"] not in (0, 1) or
+                        not 0 <= row["pending"] <= 2 or row["completed"] > row["submitted"] or
+                        any(v < 0 for k, v in row.items() if k != "rc")):
+                    continue
+                report["aio_sample"] = dict(seq=n, t=round(tick / NS, 6))
+            if tag == "UMA skip" and row.get("bytes", 0) > 0 and row.get("reason", 0) > 0:
+                reason = str(row["reason"])
+                skip_counts[reason] = skip_counts.get(reason, 0) + 1
+                skips.append(dict(seq=n, t=round(tick / NS, 6), **row))
             if tag == "residency":
                 vm_pending = ((n, tick, row) if row.get("direct_kib", -1) >= 0 else None)
             elif tag == "first_touch" and vm_pending:
@@ -564,10 +575,12 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                     entry.update({k: data[k] for k in ("checks", "valid", "extensions", "wide", "limit_us", "dips",
                                                         "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages", "joined_us",
                                                         "paired", "singles", "missed", "guard", "retained", "contended",
-                                                        "waiters", "demand", "cohort", "reserved")
+                                                        "waiters", "demand", "cohort", "reserved",
+                                                        "walk_first", "walk_last", "queries")
                                   if k in data})
                 if tag in ("page_tail", "split refused"):
-                    entry.update({k: data[k] for k in ("races", "reprobes", "shrinks", "stale") if k in data})
+                    entry.update({k: data[k] for k in ("races", "reprobes", "shrinks", "stale",
+                                                       "budget_us", "elapsed_us", "batched", "misses") if k in data})
                 if tag == "split refused":
                     entry.update({k: data[k] for k in ("stage", "last_align", "last_extent", "last_request", "last_skip")
                                   if k in data})
@@ -632,9 +645,15 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     if probes:
         report.update(probe_reports=len(probes), max_query_us=max(p["query_us"] for p in probes),
                       max_probe_us=max(p["total_us"] for p in probes), probes=probes[-4:])
+    if skips:
+        report.update(skip_counts=skip_counts, skip_events=skips[-8:])
     if recovery:
         report.update(recovery_count=len(recovery), recovery=recovery[-4:],
                       max_recovery_us=max(r["us"] for r in recovery))
+        joined = [r for r in recovery if r.get("joined_us", 0) > 0]
+        if joined:
+            report.update(max_joined_us=max(r["joined_us"] for r in joined),
+                          admitted_after_join=sum(r["retry"] == 1 for r in joined))
         # Capture per-attempt observations before truncating the displayed
         # history. Counters are in pages and may describe the same offset.
         # Never count a CPU offset as additional free driver memory.
