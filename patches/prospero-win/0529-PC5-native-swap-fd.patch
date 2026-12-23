@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 04:15:00 +0700
+Subject: [PATCH] PC5: own pager and probe descriptors through libkernel
+
+Preserve exclusive creation, owner-only mode and close-on-exec. A failed
+create never unlinks a name. Never retry an ambiguous close or reopen a
+named file. Keep host descriptor fixtures independent of positioned I/O.
+---
+diff --git a/wine/ps5/pw_wine_pager_io.h b/wine/ps5/pw_wine_pager_io.h
+--- a/wine/ps5/pw_wine_pager_io.h
++++ b/wine/ps5/pw_wine_pager_io.h
+@@ -8,11 +8,7 @@
+  * contract for both page faults and growing file sections. */
+ _Static_assert(sizeof(off_t) == 8, "64-bit pager offsets");
+-#ifdef __PROSPERO__
++#if defined(__PROSPERO__) || defined(PC5_TEST_SWAP_FD)
+ #include <errno.h>
+ #include <stdint.h>
+-#define PC5_NATIVE_POSITIONAL 1
+-_Static_assert(sizeof(ssize_t) == 8 && sizeof(size_t) == 8, "PS5 transfer ABI");
+-extern ssize_t sceKernelPread(int, void *, size_t, off_t);
+-extern ssize_t sceKernelPwrite(int, const void *, size_t, off_t);
+-
++
+ static ssize_t __attribute__((cold, noinline)) pc5_io_error(ssize_t result)
+@@ -26,4 +22,56 @@
+     return -1;
+ }
++#endif
++
++/* Only the PS5 compiler or the descriptor fixture binds SCE file
++ * ownership. A host build can exercise positioned I/O separately. */
++#if (defined(__PROSPERO__) && defined(__SCE__)) || defined(PC5_TEST_SWAP_FD)
++#include <fcntl.h>
++#ifndef PC5_TEST_SWAP_FD
++_Static_assert(sizeof(mode_t) == 2 && sizeof(int) == 4, "SCE file ABI");
++_Static_assert(O_RDWR == 2 && O_CREAT == 0x200 && O_EXCL == 0x800 &&
++               O_CLOEXEC == 0x100000, "SCE exclusive file flags");
++#endif
++extern int sceKernelOpen(const char *, int, uint16_t);
++extern int sceKernelUnlink(const char *);
++extern int sceKernelClose(int);
++
++static inline int pc5_swap_open(const char *path, int flags, uint16_t mode)
++{
++    int saved = errno;
++    int fd = sceKernelOpen(path, flags, mode);
++    if (fd < 0) return (int)pc5_io_error(fd);
++    errno = saved;
++    return fd;
++}
++
++static inline int pc5_swap_unlink(const char *path)
++{
++    int saved = errno;
++    int rc = sceKernelUnlink(path);
++    if (rc) return (int)pc5_io_error(rc);
++    errno = saved;
++    return 0;
++}
++
++static inline int pc5_swap_close(int fd)
++{
++    int saved = errno;
++    int rc = sceKernelClose(fd);
++    if (rc) return (int)pc5_io_error(rc);
++    errno = saved;
++    return 0;
++}
++#else
++#define pc5_swap_open __real_open
++#define pc5_swap_unlink __real_unlink
++#define pc5_swap_close __real_close
++#endif
++
++#ifdef __PROSPERO__
++#define PC5_NATIVE_POSITIONAL 1
++_Static_assert(sizeof(ssize_t) == 8 && sizeof(size_t) == 8, "PS5 transfer ABI");
++extern ssize_t sceKernelPread(int, void *, size_t, off_t);
++extern ssize_t sceKernelPwrite(int, const void *, size_t, off_t);
+-
++
+ static inline __attribute__((always_inline)) ssize_t pc5_pager_pread(int fd, void *buf, size_t bytes, off_t offset)
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -282,8 +282,10 @@
+         /* One private descriptor for the process. Never overwrite a file
+          * or put process data into a named filesystem object. */
+-        int fd = __real_open("/data/prospero-win/.pc5-page-store", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++        int fd = pc5_swap_open("/data/prospero-win/.pc5-page-store", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+         if (fd < 0) return -1;
+-        if (__real_unlink("/data/prospero-win/.pc5-page-store")) {
+-            __real_close(fd);
++        if (pc5_swap_unlink("/data/prospero-win/.pc5-page-store")) {
++            int error = errno;
++            pc5_swap_close(fd);
++            errno = error;
+             return -1;
+         }
+@@ -883,5 +885,5 @@
+ #endif
+     if (!pc5_store.disk.used && pc5_swap_fd >= 0) {
+-        __real_close(pc5_swap_fd);
++        pc5_swap_close(pc5_swap_fd);
+         pc5_swap_fd = -1;
+         pc5_window.high = pc5_window.valid = pc5_window.streak = 0;
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -265,8 +265,8 @@
+         const char path[] = "/data/prospero-win/.pc5-aio-test";
+         a->checked = 1;
+-        int fd = __real_open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++        int fd = pc5_swap_open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+         if (fd < 0) { pc5_aio_fail(-4); return; }
+-        if (__real_unlink(path)) {
+-            __real_close(fd);
++        if (pc5_swap_unlink(path)) {
++            pc5_swap_close(fd);
+             pc5_aio_fail(-5);
+             return;
+@@ -287,5 +287,5 @@
+         memset(dst, 0, bytes);
+         if (!pc5_aio_post(job, 1, fd, PC5_CODEC_BYTES, bytes)) {
+-            __real_close(fd);
++            pc5_swap_close(fd);
+             return;
+         }
+@@ -301,5 +301,5 @@
+         else pc5_aio_fail(-6);
+     }
+-    __real_close(job->request.fd);
++    pc5_swap_close(job->request.fd);
+     a->probing = 0;
+ }
+@@ -321,5 +321,5 @@
+     for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) live += p->scratch[i].pending;
+     if (!live) {
+-        if (p->fd >= 0) __real_close(p->fd);
++        if (p->fd >= 0) pc5_swap_close(p->fd);
+         p->fd = -1;
+     }
+@@ -341,7 +341,7 @@
+         if (stopping || !pc5_aio.enabled || pc5_aio.pending || pc5_aio.probing) return;
+         p->started = p->checking = 1;
+-        p->fd = __real_open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++        p->fd = pc5_swap_open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+         if (p->fd < 0) { pc5_pair_finish(-12); return; }
+-        if (__real_unlink(path)) { pc5_pair_finish(-13); return; }
++        if (pc5_swap_unlink(path)) { pc5_pair_finish(-13); return; }
+         for (unsigned i = 0; i < sizeof(p->data); ++i) p->data[i] = pc5_pair_byte(i);
+         for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+@@ -634,5 +634,5 @@
+         struct pc5_aio_job *job = &pc5_aio.jobs[0];
+         if (pc5_aio_done(job)) {
+-            __real_close(job->request.fd);
++            pc5_swap_close(job->request.fd);
+             pc5_aio.probing = 0;
+         }

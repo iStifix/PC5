@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 03:21:00 +0700
+Subject: [PATCH] PC5: use native monotonic time and fixed title sleep intervals
+
+Keep the input cadence, display handoff and shutdown loop bounds. Use
+libkernel monotonic time for all title timestamps. A failed native sleep
+lets the next tick poll normally without replaying an elapsed interval.
+---
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -58,6 +58,7 @@
+ #include "../wine/ps5/pw_pc5_hud.h"
+ #endif
+ 
++#include <errno.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include <stdio.h>
+@@ -509,13 +510,56 @@
+     }
+ }
+ 
++/* PC5_NATIVE_TITLE_TIME_BEGIN */
++extern int sceKernelClockGettime(clockid_t, struct timespec *);
++extern int sceKernelNanosleep(const struct timespec *, struct timespec *);
++_Static_assert(sizeof(clockid_t) == 4 && CLOCK_MONOTONIC == 4, "PS5 monotonic clock ABI");
++_Static_assert(sizeof(struct timespec) == 16 && sizeof(((struct timespec *)0)->tv_sec) == 8 &&
++               sizeof(((struct timespec *)0)->tv_nsec) == 8, "PS5 timespec ABI");
++
++static inline uint64_t title_timestamp(const struct timespec *value)
++{
++    const uint64_t second = UINT64_C(1000000000);
++    if ((uint64_t)value->tv_nsec >= second || (uint64_t)value->tv_sec > UINT64_MAX / second)
++        return 0;
++    uint64_t base = (uint64_t)value->tv_sec * second;
++    if ((uint64_t)value->tv_nsec > UINT64_MAX - base) return 0;
++    return base + (uint64_t)value->tv_nsec;
++}
++
++/* Both reads use the same monotonic epoch. Read the clock afresh
++ * after a failed native call, never consume its partial output. */
+ static uint64_t now_ns(void)
+ {
+     struct timespec value;
+-
+-    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0u;
+-    return (uint64_t)value.tv_sec * 1000000000u + (uint64_t)value.tv_nsec;
+-}
++    if (!sceKernelClockGettime(CLOCK_MONOTONIC, &value)) {
++        uint64_t now = title_timestamp(&value);
++        if (now) return now;
++    }
++    return clock_gettime(CLOCK_MONOTONIC, &value) ? 0 : title_timestamp(&value);
++}
++
++/* Immutable relative intervals shared by the input and display loops.
++ * A pending flip still consumes the tick without an additional sleep. */
++static const struct timespec title_tick = { 0, PW_WINE64_TICK_US * 1000L };
++static const struct timespec title_release = { 0, 1000000L };
++static const struct timespec title_shutdown = { 0, 100000000L };
++static const struct timespec title_idle = { 1, 0 };
++
++static inline void title_sleep(const struct timespec *delay)
++{
++    static unsigned unavailable;
++    if (__atomic_load_n(&unavailable, __ATOMIC_RELAXED)) {
++        (void)nanosleep(delay, NULL);
++        return;
++    }
++    int rc = sceKernelNanosleep(delay, NULL);
++    /* Return to the caller on interruption. A hard error disables the
++     * native path starting at the next tick. Never repeat this delay. */
++    if (rc && (uint32_t)rc != (UINT32_C(0x80020000) | EINTR))
++        __atomic_store_n(&unavailable, 1, __ATOMIC_RELAXED);
++}
++/* PC5_NATIVE_TITLE_TIME_END */
+ 
+ /* PC5_NATIVE_CALIBRATION_BEGIN */
+ extern int sceKernelUsleep(uint32_t);
+@@ -758,7 +802,7 @@
+     __atomic_store_n(&display_request, 1, __ATOMIC_RELEASE);
+     for (int waited = 0; waited < 5000; waited++) {
+         if (__atomic_load_n(&display_closed, __ATOMIC_ACQUIRE)) return 0;
+-        usleep(1000);
++        title_sleep(&title_release);
+     }
+     return -1;
+ }
+@@ -1192,14 +1236,14 @@
+     display_quiesce(reason);
+     pw_diagnostics_close(reason);
+     if (app > 0) killed = sceSystemServiceKillApp(app, -1, 0, 0);
+-    for (int i = 0; killed >= 0 && i < 100; i++) usleep(100000);   /* the shell ends the title */
++    for (int i = 0; killed >= 0 && i < 100; i++) title_sleep(&title_shutdown);   /* the shell ends the title */
+     exited = sceSystemServiceLoadExec("exit", NULL);
+-    for (int i = 0; exited >= 0 && i < 100; i++) usleep(100000);
++    for (int i = 0; exited >= 0 && i < 100; i++) title_sleep(&title_shutdown);
+     pw_diagnostics_resume();
+     PS5LOG_LOG("PW_WINE64 tile exit refused app=%d kill=0x%08x exit=0x%08x: back to PC5", app, (unsigned)killed,
+                (unsigned)exited);
+     restart_title(NULL, launch.cycle + 1u, "tile-exit-refused");
+-    for (;;) usleep(1000000);   /* exit() would be taken for a crash: the player closes it */
++    for (;;) title_sleep(&title_idle);   /* exit() would be taken for a crash: the player closes it */
+ }
+ 
+ /* Wine ends the process with exit() when its last program ends: go back to
+@@ -1476,7 +1520,7 @@
+             if (status != PW_OK) PS5LOG_LOG("PW_WINE64 launcher present=%s", pw_result_name(status));
+             dirty = 0;
+         } else {
+-            usleep(PW_WINE64_TICK_US);
++            title_sleep(&title_tick);
+         }
+     }
+     PS5LOG_LOG("PW_WINE64 launcher chose=%s", catalog[chosen].id);
+@@ -1684,7 +1728,8 @@
+ 
+ static void pc5_early_wait(uint32_t ms)
+ {
+-    usleep(ms * 1000u);
++    const struct timespec delay = { ms / 1000u, (long)(ms % 1000u) * 1000000L };
++    title_sleep(&delay);
+ }
+ 
+ /* A game PC5 started (its lang= word): its loading screen fades in from black as soon as the
+@@ -2938,7 +2983,7 @@
+         pc5_game_tick(start.descriptor, &pad, pad_status == PW_OK, &video, video_status == PW_OK, shown, loading.content,
+                       now);
+ #endif
+-        if (!presented) usleep(PW_WINE64_TICK_US);
++        if (!presented) title_sleep(&title_tick);
+ 
+         /* Closing: Options+Create held for a second (with PC5: the touchpad
+          * and Options for two), or the deadline, asks the game to close with
