@@ -9,6 +9,7 @@
 #define MIB (UINT64_C(1) << 20)
 #define PAGE RADV_PS5_PAGE_BYTES
 #define RESERVE (32 * PAGE)
+#define BITFIELD_BIT(i) (1u << (i))
 typedef int simple_mtx_t;
 #define SIMPLE_MTX_INITIALIZER 0
 static unsigned locks, queries, credits;
@@ -38,6 +39,8 @@ static uint64_t sample(void)
 struct radv_physical_device {
     VkPhysicalDeviceMemoryProperties memory_properties;
     uint32_t memory_flags[VK_MAX_MEMORY_TYPES];
+    enum radeon_bo_domain memory_domains[VK_MAX_MEMORY_TYPES];
+    uint32_t memory_types_sparse;
     struct { uint64_t max_alignment; } info;
 };
 struct radv_device {
@@ -104,8 +107,9 @@ static void eligibility(void)
     assert(!locks && !queries && !credits);
     for (uint32_t flags = 0; flags < (1u << 19); ++flags) {
         const bool ordinary = flags == 2 || flags == 3 || flags == 4;
+        const bool window = flags == (RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT);
         pdev->memory_flags[3] = flags;
-        check(ordinary ? RESERVE : 0, ordinary);
+        check(ordinary ? RESERVE : window ? request.allocationSize + RESERVE : 0, ordinary);
     }
     for (uint32_t bit = 1u << 19; bit; bit <<= 1) {
         pdev->memory_flags[3] = bit | 3;
@@ -147,6 +151,51 @@ static void extensions(void)
     dedicated.pNext = &priority;
     check(0, 0); /* Cyclic chain must be bounded. */
     request.pNext = NULL;
+}
+
+static void window(void)
+{
+    /* Generate the same two CPU-visible shader-window types as the
+     * PS5 driver, including direct-only copies of eligible neighbours. */
+    struct radv_physical_device *pdev = &device.physical;
+    const int vram_index = -1, gart_index = 0, visible_vram_index = 1;
+    const unsigned before = queries;
+    const VkDeviceSize sizes[] = {2 * MIB - 1, 2 * MIB, 2 * MIB + 1, 16777344,
+                                  128 * MIB - 1, 128 * MIB, 128 * MIB + 1};
+    VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    VkMemoryAllocateFlagsInfo flags = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                       .pNext = &dedicated};
+    #include "types.inc"
+    pdev->memory_properties.memoryTypeCount = radv_ps5_sparse_types(pdev, type_count);
+    assert(pdev->memory_properties.memoryTypeCount == 11);
+    available = 512 * MIB;
+    for (unsigned i = 7; i <= 10; i += 3) {
+        assert(pdev->memory_flags[i] == 0x102);
+        assert((pdev->memory_flags[i] | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO) == 0x342);
+        assert(pdev->memory_domains[i] == (i == 7 ? RADEON_DOMAIN_VRAM : RADEON_DOMAIN_GTT));
+        request.memoryTypeIndex = i;
+        request.pNext = NULL;
+        for (unsigned j = 0; j < sizeof(sizes) / sizeof(*sizes); ++j) {
+            request.allocationSize = sizes[j];
+            check(sizes[j] < 2 * MIB || sizes[j] > 128 * MIB ? 0 :
+                  ((sizes[j] + PAGE - 1) / PAGE + 32) * PAGE, 0);
+        }
+        request.allocationSize = 16777344;
+        request.pNext = &flags;
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        check(17317888, 0);
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        check(0, 0);
+        flags.flags = 0;
+        dedicated.pNext = &flags;
+        check(0, 0);
+        dedicated.pNext = NULL;
+    }
+    assert(before == queries);
+    request.memoryTypeIndex = 3;
+    request.pNext = NULL;
+    request.allocationSize = 8 * MIB;
+    puts("RADV PS5 window: types 7/10, 16777344 logical, 17317888 direct including reserve, no flex queries");
 }
 
 static void r106_image(void)
@@ -245,6 +294,7 @@ int main(void)
 {
     eligibility();
     extensions();
+    window();
     r106_image();
     capacities();
     puts("RADV private retry passed R106 image headroom, R101 mixed, direct-only, imports, chain bounds and rounding");

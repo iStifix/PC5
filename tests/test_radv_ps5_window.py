@@ -19,6 +19,7 @@ def main():
     ps5 = vk / "winsys/ps5"
     platform = (ps5 / "radv_ps5_platform.c").read_text()
     bo = (ps5 / "radv_ps5_bo.c").read_text()
+    batch = (ps5 / "radv_ps5_batch.h").read_text()
     flags = (vk / "radv_radeon_winsys.h").read_text()
     assert "const bool reusable = ordinary && !window32" in bo
     assert "bo->reusable = reusable && bo->memory.physical >= 0 && !bo->memory.blocks;" in bo
@@ -27,6 +28,8 @@ def main():
     assert 'return radv_ps5_bo_failure(replayable ? "replay" : window32 ? "window" : "backing"' in bo
     with tempfile.TemporaryDirectory(prefix="pc5-window-") as tmp:
         out = Path(tmp)
+        (out / "batch.inc").write_text(
+            section(batch, "struct radv_ps5_map_item {", "/* Initialize before publishing"))
         (out / "window.inc").write_text(
             section(flags, "enum radeon_bo_domain {", "enum radeon_ctx_priority {") +
             section(flags, "enum {\n   RADV_BO_PRIORITY_APPLICATION_MAX", "\n};") + "\n};\n" +
@@ -45,6 +48,17 @@ def main():
         result = subprocess.run([exe], timeout=25, capture_output=True, text=True)
         if result.returncode:
             sys.exit(result.stderr or f"window test exited with {result.returncode}")
+        windows = [dict(field.split("=", 1) for field in line.split()[1:])
+                   for line in result.stderr.splitlines() if line.startswith("radv/ps5: window32=")]
+        assert all(int(row["budget_us"]) <= 500000 for row in windows)
+        assert any(row["stage"] == "deadline" and row["blocks"] == "512" for row in windows)
+        assert any(row["stage"] == "success" and row["blocks"] == "1025" and row["groups"] == "64"
+                   and row["mapped"] == "1024" and row["page_level"] == "1" for row in windows)
+        assert any(row["stage"] == "success" and row["us"] == "307500"
+                   and 307500 <= int(row["budget_us"]) <= 500000 for row in windows)
+        assert any(row["stage"] == "batch" and row["held"] == "0" for row in windows)
+        assert any(row["stage"] == "changed" and row["held"] == "16" for row in windows)
+        assert any(row["stage"] == "headroom" and row["groups"] == "64" for row in windows)
         records = [line for line in result.stderr.splitlines() if "bo_failure stage=" in line]
         assert len(records) == 64
         for stage in ("object", "sparse_va", "window", "backing"):

@@ -1,0 +1,193 @@
+Subject: [PATCH] radv/ps5: place fragmented shader windows with verified native map groups
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1259,8 +1259,12 @@
+    uint64_t align_phys = 0;
+    struct radv_ps5_extent_cursor cursor = {0};
+    bool reserve_failed = false;
+-   static unsigned reports[2];
++   static unsigned reports[4];
+    void *reserved = NULL;
++   const uint64_t cap_ns = UINT64_C(500000000), slice_ns = UINT64_C(50000000);
++   uint64_t budget_ns = UINT64_C(125000000), sample_ns = 0, sample_bytes = 0;
++   unsigned groups = 0, mapped = 0, reprobes = 0, held = 0;
++   bool retried = false, suffix_done = false;
+ 
+    if (pool <= 0 || !bytes || bytes > RADV_PS5_WINDOW_BYTES || alignment > RADV_PS5_WINDOW_BYTES)
+       return false;
+@@ -1289,16 +1293,61 @@
+        * Keep stricter starts for callers requiring more than 2 MiB. */
+       const bool can_split = done || alignment <= RADV_PS5_LARGE_BYTES;
+       align_phys = cursor.native ? page : can_split ? step : alignment;
+-      if (count && !(count & 31) && radv_ps5_now_ns() - start_ns >= UINT64_C(125000000)) {
+-         stage = "deadline";
+-         break;
+-      }
++      if (count && !(count & 31)) {
++         const uint64_t elapsed = radv_ps5_now_ns() - start_ns;
++         if (elapsed >= budget_ns) {
++            /* Grant another slice only on measured, sustained progress
++             * through tiny native extents. Both the whole placement and
++             * its latest interval must project a fit under the cap. Use
++             * page counts to keep all products in 64 bits. */
++            const uint64_t remain = (bytes - done) / page;
++            if (elapsed >= cap_ns || elapsed - budget_ns >= slice_ns || !cursor.native ||
++                count < 128 || !sample_ns || elapsed <= sample_ns || done <= sample_bytes ||
++                (done / page) * (cap_ns - elapsed) < remain * elapsed ||
++                ((done - sample_bytes) / page) * (cap_ns - elapsed) < remain * (elapsed - sample_ns)) {
++               stage = "deadline";
++               break;
++            }
++            budget_ns = MIN2(cap_ns, budget_ns + slice_ns);
++            sample_ns = elapsed;
++            sample_bytes = done;
++         } else if (!sample_ns && elapsed >= UINT64_C(62500000)) {
++            sample_ns = elapsed;
++            sample_bytes = done;
++         }
++      }
++#if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
++      /* An unaligned prefix can leave fewer hints than the next
++       * group needs. Resample on the boundary instead of repeatedly
++       * missing half of the map groups. Physical owners are never
++       * inferred from the size hint. */
++      if (cursor.native && !(count & (RADV_PS5_GROUP - 1)) &&
++          cursor.skip && cursor.skip < RADV_PS5_GROUP &&
++          limit - count >= RADV_PS5_GROUP && bytes - done >= RADV_PS5_GROUP * page &&
++          (__atomic_load_n(&radv_ps5_batch_units, __ATOMIC_ACQUIRE) & radv_ps5_shape(page)))
++         cursor.skip = 0;
++#endif
+       stage = "available";
+       rc = radv_ps5_extent_query(&cursor, pool, align_phys, can_split, &start, &largest);
+       if (!count) extent = largest;
+       last = largest;
+       if (can_split && radv_ps5_extent_next(&cursor, rc, largest, true))
+          continue;
++      /* A 64 KiB-aligned search reporting a lone 16 KiB page
++       * says nothing about the longer runs between those boundaries.
++       * Forget its skip prediction before changing alignment. The
++       * shader VA and any strict first physical alignment stay intact. */
++      if (can_split && !cursor.native && !rc && largest == page && align_phys > page) {
++         cursor.native = true;
++         cursor.skip = 0;
++         continue;
++      }
++      if (cursor.native && (uint32_t)rc == 0x80020023u && !retried && reprobes < 4) {
++         cursor.skip = 0;
++         retried = true;
++         ++reprobes;
++         continue;
++      }
+       if (rc || largest < page)
+          break;
+       uint64_t size = (largest < bytes - done ? largest : bytes - done) / page * page;
+@@ -1306,8 +1355,66 @@
+       rc = sceKernelAllocateDirectMemory(0, pool, size, align_phys, RADV_PS5_DIRECT_TYPE, &physical);
+       if (can_split && radv_ps5_extent_next(&cursor, rc, largest, true))
+          continue;
++      if (cursor.native && (uint32_t)rc == 0x80020023u && !retried && reprobes < 4) {
++         cursor.skip = 0;
++         retried = true;
++         ++reprobes;
++         continue;
++      }
+       if (rc)
+          break;
++      retried = false;
++#if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
++      /* Unlike the ordinary split path, this entire window already
++       * belongs to us. Use only the exact shape verified at startup.
++       * Never reserve it twice or cross the next 32-block deadline. */
++      if (cursor.native && size == page && !(count & (RADV_PS5_GROUP - 1)) &&
++          cursor.skip >= RADV_PS5_GROUP - 1 && limit - count >= RADV_PS5_GROUP &&
++          bytes - done >= RADV_PS5_GROUP * page &&
++          (__atomic_load_n(&radv_ps5_batch_units, __ATOMIC_ACQUIRE) & radv_ps5_shape(page))) {
++         int64_t owners[RADV_PS5_GROUP];
++         unsigned n = 1;
++         owners[0] = physical;
++         for (; n < RADV_PS5_GROUP; ++n) {
++            if (sceKernelAllocateDirectMemory(0, pool, page, page, RADV_PS5_DIRECT_TYPE, &owners[n]))
++               break;
++         }
++         if (n == RADV_PS5_GROUP) {
++            int answer, processed;
++            bool changed = false;
++            ++groups;
++            if (!radv_ps5_map_items(base + done, owners, n, page, &answer, &processed, &changed)) {
++               /* A short completion may identify no usable prefix.
++                * Revoke the whole unpublished suffix exactly once.
++                * Never release physical memory with uncertain aliases. */
++               __atomic_fetch_and(&radv_ps5_batch_units, ~radv_ps5_shape(page), __ATOMIC_RELAXED);
++               stage = changed ? "changed" : "batch";
++               rc = answer ? answer : -1;
++               unmap = sceKernelMunmap(base + done, bytes - done);
++               suffix_done = true;
++               for (unsigned j = 0; j < n; ++j)
++                  if (unmap || changed || sceKernelReleaseDirectMemory(owners[j], page))
++                     ++held;
++               break;
++            }
++            for (unsigned j = 0; j < n; ++j)
++               blocks[count + j] = (struct radv_ps5_block){.physical = owners[j], .end = done + (j + 1) * page};
++            cursor.skip -= n - 1;
++            cursor.skipped += n - 1;
++            done += n * page;
++            count += n;
++            mapped += n;
++            stage = "limit";
++            continue;
++         }
++         /* A partial physical claim was never mapped. Keep the first
++          * owner for the scalar path, invalidate all remaining hints. */
++         cursor.skip = 0;
++         while (n > 1)
++            if (sceKernelReleaseDirectMemory(owners[--n], page))
++               ++held;
++      }
++#endif
+       void *at = base + done;
+       stage = "map";
+       rc = sceKernelMapDirectMemory(&at, size, RADV_PS5_PROTECTION, PS5_KERNEL_MAP_FIXED, physical, page);
+@@ -1322,14 +1429,15 @@
+       stage = "limit";
+    }
+ 
+-   if (done == bytes && !radv_ps5_page_headroom(pool, start_ns, UINT64_C(250000000))) {
++   const uint64_t guard_ns = MAX2(budget_ns, UINT64_C(250000000));
++   if (done == bytes && !radv_ps5_page_headroom(pool, start_ns, guard_ns)) {
+       stage = "headroom";
+       reserve_failed = true;
+    }
+    if (done != bytes || reserve_failed) {
+       /* The suffix is still reserved. Release it exactly once, then
+        * unwind only successfully mapped prefixes in physical order. */
+-      if (done < bytes)
++      if (done < bytes && !suffix_done)
+          unmap = sceKernelMunmap(base + done, bytes - done);
+       radv_ps5_blocks_give(base, blocks, count);
+       goto failed;
+@@ -1350,14 +1458,16 @@
+ report:
+    {
+       const unsigned failed = done != bytes || reserve_failed;
+-      if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) < 32 &&
+-          __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) < 32)
++      const unsigned bucket = failed + 2 * (bytes >= RADV_PS5_LARGE_BYTES);
++      if (__atomic_load_n(&reports[bucket], __ATOMIC_RELAXED) < 32 &&
++          __atomic_fetch_add(&reports[bucket], 1, __ATOMIC_RELAXED) < 32)
+          fprintf(stderr, "radv/ps5: window32=1 stage=%s bytes=%" PRIu64 " direct=%" PRIu64
+                          " blocks=%u align=%" PRIu64 " phys_align=%" PRIu64 " pool=%" PRIi64
+-                         " first=%zu last=%zu rc=%#x unmap=%#x us=%" PRIu64 " page_level=%u skipped=%u\n",
++                         " first=%zu last=%zu rc=%#x unmap=%#x us=%" PRIu64 " page_level=%u skipped=%u"
++                         " groups=%u mapped=%u held=%u reprobes=%u budget_us=%" PRIu64 "\n",
+                  stage, bytes, done, count, alignment, align_phys, pool, extent, last,
+                  (unsigned)rc, (unsigned)unmap, (radv_ps5_now_ns() - start_ns) / 1000,
+-                 (unsigned)cursor.native, cursor.skipped);
++                 (unsigned)cursor.native, cursor.skipped, groups, mapped, held, reprobes, budget_ns / 1000);
+       return !failed;
+    }
+ }

@@ -1,0 +1,32 @@
+Subject: [PATCH] radv/ps5: budget full physical pages and reserve for CPU-visible windows
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -51,7 +51,8 @@
+     * Direct-only aliases, windows, protected and unknown layouts
+     * must always recover the entire request from the direct pool. */
+    const uint32_t flags = pdev->memory_flags[type];
+-   if (flags != RADEON_FLAG_CPU_ACCESS && flags != (RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC) &&
++   const bool window = flags == (RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT);
++   if (!window && flags != RADEON_FLAG_CPU_ACCESS && flags != (RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC) &&
+        flags != RADEON_FLAG_NO_CPU_ACCESS)
+       return 0;
+    unsigned depth = 0;
+@@ -75,8 +76,13 @@
+ 
+    const uint64_t page = RADV_PS5_PAGE_BYTES;
+    const uint64_t reserve = 32 * page;
++   const uint64_t rounded = (info->allocationSize + page - 1) & ~(page - 1);
++   /* A private CPU-visible shader window uses only direct pages.
++    * Include the same final headroom check as the window allocator,
++    * even for unaligned descriptor sizes. Never sample flexible memory. */
++   if (window)
++      return rounded + reserve;
+    const uint64_t fit = radv_ps5_flex_capacity();
+-   const uint64_t rounded = (info->allocationSize + page - 1) & ~(page - 1);
+    /* A zero or unusable flexible sample earns no credit. A split still
+     * needs the CPU reserve after placing the last page. Report this
+     * requirement even when it exceeds the logical allocation size.
