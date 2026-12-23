@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 22:15:00 +0700
+Subject: [PATCH] PC5: bound repeated physical probes while the file CLOCK has no donors
+
+---
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -1061,8 +1061,18 @@
+     for (unsigned tries = 0; phys < 0; ++tries) {
+         if (!sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, &phys)) break;
+         phys = -1;
+-        if (tries == FILE_BLOCK / PAGE || !file_victim(bytes, &phys)) return -ENOMEM;
+-    }
++        if (tries == FILE_BLOCK / PAGE || !file_victim(bytes, &phys)) {
++            /* Arm only on an actual native allocation failure with
++             * no CLOCK victim. Neither I/O errors nor a failed map are
++             * evidence of physical exhaustion. */
++            if (bytes == FILE_BLOCK && file_frames.count && !file_used && !parked_count) {
++                file_frames.skip = 15;
++                ++file_frames.probes;
++            }
++            return -ENOMEM;
++        }
++    }
++    if (bytes == FILE_BLOCK) file_frames.skip = 0;
+     map_status = file_map(&alias, bytes, map_protection, 0, phys);
+     if (map_status || !alias || alias == MAP_FAILED) goto release_block;
+ #if PC5_TRACE
+@@ -1192,11 +1202,28 @@
+          * never ENOMEM. No stale view is followed after that handoff. */
+         if (file_is_partial(v->slots[index])) {
+             ret = file_frame_read(v, index, part, ctx, -1);
++        } else if (file_frames.skip && !file_used && !parked_count && !file_inflight &&
++                   !file_retired_count && !file_frames.held && file_frames.count &&
++                   file_frames.inflight + 1 < file_frames.count &&
++                   v->span - (size_t)index * FILE_BLOCK >= FILE_BLOCK) {
++            /* During complete exhaustion, avoid repeatedly entering
++             * the allocator, the 8 MiB CLOCK sampling pass and the
++             * empty victim walk. Recheck at least every 16 full misses.
++             * Incomplete and ordinary in-flight blocks are never skipped.
++             * A failed handoff does not authorize another use of v. */
++            --file_frames.skip;
++            ++file_frames.bypassed;
++            ret = file_frame_read(v, index, part, ctx, -1);
++            if (ret == -ENOBUFS) {
++                file_frames.skip = 0;
++                ret = file_fill_context(v, index, -1, ctx);
++            }
+         } else {
+             ret = file_fill_context(v, index, -1, ctx);
+             if (ret == -ENOMEM && file_frames.count)
+                 ret = file_frame_read(v, index, part, ctx, -1);
+         }
++        if (ret == -ENOBUFS) ret = -ENOMEM;
+     }
+ #if !defined(PC5_TRACE) || PC5_TRACE
+     clock_gettime(CLOCK_MONOTONIC, &end);
+diff --git a/wine/ps5/pw_wine_file_frames.h b/wine/ps5/pw_wine_file_frames.h
+--- a/wine/ps5/pw_wine_file_frames.h
++++ b/wine/ps5/pw_wine_file_frames.h
+@@ -21,7 +21,8 @@
+     unsigned char *alias;
+     int64_t physical;
+     unsigned count, hand, held, inflight;
+-    uint64_t parallel, joined;
++    uint64_t parallel, joined, bypassed, probes;
++    unsigned skip;
+     uint32_t free;
+     uint64_t fills, recycled, failed, denied, maps, missed;
+ } file_frames;
+@@ -84,6 +85,7 @@
+     file_frames.alias = NULL;
+     file_frames.count = 0;
+     file_frames.free = 0;
++    file_frames.skip = 0;
+     if (file_frames.held || sceKernelMunmap(alias, bytes) ||
+         sceKernelReleaseDirectMemory(file_frames.physical, bytes)) {
+         file_frames.held = count;
+@@ -214,7 +216,9 @@
+     int slot = file_frame_claim();
+     if (slot < 0) {
+         ++file_frames.missed;
+-        return -ENOMEM;
++        /* Internal only: no handoff, no published data and no caller
++         * pointers lost. The outer owner can try normal admission. */
++        return -ENOBUFS;
+     }
+     size_t off = (size_t)slot * FILE_FRAME_BYTES;
+     struct file_load load = {file_frames.alias + off, file_frames.physical + (int64_t)off,
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1150,7 +1150,7 @@
+     uint64_t full;
+     uint64_t frame_fills, frame_recycled, frame_failed, frame_denied, frame_maps, frame_missed;
+     unsigned frame_count, frame_held;
+-    uint64_t frame_parallel, frame_joined;
++    uint64_t frame_parallel, frame_joined, frame_bypassed, frame_probes;
+ };
+ static struct pc5_residency pc5_usage;
+ static unsigned pc5_usage_ready;
+@@ -1188,6 +1188,8 @@
+         }
+     }
+     u->file = CACHE_GET(cache_bytes) + u->inflight;
++    u->frame_bypassed = file_frames.bypassed;
++    u->frame_probes = file_frames.probes;
+     u->frame_parallel = file_frames.parallel;
+     u->frame_joined = file_frames.joined;
+     u->frame_fills = file_frames.fills;
+@@ -1263,11 +1265,12 @@
+     int saved_errno = errno;
+     if (u.frame_fills || u.frame_failed || u.frame_held || u.frame_missed || u.frame_denied)
+         fprintf(stderr, "wine-ps5: file_frames count=%u held=%u fills=%llu recycled=%llu failed=%llu"
+-                " denied=%llu maps=%llu missed=%llu parallel=%llu joined=%llu\n", u.frame_count, u.frame_held,
++                " denied=%llu maps=%llu missed=%llu parallel=%llu joined=%llu bypassed=%llu probes=%llu\n", u.frame_count, u.frame_held,
+                 (unsigned long long)u.frame_fills, (unsigned long long)u.frame_recycled,
+                 (unsigned long long)u.frame_failed, (unsigned long long)u.frame_denied,
+                 (unsigned long long)u.frame_maps, (unsigned long long)u.frame_missed,
+-                (unsigned long long)u.frame_parallel, (unsigned long long)u.frame_joined);
++                (unsigned long long)u.frame_parallel, (unsigned long long)u.frame_joined,
++                (unsigned long long)u.frame_bypassed, (unsigned long long)u.frame_probes);
+ #define PC5_KIB(x) ((unsigned long long)((x) >> 10))
+     fprintf(stderr, "wine-ps5: residency direct_kib=%llu file_kib=%llu inflight_kib=%llu heap_kib=%llu"
+             " heap_index_kib=%llu heap_spill_kib=%llu reserve_kib=%llu pending_kib=%llu owned_kib=%llu"

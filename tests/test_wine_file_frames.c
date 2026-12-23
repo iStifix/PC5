@@ -31,6 +31,35 @@ static void check_page(struct file_cache_view *v, unsigned char *base, unsigned 
     assert(io.calls == calls);
 }
 
+static void test_empty_clock_probes(unsigned char *base, int fd, const char *path)
+{
+    available = 2u << 30;
+    file_limit = FILE_NORMAL_SLOTS;
+    struct file_cache_view *v = __wine_ps5_file_begin(base, 32 * FILE_BLOCK, 0, fd, path);
+    assert(v && file_frames.count && !file_frames.skip);
+    assert(!file_drop(&file_slots[file_slot_id(v, 0) - 1], 1, 0, NULL));
+    fill_rest();
+    unsigned calls = allocation_calls;
+    uint64_t before = file_frames.bypassed, probes = file_frames.probes;
+    for (unsigned j = 0; j < 16; ++j) check_page(v, base, 4 * j);
+    assert(allocation_calls == calls + 1 && file_frames.bypassed - before == 15);
+    assert(file_frames.probes == probes + 1 && !file_frames.skip);
+    check_page(v, base, 4 * 16);
+    assert(file_frames.skip == 15);
+    release_rest();
+    for (unsigned j = 17; j < 32; ++j) check_page(v, base, 4 * j);
+    assert(!file_frames.skip && file_frames.bypassed - before == 30);
+    /* All frames are occupied and the first one is recycled. It
+     * becomes eligible again for ordinary full-block admission. */
+    check_page(v, base, 4 * 16 + 1);
+    assert(!file_slot_id(v, 0) && !file_is_partial(v->slots[0]));
+    assert(!__wine_ps5_file_fault(v, base) && file_slot_id(v, 0));
+    assert(base[0] == 1 && base[FILE_BLOCK - 1] == 4);
+    assert(allocation_calls == calls + 3 && !file_frames.skip);
+    __wine_ps5_file_end(v);
+    assert(!file_views && !file_used && !count && !cache_bytes);
+}
+
 static void test_simultaneous_parts(unsigned char *base, int fd, const char *path)
 {
     enum { N = 3 };
@@ -206,6 +235,7 @@ int main(void)
     for (unsigned j = 0; j < POOL; ++j) assert(!occupied[j]);
     test_replaced_readers(base, fd, path);
     test_simultaneous_parts(base, fd, path);
+    test_empty_clock_probes(base, fd, path);
     /* Initialization uses the largest group available inside the normal
      * physical budget. Losing a release quarantines the full group. */
     available = 2u << 30;
