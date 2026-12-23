@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 22:15:00 +0700
+Subject: [PATCH] PC5: charge emergency views to the cache and cover header faults
+
+---
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -74,7 +74,7 @@
+ static unsigned file_scan, file_calm, file_admit;
+ enum { FILE_URGENT_SLOTS = FILE_MIN_SLOTS - FILE_WINDOW };
+ static unsigned file_urgent, file_relief;
+-static unsigned file_inflight;
++static unsigned file_inflight, file_reserve_slots;
+ 
+ struct file_load {
+     void *alias;
+@@ -468,8 +468,8 @@
+         if (s->credit) { s->credit--; continue; }
+         if (file_drop(s, 1, 0, NULL)) return 0;
+         /* Do not immediately grow back to the previous high watermark. */
+-        if (file_limit > FILE_MIN_SLOTS && file_used + file_inflight + parked_count < file_limit) {
+-            unsigned target = file_used + file_inflight + parked_count;
++        if (file_limit > FILE_MIN_SLOTS && file_used + file_inflight + parked_count + file_reserve_slots < file_limit) {
++            unsigned target = file_used + file_inflight + parked_count + file_reserve_slots;
+             file_limit = target < FILE_MIN_SLOTS ? FILE_MIN_SLOTS : target;
+         }
+         return 1;
+@@ -570,7 +570,7 @@
+         unsigned rounded = ((file_used + file_inflight) / FILE_WINDOW + 1) * FILE_WINDOW;
+         file_limit = rounded > FILE_REUSE_SLOTS ? rounded : FILE_REUSE_SLOTS;
+     }
+-    int full = file_used + file_inflight >= file_limit && file_limit >= FILE_NORMAL_SLOTS;
++    int full = file_used + file_inflight + file_reserve_slots >= file_limit && file_limit >= FILE_NORMAL_SLOTS;
+     int thrashing = full && file_recent >= FILE_WINDOW / 4 && file_limit < FILE_SLOTS;
+     file_recent = 0;
+     /* Borrow beyond the ordinary budget only if at least a quarter of
+@@ -671,7 +671,7 @@
+         }
+         /* Leave room for outstanding fills. Restore the budget through
+          * the ordinary high-watermark policy, only on renewed demand. */
+-        unsigned occupied = file_used + file_inflight + parked_count;
++        unsigned occupied = file_used + file_inflight + parked_count + file_reserve_slots;
+         if (avail < (512u << 20) && occupied < file_limit && file_limit > floor &&
+             (!emergency || initial != budget))
+             file_limit = occupied < floor ? floor : occupied;
+@@ -1025,9 +1025,9 @@
+     CACHE_ADD(cache_misses, 1);
+     file_pressure();
+     for (unsigned trim = 0; trim < 4 &&
+-         (parked_count > file_park_limit || file_used + file_inflight + parked_count > file_limit); ++trim)
++         (parked_count > file_park_limit || file_used + file_inflight + parked_count + file_reserve_slots > file_limit); ++trim)
+         if (!file_victim(0, NULL)) break;
+-    if (file_used + file_inflight + parked_count >= file_limit) {
++    if (file_used + file_inflight + parked_count + file_reserve_slots >= file_limit) {
+         if (!file_victim(bytes, &phys)) return -ENOMEM;
+     } else if (bytes == FILE_BLOCK && parked_count && parked_count >= file_park_limit) {
+         phys = file_take_parked(parked_head);
+@@ -1134,14 +1134,20 @@
+     /* The server loan already covers the first pread. Pinning an extra
+      * open description here consumes a file slot even for header-only
+      * views. Let the first later miss acquire the pager's own descriptor. */
+-    if (!file_matches(-1, v) || file_fill(v, 0, fd)) {
++    int first = file_matches(-1, v) ? file_fill(v, 0, fd) : -EIO;
++#if defined(__PROSPERO__) || defined(PC5_TEST_FILE_FRAMES)
++    if ((!first || first == -ENOMEM) && !file_views) file_frames_open();
++    /* The eager header is also a demand read. Keep the borrowed
++     * descriptor in the caller and never close it from the cache. */
++    if (first == -ENOMEM && file_frames.count)
++        first = file_frame_read(v, 0, 0, NULL, fd);
++#endif
++    if (first) {
++        if (!file_views) file_frames_close(v);
+         free(v);
+         CACHE_ADD(cache_errors, 1);
+         return NULL;
+     }
+-#if defined(__PROSPERO__) || defined(PC5_TEST_FILE_FRAMES)
+-    if (!file_views) file_frames_open();
+-#endif
+     file_views++;
+     CACHE_ADD(cache_views, 1);
+     return v;
+@@ -1165,11 +1171,11 @@
+          * parallel reader lost its view, file_service returns EAGAIN,
+          * never ENOMEM. No stale view is followed after that handoff. */
+         if (file_is_partial(v->slots[index])) {
+-            ret = file_frame_read(v, index, part, ctx);
++            ret = file_frame_read(v, index, part, ctx, -1);
+         } else {
+             ret = file_fill_context(v, index, -1, ctx);
+             if (ret == -ENOMEM && file_frames.count)
+-                ret = file_frame_read(v, index, part, ctx);
++                ret = file_frame_read(v, index, part, ctx, -1);
+         }
+     }
+ #if !defined(PC5_TRACE) || PC5_TRACE
+@@ -1291,7 +1297,7 @@
+          * block from an immutable mapping with a known file identity. */
+         size_t pos = (size_t)s->index * FILE_BLOCK;
+         if (file_views && file_park_limit && v->inode && v->changed.tv_sec &&
+-            pos + FILE_BLOCK <= v->payload && file_used + file_inflight + parked_count <= file_limit &&
++            pos + FILE_BLOCK <= v->payload && file_used + file_inflight + parked_count + file_reserve_slots <= file_limit &&
+             !file_find_parked(v, v->offset + (off_t)pos)) {
+             int64_t phys = -1;
+             if (!file_drop(s, 0, FILE_BLOCK, &phys)) {
+diff --git a/wine/ps5/pw_wine_file_frames.h b/wine/ps5/pw_wine_file_frames.h
+--- a/wine/ps5/pw_wine_file_frames.h
++++ b/wine/ps5/pw_wine_file_frames.h
+@@ -21,7 +21,7 @@
+     int64_t physical;
+     unsigned count, hand, held;
+     uint32_t free;
+-    uint64_t fills, recycled, failed, denied, retired, maps, missed;
++    uint64_t fills, recycled, failed, denied, maps, missed;
+ } file_frames;
+ 
+ static inline int file_is_partial(uint32_t word)
+@@ -34,15 +34,29 @@
+     if (file_frames.count || file_frames.held) return;
+     int saved = errno;
+     for (unsigned n = FILE_FRAMES; n >= 4; n /= 2) {
++        const unsigned slots = n / (FILE_BLOCK / FILE_FRAME_BYTES);
++        if (file_used + file_inflight + parked_count + slots > file_limit) continue;
+         int64_t phys = -1;
+         void *ptr = NULL;
+         size_t length = n * FILE_FRAME_BYTES;
+         if (sceKernelAllocateMainDirectMemory(length, PAGE, MEMORY_TYPE, &phys)) continue;
+         int rc = sceKernelMapDirectMemory(&ptr, length, PROT_READ | PROT_WRITE, 0, phys, PAGE);
++#ifdef __PROSPERO__
++        if (!rc && ptr && ptr != MAP_FAILED) {
++            size_t piece = 0;
++            if (pw_wine_dmem_split(&dmem, (uintptr_t)ptr, length, &piece) || piece != length) {
++                /* A previous failed re-reservation may have left a hole
++                 * inside Wine's aperture. Never keep a fill alias there. */
++                if (!sceKernelMunmap(ptr, length)) rc = -1;
++                ptr = NULL;
++            }
++        }
++#endif
+         if (!rc && ptr && ptr != MAP_FAILED) {
+             file_frames.physical = phys;
+             file_frames.alias = ptr;
+             file_frames.count = n;
++            file_reserve_slots = slots;
+             file_frames.hand = 0;
+             file_frames.free = UINT32_MAX >> (32 - n);
+             CACHE_ADD(cache_bytes, length);
+@@ -51,6 +65,7 @@
+         if (!rc || sceKernelReleaseDirectMemory(phys, length)) {
+             /* An unexpected successful mapping grants no proof of removal. */
+             file_frames.held = n;
++            file_reserve_slots = slots;
+             CACHE_ADD(cache_bytes, length);
+             break;
+         }
+@@ -68,19 +83,19 @@
+         else file_frames.free |= UINT32_C(1) << k;
+         f->view = NULL;
+     }
+-    if (file_views || !file_frames.count || file_frames.held) return;
+-    size_t bytes = file_frames.count * FILE_FRAME_BYTES;
+-    if (sceKernelMunmap(file_frames.alias, bytes)) {
+-        ++file_frames.retired; /* the private alias is still ours */
+-        return;
+-    }
++    if (file_views || !file_frames.count) return;
++    unsigned count = file_frames.count;
++    size_t bytes = count * FILE_FRAME_BYTES;
++    unsigned char *alias = file_frames.alias;
+     file_frames.alias = NULL;
+     file_frames.count = 0;
+     file_frames.free = 0;
+-    if (sceKernelReleaseDirectMemory(file_frames.physical, bytes)) {
+-        ++file_frames.held;
++    if (file_frames.held || sceKernelMunmap(alias, bytes) ||
++        sceKernelReleaseDirectMemory(file_frames.physical, bytes)) {
++        file_frames.held = count;
+         return;
+     }
++    file_reserve_slots = 0;
+     CACHE_ADD(cache_bytes, -bytes);
+ }
+ 
+@@ -98,6 +113,13 @@
+         struct file_frame *f = &file_frames.entries[k];
+         struct file_cache_view *old = f->view;
+         if (!old) continue;
++        if (f->part >= FILE_BLOCK / FILE_FRAME_BYTES ||
++            f->index >= (old->span + FILE_BLOCK - 1) / FILE_BLOCK ||
++            !file_is_partial(old->slots[f->index]) ||
++            !(old->slots[f->index] & (UINT32_C(1) << f->part))) {
++            ++file_frames.denied;
++            continue;
++        }
+         void *dst = (void *)(file_address(old, f->index) + (size_t)f->part * FILE_FRAME_BYTES);
+         void *at = dst;
+         if (sceKernelReserveVirtualRange(&at, f->length, KERNEL_FIXED, PAGE)) {
+@@ -111,8 +133,10 @@
+         }
+         uint32_t *word = old->slots + f->index;
+         *word &= ~(UINT32_C(1) << f->part);
+-        uint64_t stamp = __atomic_add_fetch(&cache_evictions, 1, __ATOMIC_RELAXED);
+-        if (*word == FILE_PARTIAL) *word = FILE_EVICTED | (uint32_t)stamp;
++        if (*word == FILE_PARTIAL) {
++            uint64_t stamp = __atomic_add_fetch(&cache_evictions, 1, __ATOMIC_RELAXED);
++            *word = FILE_EVICTED | (uint32_t)stamp;
++        }
+         f->view = NULL;
+         ++file_frames.recycled;
+         return (int)k;
+@@ -121,7 +145,7 @@
+ }
+ 
+ static int __attribute__((noinline))
+-file_frame_read(struct file_cache_view *v, unsigned index, unsigned part, struct file_fault_context *ctx)
++file_frame_read(struct file_cache_view *v, unsigned index, unsigned part, struct file_fault_context *ctx, int supplied_fd)
+ {
+     uint32_t bit = UINT32_C(1) << part;
+     if (file_is_partial(v->slots[index]) && (v->slots[index] & bit)) return 0;
+@@ -137,7 +161,12 @@
+     size_t bytes = v->span - pos < FILE_FRAME_BYTES ? v->span - pos : FILE_FRAME_BYTES;
+     size_t wanted = v->payload > pos ? v->payload - pos : 0;
+     if (wanted > bytes) wanted = bytes;
+-    if (wanted && (file_open(v) || !file_matches(v->fd, v))) return -EIO;
++    int fd = supplied_fd;
++    if (wanted && fd < 0) {
++        if (file_open(v)) return -EIO;
++        fd = v->fd;
++    }
++    if (wanted && !file_matches(fd, v)) return -EIO;
+     int slot = file_frame_claim();
+     if (slot < 0) {
+         ++file_frames.missed;
+@@ -145,7 +174,7 @@
+     }
+     size_t off = (size_t)slot * FILE_FRAME_BYTES;
+     struct file_load load = {file_frames.alias + off, file_frames.physical + (int64_t)off,
+-                             v->offset + (off_t)pos, bytes, wanted, v->fd};
++                             v->offset + (off_t)pos, bytes, wanted, fd};
+     int result = file_read(&load, ctx ? ctx->timing : NULL, 3);
+     if (!result && wanted && !file_matches(load.fd, v)) result = -EIO;
+     if (!result) {

@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 22:15:00 +0700
+Subject: [PATCH] PC5: keep a bounded native read window for immutable faults under UMA pressure
+
+---
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -41,7 +41,7 @@
+     struct timespec modified, changed;
+     int fd;
+     unsigned pins;                 /* outstanding reads on the cached fd */
+-    /* Zero, a one-based resident slot, or an eviction timestamp. Only
++    /* Zero, a full resident slot, a subrange mask, or an eviction stamp. Only
+      * metadata survives eviction and it dies together with this view. */
+     uint32_t *slots;
+     char *path;
+@@ -126,6 +126,7 @@
+ static uint16_t file_hand, file_free, file_initialized;
+ _Static_assert(FILE_SLOTS <= UINT16_MAX, "file slot links are one-based");
+ #define FILE_EVICTED UINT32_C(0x80000000)
++#define FILE_PARTIAL UINT32_C(0x40000000)
+ static uint64_t cache_time_us, cache_worst_us, cache_slow, last_refaults;
+ static uint64_t cache_bytes, cache_misses, cache_refaults, cache_evictions, cache_errors, cache_views;
+ #define CACHE_GET(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+@@ -262,7 +263,7 @@
+ static uint16_t file_slot_id(const struct file_cache_view *view, unsigned i)
+ {
+     uint32_t entry = view->slots[i];
+-    return entry & FILE_EVICTED ? 0 : (uint16_t)entry;
++    return entry & (FILE_EVICTED | FILE_PARTIAL) ? 0 : (uint16_t)entry;
+ }
+ 
+ /* The resident CLOCK and the free list share the same one-based links.
+@@ -1091,6 +1092,8 @@
+     return (uint32_t)map_status == FILE_MAP_NOMEM ? -ENOMEM : -EIO;
+ }
+ 
++#include "pw_wine_file_frames.h"
++
+ static int file_fill(struct file_cache_view *v, unsigned index, int fd)
+ {
+     return file_fill_context(v, index, fd, NULL);
+@@ -1136,6 +1139,9 @@
+         CACHE_ADD(cache_errors, 1);
+         return NULL;
+     }
++#if defined(__PROSPERO__) || defined(PC5_TEST_FILE_FRAMES)
++    if (!file_views) file_frames_open();
++#endif
+     file_views++;
+     CACHE_ADD(cache_views, 1);
+     return v;
+@@ -1151,7 +1157,21 @@
+     struct timespec start, end;
+     clock_gettime(CLOCK_MONOTONIC, &start);
+ #endif
+-    int ret = delta < v->size ? file_fill_context(v, (unsigned)(delta / FILE_BLOCK), -1, ctx) : -1;
++    int ret = -1;
++    if (delta < v->size) {
++        const unsigned index = (unsigned)(delta / FILE_BLOCK);
++        const unsigned part = (unsigned)(delta % FILE_BLOCK / FILE_FRAME_BYTES);
++        /* Any live partial entry excludes a full-block producer. If a
++         * parallel reader lost its view, file_service returns EAGAIN,
++         * never ENOMEM. No stale view is followed after that handoff. */
++        if (file_is_partial(v->slots[index])) {
++            ret = file_frame_read(v, index, part, ctx);
++        } else {
++            ret = file_fill_context(v, index, -1, ctx);
++            if (ret == -ENOMEM && file_frames.count)
++                ret = file_frame_read(v, index, part, ctx);
++        }
++    }
+ #if !defined(PC5_TRACE) || PC5_TRACE
+     clock_gettime(CLOCK_MONOTONIC, &end);
+     uint64_t us = ((end.tv_sec - start.tv_sec) * INT64_C(1000000000) + end.tv_nsec - start.tv_nsec) / 1000;
+@@ -1285,6 +1305,7 @@
+             CACHE_ADD(cache_errors, 1);
+         }
+     }
++    file_frames_close(v);
+     free(v);
+ }
+ 
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1137,6 +1137,8 @@
+     unsigned saved, disk, packed, zero, staged, held;
+     unsigned runs, peak, limit;
+     uint64_t full;
++    uint64_t frame_fills, frame_recycled, frame_failed, frame_denied, frame_maps, frame_missed;
++    unsigned frame_count, frame_held;
+ };
+ static struct pc5_residency pc5_usage;
+ static unsigned pc5_usage_ready;
+@@ -1174,6 +1176,14 @@
+         }
+     }
+     u->file = CACHE_GET(cache_bytes) + u->inflight;
++    u->frame_fills = file_frames.fills;
++    u->frame_recycled = file_frames.recycled;
++    u->frame_failed = file_frames.failed;
++    u->frame_denied = file_frames.denied;
++    u->frame_maps = file_frames.maps;
++    u->frame_missed = file_frames.missed;
++    u->frame_count = file_frames.count;
++    u->frame_held = file_frames.held;
+     u->heap = HEAP_READ(heap_direct_bytes);
+     u->index = HEAP_READ(heap_index_bytes);
+     u->spill = HEAP_READ(heap_spilled_bytes);
+@@ -1237,6 +1247,12 @@
+     uint64_t payload = u.cells + (uint64_t)(u.staged + u.held) * PAGE;
+     int64_t net = (int64_t)saved - (int64_t)u.store;
+     int saved_errno = errno;
++    if (u.frame_fills || u.frame_failed || u.frame_held || u.frame_missed || u.frame_denied)
++        fprintf(stderr, "wine-ps5: file_frames count=%u held=%u fills=%llu recycled=%llu failed=%llu"
++                " denied=%llu maps=%llu missed=%llu\n", u.frame_count, u.frame_held,
++                (unsigned long long)u.frame_fills, (unsigned long long)u.frame_recycled,
++                (unsigned long long)u.frame_failed, (unsigned long long)u.frame_denied,
++                (unsigned long long)u.frame_maps, (unsigned long long)u.frame_missed);
+ #define PC5_KIB(x) ((unsigned long long)((x) >> 10))
+     fprintf(stderr, "wine-ps5: residency direct_kib=%llu file_kib=%llu inflight_kib=%llu heap_kib=%llu"
+             " heap_index_kib=%llu heap_spill_kib=%llu reserve_kib=%llu pending_kib=%llu owned_kib=%llu"
+diff --git a/wine/ps5/pw_wine_file_frames.h b/wine/ps5/pw_wine_file_frames.h
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_wine_file_frames.h
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef PW_WINE_FILE_FRAMES_H
++#define PW_WINE_FILE_FRAMES_H
++
++/* A read fault must not depend on a fresh 256 KiB physical extent once
++ * pressure has exhausted the normal CLOCK. Charge this bank exactly once
++ * to cache_bytes. Keep its CPU alias private and reuse a frame only AFTER
++ * replacing the previous guest mapping by a reservation. The VM lock
++ * serializes the exceptional fill. The normal parallel reader stays intact. */
++enum { FILE_FRAME_BYTES = 4 * PAGE, FILE_FRAMES = 32 };
++_Static_assert(FILE_BLOCK == 4 * FILE_FRAME_BYTES, "four subranges per file block");
++_Static_assert(FILE_FRAMES <= 32, "frame bitmap");
++struct file_frame {
++    struct file_cache_view *view;
++    unsigned index, part;
++    size_t length;
++};
++static struct {
++    struct file_frame entries[FILE_FRAMES];
++    unsigned char *alias;
++    int64_t physical;
++    unsigned count, hand, held;
++    uint32_t free;
++    uint64_t fills, recycled, failed, denied, retired, maps, missed;
++} file_frames;
++
++static inline int file_is_partial(uint32_t word)
++{
++    return (word & (FILE_EVICTED | FILE_PARTIAL)) == FILE_PARTIAL;
++}
++
++static inline void file_frames_open(void)
++{
++    if (file_frames.count || file_frames.held) return;
++    int saved = errno;
++    for (unsigned n = FILE_FRAMES; n >= 4; n /= 2) {
++        int64_t phys = -1;
++        void *ptr = NULL;
++        size_t length = n * FILE_FRAME_BYTES;
++        if (sceKernelAllocateMainDirectMemory(length, PAGE, MEMORY_TYPE, &phys)) continue;
++        int rc = sceKernelMapDirectMemory(&ptr, length, PROT_READ | PROT_WRITE, 0, phys, PAGE);
++        if (!rc && ptr && ptr != MAP_FAILED) {
++            file_frames.physical = phys;
++            file_frames.alias = ptr;
++            file_frames.count = n;
++            file_frames.hand = 0;
++            file_frames.free = UINT32_MAX >> (32 - n);
++            CACHE_ADD(cache_bytes, length);
++            break;
++        }
++        if (!rc || sceKernelReleaseDirectMemory(phys, length)) {
++            /* An unexpected successful mapping grants no proof of removal. */
++            file_frames.held = n;
++            CACHE_ADD(cache_bytes, length);
++            break;
++        }
++    }
++    errno = saved;
++}
++
++static void file_frames_close(struct file_cache_view *v)
++{
++    for (unsigned k = 0; k < file_frames.count; ++k) {
++        struct file_frame *f = &file_frames.entries[k];
++        if (f->view != v) continue;
++        void *dst = (void *)(file_address(v, f->index) + (size_t)f->part * FILE_FRAME_BYTES);
++        if (sceKernelMunmap(dst, f->length)) ++file_frames.held;
++        else file_frames.free |= UINT32_C(1) << k;
++        f->view = NULL;
++    }
++    if (file_views || !file_frames.count || file_frames.held) return;
++    size_t bytes = file_frames.count * FILE_FRAME_BYTES;
++    if (sceKernelMunmap(file_frames.alias, bytes)) {
++        ++file_frames.retired; /* the private alias is still ours */
++        return;
++    }
++    file_frames.alias = NULL;
++    file_frames.count = 0;
++    file_frames.free = 0;
++    if (sceKernelReleaseDirectMemory(file_frames.physical, bytes)) {
++        ++file_frames.held;
++        return;
++    }
++    CACHE_ADD(cache_bytes, -bytes);
++}
++
++static int file_frame_claim(void)
++{
++    if (file_frames.free) {
++        unsigned k = __builtin_ctz(file_frames.free);
++        file_frames.free &= file_frames.free - 1;
++        return (int)k;
++    }
++    /* A lost alias is never reconsidered. The hand visits each slot at
++     * most once. MAP_FIXED applies only to the still live read-only view. */
++    for (unsigned n = 0; n < file_frames.count; ++n) {
++        unsigned k = file_frames.hand++ & (file_frames.count - 1);
++        struct file_frame *f = &file_frames.entries[k];
++        struct file_cache_view *old = f->view;
++        if (!old) continue;
++        void *dst = (void *)(file_address(old, f->index) + (size_t)f->part * FILE_FRAME_BYTES);
++        void *at = dst;
++        if (sceKernelReserveVirtualRange(&at, f->length, KERNEL_FIXED, PAGE)) {
++            ++file_frames.denied;
++            continue;
++        }
++        if (at != dst) {
++            if (at && at != MAP_FAILED) (void)sceKernelMunmap(at, f->length);
++            ++file_frames.denied;
++            continue;
++        }
++        uint32_t *word = old->slots + f->index;
++        *word &= ~(UINT32_C(1) << f->part);
++        uint64_t stamp = __atomic_add_fetch(&cache_evictions, 1, __ATOMIC_RELAXED);
++        if (*word == FILE_PARTIAL) *word = FILE_EVICTED | (uint32_t)stamp;
++        f->view = NULL;
++        ++file_frames.recycled;
++        return (int)k;
++    }
++    return -1;
++}
++
++static int __attribute__((noinline))
++file_frame_read(struct file_cache_view *v, unsigned index, unsigned part, struct file_fault_context *ctx)
++{
++    uint32_t bit = UINT32_C(1) << part;
++    if (file_is_partial(v->slots[index]) && (v->slots[index] & bit)) return 0;
++    if (file_slot_id(v, index)) return 0;
++    /* A failed joined operation may have been superseded while its
++     * waiter was re-entering the VM. Do not replace the new fill. */
++    for (unsigned i = 0; i < file_gates; ++i) {
++        const struct file_request *r = &file_requests[i];
++        if (r->refs && !r->published && r->view == v && r->index == index) return -EAGAIN;
++    }
++    size_t pos = (size_t)index * FILE_BLOCK + (size_t)part * FILE_FRAME_BYTES;
++    if (pos >= v->span || pos >= v->size) return -EIO;
++    size_t bytes = v->span - pos < FILE_FRAME_BYTES ? v->span - pos : FILE_FRAME_BYTES;
++    size_t wanted = v->payload > pos ? v->payload - pos : 0;
++    if (wanted > bytes) wanted = bytes;
++    if (wanted && (file_open(v) || !file_matches(v->fd, v))) return -EIO;
++    int slot = file_frame_claim();
++    if (slot < 0) {
++        ++file_frames.missed;
++        return -ENOMEM;
++    }
++    size_t off = (size_t)slot * FILE_FRAME_BYTES;
++    struct file_load load = {file_frames.alias + off, file_frames.physical + (int64_t)off,
++                             v->offset + (off_t)pos, bytes, wanted, v->fd};
++    int result = file_read(&load, ctx ? ctx->timing : NULL, 3);
++    if (!result && wanted && !file_matches(load.fd, v)) result = -EIO;
++    if (!result) {
++        void *dst = (void *)(v->base + pos), *at = dst;
++        int status = file_map(&at, bytes, PROT_READ, KERNEL_FIXED, load.phys);
++        if (!status && at == dst) {
++            file_frames.entries[slot] = (struct file_frame){v, index, part, bytes};
++            uint32_t mask = file_is_partial(v->slots[index]) ? v->slots[index] : FILE_PARTIAL;
++            v->slots[index] = mask | bit;
++            ++file_frames.fills;
++            return 0;
++        }
++        ++file_frames.maps;
++        if (!status && (!at || at == MAP_FAILED || sceKernelMunmap(at, bytes))) {
++            ++file_frames.held;
++            return -EIO;
++        }
++        result = (uint32_t)status == FILE_MAP_NOMEM ? -ENOMEM : -EIO;
++    }
++    ++file_frames.failed;
++    file_frames.free |= UINT32_C(1) << slot;
++    return result;
++}
++
++#endif

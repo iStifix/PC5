@@ -87,6 +87,13 @@ static int sceKernelMapDirectMemory(void **at, size_t n, int prot, int flags, in
 }
 static int sceKernelReserveVirtualRange(void **at, size_t n, int flags, size_t align)
 {
+#if defined(PC5_TEST_FILE_FRAMES)
+    if (flags == KERNEL_FIXED) {
+        assert(align == PAGE && *at && !(n % PAGE));
+        if (refuse_reservation) return -1;
+        return mmap(*at, n, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) != *at;
+    }
+#endif
     assert(flags == (KERNEL_FIXED | KERNEL_NO_OVERWRITE) && align == PAGE);
     if (refuse_reservation) return -1;
     return mmap(*at, n, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0) != *at;
