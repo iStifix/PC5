@@ -385,6 +385,7 @@ if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_private.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_page_edges.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_fast_sync.py "$PW/.deps/wine-ps5/source"
+    bash tests/test-native-time.sh "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_vk_draw.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_present.py "$PW/.deps/wine-ps5/source"
 fi

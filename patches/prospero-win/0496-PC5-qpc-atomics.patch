@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 06:42:00 +0700
+Subject: [PATCH] PC5: reduce locked operations for validated PE clock reads
+
+Keep the provider, ordered TSC reads, shared counter maximum and anchor
+ownership rules. Publish gate release and one-way flags with atomic
+stores. Read the aligned maximum directly on x64 and retain cmpxchg8b
+on x86. A sample behind the maximum needs no write.
+---
+diff --git a/wine/patches/1276-pc5-qpc-atomics.patch b/wine/patches/1276-pc5-qpc-atomics.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1276-pc5-qpc-atomics.patch
+@@ -0,0 +1,95 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Wed, 23 Dec 2026 06:42:00 +0700
++Subject: [PATCH] PC5: reduce locked operations for validated PE clock reads
++
++Keep the provider, ordered TSC reads, shared counter maximum and anchor
++ownership rules. Publish gate release and one-way flags with atomic
++stores. Read the aligned maximum directly on x64 and retain cmpxchg8b
++on x86. A sample behind the maximum needs no write.
++---
++diff --git a/dlls/ntdll/time.c b/dlls/ntdll/time.c
++--- a/dlls/ntdll/time.c
+++++ b/dlls/ntdll/time.c
++@@ -388,15 +388,27 @@
++     static DECLSPEC_ALIGN(8) LONGLONG last;
++     uint64_t value;
++     unsigned lo, hi;
++-    LONGLONG previous, result;
++-    if (ReadAcquire( &disabled ) && !ReadAcquire( &activated ))
+++    LONGLONG previous;
+++    LONG idle = 0;
+++    if (__atomic_load_n( &disabled, __ATOMIC_ACQUIRE ) && !__atomic_load_n( &activated, __ATOMIC_ACQUIRE ))
++     {
++         NtQueryPerformanceCounter( counter, NULL );
++         return TRUE;
++     }
++-    if (!ReadAcquire( &disabled ) && !InterlockedCompareExchange( &gate, 1, 0 ))
+++    /* Only the owner touches the non-atomic 48-byte anchor. A busy
+++     * reader does not write the gate cache line or wait for the owner. */
+++    if (!__atomic_load_n( &disabled, __ATOMIC_ACQUIRE ) &&
+++        !__atomic_load_n( &gate, __ATOMIC_RELAXED ) &&
+++        __atomic_compare_exchange_n( &gate, &idle, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
++     {
++         int have = 0;
+++        /* Failure may have been published between the probe and CAS. */
+++        if (__atomic_load_n( &disabled, __ATOMIC_RELAXED ))
+++        {
+++            __atomic_store_n( &gate, 0, __ATOMIC_RELEASE );
+++            NtQueryPerformanceCounter( counter, NULL );
+++            goto merge_counter;
+++        }
++         if (anchor.validated)
++         {
++             __asm__ volatile( "lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory" );
++@@ -407,7 +419,7 @@
++             struct pw_qpc_anchor fresh;
++             if (NtQueryInformationProcess( NtCurrentProcess(), (PROCESSINFOCLASS)PW_QPC_PROCESS_INFO, &fresh, sizeof(fresh), NULL ) ||
++                 !pw_qpc_read_anchor( &fresh, fresh.tsc, &value ))
++-                InterlockedExchange( &disabled, 1 );
+++                __atomic_store_n( &disabled, 1, __ATOMIC_RELEASE );
++             else
++             {
++                 anchor = fresh;
++@@ -418,23 +430,29 @@
++         if (have)
++         {
++             counter->QuadPart = value;
++-            InterlockedExchange( &activated, 1 );
+++            if (!__atomic_load_n( &activated, __ATOMIC_RELAXED ))
+++                __atomic_store_n( &activated, 1, __ATOMIC_RELEASE );
++         }
++-        else NtQueryPerformanceCounter( counter, NULL );
++-        InterlockedExchange( &gate, 0 );
+++        __atomic_store_n( &gate, 0, __ATOMIC_RELEASE );
+++        if (!have) NtQueryPerformanceCounter( counter, NULL );
++     }
++     else NtQueryPerformanceCounter( counter, NULL );
++-    /* Reanchoring uncertainty must not cause a caller's clock to go backward.
++-     * The slow and fast paths participate in the same monotonic maximum. */
+++merge_counter:
+++    /* Each result linearizes at an observed maximum or at a successful
+++     * increase. A failed CAS supplies the next atomic value. Keep PE32
+++     * on cmpxchg8b, never synthesize a split 64-bit load. */
+++#ifdef __x86_64__
+++    previous = __atomic_load_n( &last, __ATOMIC_ACQUIRE );
+++#else
++     previous = InterlockedCompareExchange64( &last, 0, 0 );
++-    do
+++#endif
+++    while (counter->QuadPart > previous)
++     {
++-        result = counter->QuadPart > previous ? counter->QuadPart : previous;
++-        value = InterlockedCompareExchange64( &last, result, previous );
++-        if ((LONGLONG)value == previous) break;
++-        previous = value;
++-    } while (1);
++-    counter->QuadPart = result;
+++        if (__atomic_compare_exchange_n( &last, &previous, counter->QuadPart, 0,
+++                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+++            return TRUE;
+++    }
+++    counter->QuadPart = previous;
++ #else
++     NtQueryPerformanceCounter( counter, NULL );
++ #endif
