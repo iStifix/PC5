@@ -641,6 +641,23 @@ class Probe(unittest.TestCase):
         failed = summarize("wine-ps5: pager_io mode=native direct_read=1 direct_write=1 readback=0 verified_bytes=0 aio_rc=-6")
         self.assertEqual(failed["last"]["pager_io"]["aio_rc"], -6)
 
+    def test_pressure_counters_are_optional(self):
+        r = summarize(
+            "wine-ps5: deferred_write wide=1 capped=2",
+            "wine-ps5: file_frames bypassed=60 probes=4",
+            "wine-ps5: fault_read interleaved=8 short_span=1 second_hits=3 sibling=4 sibling_retry=0",
+            "wine-ps5: deferred_write wide=6 capped=9",
+            "wine-ps5: file_frames bypassed=79 probes=6",
+            "wine-ps5: fault_read interleaved=22 short_span=3 second_hits=14 sibling=12 sibling_retry=2",
+            "wine-ps5: UMA probe bytes=67108864 available=80 largest=16 query_us=81 total_us=199 "
+            "saved_kib=2048 hot_out=0 cpu_kib=16 queries=1300 walk_flags=1")
+        self.assertEqual(r["deltas"]["writeback_extents"]["capped"], 7)
+        self.assertEqual(r["deltas"]["frame_pressure"]["bypassed"], 19)
+        self.assertEqual(r["deltas"]["restore_streams"]["second_hits"], 11)
+        self.assertEqual(r["last"]["fault_read"]["sibling_retry"], 2)
+        self.assertEqual(r["probes"][-1]["queries"], 1300)
+        self.assertEqual(r["probes"][-1]["walk_flags"], 1)
+
     def test_deferred_write_and_batch_map(self):
         report = summarize(
             "wine-ps5: batch_map ok=1 count=2 size=65536 scalar_ns=3150 batch_ns=2320 processed=2 stage=0 rc=0 held_kib=0 cleanup=0",

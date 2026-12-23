@@ -47,6 +47,9 @@ COUNTERS = {
                 "pwrite_us", "pwrite_bad", "window_hits", "clock_bad"),
     "fault_banks": ("exchanged", "borrowed"),
     "file_frames": ("fills", "recycled", "failed", "denied", "maps", "missed"),
+    "frame_pressure": ("bypassed", "probes"),
+    "restore_streams": ("interleaved", "short_span", "second_hits", "sibling", "sibling_retry"),
+    "writeback_extents": ("wide", "capped"),
     "frame_readers": ("parallel", "joined"),
     "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
     "swap_aio": ("submitted", "completed", "bytes", "fallbacks", "errors", "from_bank", "retired"),
@@ -94,15 +97,15 @@ GAUGES = {
     "heap_relief": COUNTERS["heap_relief"] + ("batch_calls", "batch_ok", "batch_parts", "batch_refused", "batch_quarantine"),
     "batch_probe": ("unit", "count", "processed", "rc", "stage", "held", "enabled"),
     "batch_tail": ("bytes", "calls", "mapped", "fallback", "misplaced", "held", "ns", "blocks"),
-    "fault_read": COUNTERS["fault_read"] + COUNTERS["fault_banks"] + ("peak", "max_us"),
+    "fault_read": COUNTERS["fault_read"] + COUNTERS["restore_streams"] + COUNTERS["fault_banks"] + ("peak", "max_us"),
     "direct_unmap": ("blocks", "runs", "calls", "total_us", "clean"),
     "direct unmap uncertain": ("bytes", "retained"),
-    "file_frames": COUNTERS["file_frames"] + COUNTERS["frame_readers"] + ("count", "held"),
+    "file_frames": COUNTERS["file_frames"] + COUNTERS["frame_pressure"] + COUNTERS["frame_readers"] + ("count", "held"),
     "pager_io": ("tested", "direct_read", "direct_write", "read_ns", "native_read_ns",
                  "write_ns", "native_write_ns"),
     "refault_guard": COUNTERS["refault_guard"] + ("sample_in", "sample_out", "active", "ceiling_kib"),
     "pressure_burst": COUNTERS["pressure_burst"] + ("cpu_pages", "gpu_kib", "low_kib", "high_kib"),
-    "deferred_write": COUNTERS["deferred_write"] + ("worst_us",),
+    "deferred_write": COUNTERS["deferred_write"] + COUNTERS["writeback_extents"] + ("worst_us",),
     "batch_map": ("ok", "count", "size", "scalar_ns", "batch_ns", "processed", "stage", "rc", "held_kib", "cleanup"),
     "pthread_failure": ("stage", "rc", "active"),
     "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib",
@@ -626,6 +629,12 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             elif row:
                 last["memory_kib" if tag == "memory" else tag] = row
         # Keep older fault_read lines valid even if the new bank fields are absent.
+        if tag == "fault_read" and all(data.get(k, -1) >= 0 for k in COUNTERS["restore_streams"]):
+            counters["restore_streams"].append((tick, data))
+        if tag == "deferred_write" and all(data.get(k, -1) >= 0 for k in COUNTERS["writeback_extents"]):
+            counters["writeback_extents"].append((tick, data))
+        if tag == "file_frames" and all(data.get(k, -1) >= 0 for k in COUNTERS["frame_pressure"]):
+            counters["frame_pressure"].append((tick, data))
         if tag == "file_frames" and all(data.get(k, -1) >= 0 for k in COUNTERS["frame_readers"]):
             counters["frame_readers"].append((tick, data))
         if tag == "fault_read" and all(data.get(k, -1) >= 0 for k in COUNTERS["fault_banks"]):
@@ -677,7 +686,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             keys = ("bytes", "available", "largest", "query_us", "total_us", "saved_kib", "hot_out")
             if all(data.get(k, -1) >= 0 for k in keys):
                 probes.append(dict(seq=n, t=round(tick / NS, 6),
-                                   **{k: data[k] for k in keys + ("clean_kib", "cpu_kib") if k in data}))
+                                   **{k: data[k] for k in keys + ("clean_kib", "cpu_kib", "queries", "walk_flags") if k in data}))
         if tag == "private small_kib=" and "small_kib" in data:
             last["small_commit"] = {k: data[k] for k in ("small_kib", "filled_mib", "issued_mib") if k in data}
         if tag in ("UMA recover", "UMA retry", "page_tail", "split refused"):
