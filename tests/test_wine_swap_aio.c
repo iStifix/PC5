@@ -1,16 +1,24 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Use the existing VM fixture and a real unlinked file. The fake device
  * keeps the submitted pointers, doing its write only on completion. */
+#ifndef PC5_DEFERRED_SUITE
+#define PC5_TEST_AIO_PAIRS 1
+#endif
 #define PC5_TEST_SWAP_AIO 1
 #define PC5_TEST_PARALLEL_READ 1
 #define main synchronous_store_suite
 #include "test_wine_private_store.c"
 #undef main
+#include <sys/wait.h>
 
 static struct pc5_aio_request *requests[2];
 static unsigned submits, deletes, polls, unlocked;
 static int paused, refused, bad_id, failed_poll, failed_delete, failed_result;
 static int aborted, partial, corrupt, terminal[2], restore_on_post;
+#ifdef PC5_TEST_AIO_PAIRS
+static unsigned pair_polls, pair_deletes;
+static int pair_poll_error, pair_delete_error;
+#endif
 
 static struct pc5_stage_bank *flight(unsigned i)
 {
@@ -32,6 +40,13 @@ int sceKernelAioSubmitWriteCommands(struct pc5_aio_request *q, int n, int prio, 
     unsigned i = !!requests[0];
     assert(n == 1 && prio == 2 && !requests[i] && q->result && *id == -1);
     size_t minimum = 2 * LEN;
+#ifdef PC5_TEST_AIO_PAIRS
+    if (q == &pc5_pairs.scratch[0].request || q == &pc5_pairs.scratch[1].request) {
+        assert(q->fd != pc5_swap_fd && q->fd == pc5_pairs.fd);
+        assert(q->offset == (int64_t)i * LEN && q->buf == pc5_pairs.data + i * LEN);
+        minimum = LEN;
+    }
+#endif
 #ifdef PC5_DEFERRED_WRITE
     if (q->buf == pc5_banks[3].pages[0] || q->buf == pc5_banks[4].pages[0]) minimum = LEN;
 #endif
@@ -98,14 +113,42 @@ int sceKernelAioDeleteRequest(int id, int *result)
 {
     unsigned i = id == 27;
     assert((!id || i) && terminal[i] && requests[i]);
-    if (failed_delete == 1) return -1;
-    *result = failed_delete == 2 ? -7 : 0;
-    if (*result) return 0;
+    /* Commit first. Even a failed return may leave the numeric ID
+     * available to an unrelated operation in another thread. */
     ++deletes;
     terminal[i] = 0;
     requests[i] = NULL;
+    if (failed_delete == 1) return -1;
+    *result = failed_delete == 2 ? -7 : 0;
     return 0;
 }
+
+#ifdef PC5_TEST_AIO_PAIRS
+int sceKernelAioPollRequests(int *ids, int count, int *states)
+{
+    assert(count == 2 && ids[0] == 0 && ids[1] == 27);
+    ++pair_polls;
+    if (pair_poll_error == 1) return -100;
+    if (pair_poll_error == 2) { states[0] = 3; return 0; }
+    for (int i = 0; i < count; ++i) {
+        if (terminal[i]) states[i] = 3 | 0x10000;
+        else assert(!sceKernelAioPollRequest(ids[i], &states[i]));
+    }
+    return 0;
+}
+
+int sceKernelAioDeleteRequests(int *ids, int count, int *results)
+{
+    assert(count == 2 && ids[0] == 0 && ids[1] == 27);
+    ++pair_deletes;
+    for (int i = 0; i < count; ++i)
+        assert(!sceKernelAioDeleteRequest(ids[i], &results[i]));
+    if (pair_delete_error == 1) return -101;
+    if (pair_delete_error == 2) results[1] = -102;
+    if (pair_delete_error == 3) ids[0] = 27;
+    return 0;
+}
+#endif
 
 static void leave_vm(void) { assert(!unlocked && pc5_batch.writing); unlocked = 1; }
 static void enter_vm(void) { assert(unlocked && pc5_batch.writing); unlocked = 0; }
@@ -124,6 +167,9 @@ static void initialize(int ok)
         assert(!pc5_banks[i].mask && !pc5_banks[i].writing && !pc5_banks[i].failed);
     pc5_stage = 0;
     memset(&pc5_aio, 0, sizeof(pc5_aio));
+#ifdef PC5_TEST_AIO_PAIRS
+    memset(&pc5_pairs, 0, sizeof(pc5_pairs));
+#endif
     memset(&pc5_store.disk, 0, sizeof(pc5_store.disk));
     pc5_aio_probe();
     assert(!pc5_aio.enabled);
@@ -212,13 +258,10 @@ static void flight_lifetime(unsigned count)
     assert(pc5_aio.retired == 2 && pc5_aio.completed == 1 && pc5_aio.bytes == 2 * LEN);
     check_counts(count - 2, 2);
     paused = failed_poll = 0;
-    failed_delete = 1;
+    failed_poll = 1;
     assert(__wine_ps5_swap_poll() && flight(0)->writing && !pc5_disk_is_free(&pc5_store.disk, 2));
-    unsigned after_poll = polls;
-    failed_delete = 2;
-    assert(__wine_ps5_swap_poll() && polls == after_poll);
-    failed_delete = 0;
-    assert(!__wine_ps5_swap_poll() && polls == after_poll && !flight(0)->writing);
+    failed_poll = 0;
+    assert(!__wine_ps5_swap_poll() && !flight(0)->writing);
     assert(pc5_aio.completed == 2 && pc5_aio.bytes == (count + 2) * LEN && pc5_aio.retired == 4);
     check_counts(0, 0);
     for (unsigned i = 3; i < 4 + count; ++i) load_rw(i);
@@ -421,6 +464,153 @@ static void duplicate_id(void)
     memset(&pc5_aio, 0, sizeof(pc5_aio));
 }
 
+static void probe_pairs(void)
+{
+    initialize(1);
+    pc5_pair_probe(0);
+    assert(pc5_pairs.checking && requests[0] && requests[1]);
+    assert(!pc5_aio.pending && pc5_aio.enabled && !pc5_aio.submitted);
+    paused = 1;
+    pc5_pair_probe(0);
+    assert(pc5_pairs.checking && !pc5_pairs.enabled && requests[0] && requests[1]);
+    paused = 0;
+    pc5_pair_probe(0);
+    assert(pc5_pairs.done && pc5_pairs.enabled && !pc5_pairs.rc && pc5_pairs.fd == -1);
+    assert(!pc5_pairs.polls && !pc5_pairs.deletes && !pc5_aio.pending);
+    empty();
+}
+
+static void bad_probe(unsigned mode)
+{
+    initialize(1);
+    pc5_pair_probe(0);
+    corrupt = mode == 1;
+    pair_poll_error = mode == 2;
+    partial = mode == 3;
+    deny_read = mode == 4;
+    if (mode == 5) assert(!__wine_ps5_swap_stop());
+    else pc5_pair_probe(0);
+    assert(pc5_pairs.done && !pc5_pairs.enabled && pc5_pairs.rc && pc5_pairs.fd == -1);
+    assert(!pc5_aio.pending && !pc5_aio.errors && pc5_aio.enabled == (mode != 5));
+    corrupt = pair_poll_error = partial = deny_read = 0;
+    if (mode != 5) {
+        submit_run(3, 1);
+        submit_run(4, 2);
+        assert(pc5_aio.pending == 1 && !__wine_ps5_swap_poll() && pc5_aio.completed == 1);
+        for (unsigned i = 3; i < 6; ++i) load_rw(i);
+    }
+    empty();
+}
+
+static void pair_writes(unsigned keep, int poll_error)
+{
+    probe_pairs();
+    submit_run(3, 1);
+    paused = 3;
+    submit_run(4, 2);
+    submit_run(6, 2);
+    unsigned before_polls = pair_polls, before_deletes = pair_deletes;
+    assert(pc5_aio.pending == 2 && __wine_ps5_swap_poll() == 2);
+    assert(pair_polls == before_polls + 1 && pair_deletes == before_deletes);
+    load_rw(4);
+    check_counts(3, 1);
+    paused = keep;
+    pair_poll_error = poll_error;
+    errno = EDOM;
+    assert(__wine_ps5_swap_poll() == !!keep && errno == EDOM);
+    assert(pc5_pairs.polls == 2 && pair_polls == before_polls + 2);
+    assert(pair_deletes == before_deletes + (!keep && !poll_error));
+    assert(pc5_pairs.deletes == (!keep && !poll_error));
+    assert(pc5_pairs.fallbacks == !!poll_error && pc5_pairs.enabled == !poll_error);
+    assert(!pc5_pairs.held && pc5_aio.enabled);
+    if (keep) {
+        assert(pc5_aio.completed == 1 && requests[keep == 2] && !requests[keep == 1]);
+        paused = 0;
+        assert(!__wine_ps5_swap_poll() && pair_polls == before_polls + 2);
+    }
+    pair_poll_error = 0;
+    assert(pc5_aio.completed == 2 && pc5_aio.bytes == 4 * LEN && pc5_aio.retired == 1);
+    load_rw(3);
+    for (unsigned i = 5; i < 8; ++i) load_rw(i);
+    empty();
+}
+
+/* Process exit is the only permitted cleanup for an ambiguous lease.
+ * Do not reset the fixture or release its buffers inside the process. */
+static int isolated_lease(void)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child) {
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        return 0;
+    }
+    return 1;
+}
+
+static void uncertain_probe(int problem)
+{
+    if (!isolated_lease()) return;
+    initialize(1);
+    pc5_pair_probe(0);
+    assert(pc5_pairs.checking && pc5_pairs.fd >= 0);
+    int scratch_fd = pc5_pairs.fd;
+    if (!problem) {
+        paused = 3;
+        for (unsigned i = 0; i < 17; ++i) pc5_pair_probe(0);
+        assert(pc5_pairs.rc == -16 && requests[0] && requests[1]);
+        assert(pc5_pairs.scratch[0].pending && pc5_pairs.scratch[1].pending);
+    } else {
+        pair_delete_error = problem;
+        pc5_pair_probe(0);
+        assert(!requests[0] && !requests[1] && pc5_pairs.rc);
+        assert(pc5_pairs.scratch[0].pending == (problem != 2));
+        assert(pc5_pairs.scratch[1].pending);
+    }
+    assert(pc5_pairs.done && !pc5_pairs.enabled && !pc5_pairs.checking);
+    assert(pc5_aio.enabled && !pc5_aio.pending && !pc5_aio.errors && !pc5_aio.submitted);
+    unsigned old_polls = polls, old_deletes = deletes;
+    pc5_pair_probe(0);
+    assert(!__wine_ps5_swap_stop());
+    assert(old_polls == polls && old_deletes == deletes);
+    assert(pc5_pairs.fd == scratch_fd && fcntl(scratch_fd, F_GETFD) >= 0);
+    _exit(0);
+}
+
+static void uncertain_delete(int single_error, int array_error, int one_ready)
+{
+    if (!isolated_lease()) return;
+    probe_pairs();
+    submit_run(3, 1);
+    paused = 3;
+    submit_run(4, 2);
+    if (array_error || one_ready) submit_run(6, 2);
+    paused = one_ready ? 2 : 0;
+    failed_delete = single_error;
+    pair_delete_error = array_error;
+    unsigned held = array_error && array_error != 2 ? 2 : 1;
+    assert(__wine_ps5_swap_poll() == (int)held + one_ready);
+    assert(pc5_aio.disabled && !pc5_aio.enabled && pc5_pairs.held == held);
+    assert(!pc5_pairs.enabled && pc5_pairs.rc && pc5_aio.rc);
+    failed_delete = pair_delete_error = paused = 0;
+    unsigned slot = array_error == 2;
+    assert(!requests[slot] && pc5_aio.jobs[slot].id < 0 && flight(slot)->writing);
+    struct pc5_aio_request stranger = {0};
+    requests[slot] = &stranger;
+    terminal[slot] = 1;
+    unsigned before = deletes;
+    assert(__wine_ps5_swap_poll() == (int)held && !__wine_ps5_swap_stop());
+    assert(requests[slot] == &stranger && deletes == before + one_ready);
+    deny_read = 1;
+    for (unsigned i = 0; i < held; ++i) {
+        load_rw(4 + (slot + i) * 2);
+        load_rw(5 + (slot + i) * 2);
+    }
+    assert(pc5_swap_fd >= 0 && pc5_store.disk.used >= 2 * held);
+    _exit(0);
+}
+
 int main(void)
 {
     char directory[] = "/tmp/pc5-aio-XXXXXX";
@@ -444,6 +634,17 @@ int main(void)
     independent_failure();
     exchange_during_saturation();
     duplicate_id();
+    for (unsigned i = 1; i <= 5; ++i) bad_probe(i);
+    for (int i = 0; i <= 3; ++i) uncertain_probe(i);
+    for (unsigned i = 0; i <= 2; ++i) pair_writes(i, 0);
+    pair_writes(0, 1);
+    pair_writes(0, 2);
+    for (int i = 1; i <= 2; ++i) {
+        uncertain_delete(i, 0, 0);
+        uncertain_delete(i, 0, 1);
+    }
+    for (int i = 1; i <= 3; ++i) uncertain_delete(0, i, 0);
+    puts("AIO pairs: independent probe, partial poll, paired retirement, ID reuse and quarantine passed");
     assert(submits == deletes && !duplicate_copies && pc5_from_bank);
     /* Ambiguous error with a nonnegative ID never authorizes reuse or
      * deletion. This last static request is intentionally quarantined. */

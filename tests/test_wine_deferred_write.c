@@ -122,9 +122,9 @@ static void visibility_and_reuse(void)
     check_counts(61, 3);
     deny_read = 0;
     paused = 0;
-    failed_delete = 1;
+    failed_poll = 1;
     assert(__wine_ps5_swap_poll() == 1 && !pc5_disk_is_free(&pc5_store.disk, old));
-    failed_delete = 0;
+    failed_poll = 0;
     assert(!__wine_ps5_swap_poll() && pc5_disk_is_free(&pc5_store.disk, old));
     assert(pc5_aio.completed == 1 && pc5_aio.retired == 3);
     check_counts(0, 0);
@@ -238,9 +238,9 @@ static void retire_empty_bank(int fail)
     assert(!unlocked && posted == !fail);
     if (!fail) {
         assert(pc5_aio.pending == 1 && pc5_swap_fd >= 0);
-        failed_delete = 2;
+        failed_poll = 1;
         assert(__wine_ps5_swap_poll() == 1 && pc5_swap_fd >= 0 && pc5_store.disk.used == 8);
-        failed_delete = 0;
+        failed_poll = 0;
         assert(!__wine_ps5_swap_poll() && pc5_aio.retired == 8 && pc5_aio.completed == 1);
     } else assert(pc5_aio.disabled && !pc5_aio.pending);
     finish_test();
@@ -832,10 +832,14 @@ static void cross_pump_banks(unsigned initial, unsigned more, unsigned terminal_
     assert(pc5_aio.pending == 1 && requests[0]->nbyte == 64 * LEN);
     exchange_pages(68, initial, 1);
     if (terminal_only) {
+        /* Observe a completed request before any delete. A failed
+         * delete now irrevocably consumes the right to use its ID. */
+        int status = -1;
         paused = 0;
-        failed_delete = 2;
-    }
-    assert(__wine_ps5_swap_poll() == 1);
+        assert(!sceKernelAioPollRequest(pc5_aio.jobs[0].id, &status));
+        pc5_aio.jobs[0].terminal = status & ~PC5_AIO_NOTIFIED;
+        assert(pc5_aio.jobs[0].terminal == PC5_AIO_COMPLETE && pc5_aio.pending == 1);
+    } else assert(__wine_ps5_swap_poll() == 1);
     int second = pump();
     exchange_pages(68 + initial, more, 2);
     unsigned sync = write_calls - old;
@@ -854,7 +858,7 @@ static void cross_pump_banks(unsigned initial, unsigned more, unsigned terminal_
     discard(6);
     load_rw(7);
     assert(!pc5_disk_is_free(&pc5_store.disk, retired_a) && !pc5_disk_is_free(&pc5_store.disk, retired_b));
-    paused = failed_delete = 0;
+    paused = 0;
     assert(!__wine_ps5_swap_poll());
     assert(pc5_aio.retired == 2);
     assert(pc5_disk_is_free(&pc5_store.disk, retired_a) && pc5_disk_is_free(&pc5_store.disk, retired_b));
