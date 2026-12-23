@@ -232,6 +232,44 @@ static void small(void)
     puts("Wine small burst: physical peak, capped pulse, no double debt, expiry and isolated samples passed");
 }
 
+/* Model a burst of first touches at the first VM handoff. The total
+ * request and interval bounds are taken from R120, timings are synthetic. */
+static void compete_for_slack(void)
+{
+    if (!ps5_foreground || !budget) return;
+    zero_filled += 16 * page;
+    recount_base -= 16 * page;
+    on_release = NULL;
+}
+
+static void handoff(void)
+{
+    const SIZE_T request = 46661632, observed = 48971776;
+    assert(ps5_contested_fit(request, observed, 0, TRUE));
+    assert(!ps5_contested_fit(request, 37797888, 0, TRUE));
+    assert(!ps5_contested_fit(request, request + 2 * MIB - page, 0, TRUE));
+    assert(!ps5_contested_fit(request, observed, 1, TRUE));
+    assert(!ps5_contested_fit(request, observed, 0, FALSE));
+    assert(!ps5_contested_fit(8 * MIB, observed, 0, TRUE));
+    assert(!ps5_contested_fit(512 * MIB, 600 * MIB, 0, TRUE));
+    /* One group of 32, then 39 of 64. A second physical pass sees
+     * exactly the measured peak, short of the speculative watermark. */
+    force_recount = 1;
+    recount_base = observed + 16 * page - (32 + 39 * 64) * page;
+    batch_ns = 10000000;
+    on_release = compete_for_slack;
+    unsigned ticket = __wine_ps5_gpu_recover(request);
+    assert(!on_release && ticket > 1 && ps5_retry_owner == ticket);
+    assert(ps5_transfer_active() && !ps5_foreground && !batch_open);
+    assert(physical_free() >= request + 2 * MIB && physical_free() < request + request / 8);
+    assert(recount_calls == 3 && !ps5_fault_errors);
+    __wine_ps5_gpu_retry_done(ticket);
+    assert(!ps5_retry_owner && !ps5_transfer_active());
+    printf("Wine contested fit: %zu bytes, current %zu, groups %u, probes %u, protected retry passed\n",
+           request, physical_free(), batches, recount_calls);
+    force_recount = batch_ns = 0;
+}
+
 static void single_lane(void)
 {
     /* Identical active pressure with a full native queue. Only one
@@ -334,6 +372,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "quiet")) quiet();
     else if (!strcmp(argv[1], "gpu")) gpu();
     else if (!strcmp(argv[1], "cpu")) cpu();
+    else if (!strcmp(argv[1], "handoff")) handoff();
     else if (!strcmp(argv[1], "limits")) limits();
     else if (!strcmp(argv[1], "small")) small();
     else if (!strcmp(argv[1], "single")) single_lane();

@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 02:00:00 +0700
+Subject: [PATCH] PC5: hand off a physically verified fit during a contested recovery
+
+When the driver target and a full large page of slack are currently
+covered, avoid dropping the VM again for a speculative finishing pass
+under CPU contention. The driver retains its mandatory reserve check.
+---
+diff --git a/wine/patches/1288-pc5-contested-fit.patch b/wine/patches/1288-pc5-contested-fit.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1288-pc5-contested-fit.patch
+@@ -0,0 +1,98 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 02:00:00 +0700
++Subject: [PATCH] PC5: hand off a physically verified fit during a contested recovery
++
++When the driver target and a full large page of slack are currently
++covered, avoid dropping the VM again for a speculative finishing pass
++under CPU contention. The driver retains its mandatory reserve check.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -5576,6 +5576,15 @@
++     return predicted < 16000000 ? 16000000 : predicted;
++ }
++ 
+++/* The transfer guard protects first touches for the next native
+++ * attempt. Accept only the current physical walk. A historical peak
+++ * or a sum of released bytes can never grant a ticket. */
+++static inline BOOL ps5_contested_fit( SIZE_T bytes, SIZE_T available, unsigned int flags, BOOL competing )
+++{
+++    return competing && !flags && bytes >= (16u << 20) && bytes <= (128u << 20) + (512u << 10) &&
+++           available >= bytes && available - bytes >= (2u << 20);
+++}
+++
++ /* A driver refusal happens outside virtual_mutex and after RADV has
++  * relinquished its partial allocation. Recount the physical pool there.
++  * The normal 512-query sample is a lower bound on a heavily fragmented
++@@ -5592,7 +5601,8 @@
++     static ULONG64 retry_after, retry_out;
++     static SIZE_T retry_bytes, retry_free;
++     static unsigned int retry_generation, retry_checked;
++-    unsigned int rebounded = 0;
+++    unsigned int rebounded = 0, handoff = 0;
+++    BOOL top_up;
++     ULONG64 start, now, hot, errors, restored, filled, consumed = 0;
++     ULONG64 allowance = 192000000, measured, elapsed = 0;
++     unsigned int extensions = 0, width = PS5_CLUSTER, fast = 0, wide = 0;
++@@ -5796,13 +5806,16 @@
++             high = after;
++             ps5_recovery_progress( now );
++         }
++-        /* A real shortfall followed by a burst can leave exactly
++-         * the driver's mandatory 32 pages. Give one final bounded
++-         * pass to a growing pool, without evicting the hot queue. */
++-        if (after >= bytes && !(!finishing && before < bytes && (extensions || dips) &&
++-            after < target && net && moved > checkpoint && checks < 12 &&
++-            ps5_depth > 512 && scanned < scan_limit && now >= measured &&
++-            now - start < 1500000000))
+++        /* Releasing VM for one optional top-up can lose a verified
+++         * fit to another burst. Only skip that pass when one extra
+++         * 2 MiB already fits on top of the entire physical request.
+++         * A close fit, partial sample or quiet pool retains the pass. */
+++        top_up = !finishing && before < bytes && (extensions || dips) &&
+++                      after < target && net && moved > checkpoint && checks < 12 &&
+++                      ps5_depth > 512 && scanned < scan_limit && now >= measured &&
+++                      now - start < 1500000000;
+++        handoff = top_up && ps5_contested_fit( bytes, after, last_flags, ps5_contended || dips );
+++        if (after >= bytes && (!top_up || handoff))
++         {
++             retry = clean || moved || before < bytes || joined || rebounded || (large && after >= bytes);
++             if (!retry) stop = 4;
++@@ -5876,7 +5889,7 @@
++     ps5_contended = 0;
++     if (retry)
++     {
++-        priority = guarded || (after <= target && extent < bytes);
+++        priority = handoff || guarded || (after <= target && extent < bytes);
++         retry = ps5_retry_begin( now, bytes, priority );
++         reserved = ps5_retry_bytes;
++     }
++@@ -5919,7 +5932,7 @@
++         static unsigned int late;
++         reports_left = *seen < (large ? 16u : 64u);
++         if (reports_left) ++*seen;
++-        else if ((!retry || rebounded || elapsed >= 192000000 || joined ||
+++        else if ((!retry || rebounded || handoff || elapsed >= 192000000 || joined ||
++                   (now >= start && now - start >= 192000000)) && late < 48)
++         {
++             ++late;
++@@ -5931,7 +5944,7 @@
++     first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) - first_exchange;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++     if (reports_left)
++-        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu paired=%llu singles=%llu missed=%llu guard=%u retained=%u contended=%u waiters=%u demand=%zu cohort=%llu reserved=%zu walk_first=%u walk_last=%u queries=%u rebound=%u\n",
+++        fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu paired=%llu singles=%llu missed=%llu guard=%u retained=%u contended=%u waiters=%u demand=%zu cohort=%llu reserved=%zu walk_first=%u walk_last=%u queries=%u rebound=%u handoff=%u\n",
++                  (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
++                  (size_t)after, (size_t)extent, scanned, !!retry,
++                  (unsigned long long)(now >= start ? (now - start) / 1000 : 0), checks, !!pool,
++@@ -5941,7 +5954,7 @@
++                  (unsigned long long)first_paired, (unsigned long long)first_single,
++                  (unsigned long long)first_miss, priority, retained, guarded,
++                  waiting, (size_t)demand, (unsigned long long)cohort, (size_t)reserved,
++-                 first_flags, last_flags, walk_calls, rebounded );
+++                 first_flags, last_flags, walk_calls, rebounded, handoff );
++     goto done;
++ unlock:
++     reports_left = skips < 16;
