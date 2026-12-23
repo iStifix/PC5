@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 03:42:00 +0700
+Subject: [PATCH] PC5: retire arbitrary subsets of a verified SSD flight
+
+Validate the entire request window with separate unlinked storage.
+Compact active and completed IDs independently. Preserve immutable
+bank ownership until every individual result has been confirmed.
+An untrusted deletion is never reissued. Single requests stay scalar.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -56,15 +56,24 @@
+ #else
+ enum { PC5_DEFER_BANKS = 0 };
+ #endif
+-enum { PC5_AIO_DEPTH = 2, PC5_NORMAL_BANKS = PC5_AIO_DEPTH + 1,
++/* Bounded storage for the flight validated by the startup probe.
++ * One independent capture bank must remain while every ID is busy.
++ * Only the historical two-slot host device uses the narrow layout. */
++#if defined(__PROSPERO__) || defined(PC5_TEST_WIDE_AIO)
++enum { PC5_AIO_DEPTH = 8 };
++#else
++enum { PC5_AIO_DEPTH = 2 };
++#endif
++enum { PC5_NORMAL_BANKS = PC5_AIO_DEPTH + 1,
+        PC5_STAGE_BANKS = PC5_NORMAL_BANKS + PC5_DEFER_BANKS };
++_Static_assert(PC5_AIO_DEPTH >= 2 && PC5_AIO_DEPTH <= 16, "small bounded completion window");
+ static struct pc5_stage_bank pc5_banks[PC5_STAGE_BANKS];
+ static unsigned pc5_stage;
+ static uint64_t pc5_from_bank;
+ #define pc5_batch pc5_banks[pc5_stage]
+ 
+ #ifdef PC5_DEFERRED_WRITE
+-/* The first three banks still serve the ordinary submitter. Only the
++/* The normal banks serve the ordinary submitter. Only the
+  * VM owner can append to the last two. A live prefix owns ALL its file
+  * positions, including positions dropped since capture. Once submitted,
+  * exactly the normal AIO lifetime and retirement protocol takes over. */
+@@ -989,14 +998,14 @@
+ int __wine_ps5_deferred_pump(void (*unlock)(void), void (*lock)(void))
+ {
+     if (!pc5_defer_ready || pc5_defer_session || !pc5_aio.enabled ||
+-        pc5_aio.pending >= PC5_AIO_DEPTH || pc5_swap_fd < 0) return 0;
++        pc5_aio.pending >= pc5_aio_limit() || pc5_swap_fd < 0) return 0;
+     struct pc5_stage_bank *b = pc5_defer_oldest();
+     if (!b) return 0;
+     /* Faults, the title pulse and the GPU can all submit a CPU bank.
+      * Keep one bank under VM ownership while the other is on loan,
+      * including the interval between terminal status and deletion. A
+      * full second bank can still make progress via a single batch flush.
+-     * Leave the other AIO request available for independent GPU work. */
++     * Leave the remaining requests available for independent GPU work. */
+     for (unsigned n = PC5_NORMAL_BANKS; n < PC5_STAGE_BANKS; ++n) {
+         struct pc5_stage_bank *other = &pc5_banks[n];
+         if (other != b && (other->failed || (other->writing && !other->active))) return 0;
+@@ -1060,7 +1069,7 @@
+         last_poll = now;
+         PRIVATE_TICK(pc5_defer_stats.fault_polls);
+         __wine_ps5_swap_poll();
+-        if (!pc5_defer_ready || pc5_aio.pending >= PC5_AIO_DEPTH) goto release;
++        if (!pc5_defer_ready || pc5_aio.pending >= pc5_aio_limit()) goto release;
+     }
+     if (__atomic_load_n(closing, __ATOMIC_ACQUIRE)) goto release;
+     *pulse_io = 1;
+@@ -1507,7 +1516,7 @@
+     if (!pc5_aio.pending && pc5_defer_ready)
+         __wine_ps5_deferred_pump(unlock, lock);
+ #endif
+-    if (count >= 2 && pc5_aio.enabled && pc5_aio.pending < PC5_AIO_DEPTH) {
++    if (count >= 2 && pc5_aio.enabled && pc5_aio.pending < pc5_aio_limit()) {
+         spare = pc5_spare_bank();
+         for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+             if (pc5_aio.jobs[i].pending) continue;
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -1,5 +1,5 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+-/* Process-local SCE file I/O. Two pending writes can overlap VM
++/* Process-local SCE file I/O. Independent writes can overlap VM
+  * capture. The pulse gate owns request submission and retirement. Only
+  * the VM owner can publish or retire a bank. No stack storage is lent to
+  * the kernel. A response from the service is not a decompression event. */
+@@ -32,7 +32,7 @@
+  * only during the synchronous poll / delete call. */
+ extern int sceKernelAioPollRequests(int *, int, int *);
+ extern int sceKernelAioDeleteRequests(int *, int, int *);
+-_Static_assert(sizeof(int) == 4 && PC5_AIO_DEPTH == 2, "paired AIO layout");
++_Static_assert(sizeof(int) == 4, "AIO vector element");
+ #endif
+ 
+ enum { PC5_AIO_COMPLETE = 3, PC5_AIO_ABORT = 4, PC5_AIO_NOTIFIED = 0x10000 };
+@@ -56,36 +56,58 @@
+ /* Independent scratch ID namespace in our accounting. Buffers are
+  * never a source of live swap pages. No VM pointer is lent to a test. */
+ static struct pc5_aio_pairs {
+-    struct pc5_aio_job scratch[2];
++    struct pc5_aio_job scratch[PC5_AIO_DEPTH];
+     int fd, rc;
+     unsigned started, done, enabled, attempts, marked, checking;
+     uint64_t polls, deletes, fallbacks, held;
+-    unsigned char data[2 * PC5_CODEC_BYTES] __attribute__((aligned(16384)));
++    uint64_t polled_ids, deleted_ids;
++    unsigned peak, verified;
++    unsigned char data[PC5_AIO_DEPTH * PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+ } pc5_pairs;
+ 
+-static int pc5_pair_poll(struct pc5_aio_job *jobs, int state[2])
+-{
+-    int ids[2] = {jobs[0].id, jobs[1].id};
+-    state[0] = state[1] = -1;
+-    int rc = sceKernelAioPollRequests(ids, 2, state);
++/* The native API takes dense arrays. The live jobs need not be dense,
++ * in submission order, or in the same order as their reusable IDs. */
++static int pc5_vector_poll(struct pc5_aio_job **jobs, unsigned n, int *state)
++{
++    int ids[PC5_AIO_DEPTH];
++    for (unsigned i = 0; i < n; ++i) {
++        ids[i] = jobs[i]->id;
++        state[i] = -1;
++    }
++    int rc = sceKernelAioPollRequests(ids, (int)n, state);
+     if (rc) return rc;
+-    for (unsigned i = 0; i < 2; ++i) {
++    for (unsigned i = 0; i < n; ++i) {
+         state[i] &= ~PC5_AIO_NOTIFIED;
+-        if (ids[i] != jobs[i].id || state[i] < 1 || state[i] > PC5_AIO_ABORT) return -10;
++        if (ids[i] != jobs[i]->id || state[i] < 1 || state[i] > PC5_AIO_ABORT) return -10;
+     }
+     return 0;
+ }
+ 
+-static int pc5_pair_delete(struct pc5_aio_job *jobs, int deleted[2])
+-{
+-    int ids[2] = {jobs[0].id, jobs[1].id};
+-    deleted[0] = deleted[1] = -1;
+-    int rc = sceKernelAioDeleteRequests(ids, 2, deleted);
++static int pc5_vector_delete(struct pc5_aio_job **jobs, unsigned n, int *deleted)
++{
++    int ids[PC5_AIO_DEPTH];
++    for (unsigned i = 0; i < n; ++i) {
++        ids[i] = jobs[i]->id;
++        deleted[i] = -1;
++    }
++    int rc = sceKernelAioDeleteRequests(ids, (int)n, deleted);
+     if (rc) return rc;
+-    if (ids[0] != jobs[0].id || ids[1] != jobs[1].id) return -11;
++    for (unsigned i = 0; i < n; ++i)
++        if (ids[i] != jobs[i]->id) return -11;
+     return 0;
+ }
+ #endif
++
++static inline unsigned pc5_aio_limit(void)
++{
++#if defined(__PROSPERO__) || defined(PC5_TEST_WIDE_AIO)
++    /* Do not lend more descriptors than have passed the full
++     * write/poll/delete/readback test, even during startup. */
++    return pc5_pairs.verified ? pc5_pairs.verified : 1;
++#else
++    return PC5_AIO_DEPTH;
++#endif
++}
+ 
+ static void pc5_close_if_idle(void);
+ 
+@@ -128,7 +150,7 @@
+     }
+ #ifdef PC5_AIO_PAIRS
+     if (job->id >= 0 && pc5_pairs.checking) {
+-        for (unsigned i = 0; i < 2; ++i) {
++        for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+             struct pc5_aio_job *probe = pc5_pairs.scratch + i;
+             if (probe->pending && probe->id == job->id) {
+                 probe->id = job->id = -1;
+@@ -155,6 +177,10 @@
+     }
+     job->pending = 1;
+     ++pc5_aio.pending;
++#ifdef PC5_AIO_PAIRS
++    if (!pc5_aio.probing && pc5_aio.enabled && pc5_aio.pending > pc5_pairs.peak)
++        pc5_pairs.peak = pc5_aio.pending;
++#endif
+     return 1;
+ }
+ 
+@@ -291,12 +317,15 @@
+ static void pc5_pair_finish(int rc)
+ {
+     struct pc5_aio_pairs *p = &pc5_pairs;
+-    if (!p->scratch[0].pending && !p->scratch[1].pending) {
++    unsigned live = 0;
++    for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) live += p->scratch[i].pending;
++    if (!live) {
+         if (p->fd >= 0) __real_close(p->fd);
+         p->fd = -1;
+     }
+     p->rc = rc;
+     p->enabled = !rc && pc5_aio.enabled;
++    if (p->enabled) p->verified = PC5_AIO_DEPTH;
+     p->checking = 0;
+     p->done = 1;
+ }
+@@ -315,17 +344,18 @@
+         if (p->fd < 0) { pc5_pair_finish(-12); return; }
+         if (__real_unlink(path)) { pc5_pair_finish(-13); return; }
+         for (unsigned i = 0; i < sizeof(p->data); ++i) p->data[i] = pc5_pair_byte(i);
+-        for (unsigned i = 0; i < 2; ++i) {
++        for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+             struct pc5_aio_job *j = p->scratch + i;
+             j->id = -1;
+             j->request = (struct pc5_aio_request){(int64_t)i * PC5_CODEC_BYTES, PC5_CODEC_BYTES,
+                                                   p->data + i * PC5_CODEC_BYTES, &j->result, p->fd};
+             j->start = pc5_io_stamp();
+             int rc = sceKernelAioSubmitWriteCommands(&j->request, 1, 2, &j->id);
+-            if (i && j->id == p->scratch[0].id) {
+-                p->scratch[0].id = j->id = -1;
++            for (unsigned k = 0; k < i; ++k) {
++                if (j->id < 0 || j->id != p->scratch[k].id) continue;
++                p->scratch[k].id = j->id = -1;
+                 j->pending = 1;
+-                pc5_pair_finish(-14);
++                p->rc = -14;
+                 return;
+             }
+             if (rc || j->id < 0) {
+@@ -348,15 +378,18 @@
+         pc5_pair_finish(-16);
+         return;
+     }
+-    int state[2], deleted[2];
++    int state[PC5_AIO_DEPTH], deleted[PC5_AIO_DEPTH];
+     if (!p->rc) {
+-        int rc = pc5_pair_poll(p->scratch, state);
++        struct pc5_aio_job *refs[PC5_AIO_DEPTH];
++        for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) refs[i] = p->scratch + i;
++        int rc = pc5_vector_poll(refs, PC5_AIO_DEPTH, state);
+         if (rc) p->rc = rc;
+         else {
+-            if (state[0] < PC5_AIO_COMPLETE || state[1] < PC5_AIO_COMPLETE) return;
+-            rc = pc5_pair_delete(p->scratch, deleted);
++            for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i)
++                if (state[i] < PC5_AIO_COMPLETE) return;
++            rc = pc5_vector_delete(refs, PC5_AIO_DEPTH, deleted);
+             if (rc) { pc5_pair_finish(rc); return; }
+-            for (unsigned i = 0; i < 2; ++i) {
++            for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+                 struct pc5_aio_job *j = p->scratch + i;
+                 if (deleted[i]) p->rc = deleted[i];
+                 else j->pending = 0;
+@@ -375,7 +408,7 @@
+             return;
+         }
+     }
+-    for (unsigned i = 0; i < 2; ++i) {
++    for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+         struct pc5_aio_job *j = p->scratch + i;
+         if (!j->pending || j->id < 0) continue;
+         int status = -1, result = -1;
+@@ -430,38 +463,53 @@
+ /* One live request needs only the ordinary single-ID calls. An error
+  * from poll has no ownership effects. A failed delete, on the other
+  * hand, must never be repeated against a potentially reused ID. */
+-static int pc5_aio_pair_reap(void)
+-{
+-    struct pc5_aio_job *jobs = pc5_aio.jobs;
+-    if (!pc5_pairs.enabled || pc5_aio.pending != 2 || !jobs[0].pending || !jobs[1].pending ||
+-        jobs[0].id < 0 || jobs[1].id < 0 || jobs[0].id == jobs[1].id ||
+-        jobs[0].terminal || jobs[1].terminal) return 0;
+-    int state[2], deleted[2];
++static int pc5_aio_vector_reap(void)
++{
++    struct pc5_aio_job *flight[PC5_AIO_DEPTH];
++    int state[PC5_AIO_DEPTH], deleted[PC5_AIO_DEPTH];
++    unsigned n = 0, ready = 0;
++    if (!pc5_pairs.enabled || pc5_aio.pending < 2) return 0;
++    /* Submission already checks each ID against all live leases. */
++    for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
++        struct pc5_aio_job *j = pc5_aio.jobs + i;
++        if (!j->pending) continue;
++        if (j->id < 0 || j->terminal) return 0;
++        flight[n++] = j;
++    }
++    if (n != pc5_aio.pending) return 0;
+     uint64_t now = pc5_io_stamp();
+     ++pc5_pairs.polls;
+-    int rc = pc5_pair_poll(jobs, state);
++    pc5_pairs.polled_ids += n;
++    int rc = pc5_vector_poll(flight, n, state);
+     if (rc) {
+         ++pc5_pairs.fallbacks;
+         pc5_pairs.rc = rc;
+         pc5_pairs.enabled = 0;
+         return 0;
+     }
+-    for (unsigned i = 0; i < 2; ++i)
+-        if (state[i] == PC5_AIO_COMPLETE || state[i] == PC5_AIO_ABORT)
+-            jobs[i].terminal = state[i];
+-    if (!jobs[0].terminal || !jobs[1].terminal) {
+-        for (unsigned i = 0; i < 2; ++i) {
+-            struct pc5_aio_job *job = jobs + i;
+-            if (job->terminal) pc5_aio_retire(job, pc5_aio_done(job));
+-            else pc5_aio_miss(job, now, 0);
+-        }
++    /* Compact only completed jobs into the consumed prefix. Slots in
++     * flight[] at or beyond i+1 are still inputs to this loop. */
++    for (unsigned i = 0; i < n; ++i) {
++        struct pc5_aio_job *j = flight[i];
++        if (state[i] < PC5_AIO_COMPLETE) {
++            pc5_aio_miss(j, now, 0);
++            continue;
++        }
++        j->terminal = state[i];
++        flight[ready++] = j;
++    }
++    if (!ready) return 1;
++    if (ready == 1) {
++        pc5_aio_retire(flight[0], pc5_aio_done(flight[0]));
+         return 1;
+     }
+     ++pc5_pairs.deletes;
+-    rc = pc5_pair_delete(jobs, deleted);
+-    for (unsigned i = 0; i < 2; ++i) {
+-        if (rc || deleted[i]) pc5_aio_hold(jobs + i, rc ? rc : deleted[i]);
+-        else pc5_aio_retire(jobs + i, pc5_aio_released(jobs + i));
++    pc5_pairs.deleted_ids += ready;
++    rc = pc5_vector_delete(flight, ready, deleted);
++    for (unsigned i = 0; i < ready; ++i) {
++        struct pc5_aio_job *j = flight[i];
++        if (rc || deleted[i]) pc5_aio_hold(j, rc ? rc : deleted[i]);
++        else pc5_aio_retire(j, pc5_aio_released(j));
+     }
+     return 1;
+ }
+@@ -471,7 +519,7 @@
+ {
+     if (!pc5_aio.pending || pc5_aio.probing) return;
+ #ifdef PC5_AIO_PAIRS
+-    if (pc5_aio_pair_reap()) return;
++    if (pc5_aio_vector_reap()) return;
+ #endif
+     for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i)
+         pc5_aio_retire(&pc5_aio.jobs[i], pc5_aio_done(&pc5_aio.jobs[i]));
+@@ -511,20 +559,22 @@
+         a->last_report = now ? now : 1;
+ #define PC5_IO_U64(x) ((unsigned long long)(x))
+         fprintf(stderr, "wine-ps5: swap_aio enabled=%u pending=%u rc=%d submitted=%llu completed=%llu"
+-                " bytes=%llu fallbacks=%llu errors=%llu from_bank=%llu retired=%llu max_observed_us=%llu\n",
++                " bytes=%llu fallbacks=%llu errors=%llu from_bank=%llu retired=%llu max_observed_us=%llu depth=%u\n",
+                 a->enabled, a->pending, a->rc, PC5_IO_U64(a->submitted), PC5_IO_U64(a->completed),
+                 PC5_IO_U64(a->bytes), PC5_IO_U64(a->fallbacks), PC5_IO_U64(a->errors),
+                 PC5_IO_U64(__atomic_load_n(&pc5_from_bank, __ATOMIC_RELAXED)), PC5_IO_U64(a->retired),
+-                PC5_IO_U64(a->max_observed_ns / 1000));
++                PC5_IO_U64(a->max_observed_ns / 1000), PC5_AIO_DEPTH);
+ #undef PC5_IO_U64
+     }
+ #if defined(PC5_AIO_PAIRS) && defined(__PROSPERO__)
+     if (pc5_pairs.done && (!pc5_pairs.marked || a->last_report == now)) {
+         pc5_pairs.marked = 1;
+-        fprintf(stderr, "wine-ps5: aio_pairs enabled=%u rc=%d polls=%llu deletes=%llu fallbacks=%llu held=%llu\n",
++        fprintf(stderr, "wine-ps5: aio_pairs enabled=%u rc=%d polls=%llu deletes=%llu fallbacks=%llu held=%llu"
++                " depth=%u verified=%u peak=%u polled_ids=%llu deleted_ids=%llu\n",
+                 pc5_pairs.enabled, pc5_pairs.rc, (unsigned long long)pc5_pairs.polls,
+                 (unsigned long long)pc5_pairs.deletes, (unsigned long long)pc5_pairs.fallbacks,
+-                (unsigned long long)pc5_pairs.held);
++                (unsigned long long)pc5_pairs.held, PC5_AIO_DEPTH, pc5_pairs.verified, pc5_pairs.peak,
++                (unsigned long long)pc5_pairs.polled_ids, (unsigned long long)pc5_pairs.deleted_ids);
+     }
+ #endif
+     errno = saved;
+@@ -559,7 +609,7 @@
+ {
+     if (!pc5_aio.enabled || pc5_aio.disabled || pc5_aio.probing || !pc5_aio.pending) return 0;
+     int pending = __wine_ps5_swap_poll();
+-    return pending == 1 && pending < PC5_AIO_DEPTH && pc5_aio.enabled && !pc5_aio.disabled &&
++    return pending > 0 && (unsigned)pending < pc5_aio_limit() && pc5_aio.enabled && !pc5_aio.disabled &&
+            !pc5_aio.probing && pc5_spare_bank() < PC5_STAGE_BANKS;
+ }
+ 
