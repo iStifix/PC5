@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 01:19:00 +0700
+Subject: [PATCH] PC5: submit sealed writeback after restoring a faulting page
+
+Keep a spare CPU bank and throttle completion polls during concurrent
+restores. Release the VM during AIO submission. Preserve the lifetime
+of all in-flight bytes and retain all original timeout and error checks.
+---
+diff --git a/wine/patches/1287-pc5-restore-pump.patch b/wine/patches/1287-pc5-restore-pump.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1287-pc5-restore-pump.patch
+@@ -0,0 +1,31 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 01:19:00 +0700
++Subject: [PATCH] PC5: submit sealed writeback after restoring a faulting page
++
++Keep a spare CPU bank and throttle completion polls during concurrent
++restores. Release the VM during AIO submission. Preserve the lifetime
++of all in-flight bytes and retain all original timeout and error checks.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -9328,6 +9328,18 @@
++                 ps5_page_loss[i].cause = read_rc ? STATUS_IO_DEVICE_ERROR : STATUS_NO_MEMORY;
++                 __atomic_store_n( &ps5_page_loss[i].ready, 1, __ATOMIC_RELEASE );
++             }
+++            /* At this point the page is published and ps5_fault_scope
+++             * has relinquished every borrowed read buffer. No pointer
+++             * into VM or fault state is used after this handoff. Only
+++             * the ordinary restore path that can already drop VM is
+++             * eligible. Never post inside a nested signal or range fill. */
+++            if (handoff && !ret && !ps5_foreground && !ps5_walking && !ps5_pulse_io &&
+++                !ps5_wait_count && !__atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ) &&
+++                !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ))
+++            {
+++                extern void __wine_ps5_restore_pump( pthread_mutex_t *, int *, int *, void (*)(void), void (*)(void) );
+++                __wine_ps5_restore_pump( &ps5_pulse_gate, &ps5_closing, &ps5_pulse_io, ps5_idle_unlock, ps5_idle_lock );
+++            }
++             errno = saved_errno;
++             if (handoff) pthread_mutex_unlock( &virtual_mutex );
++             else mutex_unlock( &virtual_mutex );
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -73,7 +73,7 @@
+ static uint64_t pc5_defer_stamp[PC5_STAGE_BANKS];
+ static struct {
+     uint64_t pages, submitted, posted, flushes, flushed, blocked_ns, worst_ns;
+-    uint64_t singles, cancelled, failed, blocked, breaks, wide, capped;
++    uint64_t singles, cancelled, failed, blocked, breaks, wide, capped, fault_posts, fault_polls;
+ } pc5_defer_stats;
+ 
+ static int pc5_defer_room(const struct pc5_stage_bank *b);
+@@ -136,7 +136,10 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PARALLEL_READ)
+ #define PC5_PARALLEL_READ 1
+ #include <pthread.h>
+-enum { PC5_READ_LANES = 8 };
++/* Saturation sends the next read through the synchronous VM path.
++ * Keep a second group of independent 16 KiB payloads for that case.
++ * These are faulting application threads, not new workers. */
++enum { PC5_READ_LANES = 16, PC5_STREAMS = 8 };
+ /* Never lend the shared VM decoder to a syscall. A reader owns one
+  * private page. Only lane zero may also read the sequential tail. */
+ struct pc5_read_lane {
+@@ -161,7 +164,7 @@
+         uintptr_t addr;
+         unsigned slot, stamp;
+         int direction;
+-    } stream[PC5_READ_LANES];
++    } stream[PC5_STREAMS];
+ } pc5_second;
+ static unsigned char (*pc5_fill_pages)[PC5_CODEC_BYTES] = pc5_read_buffer;
+ static unsigned char (*pc5_front_pages)[PC5_CODEC_BYTES] = pc5_read_pages;
+@@ -428,12 +431,13 @@
+             if (PC5_GET(pc5_defer_stats.pages) || PC5_GET(pc5_defer_stats.singles))
+                 fprintf(stderr, "wine-ps5: deferred_write pages=%llu submitted=%llu posted=%llu flushes=%llu"
+                         " flushed=%llu blocked_us=%llu worst_us=%llu singles=%llu cancelled=%llu"
+-                        " failed=%llu blocked=%llu breaks=%llu wide=%llu capped=%llu\n",
++                        " failed=%llu blocked=%llu breaks=%llu wide=%llu capped=%llu fault_posts=%llu fault_polls=%llu\n",
+                         PC5_DEFER_STAT(pages), PC5_DEFER_STAT(submitted), PC5_DEFER_STAT(posted),
+                         PC5_DEFER_STAT(flushes), PC5_DEFER_STAT(flushed), PC5_DEFER_STAT(blocked_ns) / 1000,
+                         PC5_DEFER_STAT(worst_ns) / 1000, PC5_DEFER_STAT(singles), PC5_DEFER_STAT(cancelled),
+                         PC5_DEFER_STAT(failed), PC5_DEFER_STAT(blocked), PC5_DEFER_STAT(breaks),
+-                        PC5_DEFER_STAT(wide), PC5_DEFER_STAT(capped));
++                        PC5_DEFER_STAT(wide), PC5_DEFER_STAT(capped),
++                        PC5_DEFER_STAT(fault_posts), PC5_DEFER_STAT(fault_polls));
+ #undef PC5_DEFER_STAT
+ #endif
+ #undef PC5_U64
+@@ -833,7 +837,7 @@
+ #ifdef PC5_PARALLEL_READ
+     if (!pc5_store.disk.used && pc5_swap_fd >= 0) {
+         pc5_second.valid = pc5_second.clock = 0;
+-        for (unsigned i = 0; i < PC5_READ_LANES; ++i) pc5_second.stream[i].stamp = 0;
++        for (unsigned i = 0; i < PC5_STREAMS; ++i) pc5_second.stream[i].stamp = 0;
+     }
+ #endif
+     if (!pc5_store.disk.used && pc5_swap_fd >= 0) {
+@@ -987,6 +991,52 @@
+     errno = saved;
+     return 0;
+ }
++
++/* The outer restore request has already published and dropped its
++ * borrowed payload. The VM still owns the bank metadata. Never acquire
++ * the gate with a blocking lock or leave a read/view pointer crossing
++ * the callback. Active CPU banks are the only source here, so normal
++ * first touches and the GPU preflight never pay for extra polling. */
++void __wine_ps5_restore_pump(pthread_mutex_t *, int *, int *, void (*)(void), void (*)(void));
++void __wine_ps5_restore_pump(pthread_mutex_t *gate, int *closing, int *pulse_io,
++                             void (*unlock)(void), void (*lock)(void))
++{
++    static uint64_t last_poll;
++    if (!pc5_defer_ready || pc5_defer_session || pc5_store.pending ||
++        pc5_fault_payload.addr || pc5_handoff || fault_recycling || *pulse_io) return;
++    struct pc5_stage_bank *b = pc5_defer_oldest();
++    if (!b || (b->writing != UINT64_MAX && pc5_defer_room(b))) return;
++    int saved = errno;
++    if (pthread_mutex_trylock(gate)) goto done;
++    if (__atomic_load_n(closing, __ATOMIC_ACQUIRE) || !pc5_aio.enabled ||
++        pc5_aio.probing || pc5_aio.disabled || pc5_lane_stop) goto release;
++    /* A stalled device must not exhaust its missed-poll budget on a
++     * wave of page faults. No spin, wait for completion or extra file. */
++    if (pc5_aio.pending) {
++        uint64_t now = pc5_io_stamp();
++        if (!now || (last_poll && now >= last_poll && now - last_poll < UINT64_C(2000000)))
++            goto release;
++        last_poll = now;
++        PRIVATE_TICK(pc5_defer_stats.fault_polls);
++        __wine_ps5_swap_poll();
++        if (!pc5_defer_ready || pc5_aio.pending >= PC5_AIO_DEPTH) goto release;
++    }
++    /* Keep one appendable CPU bank. Never submit both and then force a
++     * synchronous write per subsequent page. Other submissions still
++     * own all their slots until confirmed completion and deletion. */
++    for (unsigned n = PC5_NORMAL_BANKS; n < PC5_STAGE_BANKS; ++n) {
++        struct pc5_stage_bank *other = &pc5_banks[n];
++        if (other != b && (other->failed || (other->writing && !other->active))) goto release;
++    }
++    if (__atomic_load_n(closing, __ATOMIC_ACQUIRE)) goto release;
++    *pulse_io = 1;
++    if (__wine_ps5_deferred_pump(unlock, lock)) PRIVATE_TICK(pc5_defer_stats.fault_posts);
++    *pulse_io = 0;
++release:
++    pthread_mutex_unlock(gate);
++done:
++    errno = saved;
++}
+ #undef PC5_DEFER_ADD
+ #endif
+ 
+@@ -1037,7 +1087,7 @@
+     unsigned now = ++pc5_second.clock;
+     unsigned age = 0, victim = 0;
+     int direction = 0, prediction = 0;
+-    for (unsigned i = 0; i < PC5_READ_LANES; ++i) {
++    for (unsigned i = 0; i < PC5_STREAMS; ++i) {
+         const struct pc5_read_stream *s = pc5_second.stream + i;
+         unsigned elapsed = s->stamp ? now - s->stamp : UINT32_MAX;
+         if (elapsed > age) { age = elapsed; victim = i; }

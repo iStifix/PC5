@@ -108,7 +108,8 @@ GAUGES = {
                  "write_ns", "native_write_ns"),
     "refault_guard": COUNTERS["refault_guard"] + ("sample_in", "sample_out", "active", "ceiling_kib"),
     "pressure_burst": COUNTERS["pressure_burst"] + ("cpu_pages", "gpu_kib", "low_kib", "high_kib", "extra_kib"),
-    "deferred_write": COUNTERS["deferred_write"] + COUNTERS["writeback_extents"] + ("worst_us",),
+    "deferred_write": COUNTERS["deferred_write"] + COUNTERS["writeback_extents"] +
+                      ("worst_us", "fault_posts", "fault_polls"),
     "batch_map": ("ok", "count", "size", "scalar_ns", "batch_ns", "processed", "stage", "rc", "held_kib", "cleanup"),
     "pthread_failure": ("stage", "rc", "active"),
     "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib",
@@ -138,6 +139,8 @@ OBJECT_KINDS = dict(zip("QWIEMSTPDKFOZX", ("message", "message_set", "completion
 OBJECTS = re.compile(rb"wine-ps5: objects tid4=([.qwiemstpdkfozx]{1,256})(?=\s|$)", re.I)
 DIALOG = re.compile(rb"wine-ps5: dialog tid=([\da-fA-F]{4,8}) width=(\d{1,5}) height=(\d{1,5}) desktop=(\d{1,5})x(\d{1,5})\b")
 ATTACHED = re.compile(rb"wine-ps5: notice phase=attach bits=(32|64)\r?$")
+VM_STATUS = re.compile(rb"wine-ps5: vm_status op=(allocate|protect|dispatch|inpage) "
+                       rb"status=(0xc0000017|0xc000012d|0xc0000022) bytes=(\d{1,20}) enomem=([01])\r?$")
 STATIC = re.compile(rb"wine-ps5: notice phase=static kind=(unknown|fatal|device|memory)\r?$")
 NOTICE = re.compile(rb"wine-ps5: notice phase=(?:open kind=(unknown|fatal|device|memory) buttons=([0-6]|9)|"
                     rb"return button=([0-7]|10|11))\r?$")
@@ -506,7 +509,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     exhaustion = []
     park = base.get("park")
     objects = base.get("objects")
-    dialogs, notices, display_events = [], [], []
+    dialogs, notices, display_events, vm_status = [], [], [], []
     sparse = []
     device_loss = base.get("device_loss")
     loss_reports = 0
@@ -618,6 +621,14 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         if b"wine-ps5: objects" in line:
             sample = OBJECTS.search(line)
             objects = (tick, sample[1].decode()) if sample else None
+            continue
+        if b"wine-ps5: vm_status " in line:
+            if match := VM_STATUS.search(line):
+                op, code, size, enomem = match[1].decode(), int(match[2], 16), int(match[3]), int(match[4])
+                if ((op in ("allocate", "protect") or not size) and size < 1 << 64 and
+                        (op == "protect" and enomem if code == 0xc0000022 else not enomem)):
+                    vm_status.append(dict(seq=n, t=round(tick / NS, 6), op=op, status=code,
+                                          bytes=size, enomem=enomem))
             continue
         if b"wine-ps5: notice " in line:
             if notice := NOTICE.search(line):
@@ -862,6 +873,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         report.update(pthread_warnings=exhaustion[-6:])
     if blocked:
         report.update(blocked=blocked[-6:])
+    if vm_status:
+        report.update(vm_status=vm_status[-12:])
     if notices:
         report.update(notices=notices[-12:])
     if display_events:

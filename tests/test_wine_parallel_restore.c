@@ -15,7 +15,7 @@
 #include <unistd.h>
 #include "pw_page_codec.h"
 
-enum { LEN = PC5_CODEC_BYTES, READERS = 8, PAGES = READERS * 2, WAVES = 6 };
+enum { LEN = PC5_CODEC_BYTES, READERS = 16, PAGES = READERS * 2, WAVES = 6 };
 enum { NORMAL, DELAY, SHORT_READ, BAD_CRC, FAILED_READ, SHORT_RANGE, HOLD_RANGE };
 static unsigned char data[PAGES][LEN];
 static unsigned commits;

@@ -33,6 +33,21 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_vm_status_and_restore_pump(self):
+        sample = "wine-ps5: vm_status op={} status=0x{} bytes={} enomem={}"
+        r = summarize(sample.format("dispatch", "c0000017", 0, 0),
+                      sample.format("allocate", "c000012d", 16777216, 0),
+                      sample.format("protect", "c0000022", 16384, 1),
+                      sample.format("inpage", "c0000017", 0, 0),
+                      sample.format("protect", "c0000022", 8192, 0),
+                      sample.format("allocate", "c0000022", 8192, 1),
+                      sample.format("dispatch", "c0000017", 4096, 0),
+                      "wine-ps5: deferred_write pages=100 fault_posts=4 fault_polls=9")
+        self.assertEqual([item["op"] for item in r["vm_status"]], ["dispatch", "allocate", "protect", "inpage"])
+        self.assertEqual(r["vm_status"][2]["status"], 0xc0000022)
+        self.assertEqual(r["last"]["deferred_write"]["fault_posts"], 4)
+        self.assertEqual(r["last"]["deferred_write"]["fault_polls"], 9)
+
     def test_live_title_layout(self):
         class Stream:
             def __init__(self, reply):

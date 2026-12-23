@@ -738,6 +738,85 @@ static void credit_exhaustion(void)
     finish_test();
 }
 
+static pthread_mutex_t restore_gate = PTHREAD_MUTEX_INITIALIZER;
+static int closing, pulse_io;
+static unsigned post_handoffs;
+
+static void restore_leave(void)
+{
+    assert(pulse_io && pthread_mutex_trylock(&restore_gate) == EBUSY);
+    ++post_handoffs;
+    deferred_unlock();
+}
+
+static void offer_restore(void)
+{
+    errno = EDOM;
+    __wine_ps5_restore_pump(&restore_gate, &closing, &pulse_io, restore_leave, deferred_lock);
+    assert(!unlocked && errno == EDOM);
+}
+
+static void check_restore_pump(void)
+{
+    begin_test();
+    unsigned before = write_calls;
+    uint64_t posted = pc5_defer_stats.fault_posts;
+    exchange_pages(4, 63, 1);
+    offer_restore();
+    assert(!pc5_aio.pending && !post_handoffs);
+    exchange_pages(67, 1, 1);
+    closing = 1;
+    offer_restore();
+    closing = 0;
+    assert(!pthread_mutex_lock(&restore_gate));
+    offer_restore();
+    assert(!pthread_mutex_unlock(&restore_gate));
+    pc5_handoff = source[8];
+    offer_restore();
+    pc5_handoff = NULL;
+    __wine_ps5_fault_scope((void *)address[7]);
+    offer_restore();
+    __wine_ps5_fault_scope(NULL);
+    pulse_io = 1;
+    offer_restore();
+    assert(pulse_io && !post_handoffs);
+    pulse_io = 0;
+    paused = 3;
+    offer_restore();
+    assert(pc5_aio.pending == 1 && post_handoffs == 1 && !pulse_io);
+    assert(pc5_defer_stats.fault_posts == posted + 1 && requests[0]->nbyte == 64 * LEN);
+    exchange_pages(68, 64, 1);
+    uint64_t samples = pc5_defer_stats.fault_polls;
+    tick_count = 3;
+    tick = 0;
+    ticks[0] = ticks[1] = ticks[2] = pc5_aio.jobs[0].start / 1000 + 100;
+    offer_restore(); /* one poll and one clock read inside the device check */
+    offer_restore(); /* no second poll during the same clock tick */
+    assert(tick == 3 && pc5_defer_stats.fault_polls == samples + 1);
+    tick_count = 0;
+    assert(pc5_aio.pending == 1 && post_handoffs == 1 && write_calls == before);
+    discard(6);
+    load_rw(7);
+    check_counts(126, 2); /* The seed page was already written synchronously. */
+    paused = 0;
+    usleep(3000);
+    offer_restore();
+    assert(pc5_aio.pending == 1 && pc5_aio.completed == 1 && post_handoffs == 2);
+    assert(pc5_defer_stats.fault_posts == posted + 2 && !pulse_io && write_calls == before);
+    partial = 1;
+    assert(!__wine_ps5_swap_poll() && pc5_aio.disabled);
+    partial = 0;
+    finish_test();
+    begin_test();
+    exchange_pages(4, 64, 2);
+    refused = 1;
+    offer_restore();
+    refused = 0;
+    assert(!pc5_aio.pending && pc5_aio.disabled && !pulse_io && post_handoffs == 3);
+    finish_test();
+    puts("Restore pump: 128 pages, 2 submissions, no sync flush, saturated device and failed submissions passed");
+}
+
 int main(void)
 {
     char directory[] = "/tmp/pc5-deferred-XXXXXX";
@@ -773,6 +852,7 @@ int main(void)
     pressure_limits();
     pressure_start();
     credit_exhaustion();
+    check_restore_pump();
     disable_with_lease(0);
     disable_with_lease(1);
     alarm(0);
