@@ -13,7 +13,12 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { LEN = 16384, N = 160, DISK_SLOTS = 2097152 };
+#if defined(PC5_TEST_CPU_LOANS) && defined(PC5_TEST_AIO_WAIT)
+enum { N = 640 }; /* Six simultaneous CPU prefixes, plus GPU traffic. */
+#else
+enum { N = 160 };
+#endif
+enum { LEN = 16384, DISK_SLOTS = 2097152 };
 static unsigned char source[N][LEN], restored[N][LEN], closed[N];
 static uintptr_t address[N];
 static unsigned opens, closes, unlinks, spills, restores;

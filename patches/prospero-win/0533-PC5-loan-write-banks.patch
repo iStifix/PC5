@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 04:42:00 +0700
+Subject: [PATCH] PC5: lend idle write banks to mandatory CPU page exchanges
+
+Reuse the existing staging array. Reserve the GPU handoff before leaving
+the VM and keep one ordinary spare out of the lending pool. Loaned banks
+can drain independently while one dedicated CPU bank remains appendable.
+Keep guest and file ownership until native retirement or safe discard.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -44,6 +44,10 @@
+     unsigned active, failed, base;
+ #ifdef PC5_DEFERRED_WRITE
+     unsigned reserve_first, reserve_end;
++#if defined(__PROSPERO__) || defined(PC5_TEST_CPU_LOANS)
++#define PC5_CPU_LOANS 1
++    unsigned role; /* occupies padding before the aligned masks */
++#endif
+ #endif
+     /* The writer pins disk slots and bytes even after a concurrent
+      * discard. Only the VM owner may change mask or writing. */
+@@ -85,16 +89,23 @@
+  * exactly the normal AIO lifetime and retirement protocol takes over. */
+ static struct pc5_stage_bank *pc5_defer_capture;
+ static unsigned pc5_defer_ready, pc5_defer_session;
++#ifdef PC5_CPU_LOANS
++enum { PC5_BANK_FREE, PC5_BANK_CPU, PC5_BANK_HANDOFF, PC5_CPU_LIMIT = 4 };
++static unsigned pc5_allow_loans;
++_Static_assert(__builtin_offsetof(struct pc5_stage_bank, pages) == 16384 &&
++               sizeof(struct pc5_stage_bank) == 65 * 16384, "unchanged staging allocation");
++#endif
+ static uint64_t pc5_defer_stamp[PC5_STAGE_BANKS];
+ static struct {
+     uint64_t pages, submitted, posted, flushes, flushed, blocked_ns, worst_ns;
+     uint64_t singles, cancelled, failed, blocked, breaks, wide, capped, fault_posts, fault_polls;
++    uint64_t loans, loan_posts;
+ } pc5_defer_stats;
+ 
+ static int pc5_defer_room(const struct pc5_stage_bank *b);
+ static inline int pc5_defer_reserved(unsigned slot)
+ {
+-    for (unsigned n = PC5_NORMAL_BANKS; n < PC5_STAGE_BANKS; ++n) {
++    for (unsigned n = 0; n < PC5_STAGE_BANKS; ++n) {
+         const struct pc5_stage_bank *b = &pc5_banks[n];
+         if (slot >= b->reserve_first && slot < b->reserve_end) return 1;
+     }
+@@ -454,13 +465,15 @@
+             if (PC5_GET(pc5_defer_stats.pages) || PC5_GET(pc5_defer_stats.singles))
+                 fprintf(stderr, "wine-ps5: deferred_write pages=%llu submitted=%llu posted=%llu flushes=%llu"
+                         " flushed=%llu blocked_us=%llu worst_us=%llu singles=%llu cancelled=%llu"
+-                        " failed=%llu blocked=%llu breaks=%llu wide=%llu capped=%llu fault_posts=%llu fault_polls=%llu\n",
++                        " failed=%llu blocked=%llu breaks=%llu wide=%llu capped=%llu fault_posts=%llu fault_polls=%llu"
++                        " loans=%llu loan_posts=%llu\n",
+                         PC5_DEFER_STAT(pages), PC5_DEFER_STAT(submitted), PC5_DEFER_STAT(posted),
+                         PC5_DEFER_STAT(flushes), PC5_DEFER_STAT(flushed), PC5_DEFER_STAT(blocked_ns) / 1000,
+                         PC5_DEFER_STAT(worst_ns) / 1000, PC5_DEFER_STAT(singles), PC5_DEFER_STAT(cancelled),
+                         PC5_DEFER_STAT(failed), PC5_DEFER_STAT(blocked), PC5_DEFER_STAT(breaks),
+                         PC5_DEFER_STAT(wide), PC5_DEFER_STAT(capped),
+-                        PC5_DEFER_STAT(fault_posts), PC5_DEFER_STAT(fault_polls));
++                        PC5_DEFER_STAT(fault_posts), PC5_DEFER_STAT(fault_polls),
++                        PC5_DEFER_STAT(loans), PC5_DEFER_STAT(loan_posts));
+ #undef PC5_DEFER_STAT
+ #endif
+ #undef PC5_U64
+@@ -502,8 +515,12 @@
+ {
+ #ifdef PC5_DEFERRED_WRITE
+     if (pc5_defer_session) {
+-        if (pc5_defer_capture && !pc5_defer_capture->writing)
++        if (pc5_defer_capture && !pc5_defer_capture->writing) {
+             pc5_defer_capture->active = 0;
++#ifdef PC5_CPU_LOANS
++            pc5_defer_capture->role = PC5_BANK_FREE;
++#endif
++        }
+         pc5_defer_capture = NULL;
+         pc5_defer_session = 0;
+         return 0;
+@@ -920,12 +937,20 @@
+         PRIVATE_TICK(pc5_defer_stats.failed);
+         PRIVATE_TICK(private_errors);
+     } else b->mask = 0;
++#ifdef PC5_CPU_LOANS
++    b->role = PC5_BANK_FREE;
++#endif
+     pc5_close_if_idle();
+ }
+ 
+ static void pc5_defer_empty(struct pc5_stage_bank *b)
+ {
+-    if (!b->active || b->mask || b < &pc5_banks[PC5_NORMAL_BANKS]) return;
++    if (!b->active || b->mask) return;
++#ifdef PC5_CPU_LOANS
++    if (b->role != PC5_BANK_CPU) return;
++#else
++    if (b < &pc5_banks[PC5_NORMAL_BANKS]) return;
++#endif
+     PC5_DEFER_ADD(cancelled, __builtin_popcountll(b->writing));
+     pc5_defer_finish(b, 0);
+ }
+@@ -946,6 +971,13 @@
+         if (!pc5_banks[i].active || !pc5_banks[i].writing) continue;
+         if (first == PC5_STAGE_BANKS || pc5_defer_stamp[i] < pc5_defer_stamp[first]) first = i;
+     }
++#ifdef PC5_CPU_LOANS
++    for (unsigned i = 0; i < PC5_NORMAL_BANKS; ++i) {
++        const struct pc5_stage_bank *b = pc5_banks + i;
++        if (b->role != PC5_BANK_CPU || !b->active || !b->writing) continue;
++        if (first == PC5_STAGE_BANKS || pc5_defer_stamp[i] < pc5_defer_stamp[first]) first = i;
++    }
++#endif
+     return first < PC5_STAGE_BANKS ? &pc5_banks[first] : NULL;
+ }
+ 
+@@ -961,6 +993,33 @@
+         }
+         if (!free_bank && !b->writing && !b->failed && !b->mask) free_bank = b;
+     }
++#ifdef PC5_CPU_LOANS
++    /* VM-only. Never inspect in-progress AIO state while another
++     * submitter holds the pulse gate outside virtual_mutex. Continue
++     * an existing prefix first, even after a dedicated bank returned. */
++    if (pc5_allow_loans) {
++        unsigned loans = 0, spare = PC5_STAGE_BANKS, lend = PC5_STAGE_BANKS;
++        for (unsigned i = 0; i < PC5_NORMAL_BANKS; ++i) {
++            struct pc5_stage_bank *b = pc5_banks + i;
++            if (b->role == PC5_BANK_CPU) {
++                ++loans;
++                if (pc5_defer_room(b)) {
++                    pc5_defer_capture = b;
++                    return;
++                }
++                continue;
++            }
++            if (i == pc5_stage || b->role || b->active || b->failed ||
++                b->writing || b->mask || b->reserve_end) continue;
++            if (spare == PC5_STAGE_BANKS) spare = i;
++            else if (lend == PC5_STAGE_BANKS) lend = i;
++        }
++        if (!free_bank && loans < PC5_CPU_LIMIT && lend < PC5_NORMAL_BANKS) {
++            free_bank = pc5_banks + lend;
++            PRIVATE_TICK(pc5_defer_stats.loans);
++        }
++    }
++#endif
+     if (!free_bank) {
+         /* The pulse can be delayed indefinitely by a saturated VM.
+          * Flush one complete prefix, never wait on a pending native ID.
+@@ -989,6 +1048,9 @@
+     }
+     pc5_defer_capture = free_bank;
+     pc5_defer_stamp[free_bank - pc5_banks] = pc5_io_stamp();
++#ifdef PC5_CPU_LOANS
++    free_bank->role = PC5_BANK_CPU;
++#endif
+     free_bank->active = 1;
+ }
+ 
+@@ -1021,7 +1083,23 @@
+      * Leave the remaining requests available for independent GPU work. */
+     for (unsigned n = PC5_NORMAL_BANKS; n < PC5_STAGE_BANKS; ++n) {
+         struct pc5_stage_bank *other = &pc5_banks[n];
+-        if (other != b && (other->failed || (other->writing && !other->active))) return 0;
++        if (other != b && (other->failed || (other->writing && !other->active))) {
++#ifdef PC5_CPU_LOANS
++            /* Never hand off both dedicated CPU banks. An independent
++             * loan may still be posted while one of them is busy. */
++            if (b >= pc5_banks + PC5_NORMAL_BANKS) {
++                b = NULL;
++                for (unsigned i = 0; i < PC5_NORMAL_BANKS; ++i) {
++                    struct pc5_stage_bank *loan = pc5_banks + i;
++                    if (loan->role != PC5_BANK_CPU || !loan->active || !loan->writing) continue;
++                    if (!b || pc5_defer_stamp[i] < pc5_defer_stamp[b - pc5_banks]) b = loan;
++                }
++                if (!b) return 0;
++            }
++#else
++            return 0;
++#endif
++        }
+     }
+     unsigned bank = b - pc5_banks, count = __builtin_popcountll(b->writing);
+     int saved = errno;
+@@ -1045,6 +1123,9 @@
+         if (queued) {
+             ++pc5_aio.submitted;
+             PRIVATE_TICK(pc5_defer_stats.submitted);
++#ifdef PC5_CPU_LOANS
++            if (bank < PC5_NORMAL_BANKS) PRIVATE_TICK(pc5_defer_stats.loan_posts);
++#endif
+             PC5_DEFER_ADD(posted, count);
+         } else pc5_defer_finish(b, 1);
+         pc5_defer_refresh();
+@@ -1591,9 +1672,17 @@
+     if (job && spare < PC5_STAGE_BANKS) {
+         /* While submitting, the existing synchronous ownership protocol
+          * protects the buffer and pins every slot, even after a discard. */
++#ifdef PC5_CPU_LOANS
++        /* Another thread may fault and need a CPU bank during submit.
++         * The chosen next capture must not join that free list. */
++        pc5_banks[spare].role = PC5_BANK_HANDOFF;
++#endif
+         unlock();
+         int queued = pc5_aio_post(job, pc5_stage, fd, (off_t)base * PC5_CODEC_BYTES, bytes);
+         lock();
++#ifdef PC5_CPU_LOANS
++        pc5_banks[spare].role = PC5_BANK_FREE;
++#endif
+ #ifdef PC5_DEFERRED_WRITE
+         pc5_defer_refresh();
+ #endif
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -372,7 +372,7 @@
+ 
+ static void pc5_disk_unreserve_all(struct pc5_disk_list *list)
+ {
+-    for (unsigned i = PC5_NORMAL_BANKS; i < PC5_STAGE_BANKS; ++i)
++    for (unsigned i = 0; i < PC5_STAGE_BANKS; ++i)
+         pc5_disk_unreserve(list, &pc5_banks[i]);
+ }
+ 
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -123,6 +123,9 @@
+ {
+     for (unsigned i = 0; i < PC5_NORMAL_BANKS; ++i) {
+         const struct pc5_stage_bank *bank = &pc5_banks[i];
++#ifdef PC5_CPU_LOANS
++        if (bank->role != PC5_BANK_FREE || bank->reserve_end) continue;
++#endif
+         if (i != pc5_stage && !bank->writing && !bank->mask && !bank->failed && !bank->active)
+             return i;
+     }
+@@ -449,6 +452,9 @@
+         ++a->retired;
+     }
+     bank->writing = 0;
++#ifdef PC5_CPU_LOANS
++    bank->role = PC5_BANK_FREE;
++#endif
+     if (done > 0) {
+         ++a->completed;
+         a->bytes += job->request.nbyte;
+@@ -654,6 +660,9 @@
+     pc5_queue_trim();
+ #endif
+     pc5_defer_ready = !!pc5_aio.enabled;
++#ifdef PC5_CPU_LOANS
++    pc5_allow_loans = pc5_defer_ready && pc5_pairs.verified == PC5_AIO_DEPTH;
++#endif
+     if (!pc5_defer_ready) pc5_disk_unreserve_all(&pc5_store.disk);
+ }
+ #endif

@@ -728,6 +728,305 @@ static void ambiguous_backlog(void)
 }
 #endif
 
+#if defined(PC5_TEST_CPU_LOANS) && defined(PC5_TEST_AIO_WAIT)
+/* A borrowed bank is counted by its live records, never by a private
+ * implementation bit. This also catches capture into pc5_batch by
+ * mistake or publication to the same file position by two writers. */
+static struct pc5_stage_bank *cpu_owner(unsigned page)
+{
+    uint32_t *id = pc5_store_find(address[page]);
+    assert(id && *id && pc5_record(*id)->length == LEN);
+    unsigned slot = pc5_record(*id)->first - 1;
+    struct pc5_stage_bank *b = pc5_find_flight(slot);
+    assert(b && b != &pc5_batch && b->writing && !b->failed && b->role == PC5_BANK_CPU);
+    assert(!pc5_disk_is_free(&pc5_store.disk, slot) && !pc5_defer_reserved(slot));
+    return b;
+}
+
+static void cpu_pages(unsigned first, unsigned pages)
+{
+    assert(!(pages % 8) && first + pages <= N);
+    for (unsigned i = first; i < first + pages; i += 8) cpu(i);
+}
+
+static void check_cpu_storage(unsigned expected, unsigned pins)
+{
+    unsigned staged_pages, pinned, held = 0;
+    pc5_stage_counts(&staged_pages, &pinned);
+    assert(staged_pages == expected && pinned == pins);
+    assert(pc5_store.disk.used == pc5_store_active() + pinned);
+    for (unsigned i = 0; i < PC5_STAGE_BANKS; ++i) {
+        const struct pc5_stage_bank *b = pc5_banks + i;
+        assert(b->reserve_first <= b->reserve_end);
+        for (unsigned slot = b->reserve_first; slot < b->reserve_end; ++slot) {
+            assert(!pc5_disk_is_free(&pc5_store.disk, slot) && pc5_defer_reserved(slot) && pc5_slot_busy(slot));
+            ++held;
+        }
+    }
+    assert(pc5_store.disk.reserved == held);
+}
+
+static void pump_cpu(void)
+{
+    unsigned pending = pc5_aio.pending;
+    uint64_t submits = pc5_aio.submitted;
+    errno = EDOM;
+    assert(__wine_ps5_deferred_pump(leave_vm, enter_vm) && !unlocked && errno == EDOM);
+    assert(pc5_aio.pending == pending + 1 && pc5_aio.submitted == submits + 1);
+    unsigned normal = 0, borrowed = 0;
+    for (unsigned i = 0; i < WIDTH; ++i) {
+        const struct pc5_aio_job *j = pc5_aio.jobs + i;
+        if (!j->pending) continue;
+        if (j->bank >= PC5_NORMAL_BANKS) ++normal;
+        else ++borrowed;
+        assert(j->bank != pc5_stage && !pc5_banks[j->bank].active);
+    }
+    assert(normal <= 1 && borrowed <= 4);
+}
+
+static void cpu_loan_window(void)
+{
+    begin_queue();
+    unsigned before = write_calls;
+    uint64_t flushes = pc5_defer_stats.flushes;
+    uint64_t loans = pc5_defer_stats.loans, posts = pc5_defer_stats.loan_posts;
+    cpu_pages(4, 384);
+    fprintf(stderr, "CPU loans: 384 captures, %u locked writes, %llu forced flushes\n",
+            write_calls - before, (unsigned long long)(pc5_defer_stats.flushes - flushes));
+    assert(write_calls == before && pc5_defer_stats.flushes == flushes);
+    assert(pc5_defer_stats.loans == loans + 4 && pc5_defer_stats.loan_posts == posts);
+    unsigned used = 0;
+    for (unsigned k = 0; k < 6; ++k) {
+        struct pc5_stage_bank *b = cpu_owner(4 + 64 * k);
+        unsigned bank = b - pc5_banks;
+        assert(b->active && b->writing == UINT64_MAX && b->mask == UINT64_MAX);
+        assert((bank >= PC5_NORMAL_BANKS) == (k < 2));
+        assert(!(used & (1u << bank)));
+        used |= 1u << bank;
+        for (unsigned j = 1; j < 64; ++j) assert(cpu_owner(4 + 64 * k + j) == b);
+    }
+    assert(pc5_spare_bank() < PC5_NORMAL_BANKS && !pc5_store.disk.reserved);
+    check_cpu_storage(384, 0);
+    for (unsigned i = 0; i < 5; ++i) pump_cpu();
+    assert(pc5_defer_stats.loan_posts == posts + 4);
+    assert(live == 31 && pc5_aio.pending == 5 && !__wine_ps5_deferred_pump(leave_vm, enter_vm));
+    assert(pc5_aio.jobs[0].bank >= PC5_NORMAL_BANKS && pc5_aio.jobs[1].bank < PC5_NORMAL_BANKS);
+    /* A sixth concurrent attempt cannot consume the only dedicated CPU
+     * bank. Appending a new run cannot create a fifth borrowed bank. */
+    cpu_pages(388, 8);
+    assert(write_calls == before + 1 && last_write == 64 * LEN);
+    assert(pc5_defer_stats.flushes == flushes + 1 && cpu_owner(388) >= pc5_banks + PC5_NORMAL_BANKS);
+    assert(!__wine_ps5_deferred_pump(leave_vm, enter_vm) && !wait_calls);
+    struct pc5_stage_bank *pinned = pc5_banks + pc5_aio.jobs[1].bank;
+    unsigned first = 132;
+    while (first < 388 && cpu_owner(first) != pinned) first += 64;
+    assert(first < 388);
+    deny_read = 1;
+    load_rw(first);
+    assert(!__wine_ps5_drop_rw((void *)address[first + 1]));
+    closed[first + 1] = 0;
+    deny_read = 0;
+    check_cpu_storage(326, 2);
+    assert(pinned->writing == UINT64_MAX && pinned->mask == (UINT64_MAX & ~UINT64_C(3)));
+    reap(0x15);
+    assert(!pc5_disk_is_free(&pc5_store.disk, pinned->base));
+    assert(!pc5_disk_is_free(&pc5_store.disk, pinned->base + 1));
+    assert(pc5_slot_busy(pinned->base) && pc5_slot_busy(pinned->base + 1));
+    ready = 0;
+    pump_cpu();
+    reap(ALL);
+    assert(!pinned->writing && !pinned->mask && pc5_aio.retired == 2);
+    assert(pc5_defer_stats.loans == loans + 4 && pc5_defer_stats.loan_posts == posts + 4);
+    for (unsigned i = 0; i < PC5_STAGE_BANKS; ++i) assert(pc5_banks[i].role == PC5_BANK_FREE);
+    assert(!pc5_slot_busy(pinned->base) && !pc5_slot_busy(pinned->base + 1));
+    assert(pc5_aio.completed == 6 && pc5_aio.bytes == 328 * LEN);
+    finish_queue();
+}
+
+static void cpu_loan_empty(void)
+{
+    begin_queue();
+    cpu_pages(4, 136);
+    struct pc5_stage_bank *b = cpu_owner(132);
+    assert(b < pc5_banks + PC5_NORMAL_BANKS && b->active && b->mask == 255);
+    assert(b->reserve_end - b->reserve_first == 56);
+    unsigned old = b->base;
+    check_cpu_storage(136, 0);
+    deny_read = 1;
+    for (unsigned i = 132; i < 140; ++i) load_rw(i);
+    deny_read = 0;
+    check_cpu_storage(128, 0);
+    assert(!b->writing && !b->mask && !b->active && !b->reserve_end && !pc5_store.disk.reserved);
+    assert(b->role == PC5_BANK_FREE);
+    for (unsigned i = 0; i < 64; ++i) assert(pc5_disk_is_free(&pc5_store.disk, old + i));
+    cpu_pages(140, 8);
+    assert(cpu_owner(140) < pc5_banks + PC5_NORMAL_BANKS);
+    assert(pc5_store.disk.reserved == 56);
+    pump_cpu();
+    pump_cpu();
+    assert(!pc5_store.disk.reserved && !__wine_ps5_deferred_pump(leave_vm, enter_vm));
+    reap(ALL);
+    pump_cpu();
+    reap(ALL);
+    finish_queue();
+}
+
+static void cpu_loan_reuse(void)
+{
+    begin_queue();
+    unsigned before = write_calls;
+    uint64_t loans = pc5_defer_stats.loans, posts = pc5_defer_stats.loan_posts;
+    cpu_pages(4, 192);
+    pump_cpu();
+    pump_cpu();
+    struct pc5_stage_bank *loan = cpu_owner(132);
+    assert(pc5_aio.jobs[1].bank == (unsigned)(loan - pc5_banks));
+    reap(2);
+    assert(loan->role == PC5_BANK_FREE && !loan->writing && !loan->mask && !loan->active);
+    /* The oldest dedicated job is still writing. The returned ordinary
+     * bank can now capture another prefix and take the recycled ID. */
+    ready = 0;
+    cpu_pages(196, 8);
+    assert(cpu_owner(196) == loan && loan->writing == 255 && loan->active);
+    pump_cpu();
+    assert(in_flight[1]->buf == loan->pages[0] && in_flight[1]->nbyte == 8 * LEN);
+    assert(pc5_defer_stats.loans == loans + 2 && pc5_defer_stats.loan_posts == posts + 2);
+    assert(write_calls == before && !pc5_store.disk.reserved);
+    reap(ALL);
+    ready = 0;
+    pump_cpu();
+    reap(ALL);
+    assert(pc5_aio.completed == 4 && pc5_aio.bytes == 200 * LEN);
+    finish_queue();
+}
+
+static void cpu_loan_spare(void)
+{
+    fill_queue();
+    unsigned before = write_calls;
+    unsigned stage = pc5_stage;
+    cpu_pages(36, 192);
+    assert(!wait_calls && write_calls == before && pc5_stage == stage);
+    assert(cpu_owner(164) < pc5_banks + PC5_NORMAL_BANKS);
+    unsigned spare = pc5_spare_bank();
+    assert(spare < PC5_NORMAL_BANKS && spare != pc5_stage);
+    cpu_pages(228, 8);
+    assert(pc5_spare_bank() == spare && pc5_stage == stage);
+    assert(write_calls == before + 1 && last_write == 64 * LEN && live == ALL);
+    /* The last spare is for the GPU's next capture, not a CPU lease. */
+    post_gpu(28, 3);
+    assert(pc5_stage == spare && pc5_pairs.queued == 1 && !wait_calls && write_calls == before + 1);
+    reap(ALL);
+    ready = 0;
+    assert(__wine_ps5_deferred_pump(leave_vm, enter_vm) && !pc5_pairs.queued);
+    reap(ALL);
+    for (unsigned i = 0; i < 3; ++i) {
+        ready = 0;
+        pump_cpu();
+        reap(ALL);
+    }
+    assert(pc5_aio.completed == 12);
+    finish_queue();
+}
+
+static void cpu_loan_refusal(void)
+{
+    begin_queue();
+    cpu_pages(4, 200);
+    pump_cpu();
+    struct pc5_stage_bank *failed = cpu_owner(132);
+    assert(failed < pc5_banks + PC5_NORMAL_BANKS);
+    unsigned before = write_calls;
+    refuse = 1;
+    assert(!__wine_ps5_deferred_pump(leave_vm, enter_vm) && !unlocked);
+    refuse = 0;
+    assert(pc5_aio.disabled && !pc5_defer_ready && !pc5_store.disk.reserved);
+    assert(failed->failed && failed->mask == UINT64_MAX && !failed->writing);
+    assert(failed->role == PC5_BANK_FREE && pc5_spare_bank() != (unsigned)(failed - pc5_banks));
+    assert(!pc5_banks[pc5_stage].failed && write_calls == before);
+    deny_read = 1;
+    for (unsigned i = 132; i < 204; ++i) load_rw(i);
+    deny_read = 0;
+    assert(!failed->mask && !failed->failed && !failed->active);
+    reap(ALL);
+    finish_queue();
+}
+
+static unsigned gpu_stage, gpu_spare;
+
+static void exchange_inside_gpu_unlock(void)
+{
+    leave_vm();
+    assert(pc5_stage == gpu_stage && pc5_batch.mask == 7 && pc5_batch.writing == 7);
+    assert(pc5_banks[gpu_spare].role == PC5_BANK_HANDOFF && pc5_spare_bank() != gpu_spare);
+    assert(pc5_aio.pending == 1 && pc5_aio.jobs[0].bank >= PC5_NORMAL_BANKS);
+    /* GPU submission selected its next capture bank while holding VM.
+     * A competing fault may consume other banks during the native call,
+     * but neither the GPU source nor its selected destination. */
+    cpu_pages(140, 256);
+    for (unsigned k = 0; k < 4; ++k) {
+        unsigned bank = cpu_owner(140 + k * 64) - pc5_banks;
+        assert(bank < PC5_NORMAL_BANKS && bank != gpu_spare && bank != gpu_stage);
+    }
+    assert(!pc5_banks[gpu_spare].mask && !pc5_banks[gpu_spare].writing);
+    assert(pc5_stage == gpu_stage && pc5_batch.mask == 7 && pc5_batch.writing == 7);
+}
+
+static void cpu_loan_gpu_unlock(void)
+{
+    begin_queue();
+    unsigned before = write_calls;
+    cpu_pages(4, 128);
+    pump_cpu();
+    __wine_ps5_batch_begin();
+    for (unsigned i = 132; i < 135; ++i) save_rw(i);
+    gpu_stage = pc5_stage;
+    gpu_spare = pc5_spare_bank();
+    assert(gpu_spare < PC5_NORMAL_BANKS && gpu_spare != gpu_stage);
+    assert(!__wine_ps5_batch_gpu(exchange_inside_gpu_unlock, enter_vm));
+    assert(!unlocked && pc5_stage == gpu_spare && pc5_aio.pending == 2);
+    assert(pc5_batch.role == PC5_BANK_FREE);
+    assert(pc5_aio.jobs[1].bank == gpu_stage && !pc5_batch.active && !pc5_batch.mask && !pc5_batch.writing);
+    post_gpu(396, 3);
+    assert(pc5_aio.jobs[2].bank == gpu_spare && pc5_aio.pending == 3 && write_calls == before);
+    check_cpu_storage(390, 0);
+    reap(ALL);
+    for (unsigned i = 0; i < 5; ++i) {
+        ready = 0;
+        pump_cpu();
+        reap(ALL);
+    }
+    assert(pc5_aio.completed == 8 && pc5_aio.bytes == 390 * LEN);
+    finish_queue();
+}
+
+static void cpu_loan_shutdown(void)
+{
+    begin_queue();
+    cpu_pages(4, 200);
+    assert(pc5_store.disk.reserved == 56);
+    pump_cpu();
+    pump_cpu();
+    assert(live == 3 && pc5_store.disk.reserved == 56);
+    check_cpu_storage(200, 0);
+    unsigned before = write_calls;
+    assert(__wine_ps5_swap_stop() && !pc5_defer_ready && !pc5_store.disk.reserved);
+    assert(!__wine_ps5_deferred_pump(leave_vm, enter_vm));
+    deny_read = 1;
+    for (unsigned i = 4; i < 204; ++i) load_rw(i);
+    deny_read = 0;
+    load_rw(3);
+    check_cpu_storage(0, 128);
+    assert(pc5_swap_fd >= 0 && write_calls == before);
+    ready = 2;
+    assert(__wine_ps5_swap_stop() && pc5_aio.retired == 64 && pc5_swap_fd >= 0);
+    ready = ALL;
+    assert(!__wine_ps5_swap_stop() && pc5_aio.retired == 128 && pc5_swap_fd == -1);
+    assert(!wait_calls && write_calls == before);
+    finish_queue();
+}
+#endif
+
 static void drain_queue(void)
 {
     fill_queue();
@@ -755,6 +1054,9 @@ int main(void)
     for (unsigned i = 0; i < N; ++i) {
         address[i] = UINT64_C(0x230000000) + i * LEN;
         for (unsigned j = 0; j < LEN; ++j) source[i][j] = (unsigned char)(j * 29 + i);
+#if defined(PC5_TEST_CPU_LOANS) && defined(PC5_TEST_AIO_WAIT)
+        source[i][LEN - 3] ^= (unsigned char)(i >> 8);
+#endif
     }
     alarm(30);
     for (unsigned mode = 1; mode <= 4; ++mode) failed_probe(mode);
@@ -776,6 +1078,16 @@ int main(void)
     commit_queue();
     ambiguous_backlog();
     puts("Wide AIO: queued banks, bounded wait, late completion, FIFO drain, dropped and ambiguous requests passed");
+#ifdef PC5_TEST_CPU_LOANS
+    cpu_loan_window();
+    cpu_loan_empty();
+    cpu_loan_reuse();
+    cpu_loan_spare();
+    cpu_loan_refusal();
+    cpu_loan_gpu_unlock();
+    cpu_loan_shutdown();
+    puts("CPU loans: six banks, five native requests, last spare, pinning, unreserve and shutdown passed");
+#endif
 #endif
     drain_queue();
     alarm(0);
