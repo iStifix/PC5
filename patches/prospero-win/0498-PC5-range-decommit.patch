@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 08:36:00 +0700
+Subject: [PATCH] PC5: use the direct-memory run gap for adjacent decommits
+
+Repeated unbacked replacements can erase the first run thousands of
+times under both the VM and run locks. Preserve the logical gap across
+unmap and region removal. Keep dense storage for transactions that need
+the unused tail for pending mappings. Retain native release order and
+the existing checks for splitting one owner into two.
+---
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -19,9 +19,9 @@
+ 
+ static uintptr_t end_of(const PwWineDmemRun *run) { return run->address + run->bytes; }
+ 
+-/* General replace/protect transactions keep the tail for pending
++/* Backing and protection transactions keep the tail for pending
+  * mappings and rollback. They always enter with a dense live prefix.
+- * Faults, spills and read-only probes use lock_runs directly. */
++ * Faults, spills, decommits and read-only probes use lock_runs directly. */
+ static void lock(PwWineDmem *d)
+ {
+     lock_runs(d);
+@@ -148,15 +148,42 @@
+     --d->run_count;
+ }
+ 
++/* Erase logical [first,last) after releasing the physical owners. Fold
++ * the range into the existing gap with at most one move. For a stream
++ * of adjacent decommits there are no live entries between the gaps.
++ * A large one-shot cut can instead pack a short tail immediately. */
++static void erase_released(PwWineDmem *d, uint32_t first, uint32_t last, int sliding)
++{
++    PwWineDmemRun *r = d->runs;
++    const uint32_t n = last - first, tail = d->run_count - last;
++    const uint32_t gap = d->gap_slots, at = d->gap_index;
++
++    if (n == d->run_count) {
++        d->gap_index = d->gap_slots = 0;
++    } else if (!gap && (!sliding || d->run_count < GAP_MIN_RUNS || tail < GAP_MIN_TAIL || tail <= n)) {
++        if (tail) memmove(r + first, r + last, tail * sizeof(*r));
++    } else if (gap && first >= at && tail < first - at) {
++        /* Leave an earlier cursor alone when the tail is nearer. */
++        if (tail) memmove(r + first + gap, r + last + gap, tail * sizeof(*r));
++    } else {
++        if (gap && last < at) memmove(r + last + gap, r + last, (at - last) * sizeof(*r));
++        if (gap && first > at) memmove(r + at, r + at + gap, (first - at) * sizeof(*r));
++        d->gap_index = first;
++        d->gap_slots = gap + n;
++    }
++    d->run_count -= n;
++}
++
+ /* Drop the runs' share of [low, high), whose mappings are already gone, and
+  * release its direct memory. A run cut in the middle becomes two, so the
+  * caller keeps one entry free. */
+-static void forget(PwWineDmem *d, uintptr_t low, uintptr_t high, uint32_t i)
++static void forget(PwWineDmem *d, uintptr_t low, uintptr_t high, uint32_t i, int sliding)
+ {
+     uint32_t kept = i;
+ 
+-    for (; i < d->run_count && d->runs[i].address < high; i++) {
+-        PwWineDmemRun run = d->runs[i];
++    for (; i < d->run_count; i++) {
++        PwWineDmemRun run = *run_at(d, i);
++        if (run.address >= high) break;
+         uintptr_t from = run.address > low ? run.address : low;
+         uintptr_t to = end_of(&run) < high ? end_of(&run) : high;
+         int keep_left = from > run.address, keep_right = to < end_of(&run);
+@@ -169,24 +196,20 @@
+             note_backed(d, from, to - from, -1);
+         }
+         /* Only the first run can extend below low. */
+-        if (keep_left) d->runs[kept++].bytes = from - run.address;
++        if (keep_left) run_at(d, kept++)->bytes = from - run.address;
+         if (keep_right) {
+             PwWineDmemRun right = { to, end_of(&run) - to, run.offset };
+             if (run.offset != PW_WINE_DMEM_CALLER) right.offset += (int64_t)(to - run.address);
+             if (keep_left) {
+                 /* The whole range fell inside one run. */
+-                insert_at(d, kept, right);
++                if (sliding) fault_insert(d, kept, right);
++                else insert_at(d, kept, right);
+                 return;
+             }
+-            d->runs[kept++] = right;
+-        }
+-    }
+-    /* Shift the untouched tail once under the lock, even for a range
+-     * backed by thousands of separate allocations. */
+-    if (kept != i) {
+-        memmove(&d->runs[kept], &d->runs[i], (d->run_count - i) * sizeof(d->runs[0]));
+-        d->run_count -= i - kept;
+-    }
++            *run_at(d, kept++) = right;
++        }
++    }
++    if (kept != i) erase_released(d, kept, i, sliding);
+ }
+ 
+ /* Record a run whose range no run touches, joining the runs on either side
+@@ -477,14 +500,14 @@
+     uintptr_t end = address + bytes < address ? UINTPTR_MAX : address + bytes;
+     unsigned kept = 0, dropped = 0;
+ 
+-    lock(d);
++    lock_runs(d);
+     for (unsigned i = 0; i < d->regions; i++) {
+-        uint32_t run = first_after(d, d->region_low[i]);
+-
+-        if (d->region_low[i] >= address && d->region_high[i] <= end &&
+-            (run == d->run_count || d->runs[run].address >= d->region_high[i])) {
+-            dropped++;
+-            continue;
++        if (d->region_low[i] >= address && d->region_high[i] <= end) {
++            uint32_t run = first_after(d, d->region_low[i]);
++            if (run == d->run_count || run_at(d, run)->address >= d->region_high[i]) {
++                dropped++;
++                continue;
++            }
+         }
+         d->region_low[kept] = d->region_low[i];
+         d->region_high[kept++] = d->region_high[i];
+@@ -535,7 +558,8 @@
+ {
+     if (!valid(d, address, bytes)) return -1;
+     uint32_t i = first_after(d, address);
+-    int split = i < d->run_count && d->runs[i].address < address && end_of(&d->runs[i]) > address + bytes;
++    const PwWineDmemRun *r = i < d->run_count ? run_at(d, i) : NULL;
++    int split = r && r->address < address && end_of(r) > address + bytes;
+     if ((uint32_t)split + (protection != 0) > d->run_capacity - d->run_count) {
+         d->stats.table_full++;
+         return -1;
+@@ -550,14 +574,16 @@
+     int status;
+ 
+     protection &= 7;
+-    lock(d);
++    /* An unbacked replacement never stages allocations in the table tail. */
++    if (protection) lock(d);
++    else lock_runs(d);
+     if (prepare_replace(d, address, bytes, protection, &index)) {
+         d->stats.failures++;
+         unlock(d);
+         return -1;
+     }
+     if (!protection && bytes > (16ULL << 30) &&
+-        (index >= d->run_count || d->runs[index].address >= address + bytes)) {
++        (index >= d->run_count || run_at(d, index)->address >= address + bytes)) {
+         unlock(d);
+         return 0;
+     }
+@@ -566,7 +592,7 @@
+         unlock(d);
+         return -1;
+     }
+-    forget(d, address, address + bytes, index);
++    forget(d, address, address + bytes, index, !protection);
+     /* If the reservation is refused the range is merely free, and a fixed
+      * map still takes it. */
+     if (d->ops.reserve(d->ops.context, address, bytes)) d->stats.failures++;
+@@ -584,7 +610,7 @@
+         unlock(d);
+         return -1;
+     }
+-    forget(d, address, address + bytes, index);
++    forget(d, address, address + bytes, index, 0);
+     add_run(d, (PwWineDmemRun){ address, bytes, PW_WINE_DMEM_CALLER });
+     unlock(d);
+     return 0;

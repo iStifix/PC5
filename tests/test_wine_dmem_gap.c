@@ -28,23 +28,23 @@ static int64_t pa(unsigned page) { return (int64_t)(page + 3) * 5 * PAGE; }
 static int noop(void *ctx, uintptr_t address, size_t bytes)
 {
     (void)ctx;
-    assert(d.lock && !d.gap_slots && address && bytes);
+    assert(d.lock && address && bytes);
     return 0;
 }
 static int map(void *ctx, uintptr_t address, size_t bytes, int64_t offset)
 {
-    assert(offset >= 0);
+    assert(!d.gap_slots && offset >= 0);
     return noop(ctx, address, bytes);
 }
 static int protect(void *ctx, uintptr_t address, size_t bytes, unsigned prot)
 {
-    assert(prot == 3);
+    assert(!d.gap_slots && prot == 3);
     return noop(ctx, address, bytes);
 }
 static int release(void *ctx, int64_t offset, size_t bytes)
 {
     (void)ctx;
-    assert(d.lock && !d.gap_slots && offset >= 0 && bytes);
+    assert(d.lock && offset >= 0 && bytes);
     return 0;
 }
 static int allocate(void *ctx, size_t bytes, int64_t *offset)
@@ -157,7 +157,7 @@ static void joins_and_transaction(void)
     assert(put(3, 1, PW_WINE_DMEM_CALLER) == 1 && put(1, 1, PW_WINE_DMEM_CALLER) == 1);
     assert(put(2, 1, PW_WINE_DMEM_CALLER) == 1 && d.run_count == N + 1);
     assert(put(2, 1, pa(2)) == -4 && !pw_wine_dmem_backed(&d, va(1), 3 * PAGE));
-    assert(!pw_wine_dmem_replace(&d, va(1), 3 * PAGE, 0) && !d.gap_slots);
+    assert(!pw_wine_dmem_replace(&d, va(1), 3 * PAGE, 0));
     check_base(N);
     /* Exercise both sides of a pending transaction. The second allocation
      * fails after the first was staged in the physical table tail. */
@@ -229,6 +229,168 @@ static void random_order(void)
     assert(!pw_wine_dmem_replace(&d, va(0), SPAN * PAGE, 0));
     check_base(N);
 }
+/* Unmap, physical release and reservation must be performed in order,
+ * even while the cursor is live. Failed unmap leaves every owner intact. */
+static struct {
+    unsigned unmaps, releases, reserves;
+    int fail_unmap, fail_release, fail_reserve;
+    int64_t offset;
+    size_t bytes;
+} events;
+
+static int unmap_test(void *ctx, uintptr_t address, size_t bytes)
+{
+    noop(ctx, address, bytes);
+    ++events.unmaps;
+    return events.fail_unmap;
+}
+
+static int reserve_test(void *ctx, uintptr_t address, size_t bytes)
+{
+    noop(ctx, address, bytes);
+    assert(events.unmaps > events.reserves);
+    ++events.reserves;
+    return events.fail_reserve;
+}
+
+static int release_test(void *ctx, int64_t offset, size_t bytes)
+{
+    release(ctx, offset, bytes);
+    assert(events.unmaps > events.reserves);
+    ++events.releases;
+    events.offset = offset;
+    events.bytes = bytes;
+    return events.fail_release;
+}
+
+static void watch_callbacks(void)
+{
+    memset(&events, 0, sizeof(events));
+    d.ops.unmap = unmap_test;
+    d.ops.reserve = reserve_test;
+    d.ops.release = release_test;
+}
+
+static void decommit_stream(unsigned reverse)
+{
+    enum { COUNT = 32768 };
+    init(COUNT, COUNT);
+    watch_callbacks();
+    uint64_t dense = 0;
+    for (unsigned i = 0; i < COUNT; ++i) {
+        unsigned p = 4 * BURST + 2 * (reverse ? COUNT - i - 1 : i);
+        if (!reverse) dense += (uint64_t)(COUNT - i - 1) * sizeof(table[0]);
+        assert(!pw_wine_dmem_replace(&d, va(p), PAGE, 0));
+        assert(!pw_wine_dmem_remove_regions(&d, va(p), PAGE));
+        assert(events.unmaps == i + 1 && events.releases == i + 1 && events.reserves == i + 1);
+        assert(events.offset == pa(p) && events.bytes == PAGE);
+        assert(d.run_count == COUNT - i - 1 && d.stats.backed_bytes == (uint64_t)d.run_count * PAGE);
+    }
+    assert(!d.gap_slots && !d.stats.low_backed_bytes && d.stats.releases == COUNT);
+    assert(pw_wine_dmem_remove_regions(&d, d.region_low[0], d.region_high[0] - d.region_low[0]) == 1);
+    printf("DMEM %u %s decommits, dense bytes=%" PRIu64 " moved bytes=%" PRIu64 "\n",
+           COUNT, reverse ? "descending" : "ascending", dense, moved);
+    assert(!moved);
+}
+
+static void decommit_edges(void)
+{
+    init(N + 2, N);
+    assert(!put(0, 6, pa(0)));
+    watch_callbacks();
+    assert(d.gap_slots == 1);
+    assert(pw_wine_dmem_replace(&d, va(0) + 1, PAGE, 0) == -1);
+    assert(pw_wine_dmem_replace(&d, va(1), PAGE - 1, 0) == -1);
+    assert(pw_wine_dmem_replace(&d, va(1), 0, 0) == -1);
+    assert(pw_wine_dmem_replace(&d, UINTPTR_MAX - PAGE + 1, PAGE, 0) == -1);
+    assert(!events.unmaps && !events.releases && !events.reserves);
+    events.fail_unmap = 1;
+    assert(pw_wine_dmem_replace(&d, va(2), 2 * PAGE, 0) == -1);
+    assert(events.unmaps == 1 && !events.releases && !events.reserves && d.gap_slots == 1);
+    assert(pw_wine_dmem_backed(&d, va(0), 6 * PAGE) == 6 * PAGE);
+    watch_callbacks();
+    events.fail_release = events.fail_reserve = 1;
+    uint64_t failures = d.stats.failures;
+    assert(!pw_wine_dmem_replace(&d, va(2), 2 * PAGE, 0));
+    assert(events.offset == pa(0) + 2 * PAGE && events.bytes == 2 * PAGE);
+    assert(events.unmaps == 1 && events.releases == 1 && events.reserves == 1);
+    assert(!d.stats.releases && d.stats.failures == failures + 2);
+    assert(d.run_count == N + 2 && !d.gap_slots && run_at(&d, 0)->bytes == 2 * PAGE);
+    assert(run_at(&d, 1)->address == va(4) && run_at(&d, 1)->offset == pa(0) + 4 * PAGE);
+    assert(pw_wine_dmem_replace(&d, va(0), 6 * PAGE, 0) == 0);
+    assert(events.releases == 3 && d.gap_slots == 2 && !d.gap_index);
+    check_base(N);
+    /* The gap hides the first actual owner in the region. */
+    assert(!pw_wine_dmem_remove_regions(&d, d.region_low[0], d.region_high[0] - d.region_low[0]));
+    assert(d.gap_slots == 2 && !d.gap_index && d.regions == 1);
+    watch_callbacks();
+    assert(!pw_wine_dmem_replace(&d, va(0), (size_t)17 << 30, 0));
+    assert(events.unmaps == 1 && events.releases == N && events.reserves == 1);
+    assert(!d.run_count && !d.gap_slots);
+    assert(!pw_wine_dmem_replace(&d, va(0), (size_t)17 << 30, 0));
+    assert(events.unmaps == 1 && events.reserves == 1);
+
+    init(N + 1, N);
+    assert(put(0, 4, PW_WINE_DMEM_CALLER) == 1);
+    watch_callbacks();
+    assert(pw_wine_dmem_replace(&d, va(1), 2 * PAGE, 0) == -1);
+    assert(!events.unmaps && d.stats.table_full == 1);
+    assert(!pw_wine_dmem_replace(&d, va(4 * BURST), PAGE, 0));
+    assert(!pw_wine_dmem_replace(&d, va(1), 2 * PAGE, 0));
+    assert(events.releases == 1 && d.run_count == N + 1);
+    assert(run_at(&d, 0)->offset == PW_WINE_DMEM_CALLER && run_at(&d, 0)->bytes == PAGE);
+    assert(run_at(&d, 1)->offset == PW_WINE_DMEM_CALLER && run_at(&d, 1)->address == va(3));
+}
+
+/* Delete an interval on either side of a live gap or across it, then
+ * reinsert exactly the old owners. Keep a tail of independent runs. */
+static void decommit_ranges(void)
+{
+    enum { SPAN = 8000 };
+    init(N + SPAN + 256, N);
+    for (unsigned i = 0; i < SPAN; ++i) assert(!put(i, 1, pa(i)));
+    assert(d.gap_slots);
+    uint32_t seed = 29;
+    for (unsigned i = 0; i < 1024; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        unsigned n = 1 + (seed >> 24);
+        unsigned first = (seed >> 8) % (SPAN - n);
+        assert(!pw_wine_dmem_replace(&d, va(first), n * PAGE, 0));
+        assert(d.run_count == N + SPAN - n);
+        assert(!pw_wine_dmem_backed(&d, va(first), n * PAGE));
+        if (first) assert(run_at(&d, first - 1)->offset == pa(first - 1));
+        assert(run_at(&d, first)->offset == pa(first + n));
+        for (unsigned j = first; j < first + n; ++j) assert(!put(j, 1, pa(j)));
+    }
+    for (unsigned i = 0; i < SPAN; ++i) assert(run_at(&d, i)->offset == pa(i));
+    assert(!pw_wine_dmem_replace(&d, va(0), SPAN * PAGE, 0));
+    check_base(N);
+
+    /* A deletion near the tail uses the nearer free end, not the
+     * distant gap. A subsequent range reaches across the cursor. */
+    unsigned end = 4 * BURST + 2 * N;
+    uint32_t gap = d.gap_slots;
+    assert(gap && !d.gap_index);
+    moved = 0;
+    assert(!pw_wine_dmem_replace(&d, va(end - 10), 6 * PAGE, 0));
+    assert(!d.gap_index && d.gap_slots == gap && d.run_count == N - 3);
+    assert(moved == 2 * sizeof(table[0]));
+    assert(run_at(&d, N - 6)->address == va(end - 12));
+    assert(run_at(&d, N - 5)->address == va(end - 4));
+    assert(run_at(&d, N - 4)->address == va(end - 2));
+    for (unsigned i = end - 10; i < end - 4; i += 2) assert(!put(i, 1, pa(i)));
+    check_base(N);
+    unsigned at = 4 * BURST + 256;
+    assert(!pw_wine_dmem_replace(&d, va(at), PAGE, 0));
+    assert(d.gap_index == 128);
+    moved = 0;
+    assert(!pw_wine_dmem_replace(&d, va(at - 2), 5 * PAGE, 0));
+    assert(!moved && d.gap_index == 127 && d.run_count == N - 3);
+    assert(run_at(&d, 126)->address == va(at - 4) && run_at(&d, 127)->address == va(at + 4));
+    for (unsigned i = at - 2; i <= at + 2; i += 2) assert(!put(i, 1, pa(i)));
+    check_base(N);
+}
+
 int main(void)
 {
     streams(N);
@@ -236,6 +398,10 @@ int main(void)
     joins_and_transaction();
     exact_capacity();
     random_order();
+    decommit_stream(0);
+    decommit_stream(1);
+    decommit_edges();
+    decommit_ranges();
     puts("Wine DMEM run gap, rollback, owner joins, exact capacity, reads and mixed order passed");
     return 0;
 }
