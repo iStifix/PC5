@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 01:32:00 +0700
+Subject: [PATCH] PC5: retain one CPU staging bank across all submitters
+
+A title pulse can submit immediately after a restore and consume the last
+CPU bank. Enforce the same lease check for every submitter. A full CPU
+bank can still drain synchronously in one run during a stalled request.
+An unrelated GPU lease does not prevent asynchronous CPU submissions.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -982,6 +982,15 @@
+         pc5_aio.pending >= PC5_AIO_DEPTH || pc5_swap_fd < 0) return 0;
+     struct pc5_stage_bank *b = pc5_defer_oldest();
+     if (!b) return 0;
++    /* Faults, the title pulse and the GPU can all submit a CPU bank.
++     * Keep one bank under VM ownership while the other is on loan,
++     * including the interval between terminal status and deletion. A
++     * full second bank can still make progress via a single batch flush.
++     * Leave the other AIO request available for independent GPU work. */
++    for (unsigned n = PC5_NORMAL_BANKS; n < PC5_STAGE_BANKS; ++n) {
++        struct pc5_stage_bank *other = &pc5_banks[n];
++        if (other != b && (other->failed || (other->writing && !other->active))) return 0;
++    }
+     unsigned bank = b - pc5_banks, count = __builtin_popcountll(b->writing);
+     int saved = errno;
+     if (count < 8 && pc5_defer_room(b)) {
+@@ -1042,13 +1051,6 @@
+         PRIVATE_TICK(pc5_defer_stats.fault_polls);
+         __wine_ps5_swap_poll();
+         if (!pc5_defer_ready || pc5_aio.pending >= PC5_AIO_DEPTH) goto release;
+-    }
+-    /* Keep one appendable CPU bank. Never submit both and then force a
+-     * synchronous write per subsequent page. Other submissions still
+-     * own all their slots until confirmed completion and deletion. */
+-    for (unsigned n = PC5_NORMAL_BANKS; n < PC5_STAGE_BANKS; ++n) {
+-        struct pc5_stage_bank *other = &pc5_banks[n];
+-        if (other != b && (other->failed || (other->writing && !other->active))) goto release;
+     }
+     if (__atomic_load_n(closing, __ATOMIC_ACQUIRE)) goto release;
+     *pulse_io = 1;

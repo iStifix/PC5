@@ -817,6 +817,56 @@ static void check_restore_pump(void)
     puts("Restore pump: 128 pages, 2 submissions, no sync flush, saturated device and failed submissions passed");
 }
 
+/* A normal title pulse can run between two read faults. A second
+ * submission used to leave no CPU bank available for the next donor,
+ * even when the first I/O had reached terminal status but not deletion. */
+static void cross_pump_banks(unsigned initial, unsigned more, unsigned terminal_only)
+{
+    begin_test();
+    unsigned old = write_calls;
+    uint64_t blocked = pc5_defer_stats.blocked, singles = pc5_defer_stats.singles;
+    uint64_t flushes = pc5_defer_stats.flushes, flushed = pc5_defer_stats.flushed;
+    paused = 3;
+    exchange_pages(4, 64, 2);
+    offer_restore();
+    assert(pc5_aio.pending == 1 && requests[0]->nbyte == 64 * LEN);
+    exchange_pages(68, initial, 1);
+    if (terminal_only) {
+        paused = 0;
+        failed_delete = 2;
+    }
+    assert(__wine_ps5_swap_poll() == 1);
+    int second = pump();
+    exchange_pages(68 + initial, more, 2);
+    unsigned sync = write_calls - old;
+    unsigned full = initial + more > 64;
+    printf("CPU leases: first=64 second=%u extra=%u terminal=%u pending=%u singles=%llu blocked=%llu sync=%u\n",
+           initial, more, terminal_only, pc5_aio.pending,
+           (unsigned long long)(pc5_defer_stats.singles - singles),
+           (unsigned long long)(pc5_defer_stats.blocked - blocked), sync);
+    assert(!second && pc5_aio.pending == 1);
+    assert(pc5_defer_stats.blocked == blocked && pc5_defer_stats.singles == singles);
+    assert(sync == full && pc5_defer_stats.flushes == flushes + full);
+    assert(pc5_defer_stats.flushed == flushed + full * 64);
+    if (full) assert(last_write == 64 * LEN);
+    /* Reads and drops must not return submitted offsets early. */
+    unsigned retired_a = slot_of(6), retired_b = slot_of(7);
+    discard(6);
+    load_rw(7);
+    assert(!pc5_disk_is_free(&pc5_store.disk, retired_a) && !pc5_disk_is_free(&pc5_store.disk, retired_b));
+    paused = failed_delete = 0;
+    assert(!__wine_ps5_swap_poll());
+    assert(pc5_aio.retired == 2);
+    assert(pc5_disk_is_free(&pc5_store.disk, retired_a) && pc5_disk_is_free(&pc5_store.disk, retired_b));
+    /* No extra fault, timeout or new write is needed after retirement. */
+    assert(pc5_aio.completed == 1 && pump() && pc5_aio.pending == 1);
+    assert(requests[0]->nbyte == (initial + more - 64 * full) * LEN);
+    assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 2);
+    assert(pc5_aio.bytes == (64 + initial + more - 64 * full) * LEN);
+    assert(write_calls == old + sync);
+    finish_test();
+}
+
 int main(void)
 {
     char directory[] = "/tmp/pc5-deferred-XXXXXX";
@@ -853,6 +903,9 @@ int main(void)
     pressure_start();
     credit_exhaustion();
     check_restore_pump();
+    cross_pump_banks(8, 56, 0);
+    cross_pump_banks(8, 56, 1);
+    cross_pump_banks(64, 24, 0);
     disable_with_lease(0);
     disable_with_lease(1);
     alarm(0);
