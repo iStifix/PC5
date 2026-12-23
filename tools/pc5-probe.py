@@ -113,7 +113,7 @@ GAUGES = {
     "refault_guard": COUNTERS["refault_guard"] + ("sample_in", "sample_out", "active", "ceiling_kib"),
     "pressure_burst": COUNTERS["pressure_burst"] + ("cpu_pages", "gpu_kib", "low_kib", "high_kib", "extra_kib"),
     "deferred_write": COUNTERS["deferred_write"] + COUNTERS["writeback_extents"] +
-                      ("worst_us", "fault_posts", "fault_polls"),
+                      ("worst_us", "fault_posts", "fault_polls", "loans", "loan_posts"),
     "batch_map": ("ok", "count", "size", "scalar_ns", "batch_ns", "processed", "stage", "rc", "held_kib", "cleanup"),
     "pthread_failure": ("stage", "rc", "active"),
     "pool": ("direct_kib", "largest_kib", "flex_kib", "dmem_kib", "file_kib",
@@ -556,7 +556,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     exhaustion = []
     park = base.get("park")
     objects = base.get("objects")
-    dialogs, notices, display_events, vm_status = [], [], [], []
+    dialogs, notices, display_events, vm_status, commits = [], [], [], [], []
     sparse = []
     device_loss = base.get("device_loss")
     loss_reports = 0
@@ -668,6 +668,19 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         if b"wine-ps5: objects" in line:
             sample = OBJECTS.search(line)
             objects = (tick, sample[1].decode()) if sample else None
+            continue
+        if b"wine-ps5: commit_edges " in line or b"wine-ps5: commit_recovery " in line:
+            edge = b"wine-ps5: commit_edges " in line
+            keys = (("bytes", "offset", "code", "vprot", "shared") if edge else
+                    ("bytes", "offset", "fresh", "runs", "protect", "phase", "restored", "retry", "status"))
+            fields = {m[1].decode(): int(m[2], 16 if m[2].startswith(b"0x") else 10)
+                      for m in NUMBER.finditer(line) if m[1].decode() in keys}
+            if (len(fields) == len(keys) and all(0 <= v < 1 << 64 for v in fields.values())
+                    and fields["offset"] < 16384 and fields["bytes"] > 0
+                    and (fields["code"] <= 15 and fields["shared"] <= 3 if edge else
+                         fields["fresh"] <= fields["bytes"] and fields["runs"] >= 1
+                         and fields["phase"] <= 2 and fields["retry"] <= 1 and fields["restored"] <= 1)):
+                commits.append(dict(seq=n, t=round(tick / NS, 6), op="edges" if edge else "recovery", **fields))
             continue
         if b"wine-ps5: vm_status " in line:
             if match := VM_STATUS.search(line):
@@ -924,6 +937,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         report.update(blocked=blocked[-6:])
     if vm_status:
         report.update(vm_status=vm_status[-12:])
+    if commits:
+        report["commit_events"] = commits[-16:]
     if notices:
         report.update(notices=notices[-12:])
     if display_events:

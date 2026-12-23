@@ -686,6 +686,17 @@ class Probe(unittest.TestCase):
                 self.assertEqual(r["last"]["aio_queue"]["queued"], 1)
                 self.assertNotIn("aio_queue", r["deltas"])
 
+    def test_commit_edges_recovery_and_loan_counters(self):
+        edge = "wine-ps5: commit_edges code=14 reason=shared bytes=18374656 offset=0 vprot=3 shared=1"
+        outcome = ("wine-ps5: commit_recovery bytes=18374656 fresh=18374656 runs=1 offset=0 protect=4 "
+                   "phase=0 restored=1 retry=1 status=0xc000012d")
+        report = summarize(edge, outcome, edge.replace("offset=0", "offset=16384"),
+                           outcome.replace("phase=0", "phase=3"), outcome.replace("status=0xc000012d", ""),
+                           "wine-ps5: deferred_write pages=384 loans=4 loan_posts=3")
+        self.assertEqual([v["op"] for v in report["commit_events"]], ["edges", "recovery"])
+        self.assertEqual(report["commit_events"][1]["status"], 0xc000012d)
+        self.assertEqual(report["last"]["deferred_write"]["loan_posts"], 3)
+
     def test_mixed_reserve(self):
         report = summarize(
             "radv/ps5: host_heap mapped_kib=524288 upload_retired_kib=1024 gs_retired_kib=65536 "
