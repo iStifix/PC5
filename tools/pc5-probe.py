@@ -47,6 +47,7 @@ COUNTERS = {
                 "pwrite_us", "pwrite_bad", "window_hits", "clock_bad"),
     "fault_banks": ("exchanged", "borrowed"),
     "file_frames": ("fills", "recycled", "failed", "denied", "maps", "missed"),
+    "frame_readers": ("parallel", "joined"),
     "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
     "swap_aio": ("submitted", "completed", "bytes", "fallbacks", "errors", "from_bank", "retired"),
     "heap_relief": ("peer", "exact", "split", "parts", "aborted", "lost"),
@@ -96,7 +97,7 @@ GAUGES = {
     "fault_read": COUNTERS["fault_read"] + COUNTERS["fault_banks"] + ("peak", "max_us"),
     "direct_unmap": ("blocks", "runs", "calls", "total_us", "clean"),
     "direct unmap uncertain": ("bytes", "retained"),
-    "file_frames": COUNTERS["file_frames"] + ("count", "held"),
+    "file_frames": COUNTERS["file_frames"] + COUNTERS["frame_readers"] + ("count", "held"),
     "pager_io": ("tested", "direct_read", "direct_write", "read_ns", "native_read_ns",
                  "write_ns", "native_write_ns"),
     "refault_guard": COUNTERS["refault_guard"] + ("sample_in", "sample_out", "active", "ceiling_kib"),
@@ -576,6 +577,13 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 if row.get("unit") in (16384, 32768, 65536) and len(row) == len(GAUGES[tag]):
                     last["batch_probe_" + str(row["unit"])] = row
             elif tag == "pager_io":
+                if b"pager_io mode=native " in line:
+                    ok = data.get("readback")
+                    if (ok in (0, 1) and data.get("verified_bytes") == ok * 32768 and
+                            data.get("direct_read") == data.get("direct_write") == 1 and "aio_rc" in data):
+                        last[tag] = dict(mode="native", direct_read=1, direct_write=1, readback=ok,
+                                         verified_bytes=data["verified_bytes"], aio_rc=data["aio_rc"])
+                    continue
                 if (len(row) == len(GAUGES[tag]) and min(row.values()) >= 0 and row["tested"] <= 1
                         and max(row["direct_read"], row["direct_write"]) <= row["tested"]):
                     # R114 had a single budget. In R115 each operation
@@ -618,6 +626,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             elif row:
                 last["memory_kib" if tag == "memory" else tag] = row
         # Keep older fault_read lines valid even if the new bank fields are absent.
+        if tag == "file_frames" and all(data.get(k, -1) >= 0 for k in COUNTERS["frame_readers"]):
+            counters["frame_readers"].append((tick, data))
         if tag == "fault_read" and all(data.get(k, -1) >= 0 for k in COUNTERS["fault_banks"]):
             counters["fault_banks"].append((tick, data))
         if tag == "swap_io" and all(data.get(k, -1) >= 0 for k in COUNTERS["swap_batches"]):

@@ -625,6 +625,22 @@ class Probe(unittest.TestCase):
         self.assertEqual(r["deltas"]["file_frames"]["recycled"], 49)
         self.assertEqual(r["deltas"]["file_frames"]["maps"], 1)
 
+    def test_native_only_io_and_file_readers(self):
+        r = summarize(
+            "wine-ps5: pager_io mode=native direct_read=1 direct_write=1 readback=1 verified_bytes=32768 aio_rc=0",
+            "wine-ps5: pager_io mode=native direct_read=1 direct_write=1 readback=1 verified_bytes=1 aio_rc=-6",
+            "wine-ps5: file_frames count=32 held=0 fills=90 recycled=58 failed=0 denied=0 maps=0 missed=0 parallel=77 joined=3",
+            "wine-ps5: file_frames count=32 held=0 fills=188 recycled=156 failed=0 denied=0 maps=0 missed=0 parallel=165 joined=16")
+        self.assertEqual(r["last"]["pager_io"]["mode"], "native")
+        self.assertNotIn("read_pairs", r["last"]["pager_io"])
+        self.assertEqual(r["last"]["pager_io"]["verified_bytes"], 32768)
+        self.assertEqual(r["deltas"]["frame_readers"]["parallel"], 88)
+        self.assertEqual(r["deltas"]["frame_readers"]["joined"], 13)
+        self.assertEqual(r["deltas"]["file_frames"]["fills"], 98)
+        self.assertEqual(r["last"]["file_frames"]["parallel"], 165)
+        failed = summarize("wine-ps5: pager_io mode=native direct_read=1 direct_write=1 readback=0 verified_bytes=0 aio_rc=-6")
+        self.assertEqual(failed["last"]["pager_io"]["aio_rc"], -6)
+
     def test_deferred_write_and_batch_map(self):
         report = summarize(
             "wine-ps5: batch_map ok=1 count=2 size=65536 scalar_ns=3150 batch_ns=2320 processed=2 stage=0 rc=0 held_kib=0 cleanup=0",
