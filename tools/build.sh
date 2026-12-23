@@ -605,6 +605,8 @@ radv_cache_revision() {
                 33f1ba5acce1f4b00c7262e9e013ce2e7fba5b55ce08eee4896aeb3de8040b0a) ;; # 0113, physical allocation progress and hints
                 f2408b551bae738d31535b4b3255a3d21c1aae123f0a95a3879d005790dd43c4) ;; # 0114, dense direct extents
                 968516439a7d9d56bd49476534e5e0c6364b2419c23786fdc8ecb6cfe163eaa1) ;; # 0115, grouped physical mapping
+                d6463ce161b68969b0a0e3c52f31e0b21641ceb01bd2328fe3d3de95a31bc690) ;; # 0116, CPU cache operations and timestamps
+                c51726b06864e2688a5787bea148dc382b01e9e01a0113bab080ec1d23fa1a3f) ;; # 0117, batched virtual unmapping
                 *) continue ;;
             esac
         fi

@@ -426,6 +426,9 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
     cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         -I"$amd_work/radv-src/src/amd/vulkan/winsys/ps5" tests/test_radv_ps5_batch_map.c -o "$out/test_radv_ps5_batch_map"
     "$out/test_radv_ps5_batch_map"
+    cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -I"$amd_work/radv-src/src/amd/vulkan/winsys/ps5" tests/test_radv_ps5_native_cache.c -o "$out/test_radv_ps5_native_cache"
+    "$out/test_radv_ps5_native_cache"
     python3 tests/test_radv_ps5_rt.py "$amd_work/radv-src"
     python3 tests/test_radv_shader_alias.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_geometry.py "$amd_work/radv-src"

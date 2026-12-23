@@ -1,0 +1,135 @@
+Subject: [PATCH] radv/ps5: inline native cache control and share completed stamp lines
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -113,7 +113,12 @@
+ 
+ /* Writes back and invalidates the CPU cache lines of a range, and orders the
+  * evictions before what follows. */
++#if defined(__PROSPERO__) && !defined(RADV_PS5_CACHE_EXTERN)
++#include "util/cache_ops.h"
++#include "radv_ps5_cache.h"
++#else
+ void radv_ps5_cpu_flush(const void *address, size_t bytes);
++#endif
+ 
+ /* Submits count PM4 words at words (GPU-visible memory whose CPU lines have
+  * been flushed). The words end with a packet that writes marker_value to
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#define RADV_PS5_CACHE_EXTERN
+ #include "radv_ps5_platform.h"
+ 
+ #include <assert.h>
+@@ -170,21 +171,8 @@
+    nanosleep(&delay, NULL);
+ }
+ 
+-void
+-radv_ps5_cpu_flush(const void *address, size_t bytes)
+-{
+-   if (bytes == 0)
+-      return;
+-   /* Keep marker polls to a single eviction. For command buffers and
+-    * checkpoint ranges let Mesa pipeline writebacks with CLFLUSHOPT
+-    * when CPUID permits it. AGC still sees both ordering fences. */
+-   __builtin_ia32_mfence();
+-   if (bytes <= 64 - ((uintptr_t)address & 63))
+-      __builtin_ia32_clflush(address);
+-   else
+-      util_flush_range_no_fence((void *)address, bytes);
+-   __builtin_ia32_mfence();
+-}
++#define RADV_PS5_CACHE_IMPLEMENTATION
++#include "radv_ps5_cache.h"
+ 
+ static bool
+ radv_ps5_window_contains(uint64_t address, uint64_t bytes)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1574,7 +1574,7 @@
+ /* The initial allocation is cleared once. Before slot reuse, the newest
+  * previous occupant of this line was seq - STAMP_SLOTS + 3. Even a full
+  * record ring has already retired it before the current claim succeeds.
+- * Keep the invalidate before every read, including stall diagnostics. */
++ * Invalidate on each new completion snapshot and in stall diagnostics. */
+ static inline void
+ radv_ps5_stamp_prepare(uint64_t seq, volatile uint64_t *slot)
+ {
+@@ -1616,12 +1616,19 @@
+ /* A retired submission's GPU time, added once. Called with the submit lock
+  * held. A slot the GPU did not write (both still 0) counts nothing. */
+ static void
+-radv_ps5_stamp_count(struct radv_ps5_queue *queue, uint64_t seq)
++radv_ps5_stamp_count(struct radv_ps5_queue *queue, uint64_t seq, uint64_t *last_line)
+ {
+    if (!queue->stamps.cpu)
+       return;
+    volatile uint64_t *const slot = radv_ps5_stamp_slot(queue, seq);
+-   radv_ps5_cpu_flush((const void *)slot, 16);
++   /* Four 16-byte timestamp pairs share a 64-byte line on a page-aligned
++    * ring. The marker snapshot already covers every record read in this
++    * retirement. Never carry an observation past that snapshot. */
++   const uint64_t line = seq >> 2;
++   if (line != *last_line) {
++      radv_ps5_cpu_flush((const void *)slot, 16);
++      *last_line = line;
++   }
+    const uint64_t start = slot[0], end = slot[1];
+ #if PC5_TRACE
+    radv_ps5_finish_cuts(seq, start, end, queue->stamp_last_end);
+@@ -1648,11 +1655,12 @@
+       return;
+    const uint64_t known = p_atomic_read(&queue->completed_seq);
+    const uint64_t completed = known == p_atomic_read(&queue->submitted_seq) ? known : radv_ps5_queue_poll(queue);
++   uint64_t last_line = UINT64_MAX;
+    while (queue->in_flight_count) {
+       struct radv_ps5_in_flight *const oldest = &queue->in_flight[queue->in_flight_first];
+       if (oldest->seq > completed)
+          break;
+-      radv_ps5_stamp_count(queue, oldest->seq);
++      radv_ps5_stamp_count(queue, oldest->seq, &last_line);
+       if (!oldest->end)
+          radv_ps5_memory_free(&queue->dedicated[queue->in_flight_first]);
+       queue->in_flight_first = (queue->in_flight_first + 1) % RADV_PS5_MAX_IN_FLIGHT;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cache.h b/src/amd/vulkan/winsys/ps5/radv_ps5_cache.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cache.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_CACHE_H
++#define RADV_PS5_CACHE_H
++
++/* Keep the callable symbol for other consumers and the host. The console
++ * sees the concrete size of each marker, timestamp and command range.
++ * A flush spanning two lines must take the full range path. */
++#ifndef RADV_PS5_CACHE_IMPLEMENTATION
++static inline __attribute__((always_inline))
++#endif
++void
++radv_ps5_cpu_flush(const void *address, size_t bytes)
++{
++   if (bytes == 0)
++      return;
++   /* Keep marker polls to a single eviction. For command buffers and
++    * checkpoint ranges let Mesa pipeline writebacks with CLFLUSHOPT
++    * when CPUID permits it. AGC still sees both ordering fences. */
++   __builtin_ia32_mfence();
++   if (bytes <= 64 - ((uintptr_t)address & 63))
++      __builtin_ia32_clflush(address);
++   else
++      util_flush_range_no_fence((void *)address, bytes);
++   __builtin_ia32_mfence();
++}
++
++#endif

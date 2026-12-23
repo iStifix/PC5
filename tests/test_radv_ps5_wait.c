@@ -222,7 +222,8 @@ static void stamp(uint64_t seq, unsigned words, uint64_t start, uint64_t end)
     volatile uint64_t *slot = radv_ps5_stamp_slot(&q, seq);
     slot[0] = start;
     slot[1] = end;
-    radv_ps5_stamp_count(&q, seq);
+    uint64_t last_line = UINT64_MAX;
+    radv_ps5_stamp_count(&q, seq, &last_line);
 }
 
 static void test_feed_window(void)
@@ -456,7 +457,10 @@ static void test_stamp_groups(void)
     finish_at = 0;
     marker = count + 4;
     radv_ps5_queue_retire(&q);
-    assert(!q.in_flight_count && releases == count + 4 && stamp_reads == releases);
+    /* Four independent snapshots for seq 1..4. The final snapshot
+     * covers seq 5..4100 inclusive, with a fresh first line at 5. */
+    assert(!q.in_flight_count && releases == count + 4);
+    assert(stamp_reads == 4 + (count + 4) / 4 - 5 / 4 + 1);
     assert(q.busy_ticks == (count + 4) * 3);
 
     /* Every line cleared after wrap is disjoint from every live slot

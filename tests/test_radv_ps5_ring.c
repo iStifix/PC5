@@ -88,8 +88,10 @@ static void radv_ps5_memory_free(struct radv_ps5_memory *m)
     m->cpu = NULL;
     ++released;
 }
-static void radv_ps5_stamp_count(struct radv_ps5_queue *queue, uint64_t seq)
+static void radv_ps5_stamp_count(struct radv_ps5_queue *queue, uint64_t seq, uint64_t *line)
 {
+    assert(*line == UINT64_MAX || *line == ((seq - 1) >> 2));
+    *line = seq >> 2;
     assert(queue == &q && seq == ++retired && seq <= q.completed_seq);
 }
 static uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *queue) { return queue->completed_seq; }

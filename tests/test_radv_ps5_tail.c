@@ -36,7 +36,7 @@ static void radv_ps5_granules_give(int *r, unsigned i, unsigned n)
 static struct { void *va; size_t bytes; uint64_t physical; } ranges[32768];
 static unsigned count, released, moved, unmapped, cursor, groups, fail_group;
 static unsigned adjacent, timeout_at, fail_growth, growth, first_mib, no_prefix, first_refused;
-static unsigned deny_map, deny_unmap;
+static unsigned deny_map, deny_unmap, partial;
 static size_t direct, fragment, flexible, committed;
 #define PC5_TEST_ALLOC_CLOCK
 uint64_t radv_ps5_now_ns(void)
@@ -121,6 +121,14 @@ static int sceKernelMunmap(void *at, size_t bytes)
     assert(at && i < count && ranges[i].va == at);
     if (bytes > ranges[i].bytes) {
         ++groups;
+        if (partial) {
+            assert(!i && bytes == 16 * ranges[0].bytes);
+            /* The first mapping has already disappeared. A retry on its
+             * address could now affect a new owner. */
+            ranges[0].va = NULL;
+            cursor = 16;
+            return -1;
+        }
         if (fail_group) return -1;
     }
     if (deny_unmap) { --deny_unmap; return -1; }
@@ -192,6 +200,25 @@ static int failure(void)
     goto fail;
 #include "failure.inc"
 }
+static void test_uncertain_unmap(void)
+{
+    struct radv_ps5_block blocks[16];
+    uint8_t *base = (uint8_t *)(uintptr_t)RADV_PS5_REGION_BASE;
+    count = 16;
+    cursor = released = groups = 0;
+    for (unsigned j = 0; j < count; ++j) {
+        ranges[j].bytes = RADV_PS5_PAGE_BYTES;
+        ranges[j].va = base + j * RADV_PS5_PAGE_BYTES;
+        ranges[j].physical = (31 - j) * 65536u;
+        blocks[j] = (struct radv_ps5_block){ranges[j].physical, (j + 1) * RADV_PS5_PAGE_BYTES};
+    }
+    radv_ps5_batch_units = 7;
+    partial = 1;
+    assert(!radv_ps5_blocks_give(base, blocks, count));
+    assert(groups == 1 && !released && radv_ps5_batch_units == 6);
+    partial = 0;
+}
+
 int main(void)
 {
     first_mib = 548;
@@ -215,6 +242,17 @@ int main(void)
     assert(count == 1475 && growth == 3);
     pressure(365 * MiB, 16384, 0, true);
     assert(count == 23375 && growth == 5);
+    const unsigned original = groups;
+    for (unsigned n = 1; n <= 4; n *= 2) {
+        radv_ps5_batch_units = 7 ^ n;
+        pressure(365 * MiB, n * 16384, 0, true);
+        assert(groups == original);
+        radv_ps5_batch_units = n;
+        pressure(365 * MiB, n * 16384, 0, true);
+        assert(groups == original + (count - 15) / 16);
+        assert(!radv_ps5_flex_bytes && !va_busy);
+    }
+    radv_ps5_batch_units = 0;
     pressure(365 * MiB - 16384, 16384, 0, false);
     first_refused = 1;
     pressure(365 * MiB, 16384, 0, false);
@@ -244,5 +282,6 @@ int main(void)
     pressure(892 * MiB, 16384, 0, false);
     assert(count == RADV_PS5_MAX_BLOCKS);
     assert(failure() == -2 && callbacks == 1);
+    test_uncertain_unmap();
     puts("RADV 892 MiB split: 16 KiB tails, dynamic limits, aggregation, rollback, timeout and reports passed");
 }

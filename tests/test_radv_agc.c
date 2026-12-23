@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #define __PROSPERO__ 1
+#define RADV_PS5_CACHE_EXTERN
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
