@@ -34,7 +34,9 @@ static void *host_addr_space_limit = VA(1024);
  * exercises the backing state machine with the real protection cache. */
 #define user_space_limit host_addr_space_limit
 #define is_view_valloc(v) 1
-#define ps5_zero_prepare(base,size) 1
+static unsigned int ps5_prepare_refused;
+static int refuse_zero;
+#define ps5_zero_prepare(base,size) (!refuse_zero)
 enum { PS5_RESTORE = 1 };
 static int ps5_saved_pages, restore_calls, refuse_restore;
 static int __wine_ps5_closed_range(const void *p, size_t bytes, int op)
@@ -183,12 +185,18 @@ static void test_uniform_protection(void)
     protects = 0;
     assert(!set_vprot(&test_view, base, host_page_size, rw) && errno == ENOMEM);
     assert(restore_calls == 1 && !protects && get_page_vprot(base) == VPROT_COMMITTED);
+    assert(ps5_prepare_refused == 1);
     assert(!set_vprot(&test_view, base + page_size, page_size, VPROT_COMMITTED));
     assert(restore_calls == 2 && !protects);
     refuse_restore = 0;
     assert(set_vprot(&test_view, base, host_page_size, rw));
     assert(restore_calls == 3 && protects == 1);
     ps5_saved_pages = 0;
+    refuse_zero = 1;
+    /* Demand-zero preparation is restricted to the high VA partition. */
+    assert(!set_vprot(&test_view, VA(8), host_page_size, rw) && errno == ENOMEM);
+    assert(ps5_prepare_refused == 2 && protects == 1);
+    ps5_prepare_refused = refuse_zero = 0;
     assert(set_vprot(&test_view, base, host_page_size, VPROT_COMMITTED | VPROT_READ));
     lookups = 0;
     assert(set_vprot(&test_view, base + page_size, host_page_size - page_size, rw));
@@ -207,6 +215,7 @@ static void test_uniform_protection(void)
     refuse_protect = 1;
     errno = 0;
     assert(!set_vprot(&test_view, base, bytes, rw) && errno == ENOMEM);
+    assert(!ps5_prepare_refused);
     refuse_protect = 0;
     puts("Wine PS5 uniform protection: 64 host lookups avoided, partial pages, guard, writewatch and errno passed");
 }

@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 04:02:00 +0700
+Subject: [PATCH] PC5: recover private Windows commits after host memory refusal
+
+Distinguish preparation from protection failures. Never overwrite live
+page markers on failed preparation. After a verified rollback, reclaim
+clean cache and disjoint cold pages under the existing VM ownership.
+Retry the original protection operation at most once. Preserve the
+original failure when no progress or a damaged reservation is observed.
+---
+diff --git a/wine/patches/1292-pc5-commit-recovery.patch b/wine/patches/1292-pc5-commit-recovery.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1292-pc5-commit-recovery.patch
+@@ -0,0 +1,235 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 04:02:00 +0700
++Subject: [PATCH] PC5: recover private Windows commits after host memory refusal
++
++Distinguish preparation from protection failures. Never overwrite live
++page markers on failed preparation. After a verified rollback, reclaim
++clean cache and disjoint cold pages under the existing VM ownership.
++Retry the original protection operation at most once. Preserve the
++original failure when no progress or a damaged reservation is observed.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -2785,6 +2785,9 @@
++  */
++ #ifdef __PROSPERO__
++ static BOOL ps5_zero_prepare( const void *base, SIZE_T len );
+++/* Serialized by virtual_mutex. Reset immediately before a commit.
+++ * A preparation refusal precedes every guest protection mutation. */
+++static unsigned int ps5_prepare_refused;
++ #endif
++ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
++ {
++@@ -2793,6 +2796,7 @@
++         (vprot != VPROT_COMMITTED || (((UINT_PTR)base | size) & host_page_mask)) &&
++         __wine_ps5_closed_range( base, size, PS5_RESTORE ))
++     {
+++        ps5_prepare_refused = 1;
++         errno = ENOMEM;
++         return FALSE;
++     }
++@@ -2802,6 +2806,7 @@
++     if (size && (UINT_PTR)base >= 0x100000000ULL && is_view_valloc( view ) &&
++         (UINT_PTR)base < (UINT_PTR)user_space_limit && !ps5_zero_prepare( base, size ))
++     {
+++        ps5_prepare_refused = 2;
++         errno = ENOMEM;
++         return FALSE;
++     }
++@@ -4214,6 +4219,8 @@
++ static unsigned int ps5_touch_pages = 16, ps5_touch_left;
++ enum { PS5_CAPTURE_LOCKED, PS5_CAPTURE_GPU, PS5_CAPTURE_IDLE };
++ static pthread_mutex_t ps5_pulse_gate = PTHREAD_MUTEX_INITIALIZER;
+++/* Nonempty only while a cold commit rescue owns virtual_mutex. */
+++static UINT_PTR ps5_exclude_first, ps5_exclude_end;
++ 
++ /* GPU budget and recovery already run inside a Wine uninterrupted
++  * section. Retain that signal mask while the kernel owns the output.
++@@ -4278,6 +4285,14 @@
++         entry = host_prot_entry( id, 0 );
++         if (!entry || *entry != (hot ? PS5_ZERO_HOT : PS5_ZERO_READY)) continue;
++         page = (char *)(id << 14);
+++        /* Only the scalar locked mode is used during rescue. Preserve
+++         * hints for existing pages and both shared edges of the target. */
+++        if (mode == PS5_CAPTURE_LOCKED && id < ps5_exclude_end && id >= ps5_exclude_first)
+++        {
+++            if (hot) ps5_protect_refault( page );
+++            else ps5_queue_page( page );
+++            continue;
+++        }
++         if (!ps5_first_touch_rw( page ) || !(view = find_view( page, host_page_size )) ||
++             !is_view_valloc( view ) || force_exec_prot || use_kernel_writewatch ||
++             (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED))) continue;
++@@ -4401,6 +4416,15 @@
++     }
++     else
++     {
+++#ifdef __PROSPERO__
+++        if (opened && ps5_exclude_end && !pthread_mutex_trylock( &ps5_pulse_gate ))
+++        {
+++            extern int __wine_ps5_batch_commit(void);
+++            if (__wine_ps5_batch_commit()) ++ps5_fault_errors;
+++            pthread_mutex_unlock( &ps5_pulse_gate );
+++        }
+++        else
+++#endif
++         if (opened && __wine_ps5_batch_end()) ++ps5_fault_errors;
++         ps5_walking = 0;
++     }
++@@ -6367,6 +6391,68 @@
++ }
++ #endif
++ 
+++#ifdef __PROSPERO__
+++/* PC5_COMMIT_RECOVERY_BEGIN */
+++/* A commit cannot drop virtual_mutex while holding a view and its
+++ * protection runs. Never call the GPU reclaim entry point here. Only
+++ * the mandatory shortage path may pay for a synchronous cold batch.
+++ * The time limit stops new batches, not a kernel operation in progress. */
+++static BOOL __attribute__((cold, noinline)) ps5_commit_reclaim( void *base, SIZE_T size, SIZE_T fresh,
+++                                                              unsigned int phase )
+++{
+++    const SIZE_T page = host_page_size;
+++    unsigned int pass, stalled = 0;
+++    SIZE_T pool = 0, available, clean = 0, moved = 0;
+++    SIZE_T goal = ROUND_SIZE( base, size, host_page_mask );
+++    ULONG64 now, start, errors = ps5_fault_errors;
+++    if (!size || !goal || page != 16384 || ps5_walking || ps5_foreground || ps5_pulse_io ||
+++        !server_private_ready() || __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return FALSE;
+++    /* Don't charge already committed data as new demand. A failed
+++     * prepare may still have to materialise all pending pages. */
+++    if (!phase && fresh && fresh < size)
+++    {
+++        SIZE_T new_bytes = ROUND_SIZE( 0, fresh, host_page_mask );
+++        if (new_bytes < goal) goal = new_bytes + page;
+++    }
+++    if (goal > (32u << 20)) goal = 32u << 20;
+++    if (!(start = ps5_uma_now())) return FALSE;
+++    available = __wine_ps5_pool_available( goal, &pool, NULL );
+++    if (!pool || goal > pool) return FALSE;
+++    if (available >= goal) return TRUE;
+++    clean = __wine_ps5_file_emergency( goal - available );
+++    if (clean) available = __wine_ps5_pool_available( goal, &pool, NULL );
+++    if (!pool) return FALSE;
+++    if (available >= goal) return TRUE;
+++
+++    /* Use the physical deficit only. Never let the next allocation
+++     * force out its own prepared prefix, or draw from the HOT queue. */
+++    ps5_exclude_first = (UINT_PTR)base >> 14;
+++    ps5_exclude_end = (((UINT_PTR)base + size - 1) >> 14) + 1;
+++    for (pass = 0; pass < 64 && ps5_depth > 512 && moved < goal - available; ++pass)
+++    {
+++        unsigned int scanned, taken;
+++        SIZE_T pages = (goal - available - moved + page - 1) / page;
+++        now = ps5_uma_now();
+++        if (now < start || now - start >= 64000000 ||
+++            __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
+++        if (pages > 2 * PS5_CLUSTER) pages = 2 * PS5_CLUSTER;
+++        taken = ps5_take_batch( pages, 512, &scanned, FALSE );
+++        moved += (SIZE_T)taken * page;
+++        if (ps5_fault_errors != errors || !scanned) break;
+++        if (taken) stalled = 0;
+++        else if (++stalled == 8) break;
+++    }
+++    ps5_exclude_first = ps5_exclude_end = 0;
+++    ps5_commit_saved += moved;
+++    if ((!moved && !clean) || ps5_fault_errors != errors ||
+++        __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return FALSE;
+++    /* A bounded physical walk can undercount fragmented space. The
+++     * one real retry is authoritative, never the eviction count. */
+++    return TRUE;
+++}
+++/* PC5_COMMIT_RECOVERY_END */
+++#endif
+++
++ struct ps5_commit_run { char *base; SIZE_T size; BYTE vprot; };
++ 
++ #ifdef __PROSPERO__
++@@ -6449,6 +6535,10 @@
++     SIZE_T done, count = 0, max = ARRAY_SIZE(stack_runs), i;
++     char *start, *end;
++     NTSTATUS status;
+++#ifdef __PROSPERO__
+++    SIZE_T fresh = 0;
+++    unsigned int retry = 0, phase = 0, restored = 1;
+++#endif
++ 
++     /* the pages' protections as they are, in runs, to put back if the host refuses */
++     for (done = 0; done < size; done += runs[count++].size)
++@@ -6472,7 +6562,6 @@
++ #ifdef __PROSPERO__
++     if (is_view_valloc( view ) && !(protect & PAGE_NOACCESS))
++     {
++-        SIZE_T fresh = 0;
++         for (i = 0; i < count; ++i)
++             if (!(runs[i].vprot & VPROT_COMMITTED)) fresh += runs[i].size;
++         if (fresh)
++@@ -6492,11 +6581,17 @@
++         if (runs != stack_runs) free( runs );
++         return STATUS_SUCCESS;
++     }
+++retry_protection:
+++    ps5_prepare_refused = 0;
++ #endif
++     errno = 0;
++     status = set_protection( view, base, size, protect );
++     if (status == STATUS_ACCESS_DENIED && errno == ENOMEM)
++     {
+++#ifdef __PROSPERO__
+++        if (!retry) phase = ps5_prepare_refused;
+++        if (ps5_prepare_refused) goto prepare_failed;
+++#endif
++         WARN( "no memory to commit %p-%p\n", base, (char *)base + size - 1 );
++         for (i = 0; i < count; i++) set_page_vprot( runs[i].base, runs[i].size, runs[i].vprot );
++         /* host pages that only hold pages left reserved give back what the host took for them */
++@@ -6508,13 +6603,48 @@
++             end = ROUND_ADDR( runs[i].base + runs[i].size, host_page_mask );
++             start = (char *)ROUND_SIZE( 0, start, host_page_mask );
++             if (start >= end) continue;
+++#ifdef __PROSPERO__
+++            if (anon_mmap_fixed( start, end - start, PROT_NONE, 0 ) != start) restored = 0;
+++#else
++             anon_mmap_fixed( start, end - start, PROT_NONE, 0 );
+++#endif
++             kernel_writewatch_register_range( view, start, end - start );
++         }
++         if (mprotect_range( base, size, 0, 0 ))
+++        {
+++#ifdef __PROSPERO__
+++            restored = 0;
+++#endif
++             ERR( "cannot restore the protection of %p-%p\n", base, (char *)base + size - 1 );
+++        }
+++#ifdef __PROSPERO__
+++prepare_failed:
+++        if (!retry && restored && is_view_valloc( view ) && !(protect & PAGE_NOACCESS) &&
+++            ps5_commit_reclaim( base, size, fresh, phase ))
+++        {
+++            retry = 1;
+++            goto retry_protection;
+++        }
+++#endif
++         status = STATUS_COMMITMENT_LIMIT;
++     }
+++#ifdef __PROSPERO__
+++    if (retry || status == STATUS_COMMITMENT_LIMIT)
+++    {
+++        static unsigned int reports[2];
+++        unsigned int slot = !!status;
+++        if (reports[slot] < 8)
+++        {
+++            int saved = errno;
+++            ++reports[slot];
+++            fprintf( stderr, "wine-ps5: commit_recovery bytes=%llu fresh=%llu runs=%llu offset=%u protect=%u"
+++                     " phase=%u restored=%u retry=%u status=0x%08x\n", (unsigned long long)size,
+++                     (unsigned long long)fresh, (unsigned long long)count, (unsigned int)((UINT_PTR)base & host_page_mask),
+++                     (unsigned int)protect, phase, restored, retry, (unsigned int)status );
+++            errno = saved;
+++        }
+++    }
+++#endif
++     if (runs != stack_runs) free( runs );
++     return status;
++ }
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -1494,6 +1494,33 @@
+     pc5_store_drop(addr);
+ }
+ 
++#ifdef PC5_AIO_BACKLOG
++/* The failed Wine commit still owns its view and rollback vector.
++ * Hand off only the bank index. The heartbeat submits it after the
++ * transaction releases the VM. No native wait or submit under this lock. */
++int __wine_ps5_batch_commit(void);
++int __wine_ps5_batch_commit(void)
++{
++    uint64_t mask = pc5_batch.mask;
++    int saved = errno;
++    if (mask && !(mask & (mask + 1)) && pc5_batch.active && !pc5_batch.writing &&
++        !pc5_batch.failed && !fault_recycling && pc5_swap_fd >= 0 && pc5_aio.enabled &&
++        pc5_pairs.verified && pc5_pairs.queued < PC5_SEALED_BANKS) {
++        unsigned spare = pc5_spare_bank();
++        if (spare < PC5_STAGE_BANKS) {
++            pc5_batch.active = 0;
++            pc5_batch.writing = mask;
++            pc5_queue_seal(pc5_stage);
++            pc5_stage = spare;
++            pc5_batch_complete(pc5_io_stamp());
++            errno = saved;
++            return 0;
++        }
++    }
++    return __wine_ps5_batch_end();
++}
++#endif
++
+ /* Called under the VM lock by the foreground allocation owner only.
+  * Every captured VA has already been published as saved. Keep signal
+  * masking unchanged across the syscall. No pointers into the record

@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 03:56:00 +0700
+Subject: [PATCH] PC5: defer complete private pages between fresh commit edges
+
+Validate the complete native extent and its run budget first. Protect
+at most two edges through the ordinary Windows path. Publish demand
+zero only after both edges have succeeded. Reject shared neighbours.
+---
+diff --git a/wine/patches/1291-pc5-fresh-commit-edges.patch b/wine/patches/1291-pc5-fresh-commit-edges.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1291-pc5-fresh-commit-edges.patch
+@@ -0,0 +1,105 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 03:56:00 +0700
++Subject: [PATCH] PC5: defer complete private pages between fresh commit edges
++
++Validate the complete native extent and its run budget first. Protect
++at most two edges through the ordinary Windows path. Publish demand
++zero only after both edges have succeeded. Reject shared neighbours.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -6370,6 +6370,83 @@
++ struct ps5_commit_run { char *base; SIZE_T size; BYTE vprot; };
++ 
++ #ifdef __PROSPERO__
+++/* A 4 KiB-aligned first commit can have two incomplete native pages.
+++ * Admit the interior only after proving both complete edge pages belong
+++ * to this view, including their unrequested neighbours. A rollback can
+++ * then discard each attempted edge without touching earlier guest data.
+++ * The VM owner holds virtual_mutex throughout both passes. */
+++static BOOL ps5_commit_edges( struct file_view *view, const struct ps5_commit_run *r, NTSTATUS *status )
+++{
+++    char *base = r->base, *end = base + r->size;
+++    char *low, *high, *first, *last, *edge[2];
+++    SIZE_T n = 0, i;
+++    BYTE prior;
+++
+++    if (host_page_size != 16384 || page_size != 4096 || r->size < PS5_PRIVATE_MIN ||
+++        (r->vprot & ~(VPROT_READ | VPROT_WRITE)) ||
+++        (((UINT_PTR)base | r->size) & (page_size - 1))) return FALSE;
+++    low = ROUND_ADDR( base, host_page_mask );
+++    high = (char *)ROUND_SIZE( 0, (UINT_PTR)end, host_page_mask );
+++    first = (char *)ROUND_SIZE( 0, (UINT_PTR)base, host_page_mask );
+++    last = ROUND_ADDR( end, host_page_mask );
+++    if (first >= last || low < (char *)view->base || high > (char *)view->base + view->size ||
+++        !ps5_defer_commit( r->size )) return FALSE;
+++    if (base != low) edge[n++] = low;
+++    if (end != high) edge[n++] = last;
+++    for (i = 0; i < n; ++i)
+++    {
+++        if (get_vprot_range_size( edge[i], host_page_size, ~0, &prior ) != host_page_size ||
+++            prior != r->vprot) return FALSE;
+++    }
+++    if (!ps5_zero_validate( view, low, high - low ) ||
+++        (ps5_saved_pages && __wine_ps5_closed_range( low, high - low, 3 ))) return FALSE;
+++    /* Include both imminent edge mappings in the single run budget. */
+++    if (!__wine_ps5_can_defer( low, high - low ))
+++    {
+++        ps5_denied += r->size;
+++        return FALSE;
+++    }
+++
+++    for (i = 0; i < n; ++i)
+++    {
+++        char *from = edge[i] == low ? base : last;
+++        SIZE_T bytes = edge[i] == low ? first - base : end - last;
+++        BOOL clean = TRUE;
+++        int saved;
+++        errno = 0;
+++        *status = set_protection( view, from, bytes, PAGE_READWRITE );
+++        if (!*status) continue;
+++        saved = errno;
+++        /* set_protection may have published guest flags even on failure.
+++         * Restore the failed edge too. Never remap the interior. */
+++        for (;;)
+++        {
+++            set_page_vprot( edge[i], host_page_size, r->vprot );
+++            if (anon_mmap_fixed( edge[i], host_page_size, PROT_NONE, 0 ) != edge[i])
+++            {
+++                clean = FALSE;
+++                if (mprotect_range( edge[i], host_page_size, 0, 0 ))
+++                    ERR( "cannot restore private edge %p\n", edge[i] );
+++            }
+++            if (!i) break;
+++            --i;
+++        }
+++        if (*status == STATUS_ACCESS_DENIED && saved == ENOMEM)
+++        {
+++            if (clean && host_prot_matches( host_prot_pages( low, high - low ), PROT_NONE ) &&
+++                __wine_ps5_can_defer( low, high - low )) return FALSE;
+++            *status = STATUS_COMMITMENT_LIMIT;
+++        }
+++        errno = saved;
+++        return TRUE;
+++    }
+++    /* This final publication cannot fail. Both prevalidated leaves and
+++     * the original vprot vector are still owned by this VM transaction. */
+++    ps5_zero_publish( first, last - first );
+++    *status = STATUS_SUCCESS;
+++    return TRUE;
+++}
+++
++ /* virtual_mutex is held throughout. Recommit changes no existing RW
++  * byte, including any saved payload, device pin or hot-page marker.
++  * On rejection leave the complete original protection vector available
++@@ -6486,6 +6563,8 @@
++     if (count == 1 && !(runs[0].vprot & VPROT_COMMITTED) && protect == PAGE_READWRITE &&
++         !(((UINT_PTR)base | size) & host_page_mask) && ps5_defer_commit( size ) &&
++         ps5_zero_mark( view, base, size )) return STATUS_SUCCESS;
+++    if (count == 1 && protect == PAGE_READWRITE && (((UINT_PTR)base | size) & host_page_mask) &&
+++        ps5_commit_edges( view, &runs[0], &status )) return status;
++     if (protect == PAGE_READWRITE && (count > 1 || (count && runs[0].vprot == PS5_ZERO_RW)) &&
++         ps5_recommit( view, runs, count, size ))
++     {

@@ -18,12 +18,12 @@ typedef unsigned char BYTE;
 enum { FALSE, TRUE, VPROT_READ = 1, VPROT_WRITE = 2, VPROT_WRITECOPY = 8,
        VPROT_GUARD = 16, VPROT_COMMITTED = 32, PAGE_NOACCESS = 1, PAGE_READWRITE = 4, PAGE_WRITECOPY = 8,
        STATUS_SUCCESS = 0, STATUS_NO_MEMORY, STATUS_ACCESS_DENIED, STATUS_COMMITMENT_LIMIT, FALLBACK,
-       host_page_size = 16384, host_page_mask = 16383, P = host_page_size, SUB = 4096 };
+       host_page_size = 16384, host_page_mask = 16383, P = host_page_size, SUB = 4096, page_size = SUB };
 /* Keep all size expressions wide, including the 3 GiB stress run. */
 #ifdef PC5_RECOMMIT_STRESS
 #define N 196608ul
 #else
-#define N 40ul
+#define N 520ul
 #endif
 #define __PROSPERO__ 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
@@ -31,14 +31,14 @@ enum { FALSE, TRUE, VPROT_READ = 1, VPROT_WRITE = 2, VPROT_WRITECOPY = 8,
 #define ROUND_ADDR(p,m) ((char *)((uintptr_t)(p) & ~(uintptr_t)(m)))
 #define WARN(...) ((void)0)
 #define ERR(...) ((void)0)
-#define anon_mmap_fixed(a,b,c,d) ((void)0)
 #define kernel_writewatch_register_range(a,b,c) ((void)0)
-#define mprotect_range(a,b,c,d) 0
+static void *anon_mmap_fixed(void *, SIZE_T, int, int);
+static int mprotect_range(void *, SIZE_T, BYTE, BYTE);
 
 /* Cross a protection-cache leaf at the centre. No guest data are mapped. */
 static char *const base = (char *)(uintptr_t)(0x240000000ull - N / 2 * P);
-struct file_view { unsigned protect; int private; };
-static struct file_view view = { 3, 1 };
+struct file_view { unsigned protect; int private; void *base; SIZE_T size; };
+static struct file_view view = { 3, 1, NULL, N * P };
 static BYTE guest[4 * N];
 static int force_exec_prot, use_kernel_writewatch, ps5_demand_mode = -1, wow64;
 static int ps5_saved_pages = 1, loader = 1, reserved = 1, fallback, allocations;
@@ -59,7 +59,11 @@ int __wine_ps5_can_defer_total(void *p, SIZE_T n, SIZE_T total)
     return p != deny && pw_wine_dmem_can_defer_total(&dmem, (uintptr_t)p, n, total);
 }
 int __wine_ps5_can_defer(void *p, SIZE_T n) { return __wine_ps5_can_defer_total(p, n, n); }
-static int __wine_ps5_closed_range(void *p, SIZE_T n, int op) { assert(n && op == 3); return p == closed; }
+static int __wine_ps5_closed_range(void *p, SIZE_T n, int op)
+{
+    assert(n && op == 3);
+    return (uintptr_t)closed - (uintptr_t)p < n;
+}
 static SIZE_T get_vprot_range_size(char *p, SIZE_T n, BYTE mask, BYTE *prot)
 {
     SIZE_T off = (p - base) / SUB, bytes = SUB;
@@ -72,11 +76,15 @@ static void set_page_vprot(void *p, SIZE_T n, BYTE prot)
 {
     memset(guest + ((char *)p - base) / SUB, prot, n / SUB);
 }
-static NTSTATUS set_protection(struct file_view *v, void *p, SIZE_T n, ULONG prot)
+static NTSTATUS set_protection(struct file_view *, void *, SIZE_T, ULONG);
+static unsigned ps5_prepare_refused, inject_phase, inject_failures, inject_calls, inject_refusal;
+static unsigned rescues, deny_rescue, bad_reservation;
+static BOOL ps5_commit_reclaim(void *p, SIZE_T n, SIZE_T fresh, unsigned phase)
 {
-    assert(v == &view && p && n && prot);
-    ++fallback;
-    return FALLBACK;
+    assert(p == base && n == 257 * P && fresh == (phase ? 0 : n) && phase == inject_phase);
+    assert(!rescues && inject_calls == 1 && !bad_reservation);
+    ++rescues;
+    return !deny_rescue;
 }
 static void *acquire(SIZE_T n) { ++allocations; return malloc(n); }
 static void release(void *p) { assert(allocations > 0); --allocations; free(p); }
@@ -87,6 +95,63 @@ static void release(void *p) { assert(allocations > 0); --allocations; free(p); 
 #undef free
 
 static BYTE *entry(unsigned i) { return host_prot_entry((UINT_PTR)base / P + i, 0); }
+static unsigned edges, fail_edge, remaps, fail_remap, restores;
+static int edge_errno;
+static char *edge_at[2];
+static SIZE_T edge_len[2];
+
+static NTSTATUS set_protection(struct file_view *v, void *p, SIZE_T n, ULONG prot)
+{
+    assert(v == &view && p && n && prot);
+    if (n >= P || !edge_at[0]) {
+        ++fallback;
+        if (inject_failures) {
+            ++inject_calls;
+            if (inject_calls > inject_failures) {
+                set_page_vprot(p, n, PS5_ZERO_RW);
+                return STATUS_SUCCESS;
+            }
+            if (!inject_phase) set_page_vprot(p, n, PS5_ZERO_RW);
+            ps5_prepare_refused = inject_phase;
+            errno = inject_refusal ? EACCES : ENOMEM;
+            return STATUS_ACCESS_DENIED;
+        }
+        return FALLBACK;
+    }
+    assert(prot == PAGE_READWRITE && edges < 2 && edge_at[edges] == p && edge_len[edges] == n);
+    assert(host_prot_matches(host_prot_pages(p, n), PROT_NONE));
+    set_page_vprot(p, n, PS5_ZERO_RW);
+    ++edges;
+    if (edges == fail_edge) {
+        host_prot_record(p, n, 0);
+        errno = edge_errno;
+        return STATUS_ACCESS_DENIED;
+    }
+    host_prot_record(p, n, HOST_PROT_KNOWN | PROT_READ | PROT_WRITE);
+    return STATUS_SUCCESS;
+}
+
+static void *anon_mmap_fixed(void *p, SIZE_T n, int prot, int flags)
+{
+    assert(prot == PROT_NONE && !flags && !(((uintptr_t)p | n) & (P - 1)));
+    if (bad_reservation) return MAP_FAILED;
+    if (edge_at[0]) {
+        assert(n == P && remaps < edges && p == ROUND_ADDR(edge_at[edges - remaps - 1], P - 1));
+        ++remaps;
+        if (remaps == fail_remap) { errno = EIO; return MAP_FAILED; }
+    }
+    host_prot_record(p, n, HOST_PROT_KNOWN | PROT_NONE);
+    return p;
+}
+
+static int mprotect_range(void *p, SIZE_T n, BYTE set, BYTE clear)
+{
+    assert(p && n && !set && !clear);
+    ++restores;
+    host_prot_record(p, n, HOST_PROT_KNOWN | PROT_NONE);
+    return 0;
+}
+
 static void layout(void)
 {
     const BYTE kinds[] = { PS5_ZERO_PENDING, PS5_ZERO_READY, PS5_ZERO_HOT, PS5_ZERO_SAVED,
@@ -146,6 +211,148 @@ static void test_budget(void)
     dmem.run_count = 0;
 }
 
+/* Exercise a 4 MiB boundary in both directions. The full native extent
+ * crosses the protection cache leaf. Only the requested guest subpages
+ * on either edge are allowed to acquire PS5_ZERO_RW. */
+static char *edge_layout(unsigned left, unsigned pages, unsigned right, SIZE_T *bytes)
+{
+    char *low = base + (N / 2 - 128) * P;
+    char *from = low + left * SUB;
+    char *first = low + !!left * P;
+    char *last = first + pages * P;
+    char *end = last + right * SUB;
+    unsigned count = 0;
+    assert(pages && pages <= 257 && left < 4 && right < 4 && (left || right));
+    assert(end <= base + N * P);
+    edges = remaps = restores = fail_edge = fail_remap = 0;
+    edge_errno = ENOMEM;
+    edge_at[0] = edge_at[1] = NULL;
+    if (left) {
+        edge_at[count] = from;
+        edge_len[count++] = first - from;
+    }
+    if (right) {
+        edge_at[count] = last;
+        edge_len[count] = end - last;
+    }
+    host_prot_record(low, (2 + pages) * P, HOST_PROT_KNOWN | PROT_NONE);
+    set_page_vprot(low, (2 + pages) * P, VPROT_READ | VPROT_WRITE);
+    *bytes = end - from;
+    return from;
+}
+
+static void test_edges(void)
+{
+    unsigned cases = 0;
+    SIZE_T n;
+    for (unsigned pages = 255; pages <= 257; ++pages)
+        for (unsigned left = 0; left < 4; ++left)
+            for (unsigned right = 0; right < 4; ++right) {
+                if (!left && !right) continue;
+                char *from = edge_layout(left, pages, right, &n);
+                char *first = (char *)ROUND_SIZE(0, from, P - 1);
+                char *last = first + pages * P;
+                char *low = ROUND_ADDR(from, P - 1);
+                char *high = last + !!right * P;
+                int before = fallback;
+                ULONG64 issued = zero_deferred;
+                assert(commit_pages(&view, from, n, PAGE_READWRITE) == STATUS_SUCCESS);
+                assert(zero_deferred == issued + pages * P && !zero_filled);
+                assert(edges == (unsigned)!!left + !!right && !remaps && before == fallback);
+                for (char *p = low; p < high; p += P) {
+                    BYTE expected = p < first || p >= last
+                        ? HOST_PROT_KNOWN | PROT_READ | PROT_WRITE : PS5_ZERO_PENDING;
+                    assert(*entry((unsigned)((p - base) / P)) == expected);
+                    for (char *q = p; q < p + P; q += SUB) {
+                        BYTE want = q >= from && q < from + n ? PS5_ZERO_RW : VPROT_READ | VPROT_WRITE;
+                        assert(guest[(q - base) / SUB] == want);
+                    }
+                }
+                if (pages == 256 && left && left == right) assert(n == 4210688);
+                ++cases;
+            }
+
+    char *from = edge_layout(1, 256, 1, &n);
+    char *low = from - SUB, *high = low + 258 * P;
+    /* A committed neighbour outside the request disqualifies the whole
+     * optimization. It may hold data even when the host cache says NONE. */
+    set_page_vprot(low, SUB, PS5_ZERO_RW);
+    rejected(from, n, PAGE_READWRITE);
+    set_page_vprot(low, SUB, 3);
+    set_page_vprot(high - SUB, SUB, PS5_ZERO_RW);
+    rejected(from, n, PAGE_READWRITE);
+    set_page_vprot(high - SUB, SUB, 3);
+    view.size = high - base - SUB;
+    rejected(from, n, PAGE_READWRITE);
+    view.size = N * P;
+    view.base = from;
+    rejected(from, n, PAGE_READWRITE);
+    view.base = base;
+    closed = high - P;
+    rejected(from, n, PAGE_READWRITE);
+    closed = NULL;
+    *entry((unsigned)((low - base) / P) + 132) = PS5_ZERO_PINNED;
+    rejected(from, n, PAGE_READWRITE);
+    from = edge_layout(1, 256, 1, &n);
+    PwWineDmemRun owned = { (uintptr_t)high - P, P, PW_WINE_DMEM_CALLER };
+    dmem.runs = &owned;
+    dmem.run_count = 1;
+    rejected(from, n, PAGE_READWRITE);
+    dmem.runs = NULL;
+    dmem.run_count = 0;
+    dmem.run_capacity = 32 + 257;
+    rejected(from, n, PAGE_READWRITE);
+    dmem.run_capacity = 1048576;
+    assert(!edges && !remaps);
+
+    for (unsigned fail = 1; fail <= 2; ++fail)
+        for (unsigned mode = 0; mode <= 2; ++mode) {
+            from = edge_layout(1, 256, 1, &n);
+            ULONG64 issued = zero_deferred;
+            int before = fallback;
+            fail_edge = fail;
+            if (mode == 1) edge_errno = EINVAL;
+            if (mode == 2) fail_remap = fail;
+            NTSTATUS want = mode == 0 ? FALLBACK : mode == 1 ? STATUS_ACCESS_DENIED : STATUS_COMMITMENT_LIMIT;
+            assert(commit_pages(&view, from, n, PAGE_READWRITE) == want);
+            assert(fallback == before + (mode == 0) && edges == fail && remaps == fail);
+            assert(restores == (mode == 2) && issued == zero_deferred);
+            for (char *q = low; q < high; q += SUB) assert(guest[(q - base) / SUB] == 3);
+            assert(host_prot_matches(host_prot_pages(low, high - low), PROT_NONE));
+        }
+    edge_at[0] = NULL;
+    fail_edge = fail_remap = 0;
+    assert(cases == 45);
+    puts("Fresh commit: 45 layouts incl. 4210688 bytes, shared edges, ownership and rollback passed");
+}
+
+static void commit_shortage(void)
+{
+    const SIZE_T bytes = 257 * P;
+    /* Force the ordinary commit path through a physical refusal.
+     * A preparation failure must preserve previously saved markers. */
+    for (unsigned phase = 0; phase <= 2; ++phase)
+        for (unsigned scenario = 0; scenario < 4; ++scenario) {
+            inject_phase = phase;
+            inject_failures = scenario == 1 ? 2 : 1;
+            inject_calls = rescues = restores = 0;
+            deny_rescue = scenario == 2;
+            bad_reservation = !phase && scenario == 3;
+            inject_refusal = phase && scenario == 3;
+            BYTE prior = phase ? PS5_ZERO_RW : 3;
+            set_page_vprot(base, bytes, prior);
+            host_prot_record(base, bytes, phase ? PS5_ZERO_SAVED : HOST_PROT_KNOWN);
+            NTSTATUS result = commit_pages(&view, base, bytes, PAGE_READWRITE | 0x100);
+            assert(result == (!scenario ? STATUS_SUCCESS : inject_refusal ? STATUS_ACCESS_DENIED : STATUS_COMMITMENT_LIMIT));
+            assert(inject_calls == (scenario < 2 ? 2u : 1u) && rescues == (scenario != 3));
+            assert(restores == (phase ? 0u : scenario == 1 ? 2u : 1u));
+            for (unsigned i = 0; i < bytes / SUB; ++i) assert(guest[i] == (scenario ? prior : PS5_ZERO_RW));
+            if (phase) for (unsigned i = 0; i < 257; ++i) assert(*entry(i) == PS5_ZERO_SAVED);
+        }
+    inject_phase = inject_failures = inject_refusal = bad_reservation = deny_rescue = 0;
+    puts("Private commit: verified rollback, one retry, denied recovery and preservation of prepared prefixes passed");
+}
+
 int main(void)
 {
     BYTE before[N];
@@ -155,6 +362,7 @@ int main(void)
     dmem.regions = 1;
     dmem.region_low[0] = (uintptr_t)base;
     dmem.region_high[0] = (uintptr_t)base + N * P;
+    view.base = base;
     layout();
     for (unsigned i = 0; i < N; i++)
     {
@@ -206,6 +414,8 @@ int main(void)
     wow64 = 1; rejected(base, N * P, PAGE_READWRITE); wow64 = 0;
     reserved = 0; rejected(base, N * P, PAGE_READWRITE); reserved = 1;
     ps5_demand_mode = 0; rejected(base, N * P, PAGE_READWRITE); ps5_demand_mode = -1;
+    test_edges();
+    commit_shortage();
     test_budget();
     assert(!allocations && !zero_filled);
     printf("Wine recommit: %lu mixed runs, %zu KiB fresh, %zu KiB previously saved or pending, intact pins and cumulative DMEM budget\n",

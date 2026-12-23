@@ -41,6 +41,12 @@ def main():
                         *flags, "-UNDEBUG", "-I", tmp, str(Path(__file__).with_suffix(".c")),
                         "-o", str(work / "test")], check=True, timeout=20)
         subprocess.run([work / "test"], check=True, timeout=30)
+        rescue = virtual[virtual.index("/* PC5_COMMIT_RECOVERY_BEGIN */"):virtual.index("/* PC5_COMMIT_RECOVERY_END */")]
+        (work / "commit_reclaim.inc").write_text(rescue)
+        subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-pthread", "-Wall", "-Wextra", "-Werror",
+                        *flags, "-UNDEBUG", "-I", tmp, str(Path(__file__).with_name("test_wine_commit_rescue.c")),
+                        "-o", str(work / "rescue")], check=True, timeout=30)
+        subprocess.run([work / "rescue"], check=True, timeout=15)
 
 
 if __name__ == "__main__":
