@@ -21,9 +21,10 @@ check_imports() {
     done
 }
 check_imports "$ntdll" Pread Pwrite MapFlexibleMemory ReleaseFlexibleMemory ClockGettime \
-    AioPollRequests AioDeleteRequests
+    AioPollRequests AioDeleteRequests AioWaitRequests Open Unlink Close
 check_imports "$radv" Usleep
-check_imports "$title" GetTscFrequency ReadTsc GetProcessTimeCounter GetProcessTimeCounterFrequency Usleep
+check_imports "$title" GetTscFrequency ReadTsc GetProcessTimeCounter GetProcessTimeCounterFrequency Usleep \
+    ClockGettime Nanosleep
 if nm --defined-only "$ntdll" | grep -E ' [tT] pc5_pager_p(read|write)$' >/dev/null; then
     echo "Unexpected transfer call frame on the page path" >&2
     exit 1
