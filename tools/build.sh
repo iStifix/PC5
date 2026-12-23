@@ -608,6 +608,7 @@ radv_cache_revision() {
                 d6463ce161b68969b0a0e3c52f31e0b21641ceb01bd2328fe3d3de95a31bc690) ;; # 0116, CPU cache operations and timestamps
                 c51726b06864e2688a5787bea148dc382b01e9e01a0113bab080ec1d23fa1a3f) ;; # 0117, batched virtual unmapping
                 049a9af94f669905a643513de65a1ce51ffd81388c58822e39926050b3d368eb) ;; # 0118, direct CPU monotonic clock
+                8538a9152fc026ed00a8c71d12be76b440da8df6f5a7ada5763d5bab699493a3) ;; # 0119, CPU presentation buffers
                 *) continue ;;
             esac
         fi
@@ -682,6 +683,8 @@ step_wineps5() {
     stage "the payload SDK"
     need_sdk; need_native_tool
     need tools; need radv
+    # wrc resolves localized user32 resources beside the host tools.
+    make -C "$PW/.deps/wine-tools/build" -j"$jobs" nls/all
     cd "$PW"
     local sdk=$PW/.deps/ps5-native-app-boilerplate/.deps/native/ps5-payload-sdk work=$PW/.deps/wine-ps5
     # GnuTLS and nettle for Wine's schannel: without them a game's HTTPS through Windows'

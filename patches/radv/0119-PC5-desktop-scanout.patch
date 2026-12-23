@@ -1,0 +1,227 @@
+Subject: [PATCH] wsi/videoout: keep a separate retired CPU pair ready for modal windows
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -92,6 +92,9 @@
+ #define VIDEOOUT_WIDTH 3840
+ #define VIDEOOUT_HEIGHT 2160
+ #define VIDEOOUT_BUFFERS 5
++/* Keep the index stride and Vulkan image count unchanged. Only the
++ * independent CPU presenter needs two buffers. */
++#define VIDEOOUT_CPU_BUFFERS 2
+ /* Framebuffer sets one process may register: VideoOut refused a fourth
+  * (0x80290001, buffers 15-19; mihawk-99/PS5_Vulkan HARDWARE_FINDINGS.md,
+  * 2026-10-04). CPU frames take one, swapchains at the taken sizes the others. */
+@@ -282,10 +285,9 @@
+    int64_t flip_argument;
+    /* When a swapchain last flipped; CPU frames show only once it is idle. */
+    uint64_t swapchain_flip_ns;
+-   /* The set CPU frames are copied into (wsi_videoout_show_tiled), and the
+-    * buffer of it written last; -1 before the first. */
++   /* CPU scanout is separate from every swapchain and held until exit. */
+    int32_t cpu_set;
+-   uint32_t cpu_buffer;
++   bool cpu_attempted, cpu_refused;
+    struct {
+       /* The argument this buffer was last flipped with, 0 before its first flip. */
+       int64_t argument;
+@@ -540,10 +542,17 @@
+          return VK_SUCCESS;
+       }
+    }
+-   for (uint32_t i = 0; i < out->refused_count; i++)
++   if (cpu && out->cpu_refused)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   for (uint32_t i = 0; !cpu && i < out->refused_count; i++)
+       if (wsi_videoout_extent_equal(out->refused[i], extent))
+          return VK_ERROR_INITIALIZATION_FAILED;
+    if (out->set_count == VIDEOOUT_SETS) {
++      if (cpu) {
++         out->cpu_refused = true;
++         fprintf(stderr, "wsi/videoout: desktop stage=sets count=%u\n", out->set_count);
++         return VK_ERROR_INITIALIZATION_FAILED;
++      }
+       fprintf(stderr, "wsi/videoout: no set left for a %ux%u swapchain (%u sizes registered)\n", extent.width,
+               extent.height, out->set_count);
+       return VK_ERROR_INITIALIZATION_FAILED;
+@@ -553,19 +562,37 @@
+ 
+    const uint32_t set = out->set_count;
+    const uint64_t buffer_bytes = videoout_buffer_bytes(extent);
+-   const size_t bytes = VIDEOOUT_BUFFERS * buffer_bytes;
++   const unsigned count = cpu ? VIDEOOUT_CPU_BUFFERS : VIDEOOUT_BUFFERS;
++   const size_t bytes = count * buffer_bytes;
+    uint8_t *buffers = NULL;
+ #if defined(__PROSPERO__)
+    int64_t physical = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, VIDEOOUT_BUFFER_ALIGNMENT,
+-                                     PS5_KERNEL_DIRECT_TYPE_CPU, &physical) != 0)
++   const int alloc_rc = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes,
++                                                      VIDEOOUT_BUFFER_ALIGNMENT, PS5_KERNEL_DIRECT_TYPE_CPU, &physical);
++   if (alloc_rc) {
++      static unsigned reports;
++      if (cpu && reports < 4) {
++         ++reports;
++         fprintf(stderr, "wsi/videoout: desktop stage=allocate bytes=%zu rc=%#x\n", bytes, (unsigned)alloc_rc);
++      }
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
+    void *address = NULL;
+-   if (sceKernelMapDirectMemory(&address, bytes,
+-                                PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | PS5_KERNEL_PROT_GPU_READ |
+-                                   PS5_KERNEL_PROT_GPU_WRITE,
+-                                0, physical, VIDEOOUT_BUFFER_ALIGNMENT) != 0) {
+-      sceKernelReleaseDirectMemory(physical, bytes);
++   const int map_rc = sceKernelMapDirectMemory(&address, bytes,
++                                               PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE |
++                                               PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE,
++                                               0, physical, VIDEOOUT_BUFFER_ALIGNMENT);
++   if (map_rc || !address) {
++      /* A successful mapping at zero cannot be accessed by C.
++       * Never recycle a range whose unmap or release is uncertain. */
++      const bool detached = map_rc || !sceKernelMunmap(address, bytes);
++      if ((!detached || sceKernelReleaseDirectMemory(physical, bytes)) && cpu)
++         out->cpu_refused = true;
++      static unsigned reports;
++      if (cpu && reports < 4) {
++         ++reports;
++         fprintf(stderr, "wsi/videoout: desktop stage=map bytes=%zu rc=%#x\n", bytes, (unsigned)map_rc);
++      }
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    buffers = address;
+@@ -582,28 +609,35 @@
+ 
+    int result = set == 0 ? sceVideoOutSetFlipRate(out->handle, 0) : 0;
+    struct ps5_video_out_buffer registered[VIDEOOUT_BUFFERS];
+-   for (uint32_t i = 0; i < VIDEOOUT_BUFFERS; i++)
++   for (uint32_t i = 0; i < count; i++)
+       registered[i] = (struct ps5_video_out_buffer){.data = buffers + i * buffer_bytes};
+    uint8_t attribute[PS5_VIDEO_OUT_ATTRIBUTE_BYTES] = {0};
+    sceVideoOutSetBufferAttribute2(attribute, PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR,
+                                   PS5_VIDEO_OUT_TILING_64KB_R_X, extent.width, extent.height, 0, 0, 0);
+    if (result == 0)
+       result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)set, (int32_t)(set * VIDEOOUT_BUFFERS), registered,
+-                                           VIDEOOUT_BUFFERS, attribute, 0, NULL);
++                                           count, attribute, 0, NULL);
+    if (result != 0) {
+-      fprintf(stderr, "wsi/videoout: the %ux%u framebuffers (set %u) were not registered: 0x%08x\n", extent.width,
+-              extent.height, set, (unsigned)result);
++      if (cpu) {
++         out->cpu_refused = true;
++         fprintf(stderr, "wsi/videoout: desktop stage=register set=%u buffers=%u rc=%#x\n",
++                 set, count, (unsigned)result);
++      } else {
++         fprintf(stderr, "wsi/videoout: the %ux%u framebuffers (set %u) were not registered: 0x%08x\n", extent.width,
++                 extent.height, set, (unsigned)result);
++      }
+       /* Nothing was registered, so nothing can flip these buffers: their
+        * memory goes back. Kept, each refusal leaked a set's worth, and a
+        * game asking again every frame (DXVK does) took all of the process's
+        * direct memory in seconds. The size is not asked for again. */
+ #if defined(__PROSPERO__)
+-      sceKernelMunmap(buffers, bytes);
+-      sceKernelReleaseDirectMemory(physical, bytes);
++      if (!sceKernelMunmap(buffers, bytes))
++         sceKernelReleaseDirectMemory(physical, bytes);
+ #else
+       munmap(buffers, bytes);
+ #endif
+-      if (out->refused_count < VIDEOOUT_REFUSED)
++      /* A refused CPU pair says nothing about a five-image swapchain. */
++      if (!cpu && out->refused_count < VIDEOOUT_REFUSED)
+          out->refused[out->refused_count++] = extent;
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
+@@ -612,6 +646,8 @@
+    out->set[set].buffer_bytes = buffer_bytes;
+    out->set[set].memory = buffers;
+    out->set_count++;
++   if (cpu)
++      fprintf(stderr, "wsi/videoout: desktop stage=registered set=%u buffers=%u bytes=%zu\n", set, count, bytes);
+    *set_out = set;
+    return VK_SUCCESS;
+ }
+@@ -619,7 +655,19 @@
+ static VkResult
+ videoout_register_locked(VkExtent2D extent, uint32_t *set_out)
+ {
+-   return videoout_register_kind_locked(extent, false, set_out);
++   VkResult result = videoout_register_kind_locked(extent, false, set_out);
++   struct wsi_videoout_output *out = &videoout_output;
++   /* Reserve the CPU pair only after a successful display allocation.
++    * At first launch a contiguous 20 MiB run normally still exists.
++    * The two supported GPU sizes retain their sets even when this fails.
++    * Never propagate an optional desktop failure to the game. */
++   if (result == VK_SUCCESS && !out->cpu_attempted && out->cpu_set < 0 && out->set_count < VIDEOOUT_SETS) {
++      uint32_t desktop;
++      out->cpu_attempted = true;
++      if (videoout_register_kind_locked((VkExtent2D){1920, 1080}, true, &desktop) == VK_SUCCESS)
++         out->cpu_set = (int32_t)desktop;
++   }
++   return result;
+ }
+ 
+ static int64_t
+@@ -765,6 +813,8 @@
+    return chain != NULL;
+ }
+ 
++static uint32_t videoout_free_buffer_locked(uint32_t first, uint32_t count, bool *vblank);
++
+ /* Shows a frame the CPU drew, already in VideoOut's 64 KiB tiling (as a
+  * title's own presenter writes it) and in B8G8R8A8 as the swapchains are:
+  * VideoOut scales a smaller set of that format to the mode, not one of the
+@@ -772,8 +822,9 @@
+  * (measured). While no swapchain is presenting: a
+  * game's GDI content, such as a DirectShow movie drawn outside Direct3D, in
+  * between its Vulkan frames. The next swapchain present takes the screen
+- * back. Returns 0 when flipped, 1 when a swapchain is presenting, <0 on
+- * failure. */
++ * back. Returns 0 when flipped, 1 while the CPU pair is busy,
++ * 2 when superseded by a swapchain, -2 on temporary allocation failure,
++ * -4 on permanent refusal, or another negative code on other errors. */
+ int
+ wsi_videoout_show_tiled(const void *tiled, uint64_t bytes, uint32_t width, uint32_t height)
+ {
+@@ -784,7 +835,7 @@
+    mtx_lock(&out->lock);
+    if (!videoout_cpu_idle_locked()) {
+       mtx_unlock(&out->lock);
+-      return 1;
++      return 2;
+    }
+    uint32_t set;
+    if (out->cpu_set >= 0 && out->set[out->cpu_set].extent.width == width &&
+@@ -793,14 +844,21 @@
+    } else if (videoout_register_kind_locked((VkExtent2D){width, height}, true, &set) == VK_SUCCESS) {
+       out->cpu_set = (int32_t)set;
+    } else {
++      const int error = out->cpu_refused ? -4 : -2;
+       mtx_unlock(&out->lock);
+-      return -2;
+-   }
+-   /* Round robin over the set: the buffer written was last on screen
+-    * VIDEOOUT_BUFFERS - 1 flips ago. */
+-   out->cpu_buffer = (out->cpu_buffer + 1) % VIDEOOUT_BUFFERS;
+-   const uint32_t buffer = set * VIDEOOUT_BUFFERS + out->cpu_buffer;
+-   uint8_t *target = out->set[set].memory + (uint64_t)out->cpu_buffer * out->set[set].buffer_bytes;
++      return error;
++   }
++   /* A successful submit does not retire the previous scanout.
++    * Only a newer shown argument makes a used buffer writable again.
++    * Never wait under the output lock or borrow a Vulkan image. */
++   bool vblank;
++   const uint32_t first = set * VIDEOOUT_BUFFERS;
++   const uint32_t buffer = videoout_free_buffer_locked(first, VIDEOOUT_CPU_BUFFERS, &vblank);
++   if (buffer == UINT32_MAX) {
++      mtx_unlock(&out->lock);
++      return 1;
++   }
++   uint8_t *target = out->set[set].memory + (uint64_t)(buffer - first) * out->set[set].buffer_bytes;
+    const uint64_t copied = MIN2(bytes, out->set[set].buffer_bytes);
+    memcpy(target, tiled, copied);
+ #if defined(__PROSPERO__)

@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 23:59:00 +0700
+Subject: [PATCH] PC5: report bounded standard MessageBox categories without text
+
+Use the PE dialog path common to ANSI, Unicode and resource-based
+message boxes. Emit fixed classifications and standard button IDs only.
+Keep the original callback arguments, API results and LastError. Activate
+only in the PS5 PE build. No changes to the host Wine diagnostics.
+---
+diff --git a/wine/patches/1280-pc5-native-notice.patch b/wine/patches/1280-pc5-native-notice.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1280-pc5-native-notice.patch
+@@ -0,0 +1,192 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Wed, 23 Dec 2026 23:59:00 +0700
++Subject: [PATCH] PC5: report bounded standard MessageBox categories without text
++
++Use the PE dialog path common to ANSI, Unicode and resource-based
++message boxes. Emit fixed classifications and standard button IDs only.
++Keep the original callback arguments, API results and LastError. Activate
++only in the PS5 PE build. No changes to the host Wine diagnostics.
++---
++diff --git a/dlls/user32/msgbox.c b/dlls/user32/msgbox.c
++--- a/dlls/user32/msgbox.c
+++++ b/dlls/user32/msgbox.c
++@@ -32,7 +32,127 @@
++ #include "wine/debug.h"
++ 
++ WINE_DEFAULT_DEBUG_CHANNEL(dialog);
+++#ifdef PC5_NATIVE_NOTICE
+++/* PC5_NOTICE_BEGIN */
+++enum pc5_notice_kind { PC5_UNKNOWN, PC5_FATAL, PC5_DEVICE, PC5_MEMORY };
+++enum { PC5_NOTICE_LIMIT = 16, PC5_NOTICE_TEXT = 2048, PC5_NOTICE_CAPTION = 256 };
+++static unsigned int pc5_open_count, pc5_return_count;
+++
+++/* UTF-16 code units only. No allocation, locale, retained pointers or
+++ * arbitrary decimal fields. Match fixed diagnostics in English or Russian. */
+++static WCHAR pc5_notice_fold( WCHAR c )
+++{
+++    if ((c >= 'A' && c <= 'Z') || (c >= 0x410 && c <= 0x42f)) return c + 32;
+++    if (c == 0x401) return 0x451;
+++    if (c == '_' || c == '\n' || c == '\r' || c == '\t' || c == 0xa0) return ' ';
+++    return c;
+++}
+++
+++static enum pc5_notice_kind pc5_notice_classify( const WCHAR *s, unsigned int limit )
+++{
+++    static const struct { enum pc5_notice_kind kind; const WCHAR *pattern; } patterns[] =
+++    {
+++        {PC5_MEMORY, L"out of video memory"}, {PC5_MEMORY, L"out of graphics memory"},
+++        {PC5_MEMORY, L"out of gpu memory"}, {PC5_MEMORY, L"out of device memory"},
+++        {PC5_MEMORY, L"out of host memory"}, {PC5_MEMORY, L"out of memory"},
+++        {PC5_MEMORY, L"out of vram"}, {PC5_MEMORY, L"e outofmemory"},
+++        {PC5_MEMORY, L"outofmemoryexception"}, {PC5_MEMORY, L"outofvideomemory"},
+++        {PC5_MEMORY, L"not enough video memory"}, {PC5_MEMORY, L"not enough memory"},
+++        {PC5_MEMORY, L"insufficient video memory"}, {PC5_MEMORY, L"insufficient memory"},
+++        {PC5_MEMORY, L"0x8007000e"},
+++        {PC5_MEMORY, L"\u043d\u0435\u0445\u0432\u0430\u0442\u043a\u0430 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438"}, {PC5_MEMORY, L"\u043d\u0435\u0445\u0432\u0430\u0442\u043a\u0430 \u043f\u0430\u043c\u044f\u0442\u0438"},
+++        {PC5_MEMORY, L"\u043d\u0435 \u0445\u0432\u0430\u0442\u0430\u0435\u0442 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438"}, {PC5_MEMORY, L"\u043d\u0435 \u0445\u0432\u0430\u0442\u0430\u0435\u0442 \u043f\u0430\u043c\u044f\u0442\u0438"},
+++        {PC5_MEMORY, L"\u043d\u0435\u0434\u043e\u0441\u0442\u0430\u0442\u043e\u0447\u043d\u043e \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438"}, {PC5_MEMORY, L"\u043d\u0435\u0434\u043e\u0441\u0442\u0430\u0442\u043e\u0447\u043d\u043e \u043f\u0430\u043c\u044f\u0442\u0438"},
+++        {PC5_MEMORY, L"\u043c\u0430\u043b\u043e \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438"}, {PC5_MEMORY, L"\u0437\u0430\u043a\u043e\u043d\u0447\u0438\u043b\u0430\u0441\u044c \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u044c"},
+++        {PC5_DEVICE, L"device removed"}, {PC5_DEVICE, L"device hung"},
+++        {PC5_DEVICE, L"device lost"}, {PC5_DEVICE, L"device reset"},
+++        {PC5_DEVICE, L"device has been removed"}, {PC5_DEVICE, L"device has been lost"},
+++        {PC5_DEVICE, L"device being lost"}, {PC5_DEVICE, L"gpu crash"},
+++        {PC5_DEVICE, L"0x887a0005"}, {PC5_DEVICE, L"0x887a0006"}, {PC5_DEVICE, L"0x887a0007"},
+++        {PC5_DEVICE, L"\u043e\u0448\u0438\u0431\u043a\u0430 \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u0430"}, {PC5_DEVICE, L"\u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u043e \u0443\u0434\u0430\u043b\u0435\u043d\u043e"},
+++        {PC5_FATAL, L"fatal error"}, {PC5_FATAL, L"fatal exception"},
+++        {PC5_FATAL, L"\u043a\u0440\u0438\u0442\u0438\u0447\u0435\u0441\u043a\u0430\u044f \u043e\u0448\u0438\u0431\u043a\u0430"}, {PC5_FATAL, L"\u0444\u0430\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043e\u0448\u0438\u0431\u043a\u0430"}
+++    };
+++    enum pc5_notice_kind kind = PC5_UNKNOWN;
+++    unsigned int i, j;
+++
+++    if (!s || IS_INTRESOURCE(s)) return kind;
+++    for (i = 0; i < limit && s[i]; ++i)
+++    {
+++        WCHAR first = pc5_notice_fold( s[i] );
+++        for (j = 0; j < ARRAY_SIZE(patterns); ++j)
+++        {
+++            const WCHAR *pattern = patterns[j].pattern;
+++            unsigned int n = i + 1;
+++            if (patterns[j].kind <= kind || first != *pattern++) continue;
+++            while (*pattern && n < limit && s[n] && pc5_notice_fold( s[n] ) == *pattern)
+++            {
+++                WCHAR c = *pattern++;
+++                ++n;
+++                if (c == ' ') while (n < limit && pc5_notice_fold( s[n] ) == ' ') ++n;
+++            }
+++            if (!*pattern)
+++            {
+++                kind = patterns[j].kind;
+++                if (kind == PC5_MEMORY) return kind;
+++            }
+++        }
+++    }
+++    return kind;
+++}
+++
+++/* Saturating independent limits. Never substitute the caller's LPARAM,
+++ * even for nested message boxes. No correlation IDs are needed. */
+++static BOOL pc5_notice_take( unsigned int *count )
+++{
+++    unsigned int old = __atomic_load_n( count, __ATOMIC_RELAXED );
+++    while (old < PC5_NOTICE_LIMIT)
+++        if (__atomic_compare_exchange_n( count, &old, old + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+++            return TRUE;
+++    return FALSE;
+++}
+++
+++static void pc5_notice_open( enum pc5_notice_kind caption, const WCHAR *text, UINT style )
+++{
+++    static const char * const category[] = { "unknown", "fatal", "device", "memory" };
+++    char line[] = "wine-ps5: notice phase=open kind=unknown buttons=9\n";
+++    enum pc5_notice_kind kind;
+++    unsigned int pos = sizeof("wine-ps5: notice phase=open kind=") - 1;
+++    const char *word;
+++    DWORD error;
+++
+++    if (!pc5_notice_take( &pc5_open_count )) return;
+++    error = GetLastError();
+++    kind = pc5_notice_classify( text, PC5_NOTICE_TEXT );
+++    if (kind < caption) kind = caption;
+++    for (word = category[kind]; *word; ++word) line[pos++] = *word;
+++    memcpy( line + pos, " buttons=9\n", sizeof(" buttons=9\n") - 1 );
+++    pos += sizeof(" buttons=9\n") - 1;
+++    if ((style & MB_TYPEMASK) <= MB_CANCELTRYCONTINUE) line[pos - 2] = '0' + (style & MB_TYPEMASK);
+++    __wine_dbg_write( line, pos );
+++    SetLastError( error );
+++}
+++
+++static void pc5_notice_return( int result )
+++{
+++    char line[] = "wine-ps5: notice phase=return button=00\n";
+++    DWORD error;
+++    unsigned int pos = sizeof("wine-ps5: notice phase=return button=") - 1;
+++
+++    if (!pc5_notice_take( &pc5_return_count )) return;
+++    error = GetLastError();
+++    if (!(result >= IDOK && result <= IDNO) && result != IDTRYAGAIN && result != IDCONTINUE)
+++        result = 0;
+++    if (result >= 10) line[pos++] = '1';
+++    line[pos++] = '0' + result % 10;
+++    line[pos++] = '\n';
+++    __wine_dbg_write( line, pos );
+++    SetLastError( error );
+++}
+++/* PC5_NOTICE_END */
+++#else
++ WINE_DECLARE_DEBUG_CHANNEL(msgbox);
+++#endif
++ 
++ struct ThreadWindows
++ {
++@@ -73,6 +193,9 @@
++     LPCWSTR lpszText;
++     WCHAR *buffer = NULL;
++     const WCHAR *ptr;
+++#ifdef PC5_NATIVE_NOTICE
+++    enum pc5_notice_kind caption = PC5_UNKNOWN;
+++#endif
++ 
++     /* Index the order the buttons need to appear to an ID* constant */
++     static const int buttonOrder[10] = { IDYES, IDNO, IDOK, IDABORT, IDRETRY,
++@@ -83,6 +206,9 @@
++     SystemParametersInfoW (SPI_GETNONCLIENTMETRICS, 0, &nclm, 0);
++ 
++     if (!IS_INTRESOURCE(lpmb->lpszCaption)) {
+++#ifdef PC5_NATIVE_NOTICE
+++       caption = pc5_notice_classify( lpmb->lpszCaption, PC5_NOTICE_CAPTION );
+++#endif
++        SetWindowTextW(hwnd, lpmb->lpszCaption);
++     } else {
++         UINT len = LoadStringW( lpmb->hInstance, LOWORD(lpmb->lpszCaption), (LPWSTR)&ptr, 0 );
++@@ -92,6 +218,9 @@
++         {
++             memcpy( buffer, ptr, len * sizeof(WCHAR) );
++             buffer[len] = 0;
+++#ifdef PC5_NATIVE_NOTICE
+++            caption = pc5_notice_classify( buffer, PC5_NOTICE_CAPTION );
+++#endif
++             SetWindowTextW( hwnd, buffer );
++             HeapFree( GetProcessHeap(), 0, buffer );
++             buffer = NULL;
++@@ -117,7 +246,11 @@
++     else if (lpmb->dwStyle & MB_TOPMOST)
++         NtUserSetWindowPos( hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
++ 
+++#ifdef PC5_NATIVE_NOTICE
+++    pc5_notice_open( caption, lpszText, lpmb->dwStyle );
+++#else
++     TRACE_(msgbox)("%s\n", debugstr_w(lpszText));
+++#endif
++     SetWindowTextW(GetDlgItem(hwnd, MSGBOX_IDTEXT), lpszText);
++ 
++     /* Remove not selected buttons and assign the WS_GROUP style to the first button */
++@@ -550,5 +683,8 @@
++             NtUserEnableWindow(threadWindows.handles[i], TRUE);
++         HeapFree(GetProcessHeap(), 0, threadWindows.handles);
++     }
+++#ifdef PC5_NATIVE_NOTICE
+++    pc5_notice_return( ret );
+++#endif
++     return ret;
++ }
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -114,7 +114,7 @@
+ # have nothing only the PS5 builds (gdi32's 0956, kernelbase's 0971, vkd3d-shader's
+ # 0959-0963): the PC's Wine, built with the same series (build_host_wine.sh),
+ # makes them, as the release takes its PE modules from it.
+-PE_MODULES="ntdll win32u xinput1_1 xinput1_2 xinput1_3 xinput1_4 xinputuap quartz winevulkan"
++PE_MODULES="ntdll win32u user32 xinput1_1 xinput1_2 xinput1_3 xinput1_4 xinputuap quartz winevulkan"
+ PE_MODULES="$PE_MODULES xaudio2_0 xaudio2_1 xaudio2_2 xaudio2_3 xaudio2_4 xaudio2_5 xaudio2_6 xaudio2_7 xaudio2_8 xaudio2_9 xactengine2_0 xactengine2_4 xactengine2_7 xactengine2_9 xactengine3_0 xactengine3_1 xactengine3_2 xactengine3_3 xactengine3_4 xactengine3_5 xactengine3_6 xactengine3_7"
+ # Everything optional but FreeType (built below) is off: the console has none
+ # of these libraries, and a configure-time probe against the payload SDK must
+@@ -297,6 +297,11 @@
+     "$prepared/dlls/ntdll/unix/sync.c" "$prepared/dlls/ntdll/unix/server.c" \
+     "$prepared/dlls/winevulkan/pw_vk_batch_pe.c" ||
+     fail "cannot stage Wine profiling mode"
++
++# MessageBox is a Windows PE entry point. Only the console PE build
++# reports categories, and it never sends dialog text down the sink.
++sed -i '1i#define PC5_NATIVE_NOTICE 1' "$prepared/dlls/user32/msgbox.c" ||
++    fail "cannot stage PS5 message box notices"
+ 
+ # Stage the pointer-free shared-clock ABI used by PE32 and the provider.
+ cp "$root/wine/ps5/time/pw_qpc_clock.h" "$prepared/dlls/ntdll/pw_qpc_clock.h" ||

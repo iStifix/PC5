@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 00:27:00 +0700
+Subject: [PATCH] PC5: retry an idle GDI flip without redrawing the frame
+
+A one-shot dialog can be the last box update. Keep its tiled pixels
+through transient VideoOut pressure, with bounded backoff. A newer
+frame, resumed Vulkan output or permanent error cancels ownership.
+Never replay the loading animation or allocate a second scanout.
+---
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -750,6 +750,10 @@
+     uint64_t kept;             /* empty desktop frames that left a swapchain's picture on screen */
+     uint64_t busy_ns;          /* when the display was last seen busy with a swapchain's flips */
+     uint64_t held;             /* loading screens not drawn over a swapchain's picture */
++    uint64_t (*flips)(void);   /* catch a swapchain flip between two idle samples */
++    uint64_t pending_sequence, pending_flips, last_try_ns, last_idle_ns;
++    unsigned pending_ms;       /* nonzero while this loop still owns a tiled GDI image */
++    unsigned retry_count, retry_logs;
+ } VulkanFrames;
+ 
+ static void vulkan_frames_resolve(VulkanFrames *vf, const PwPrxDescriptor *ntdll)
+@@ -762,6 +766,7 @@
+         vf->idle = (int (*)(void))(uintptr_t)wine_dlsym(NULL, "pw_videoout_idle");
+         vf->show_tiled = (int (*)(const void *, uint64_t, uint32_t, uint32_t))
+             (uintptr_t)wine_dlsym(NULL, "pw_videoout_show_tiled");
++        vf->flips = (uint64_t (*)(void))(uintptr_t)wine_dlsym(NULL, "pw_pc5_flips");
+     }
+     if (vf->idle && vf->show_tiled) {
+         void *tiled = mmap(NULL, PW_VIDEOOUT_PS5_FRAME_BYTES, PROT_READ | PROT_WRITE,
+@@ -850,19 +855,51 @@
+     return loading->content;
+ }
+ 
+-/* Draws frame for the Vulkan driver and shows it: 1 when shown. */
+-static int vulkan_frames_flip(VulkanFrames *vf, const PwPresentFrame *frame, int scaling)
+-{
+-    if (pw_videoout_ps5_draw_scaled(frame, scaling, 0x000000u, vf->tiled) != PW_OK) {
+-        vf->failed++;
+-        return 0;
+-    }
++/* Only the title loop writes tiled. WSI copies a successful flip into
++ * its own scanout, and rejects busy/unregistered buffers before copying.
++ * Reuse the image across ticks, leaving the producer's frame box unlocked. */
++static int vulkan_frames_submit(VulkanFrames *vf, uint64_t now, int retryable)
++{
+     int status = vf->show_tiled(vf->tiled, PW_VIDEOOUT_PS5_FRAME_BYTES, PW_VIDEOOUT_PS5_WIDTH,
+                                 PW_VIDEOOUT_PS5_HEIGHT);
+     if (status == 0) vf->shown++;
+-    else if (status == 1) vf->busy++;
++    else if (status == 1 || status == 2) vf->busy++;
+     else if (!vf->failed++) PS5LOG_LOG("PW_WINE64 vulkan frames show failed=%d", status);
++
++    if (retryable && (status == 1 || status == -2)) {
++        vf->last_try_ns = vf->last_idle_ns = now;
++        if (!vf->pending_ms) vf->pending_ms = 16;
++        else if (vf->pending_ms < 256) vf->pending_ms *= 2;
++        if (vf->retry_logs < 4 && (!vf->retry_count || vf->retry_count == 4)) {
++            ++vf->retry_logs;
++            PS5LOG_LOG("PW_WINE64 gdi pending seq=%llu status=%d attempts=%u delay_ms=%u",
++                       (unsigned long long)vf->pending_sequence, status, vf->retry_count, vf->pending_ms);
++        }
++    } else {
++        if (vf->pending_ms && vf->retry_logs < 8) {
++            ++vf->retry_logs;
++            PS5LOG_LOG("PW_WINE64 gdi retry seq=%llu status=%d attempts=%u",
++                       (unsigned long long)vf->pending_sequence, status, vf->retry_count);
++        }
++        vf->pending_ms = 0;
++    }
+     return status == 0;
++}
++
++static int vulkan_frames_flip(VulkanFrames *vf, const PwPresentFrame *frame, int scaling,
++                              uint64_t now, uint64_t sequence, int retryable)
++{
++    vf->pending_ms = 0;
++    if (retryable) {
++        vf->pending_sequence = sequence;
++        vf->pending_flips = vf->flips ? vf->flips() : 0;
++        vf->retry_count = 0;
++    }
++    if (pw_videoout_ps5_draw_scaled(frame, scaling, 0x000000u, vf->tiled) != PW_OK) {
++        vf->failed++;
++        return 0;
++    }
++    return vulkan_frames_submit(vf, now, retryable);
+ }
+ 
+ /* 1 when the newest GDI frame, or the spinner while the game loads, was
+@@ -876,6 +913,7 @@
+ 
+     if (!vf->tiled) return 0;
+     if (!vf->idle()) {
++        vf->pending_ms = 0;
+         vf->swapchain_seen = 1;
+         vf->busy_ns = now;
+         if (!loading->presenting_since) loading->presenting_since = now;
+@@ -884,8 +922,9 @@
+         return 0;
+     }
+     loading->presenting_since = 0;
+-    if (pw_wine_frame_box_take(&frames, sequence, frame_shown, PW_WINE64_MAX_FRAME, &view) == 1 &&
+-        loading_admits(loading, &view)) {
++    int taken = pw_wine_frame_box_take(&frames, sequence, frame_shown, PW_WINE64_MAX_FRAME, &view);
++    if (taken) vf->pending_ms = 0;
++    if (taken == 1 && loading_admits(loading, &view)) {
+         /* The display counts as idle 150 ms after a swapchain's last flip, and a game that
+          * draws through its swapchain only when something changes (a loading screen's bar,
+          * a still menu: Warcraft III, Age of Empires II HD) leaves it so; the desktop's frame
+@@ -893,13 +932,31 @@
+          * game's picture's place: the screen flickered black. Once a swapchain has shown the
+          * game, an empty desktop frame leaves its picture; one with something on it (a
+          * message box, a launcher) still shows. */
+-        if (vf->swapchain_seen && pw_spinner_frame_blank(view.pixels, view.width, view.height, view.stride)) {
++        int blank = pw_spinner_frame_blank(view.pixels, view.width, view.height, view.stride);
++        if (vf->swapchain_seen && blank) {
+             vf->kept++;
+             return 0;
+         }
+         const PwPresentFrame frame = { view.pixels, view.width, view.height, view.stride,
+                                        PW_PRESENT_BGRX8 };
+-        return vulkan_frames_flip(vf, &frame, scaling);
++        return vulkan_frames_flip(vf, &frame, scaling, now, *sequence, !blank);
++    }
++    if (vf->pending_ms) {
++        /* An older driver without the flip counter is safe only while
++         * no idle check spans its entire 150 ms swapchain guard. */
++        if (!loading->content || *sequence != vf->pending_sequence || now < vf->last_idle_ns ||
++            (!vf->flips && now - vf->last_idle_ns >= UINT64_C(150000000))) {
++            vf->pending_ms = 0;
++            return 0;
++        }
++        vf->last_idle_ns = now;
++        if (now - vf->last_try_ns < vf->pending_ms * UINT64_C(1000000)) return 0;
++        if (vf->flips && vf->flips() != vf->pending_flips) {
++            vf->pending_ms = 0;
++            return 0;
++        }
++        if (vf->retry_count < UINT32_MAX) ++vf->retry_count;
++        return vulkan_frames_submit(vf, now, 1);
+     }
+     /* A game that draws its own loading screen only now and then (Silence of the Siren) leaves
+      * the display idle between its pictures, before it has presented for a second on end: the
+@@ -912,7 +969,7 @@
+         return 0;
+     }
+     if ((next = loading_frame(loading, now, started, &spinner)))
+-        return vulkan_frames_flip(vf, next, PW_PRESENT_SCALE_FIT);
++        return vulkan_frames_flip(vf, next, PW_PRESENT_SCALE_FIT, now, 0, 0);
+     return 0;
+ }
+ 
