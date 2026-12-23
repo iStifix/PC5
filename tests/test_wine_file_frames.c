@@ -31,6 +31,46 @@ static void check_page(struct file_cache_view *v, unsigned char *base, unsigned 
     assert(io.calls == calls);
 }
 
+static void test_replaced_readers(unsigned char *base, int fd, const char *path)
+{
+    enum { N = 2 };
+    pthread_t readers[N];
+    struct fault_request req[N] = {{base + FILE_BLOCK, -1}, {base + FILE_BLOCK + FILE_FRAME_BYTES, -1}};
+    assert(!pthread_mutex_init(&vm, NULL));
+    available = 2u << 30;
+    file_limit = FILE_NORMAL_SLOTS;
+    readable = 1;
+    current = __wine_ps5_file_begin(base, 4 * FILE_BLOCK, 0, fd, path);
+    assert(current && file_frames.count);
+    block_reads();
+    for (unsigned j = 0; j < N; j++) {
+        assert(!pthread_create(readers + j, NULL, fault_worker, req + j));
+        await_reads(j + 1, 1);
+    }
+    assert(!pthread_mutex_lock(&vm));
+    assert(file_inflight == 1 && file_requests[0].refs == N);
+    __wine_ps5_file_end(current);
+    assert(!file_frames.count && !file_views);
+    current = __wine_ps5_file_begin(base, 4 * FILE_BLOCK, 8 * FILE_BLOCK, fd, path);
+    assert(current && file_frames.count);
+    assert(!file_drop(&file_slots[file_slot_id(current, 0) - 1], 1, 0, NULL));
+    fill_rest();
+    assert(!__wine_ps5_file_fault(current, req[0].address));
+    assert(base[FILE_BLOCK] == 37 && current->slots[1] == (FILE_PARTIAL | 1));
+    resume_reads();
+    assert(!pthread_mutex_unlock(&vm));
+    for (unsigned j = 0; j < N; ++j) {
+        assert(!pthread_join(readers[j], NULL));
+        assert(req[j].result == -EAGAIN);
+    }
+    assert(!file_inflight && current->slots[1] == (FILE_PARTIAL | 1) && base[FILE_BLOCK] == 37);
+    __wine_ps5_file_end(current);
+    current = NULL;
+    release_rest();
+    assert(!count && !cache_bytes && !file_views && !file_used);
+    assert(!pthread_mutex_destroy(&vm));
+}
+
 int main(void)
 {
     enum { CHUNKS = 128, BYTES = CHUNKS * FILE_FRAME_BYTES, END = BYTES + 173 };
@@ -111,6 +151,7 @@ int main(void)
     assert(!file_frames.count && !file_frames.alias && !file_reserve_slots);
     assert(!count && !file_used && !cache_bytes && !file_views && !file_frames.held);
     for (unsigned j = 0; j < POOL; ++j) assert(!occupied[j]);
+    test_replaced_readers(base, fd, path);
     /* Initialization uses the largest group available inside the normal
      * physical budget. Losing a release quarantines the full group. */
     available = 2u << 30;
