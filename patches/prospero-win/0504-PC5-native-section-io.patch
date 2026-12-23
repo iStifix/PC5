@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 23:15:00 +0700
+Subject: [PATCH] PC5: reuse the mapped PE signature and bind section transfers directly
+
+Scope the validated source to the file descriptor loan of one image.
+Retain the ordinary probe for the temporary shared file, data mappings
+and any unrecognized header. Use the same POSIX import as the pager
+for section reads and writes. Leave Wine FD admission and release alone.
+---
+diff --git a/wine/patches/1278-pc5-native-sections.patch b/wine/patches/1278-pc5-native-sections.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1278-pc5-native-sections.patch
+@@ -0,0 +1,278 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Wed, 23 Dec 2026 23:15:00 +0700
++Subject: [PATCH] PC5: reuse the mapped PE signature and bind section transfers directly
++
++Scope the validated source to the file descriptor loan of one image.
++Retain the ordinary probe for the temporary shared file, data mappings
++and any unrecognized header. Use the same POSIX import as the pager
++for section reads and writes. Leave Wine FD admission and release alone.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3447,9 +3447,31 @@
++ /* Bytes passing each route under the VM lock. Neither a live-byte
++  * estimate nor an indication that a mapping is safe to discard. */
++ static ULONG64 ps5_file_copy, ps5_image_copy, ps5_file_paged;
+++extern ssize_t __real_pread( int, void *, size_t, off_t );
+++
+++/* The server has already checked the PE. Confirm the signatures in the
+++ * header actually mapped from this loan before eliding its repeated
+++ * prefix reads. The result is local to map_image_into_view_impl. */
+++static inline int ps5_image_source_fd( int fd, const void *ptr, size_t size )
+++{
+++    const IMAGE_DOS_HEADER *dos = ptr;
+++    DWORD signature;
+++    if (fd < 0 || size < sizeof(*dos) || dos->e_magic != IMAGE_DOS_SIGNATURE ||
+++        (size_t)dos->e_lfanew > size - sizeof(signature)) return -1;
+++    memcpy( &signature, (const char *)ptr + dos->e_lfanew, sizeof(signature) );
+++    return signature == IMAGE_NT_SIGNATURE ? fd : -1;
+++}
+++
+++static inline BOOL ps5_section_is_dmem( int fd, int image_fd )
+++{
+++    uint64_t magic = 0;
+++    if (image_fd >= 0 && fd == image_fd) return FALSE;
+++    return __real_pread( fd, &magic, sizeof(magic), 0 ) == sizeof(magic) &&
+++           magic == 0x505335444D454D31ULL;
+++}
++ #endif
++ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start, size_t size,
++-                                    off_t offset, unsigned int vprot, BOOL removable )
+++                                    off_t offset, unsigned int vprot, BOOL removable, int image_fd )
++ {
++     char *map_addr, *host_addr;
++     size_t map_size, host_size;
++@@ -3458,6 +3480,8 @@
++ #ifdef __PROSPERO__
++     extern int sceKernelAvailableFlexibleMemorySize( size_t *bytes );
++     BOOL use_dmem_direct = FALSE;
+++#else
+++    (void)image_fd;
++ #endif
++ 
++     assert( start < view->size );
++@@ -3493,9 +3517,7 @@
++     {
++         static const size_t flex_headroom = (size_t)192 << 20;
++         size_t flex_avail = 0;
++-        uint64_t dmem_magic = 0;
++-        if (pread( fd, &dmem_magic, sizeof(dmem_magic), 0 ) == sizeof(dmem_magic) &&
++-            dmem_magic == 0x505335444D454D31ULL)
+++        if (ps5_section_is_dmem( fd, image_fd ))
++             use_dmem_direct = FALSE;
++         else if (ps5_read_views && (view->protect & (SEC_FILE | SEC_IMAGE)) == SEC_FILE &&
++                  view->size <= ((size_t)128 << 20) && !(vprot & VPROT_EXEC))
++@@ -3613,7 +3635,7 @@
++         size_t done = 0;
++         while (done < size)
++         {
++-            ssize_t got = pread( fd, map_addr + done, size - done, offset + (off_t)done );
+++            ssize_t got = __real_pread( fd, map_addr + done, size - done, offset + (off_t)done );
++             if (got == -1 && errno == EINTR) continue;
++             if (got < 0) return STATUS_IN_PAGE_ERROR;
++             if (!got) break;  /* the last partial page is zero-filled */
++@@ -6631,6 +6653,23 @@
++  *
++  * Map the header of a PE file into memory.
++  */
+++#ifdef __PROSPERO__
+++/* header_size is bounded by st_size. Never take a signature from a
+++ * short or interrupted read which did not initialize the whole header. */
+++static NTSTATUS ps5_read_pe_header( int fd, void *ptr, size_t size, size_t offset )
+++{
+++    while (offset < size)
+++    {
+++        ssize_t got = __real_pread( fd, (char *)ptr + offset, size - offset, (off_t)offset );
+++        if (got == -1 && errno == EINTR) continue;
+++        if (got < 0) return STATUS_IN_PAGE_ERROR;
+++        if (!got) return STATUS_INVALID_IMAGE_FORMAT;
+++        offset += (size_t)got;
+++    }
+++    return STATUS_SUCCESS;
+++}
+++#endif
+++
++ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, BOOL *removable )
++ {
++     if (!size) return STATUS_INVALID_IMAGE_FORMAT;
++@@ -6641,8 +6680,12 @@
++     {
++         if (mmap( ptr, map_size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fd, 0 ) != MAP_FAILED)
++         {
+++#ifdef __PROSPERO__
+++            return ps5_read_pe_header( fd, ptr, size, map_size );
+++#else
++             if (size > map_size) pread( fd, (char *)ptr + map_size, size - map_size, map_size );
++             return STATUS_SUCCESS;
+++#endif
++         }
++         switch (errno)
++         {
++@@ -6660,8 +6703,12 @@
++         }
++         *removable = TRUE;
++     }
+++#ifdef __PROSPERO__
+++    return ps5_read_pe_header( fd, ptr, size, 0 );
+++#else
++     pread( fd, ptr, size, 0 );
++     return STATUS_SUCCESS;  /* page protections will be updated later */
+++#endif
++ }
++ 
++ #ifdef _WIN64
++@@ -6965,16 +7012,24 @@
++     SIZE_T header_size, header_map_size, total_size = view->size;
++     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
++     INT_PTR delta;
+++    int image_fd = -1;
++ 
++     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
++ 
++     /* map the header */
++ 
+++#ifdef __PROSPERO__
+++    if (fstat( fd, &st )) return STATUS_IN_PAGE_ERROR;
+++#else
++     fstat( fd, &st );
+++#endif
++     header_size = min( image_info->header_size, st.st_size );
++     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
++     if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable )))
++         return status;
+++#ifdef __PROSPERO__
+++    image_fd = ps5_image_source_fd( fd, ptr, header_size );
+++#endif
++ 
++     status = STATUS_INVALID_IMAGE_FORMAT;  /* generic error */
++     dos = (IMAGE_DOS_HEADER *)ptr;
++@@ -7003,7 +7058,7 @@
++ 
++         total_size = min( total_size, ROUND_SIZE( 0, st.st_size, page_mask ));
++         if (map_file_into_view( view, fd, 0, total_size, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
++-                                removable ) != STATUS_SUCCESS) goto done;
+++                                removable, image_fd ) != STATUS_SUCCESS) goto done;
++ 
++         /* check that all sections are loaded at the right offset */
++         if (nt->OptionalHeader.FileAlignment != nt->OptionalHeader.SectionAlignment) goto done;
++@@ -7057,7 +7112,7 @@
++                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
++                             sec[i].Characteristics );
++             shared_status = map_file_into_view( view, shared_fd, sec[i].VirtualAddress, map_size, pos,
++-                                                VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, FALSE );
+++                                                VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, FALSE, -1 );
++             /* a section that is not aligned to host pages cannot be shared between processes;
++              * map a private copy of it instead, like any other writable section */
++             if (shared_status == STATUS_INVALID_PARAMETER)
++@@ -7080,7 +7135,7 @@
++                 if (end > base)
++                     map_file_into_view( view, shared_fd, base, end - base,
++                                         pos + (base - sec[i].VirtualAddress),
++-                                        VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE );
+++                                        VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE, -1 );
++             }
++             pos += map_size;
++             if (shared_status == STATUS_SUCCESS) continue;
++@@ -7102,7 +7157,7 @@
++             end < file_start ||
++             map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
++                                 VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
++-                                removable ) != STATUS_SUCCESS)
+++                                removable, image_fd ) != STATUS_SUCCESS)
++         {
++             ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
++                           debugstr_us(nt_name), sec[i].Name );
++@@ -7616,7 +7671,7 @@
++     else if (!view->file_cache)
++ #endif
++     {
++-        res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
+++        res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close, -1 );
++ #ifdef __PROSPERO__
++         /* A failed final protection must not publish a writable fallback
++          * as a read-only file view. delete_view releases the mapping. */
++diff --git a/server/mapping.c b/server/mapping.c
++--- a/server/mapping.c
+++++ b/server/mapping.c
++@@ -94,6 +94,18 @@
++ 
++ static struct list shared_map_list = LIST_INIT( shared_map_list );
++ 
+++/* Only section-local buffers and descriptors. The owning file object
+++ * and the access granted by the server stay unchanged. */
+++#ifdef __PROSPERO__
+++extern ssize_t __real_pread( int, void *, size_t, off_t );
+++extern ssize_t __real_pwrite( int, const void *, size_t, off_t );
+++#define section_pread __real_pread
+++#define section_pwrite __real_pwrite
+++#else
+++#define section_pread pread
+++#define section_pwrite pwrite
+++#endif
+++
++ #ifdef __PROSPERO__
++ extern int sceKernelAllocateMainDirectMemory( size_t bytes, size_t alignment, int type, int64_t *offset );
++ extern int sceKernelMapDirectMemory( void **address, size_t bytes, int protection, int flags,
++@@ -519,7 +531,7 @@
++     hdr.phys_offset  = phys_offset;
++     hdr.phys_size    = aligned_size;
++     hdr.logical_size = size;
++-    if (ftruncate( fd, sizeof(hdr) ) != 0 || pwrite( fd, &hdr, sizeof(hdr), 0 ) != (ssize_t)sizeof(hdr))
+++    if (ftruncate( fd, sizeof(hdr) ) != 0 || section_pwrite( fd, &hdr, sizeof(hdr), 0 ) != (ssize_t)sizeof(hdr))
++     {
++         close( fd );
++         sceKernelReleaseDirectMemory( phys_offset, aligned_size );
++@@ -860,7 +872,7 @@
++         toread = file_size;
++         while (toread)
++         {
++-            long res = pread( fd, buffer + file_size - toread, toread, read_pos );
+++            long res = section_pread( fd, buffer + file_size - toread, toread, read_pos );
++             if (!res && toread < 0x200)  /* partial sector at EOF is not an error */
++             {
++                 file_size -= toread;
++@@ -870,7 +882,7 @@
++             toread -= res;
++             read_pos += res;
++         }
++-        if (pwrite( shared_fd, buffer, file_size, write_pos ) != file_size) goto error;
+++        if (section_pwrite( shared_fd, buffer, file_size, write_pos ) != file_size) goto error;
++     }
++ 
++     if (!(shared = alloc_object( &shared_map_ops ))) goto error;
++@@ -906,7 +918,7 @@
++         if (va - sec[i].VirtualAddress >= map_size - size) continue;
++         if (size > dir_size) size = dir_size;
++         if (size > file_size) size = file_size;
++-        return pread( unix_fd, dir, size, file_start + va - sec[i].VirtualAddress );
+++        return section_pread( unix_fd, dir, size, file_start + va - sec[i].VirtualAddress );
++     }
++     return 0;
++ }
++@@ -1072,13 +1084,13 @@
++     /* load the headers */
++ 
++     if (!file_size) return STATUS_INVALID_FILE_FOR_SECTION;
++-    size = pread( unix_fd, &mz, sizeof(mz), 0 );
+++    size = section_pread( unix_fd, &mz, sizeof(mz), 0 );
++     if (size < sizeof(mz.dos)) return STATUS_INVALID_IMAGE_NOT_MZ;
++     if (mz.dos.e_magic != IMAGE_DOS_SIGNATURE) return STATUS_INVALID_IMAGE_NOT_MZ;
++     mz_size = size;
++     pos = mz.dos.e_lfanew;
++ 
++-    size = pread( unix_fd, &nt, sizeof(nt), pos );
+++    size = section_pread( unix_fd, &nt, sizeof(nt), pos );
++     if (size < sizeof(nt.Signature) + sizeof(nt.FileHeader)) return STATUS_INVALID_IMAGE_PROTECT;
++     if (size < sizeof(nt)) memset( (char *)&nt + size, 0, sizeof(nt) - size );
++     if (nt.Signature != IMAGE_NT_SIGNATURE)
++@@ -1211,7 +1223,7 @@
++     if (pos + size > mapping->image.header_size) mapping->image.header_size = pos + size;
++     if (!(sec = malloc( size ))) return STATUS_NO_MEMORY;
++     ret = STATUS_INVALID_FILE_FOR_SECTION;
++-    if (pread( unix_fd, sec, size, pos ) != size) goto done;
+++    if (section_pread( unix_fd, sec, size, pos ) != size) goto done;
++ 
++     mapping->image.header_map_size = mapping->image.map_size;
++     for (i = 0; i < nt.FileHeader.NumberOfSections; i++)
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -12,6 +12,7 @@
+  * regions stay ordinary reservations and every call passes through. */
+ #include "pw_wine_dmem.h"
+ #include "pw_wine_heap.h"
++#include "pw_wine_pager_io.h"
+ #include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -561,7 +562,7 @@
+ 
+     if (fd < 0 || fstat(fd, &st) != 0 || st.st_size != (off_t)sizeof(*hdr))
+         return 0;
+-    if (pread(fd, hdr, sizeof(*hdr), 0) != (ssize_t)sizeof(*hdr))
++    if (pc5_pager_pread(fd, hdr, sizeof(*hdr), 0) != (ssize_t)sizeof(*hdr))
+         return 0;
+     return hdr->magic == PS5_DMEM_SHM_MAGIC &&
+            hdr->phys_offset >= 0 &&
+diff --git a/wine/ps5/pw_wine_growing_file.h b/wine/ps5/pw_wine_growing_file.h
+--- a/wine/ps5/pw_wine_growing_file.h
++++ b/wine/ps5/pw_wine_growing_file.h
+@@ -9,6 +9,7 @@
+ 
+ #include <fcntl.h>
+ #include <stdint.h>
++#include "pw_wine_pager_io.h"
+ 
+ enum {
+     GROW_WAYS = 8,
+@@ -122,7 +123,7 @@
+          * truncating concurrent appends. Never write past the commit. */
+         static const unsigned char zero;
+         ssize_t n;
+-        do n = pwrite(view->fd, &zero, 1, end - 1); while (n < 0 && errno == EINTR);
++        do n = pc5_pager_pwrite(view->fd, &zero, 1, end - 1); while (n < 0 && errno == EINTR);
+         if (n != 1) return n < 0 ? errno : EIO;
+     }
+     return 0;
