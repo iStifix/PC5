@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 01:20:00 +0700
+Subject: [PATCH] PC5: distinguish final virtual memory errors from dispatched exceptions
+
+Observe allocation and protection outcomes after the VM handoff.
+Use the existing PE first-chance path for explicit memory exceptions
+and verified in-page causes. Never emit addresses or guest strings
+in the status records. Keep independent bounded counters.
+---
+diff --git a/wine/patches/1286-pc5-vm-status.patch b/wine/patches/1286-pc5-vm-status.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1286-pc5-vm-status.patch
+@@ -0,0 +1,178 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 01:20:00 +0700
++Subject: [PATCH] PC5: distinguish final virtual memory errors from dispatched exceptions
++
++Observe allocation and protection outcomes after the VM handoff.
++Use the existing PE first-chance path for explicit memory exceptions
++and verified in-page causes. Never emit addresses or guest strings
++in the status records. Keep independent bounded counters.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -10136,6 +10136,34 @@
++         fprintf( stderr, "wine-ps5:   view %p %lu MiB protect %#x\n", top[i].base,
++                  (unsigned long)(top[i].size >> 20), top[i].protect );
++ }
+++
+++/* PC5_VM_STATUS_BEGIN */
+++/* Final local syscall result only. Do not report speculative mapping
+++ * failures or take a physical sample under the VM lock. Separate limits
+++ * keep a noisy reserve probe from exhausting protect/commit reports. */
+++static void __attribute__((cold, noinline)) ps5_vm_status( BOOL protect, NTSTATUS status, SIZE_T bytes, BOOL enomem )
+++{
+++    static unsigned int reports[5];
+++    unsigned int slot, old;
+++    int saved = errno;
+++    if (status == STATUS_NO_MEMORY) slot = protect ? 2 : 0;
+++    else if (status == STATUS_COMMITMENT_LIMIT) slot = protect ? 3 : 1;
+++    else if (protect && status == STATUS_ACCESS_DENIED && enomem) slot = 4;
+++    else return;
+++
+++    old = __atomic_load_n( reports + slot, __ATOMIC_RELAXED );
+++    while (old < 8)
+++    {
+++        if (!__atomic_compare_exchange_n( reports + slot, &old, old + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+++            continue;
+++        fprintf( stderr, "wine-ps5: vm_status op=%s status=0x%08x bytes=%llu enomem=%u\n",
+++                 protect ? "protect" : "allocate", (unsigned int)status,
+++                 (unsigned long long)bytes, (unsigned int)(slot == 4) );
+++        break;
+++    }
+++    errno = saved;
+++}
+++/* PC5_VM_STATUS_END */
++ #endif
++ 
++ /***********************************************************************
++@@ -10322,13 +10350,16 @@
++         *ret = base;
++         *size_ptr = size;
++     }
+++#ifdef __PROSPERO__
+++    else if (status == STATUS_NO_MEMORY || status == STATUS_COMMITMENT_LIMIT)
+++    {
+++        ps5_vm_status( FALSE, status, size, FALSE );
+++        if (status == STATUS_NO_MEMORY && is_wow64()) ps5_log_wow_views( limit_high, size );
+++    }
+++#else
++     else if (status == STATUS_NO_MEMORY)
++-    {
++         ERR( "out of memory for allocation, base %p size %08lx\n", base, size );
++-#ifdef __PROSPERO__
++-        if (is_wow64()) ps5_log_wow_views( limit_high, size );
++-#endif
++-    }
+++#endif
++ 
++     return status;
++ }
++@@ -10693,6 +10724,9 @@
++     SIZE_T size = *size_ptr;
++     LPVOID addr = *addr_ptr;
++     DWORD old;
+++#ifdef __PROSPERO__
+++    BOOL no_backing;
+++#endif
++ 
++     TRACE("%p %p %08lx %08x\n", process, addr, size, new_prot );
++ 
++@@ -10765,7 +10799,17 @@
++ 
++     if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );
++ 
+++#ifdef __PROSPERO__
+++    /* set_vprot reports unavailable backing via errno. The syscall's
+++     * actual NTSTATUS is still ACCESS_DENIED. Sample errno before leaving
+++     * the section, but do not print until after the lock is released. */
+++    no_backing = (NTSTATUS)status == STATUS_ACCESS_DENIED && errno == ENOMEM;
+++#endif
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+++#ifdef __PROSPERO__
+++    if (no_backing || (NTSTATUS)status == STATUS_NO_MEMORY || (NTSTATUS)status == STATUS_COMMITMENT_LIMIT)
+++        ps5_vm_status( TRUE, status, size, no_backing );
+++#endif
++ 
++     if (status == STATUS_SUCCESS)
++     {
++diff --git a/dlls/ntdll/exception.c b/dlls/ntdll/exception.c
++--- a/dlls/ntdll/exception.c
+++++ b/dlls/ntdll/exception.c
++@@ -272,6 +272,53 @@
++ }
++ 
++ 
+++/* PC5_VM_DISPATCH_BEGIN */
+++/* Called from the ordinary PE dispatcher, before application handlers.
+++ * Never inspect an exception parameter as a pointer. Code and cause are
+++ * separate events, neither establishes whether a handler recovered. */
+++static BOOL pc5_vm_exception( const EXCEPTION_RECORD *rec )
+++{
+++    static const char lines[][80] = {
+++        "wine-ps5: vm_status op=dispatch status=0xc0000017 bytes=0 enomem=0\n",
+++        "wine-ps5: vm_status op=dispatch status=0xc000012d bytes=0 enomem=0\n",
+++        "wine-ps5: vm_status op=inpage status=0xc0000017 bytes=0 enomem=0\n",
+++        "wine-ps5: vm_status op=inpage status=0xc000012d bytes=0 enomem=0\n"
+++    };
+++    static unsigned int reports[4];
+++    unsigned int slot = 0, old;
+++    NTSTATUS code = rec->ExceptionCode;
+++    if (code == EXCEPTION_IN_PAGE_ERROR)
+++    {
+++        ULONG_PTR cause;
+++        if (rec->NumberParameters < 3) return FALSE;
+++        cause = rec->ExceptionInformation[2];
+++        code = (NTSTATUS)cause;
+++#ifdef _WIN64
+++        if (cause != (ULONG_PTR)(ULONG)code && cause != (ULONG_PTR)code) return FALSE;
+++#endif
+++        slot = 2;
+++    }
+++    if (code == STATUS_COMMITMENT_LIMIT) ++slot;
+++    else if (code != STATUS_NO_MEMORY) return FALSE;
+++    old = __atomic_load_n( reports + slot, __ATOMIC_RELAXED );
+++    while (old < 8)
+++    {
+++        TEB *teb;
+++        ULONG saved_error, saved_status;
+++        if (!__atomic_compare_exchange_n( reports + slot, &old, old + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+++            continue;
+++        teb = NtCurrentTeb();
+++        saved_error = teb->LastErrorValue;
+++        saved_status = teb->LastStatusValue;
+++        __wine_dbg_write( lines[slot], strlen( lines[slot] ) );
+++        teb->LastErrorValue = saved_error;
+++        teb->LastStatusValue = saved_status;
+++        break;
+++    }
+++    return TRUE;
+++}
+++/* PC5_VM_DISPATCH_END */
+++
++ /* PC5: the first access violations and in-page errors of a game on the PS5, before any handler
++  * runs: a game whose own crash handler (__try, a vectored handler) catches its fault and quits
++  * never reaches UnhandledExceptionFilter and left no line saying what faulted ("closed before
++@@ -293,8 +340,9 @@
++     const char *access, *kind;
++     LONG slot, i;
++ 
++-    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && rec->ExceptionCode != EXCEPTION_IN_PAGE_ERROR) return;
++-    if (rec->NumberParameters < 2) return;
+++    if (rec->ExceptionCode != STATUS_NO_MEMORY && rec->ExceptionCode != STATUS_COMMITMENT_LIMIT &&
+++        ((rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && rec->ExceptionCode != EXCEPTION_IN_PAGE_ERROR) ||
+++         rec->NumberParameters < 2)) return;
++     if (!state)
++     {
++         WCHAR value[2];
++@@ -302,7 +350,9 @@
++         NTSTATUS status = RtlQueryEnvironmentVariable( NULL, L"WINE_PS5_NTDLL_DIR", 18, value, ARRAY_SIZE(value) - 1, &len );
++         InterlockedExchange( &state, status == STATUS_VARIABLE_NOT_FOUND ? 2 : 1 );
++     }
++-    if (state != 1 || used >= ARRAY_SIZE(seen)) return;
+++    if (state != 1) return;
+++    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && pc5_vm_exception( rec )) return;
+++    if (used >= ARRAY_SIZE(seen)) return;
++     for (i = 0; i < ARRAY_SIZE(seen); i++) if (seen[i] == pc) return;   /* this instruction said already */
++     if ((slot = InterlockedIncrement( &used )) > ARRAY_SIZE(seen)) return;
++     seen[slot - 1] = pc;

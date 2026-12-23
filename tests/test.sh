@@ -390,6 +390,7 @@ if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_fast_sync.py "$PW/.deps/wine-ps5/source"
     bash tests/test-native-time.sh "$PW/.deps/wine-ps5/source"
     bash tests/test-native-notice.sh "$PW/.deps/wine-ps5/source"
+    bash tests/test-native-vm-status.sh "$PW/.deps/wine-ps5/source"
     bash tests/test-native-gdi.sh "$PW"
     bash tests/test-native-sections.sh "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_vk_draw.py "$PW/.deps/wine-ps5/source"
