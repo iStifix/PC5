@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 03:05:00 +0700
+Subject: [PATCH] PC5: fold positioned transfers into their callers
+
+The PS5 size build outlined both transfer checks. Keep only the error
+translation out of line. Joined readers do not publish reacquisition
+timings and need no timestamp after leaving the private gate.
+---
+diff --git a/wine/ps5/pw_wine_pager_io.h b/wine/ps5/pw_wine_pager_io.h
+--- a/wine/ps5/pw_wine_pager_io.h
++++ b/wine/ps5/pw_wine_pager_io.h
+@@ -26,14 +26,14 @@
+     return -1;
+ }
+ 
+-static inline ssize_t pc5_pager_pread(int fd, void *buf, size_t bytes, off_t offset)
++static inline __attribute__((always_inline)) ssize_t pc5_pager_pread(int fd, void *buf, size_t bytes, off_t offset)
+ {
+     if (bytes > INT32_MAX) return pc5_io_error(-1);
+     ssize_t n = sceKernelPread(fd, buf, bytes, offset);
+     return (size_t)n <= bytes ? n : pc5_io_error(n);
+ }
+ 
+-static inline ssize_t pc5_pager_pwrite(int fd, const void *buf, size_t bytes, off_t offset)
++static inline __attribute__((always_inline)) ssize_t pc5_pager_pwrite(int fd, const void *buf, size_t bytes, off_t offset)
+ {
+     if (bytes > INT32_MAX) return pc5_io_error(-1);
+     ssize_t n = sceKernelPwrite(fd, buf, bytes, offset);
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -1318,7 +1318,7 @@
+     /* A waiter may still hold an outer recursion level of vm. Release
+      * the private gate before taking vm, even on short or failed I/O. */
+     if (joined) pthread_mutex_unlock(&r->gate);
+-    uint64_t resume = pc5_io_stamp();
++    uint64_t resume = owner ? pc5_io_stamp() : 0;
+     pthread_mutex_lock(vm);
+ 
+     if (owner) {
