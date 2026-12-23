@@ -55,7 +55,7 @@ def main():
         binary = out / "wait"
         flags = shlex.split(os.getenv("CFLAGS", "-O2"))
         subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
-                        "-UNDEBUG", "-I", work, str(Path(__file__).with_suffix(".c")), "-o", binary], check=True)
+                        "-UNDEBUG", "-I", work, "-I", directory, str(Path(__file__).with_suffix(".c")), "-o", binary], check=True)
         result = subprocess.run([binary], capture_output=True, text=True, timeout=15)
         if result.returncode:
             sys.exit(result.stderr or f"wait model exited with {result.returncode}")

@@ -607,6 +607,7 @@ radv_cache_revision() {
                 968516439a7d9d56bd49476534e5e0c6364b2419c23786fdc8ecb6cfe163eaa1) ;; # 0115, grouped physical mapping
                 d6463ce161b68969b0a0e3c52f31e0b21641ceb01bd2328fe3d3de95a31bc690) ;; # 0116, CPU cache operations and timestamps
                 c51726b06864e2688a5787bea148dc382b01e9e01a0113bab080ec1d23fa1a3f) ;; # 0117, batched virtual unmapping
+                049a9af94f669905a643513de65a1ce51ffd81388c58822e39926050b3d368eb) ;; # 0118, direct CPU monotonic clock
                 *) continue ;;
             esac
         fi

@@ -18,7 +18,7 @@
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define MIN2(x,y) ((x)<(y)?(x):(y))
 static uint64_t now, available;
-static uint64_t os_time_get_nano(void) { return now; }
+static int64_t radv_ps5_monotonic_ns(void) { return (int64_t)now; }
 static uint64_t radv_ps5_memory_available_bytes(void) { return available; }
 #include "domains.inc"
 typedef enum { VK_SUCCESS, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY,

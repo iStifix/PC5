@@ -59,7 +59,7 @@ int radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, 
 }
 
 #include "counters.inc"
-static uint64_t os_time_get_nano(void) { return 0; }
+static int64_t radv_ps5_monotonic_ns(void) { return 0; }
 #if !PC5_TRACE
 static void radv_ps5_hw_submit(uint32_t count, uint32_t parts, const uint64_t t[5])
 {

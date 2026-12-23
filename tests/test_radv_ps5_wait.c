@@ -109,7 +109,44 @@ static void mtx_unlock(int *lock)
         syncs[1].seq = 2;
     }
 }
-static uint64_t os_time_get_nano(void) { return now += 50000; }
+static unsigned native_calls, fallback_calls;
+static bool fail_clock;
+static int64_t os_time_get_nano(void) { ++fallback_calls; return now += 50000; }
+static int native_clock(clockid_t id, struct timespec *ts)
+{
+    assert(id == CLOCK_MONOTONIC);
+    ++native_calls;
+    if (fail_clock) {
+        ts->tv_sec = INT64_MAX;
+        ts->tv_nsec = -1;
+        return -1;
+    }
+    now += 50000;
+    ts->tv_sec = now / UINT64_C(1000000000);
+    ts->tv_nsec = now % UINT64_C(1000000000);
+    return 0;
+}
+#define PC5_TEST_NATIVE_CLOCK 1
+#define clock_gettime native_clock
+#include "radv_ps5_clock.h"
+#undef clock_gettime
+#undef PC5_TEST_NATIVE_CLOCK
+
+static void test_native_clock(void)
+{
+    now = UINT64_C(4294967295999949999);
+    assert(radv_ps5_monotonic_ns() == INT64_C(4294967295999999999));
+    assert(radv_ps5_monotonic_ns() == INT64_C(4294967296000049999));
+    assert(native_calls == 2 && !fallback_calls);
+    fail_clock = true;
+    assert(radv_ps5_monotonic_ns() == INT64_C(4294967296000099999));
+    assert(native_calls == 3 && fallback_calls == 1);
+    fail_clock = false;
+    now = INT64_MAX - 50000;
+    assert(radv_ps5_monotonic_ns() == INT64_MAX);
+    assert(native_calls == 4 && fallback_calls == 1);
+    now = 0;
+}
 static void radv_ps5_sleep_us(unsigned us)
 {
     assert(us && us <= 1000);
@@ -567,6 +604,7 @@ static void test_published_completion(void)
 
 int main(void)
 {
+    test_native_clock();
     test_published_completion();
     test_pending_snapshot();
     test_poll_generation();

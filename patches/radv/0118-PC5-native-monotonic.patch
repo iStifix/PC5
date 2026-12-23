@@ -1,0 +1,369 @@
+Subject: [PATCH] radv/ps5: inline the monotonic host clock in queue, sync and BO paths
+
+Keep Mesa's absolute deadline epoch and units. Bypass the generic
+timespec_get clock switch only in the PS5 winsys. Leave GPU timestamps,
+Vulkan timeout conversion and CPU accounting clocks unchanged.
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_clock.h b/src/amd/vulkan/winsys/ps5/radv_ps5_clock.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_clock.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_CLOCK_H
++#define RADV_PS5_CLOCK_H
++
++#include <stdint.h>
++#include <time.h>
++#ifndef PC5_TEST_NATIVE_CLOCK
++#include "util/os_time.h"
++#endif
++
++/* Match Mesa's TIME_MONOTONIC domain and signed nanoseconds exactly.
++ * Queue deadlines also come from os_time_get_absolute_timeout. No host
++ * cycle count, process epoch, wall-clock conversion or cached sample.
++ * On an unexpected kernel error retry through the original Mesa path
++ * without consuming any fields of a failed timespec. */
++static inline __attribute__((always_inline)) int64_t
++radv_ps5_monotonic_ns(void)
++{
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_CLOCK)
++   struct timespec ts;
++   if (__builtin_expect(clock_gettime(CLOCK_MONOTONIC, &ts) == 0, 1))
++      return ts.tv_nsec + ts.tv_sec * INT64_C(1000000000);
++#endif
++   return os_time_get_nano();
++}
++
++#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -11,7 +11,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-#include "util/os_time.h"
++#include "radv_ps5_clock.h"
+ #include "util/u_atomic.h"
+ 
+ /* A buffer is a direct-memory range, mapped for the CPU and the GPU at
+@@ -318,7 +318,7 @@
+    memcpy(lists, queue->ready, sizeof(lists));
+    memset(queue->ready, 0, sizeof(queue->ready));
+    queue->ready_bytes = queue->ready_large_bytes = queue->ready_limit = 0;
+-   p_atomic_set(&queue->ready_check, os_time_get_nano() + RADV_PS5_READY_CHECK_NS);
++   p_atomic_set(&queue->ready_check, radv_ps5_monotonic_ns() + RADV_PS5_READY_CHECK_NS);
+    simple_mtx_unlock(&queue->reclaim_lock);
+    while (idle) {
+       struct radv_ps5_slab *next = idle->next;
+@@ -347,7 +347,7 @@
+ static void
+ radv_ps5_check_pressure(struct radv_ps5_queue *queue)
+ {
+-   const uint64_t now = os_time_get_nano();
++   const uint64_t now = radv_ps5_monotonic_ns();
+    if (now < p_atomic_read(&queue->ready_check))
+       return;
+    simple_mtx_lock(&queue->reclaim_lock);
+@@ -643,7 +643,7 @@
+          return true;
+    }
+    *stage = 2;
+-   const uint64_t deadline = os_time_get_nano() + RADV_PS5_RECLAIM_NS;
++   const uint64_t deadline = radv_ps5_monotonic_ns() + RADV_PS5_RECLAIM_NS;
+    uint64_t first = 0, target = 0, left = size;
+    unsigned scanned = 0;
+    simple_mtx_lock(&queue->reclaim_lock);
+@@ -799,7 +799,7 @@
+    const bool window32 = flags & RADEON_FLAG_32BIT;
+    const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
+ 
+-   const uint64_t begin = PC5_TRACE ? os_time_get_nano() : 0;
++   const uint64_t begin = PC5_TRACE ? radv_ps5_monotonic_ns() : 0;
+    const bool ordinary = !replayable && size && !p_atomic_read(&ws->queue->lost) &&
+                          !(alignment & (alignment - 1)) &&
+                          !(flags & (RADEON_FLAG_ENCRYPTED | RADEON_FLAG_IMPLICIT_SYNC |
+@@ -871,10 +871,10 @@
+     * both: an event's buffer is never written before its first status read
+     * (dEQP-VK.api.command_buffers.submit_count_equal_zero read a stale 1).
+     * The GPU reads through the CPU's writes only once they are in memory. */
+-   const uint64_t backed = PC5_TRACE ? os_time_get_nano() : 0;
++   const uint64_t backed = PC5_TRACE ? radv_ps5_monotonic_ns() : 0;
+    if ((flags & RADEON_FLAG_ZERO_VRAM) || (domain & RADEON_DOMAIN_GTT)) {
+       radv_ps5_clear_range(bo->memory.cpu, size, bo->slab != NULL);
+-      if (PC5_TRACE) p_atomic_add(&clearing_ns, os_time_get_nano() - backed);
++      if (PC5_TRACE) p_atomic_add(&clearing_ns, radv_ps5_monotonic_ns() - backed);
+    }
+    if (PC5_TRACE) p_atomic_add(&backing_ns, backed - begin);
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -11,7 +11,7 @@
+ #include <string.h>
+ 
+ #include "util/disk_cache.h"
+-#include "util/os_time.h"
++#include "radv_ps5_clock.h"
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "sid.h"
+@@ -272,7 +272,7 @@
+ radv_ps5_begin_compile(void)
+ {
+    struct radv_ps5_compile_start start;
+-   start.wall = os_time_get_nano();
++   start.wall = radv_ps5_monotonic_ns();
+    start.cpu = radv_ps5_thread_clock();
+    return start;
+ }
+@@ -304,7 +304,7 @@
+ radv_ps5_end_compile(struct radv_ps5_compile_start start)
+ {
+    const uint64_t cpu = radv_ps5_thread_clock();
+-   const uint64_t wall = os_time_get_nano();
++   const uint64_t wall = radv_ps5_monotonic_ns();
+    struct radv_ps5_compile_lane *lane = radv_ps5_compile_lane();
+    if (!lane) {
+       __atomic_fetch_add(&compile_untracked, 1, __ATOMIC_RELAXED);
+@@ -472,7 +472,7 @@
+    struct radv_ps5_cs *cs = radv_ps5_cs(base);
+    cs->ready_ns = 0;
+    cs->begin_thread = (uintptr_t)pthread_self();
+-   cs->begin_ns = os_time_get_nano();
++   cs->begin_ns = radv_ps5_monotonic_ns();
+    cs->begin_cpu_ns = radv_ps5_thread_clock();
+ }
+ 
+@@ -489,7 +489,7 @@
+       p_atomic_inc(&submit_invalid);
+       return;
+    }
+-   const uint64_t wall = os_time_get_nano();
++   const uint64_t wall = radv_ps5_monotonic_ns();
+    if (previous_wall && wall <= previous_wall) {
+       memset(recent, 0, sizeof(recent));
+       previous_wall = 0;
+@@ -1167,7 +1167,7 @@
+       /* Begin samples wall then CPU. Close in reverse order so that
+        * preemption at either boundary cannot inflate the CPU interval. */
+       cs->ready_cpu_ns = radv_ps5_thread_clock();
+-      cs->ready_ns = os_time_get_nano();
++      cs->ready_ns = radv_ps5_monotonic_ns();
+       if (fresh)
+          radv_ps5_record_work(cs);
+    }
+@@ -1366,7 +1366,7 @@
+ {
+    /* The model runs no GPU: its clock is the host's, at the same rate. */
+    if (!radv_ps5_platform_runs_gpu())
+-      return (uint64_t)os_time_get_nano() / 10;
++      return (uint64_t)radv_ps5_monotonic_ns() / 10;
+    struct radv_ps5_queue *const queue = radv_ps5_queue_get();
+    if (!queue)
+       return 0;
+@@ -1381,7 +1381,7 @@
+       return 0;
+    }
+ #if PC5_TRACE
+-   const uint64_t clock_begin = os_time_get_nano();
++   const uint64_t clock_begin = radv_ps5_monotonic_ns();
+ #endif
+    *value = UINT64_MAX;
+    radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+@@ -1395,17 +1395,17 @@
+    words[7] = 0;
+    uint64_t clock = 0;
+    if (radv_ps5_submit(words, 8, NULL, 0) == 0) {
+-      const int64_t deadline = os_time_get_nano() + INT64_C(1000000000);
++      const int64_t deadline = radv_ps5_monotonic_ns() + INT64_C(1000000000);
+       do {
+          radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+          clock = *value;
+-      } while (clock == UINT64_MAX && os_time_get_nano() < deadline);
++      } while (clock == UINT64_MAX && radv_ps5_monotonic_ns() < deadline);
+       if (clock == UINT64_MAX)
+          clock = 0;
+    }
+    simple_mtx_unlock(&queue->submit_lock);
+ #if PC5_TRACE
+-   p_atomic_add(&radv_ps5_latency.clock_ns, os_time_get_nano() - clock_begin);
++   p_atomic_add(&radv_ps5_latency.clock_ns, radv_ps5_monotonic_ns() - clock_begin);
+    p_atomic_inc(&radv_ps5_latency.clock_calls);
+ #endif
+    return clock;
+@@ -1535,7 +1535,7 @@
+               __atomic_load_n(&radv_ps5_cs_backoff, __ATOMIC_RELAXED),
+               __atomic_load_n(&radv_ps5_cs_limited, __ATOMIC_RELAXED), reused, shrink);
+    }
+-   const unsigned long long ns = os_time_get_nano();
++   const unsigned long long ns = radv_ps5_monotonic_ns();
+    radv_ps5_bo_report(ns);
+    const unsigned long long completed = p_atomic_read(&queue->completed_seq);
+    const unsigned long long submitted = p_atomic_read(&queue->submitted_seq);
+@@ -2196,11 +2196,11 @@
+ #if PC5_TRACE
+    uint64_t t[PS5_PHASES + 1];
+    const bool same_thread = latest && latest->ready_thread == (uintptr_t)pthread_self();
+-   t[0] = os_time_get_nano();
++   t[0] = radv_ps5_monotonic_ns();
+    const uint64_t entry_cpu = same_thread ? radv_ps5_thread_clock() : UINT64_MAX;
+ #elif defined(__PROSPERO__)
+    uint64_t hw[5];
+-   hw[0] = os_time_get_nano();
++   hw[0] = radv_ps5_monotonic_ns();
+ #endif
+    uint64_t depends = 0;
+    VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, submit->cs_count ? NULL : &depends);
+@@ -2208,15 +2208,15 @@
+       return result;
+ 
+ #if PC5_TRACE
+-   t[1] = os_time_get_nano();
++   t[1] = radv_ps5_monotonic_ns();
+ #elif defined(__PROSPERO__)
+-   hw[1] = os_time_get_nano();
++   hw[1] = radv_ps5_monotonic_ns();
+ #endif
+    simple_mtx_lock(&queue->submit_lock);
+ #if PC5_TRACE
+-   t[2] = os_time_get_nano();
++   t[2] = radv_ps5_monotonic_ns();
+ #elif defined(__PROSPERO__)
+-   hw[2] = os_time_get_nano();
++   hw[2] = radv_ps5_monotonic_ns();
+ #endif
+    if (p_atomic_read(&queue->lost)) {
+       simple_mtx_unlock(&queue->submit_lock);
+@@ -2271,7 +2271,7 @@
+    }
+    const uint64_t seq = queue->submitted_seq + 1;
+ #if PC5_TRACE
+-   t[PS5_TRACE_PLAN] = os_time_get_nano();
++   t[PS5_TRACE_PLAN] = radv_ps5_monotonic_ns();
+ #endif
+    struct radv_ps5_trace_slot *points =
+       queue->checkpoints ? radv_ps5_trace_plan(queue, submit, &layout, seq) : NULL;
+@@ -2281,13 +2281,13 @@
+ #endif
+    const uint32_t count = layout.words;
+ #if PC5_TRACE
+-   t[PS5_CLAIM] = os_time_get_nano();
++   t[PS5_CLAIM] = radv_ps5_monotonic_ns();
+ #endif
+    uint32_t *const words = radv_ps5_queue_claim(queue, layout.claim, seq);
+ #if PC5_TRACE
+    /* Claim refreshes the marker as part of retiring old ring records. */
+    const bool idle_before = p_atomic_read(&queue->completed_seq) == seq - 1;
+-   t[PS5_ASSEMBLE] = os_time_get_nano();
++   t[PS5_ASSEMBLE] = radv_ps5_monotonic_ns();
+ #endif
+    if (!words) {
+       if (points)
+@@ -2437,9 +2437,9 @@
+       agc = (struct radv_ps5_agc_sample){0};
+ #endif
+ #if PC5_TRACE
+-   t[PS5_AGC] = os_time_get_nano();
++   t[PS5_AGC] = radv_ps5_monotonic_ns();
+ #elif defined(__PROSPERO__)
+-   hw[3] = os_time_get_nano();
++   hw[3] = radv_ps5_monotonic_ns();
+ #endif
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t end = i + 1 < parts ? starts[i] : count;
+@@ -2453,7 +2453,7 @@
+    }
+ #if defined(__PROSPERO__) && !PC5_TRACE
+    if (!submitted) {
+-      hw[4] = os_time_get_nano();
++      hw[4] = radv_ps5_monotonic_ns();
+       radv_ps5_hw_submit(count, parts, hw);
+       if (measure_agc)
+          radv_ps5_account_agc(&agc, parts, count);
+@@ -2465,7 +2465,7 @@
+       p_atomic_set(&queue->lost, 1);
+ #if PC5_TRACE
+    if (submitted == 0) {
+-      t[PS5_PHASES] = os_time_get_nano();
++      t[PS5_PHASES] = radv_ps5_monotonic_ns();
+ #ifdef __PROSPERO__
+       if (measure_agc)
+          radv_ps5_account_agc(&agc, parts, count);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -6,7 +6,7 @@
+ 
+ #include "radv_ps5_winsys.h"
+ 
+-#include "util/os_time.h"
++#include "radv_ps5_clock.h"
+ #include "util/u_atomic.h"
+ #include "vk_device.h"
+ #include "vk_sync.h"
+@@ -161,7 +161,7 @@
+          mtx_unlock(&queue->sync_lock);
+          return VK_SUCCESS;
+       }
+-      const uint64_t now = os_time_get_nano();
++      const uint64_t now = radv_ps5_monotonic_ns();
+       if (now >= abs_timeout_ns) {
+          mtx_unlock(&queue->sync_lock);
+          return VK_TIMEOUT;
+@@ -205,11 +205,11 @@
+                         enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns, uint64_t *submitted_seq)
+ {
+ #if PC5_TRACE
+-   const uint64_t start = os_time_get_nano();
++   const uint64_t start = radv_ps5_monotonic_ns();
+ #endif
+    VkResult result = radv_ps5_sync_wait_impl(device, wait_count, waits, flags, abs_timeout_ns, submitted_seq);
+ #if PC5_TRACE
+-   p_atomic_add(&radv_ps5_latency.sync_ns, os_time_get_nano() - start);
++   p_atomic_add(&radv_ps5_latency.sync_ns, radv_ps5_monotonic_ns() - start);
+    p_atomic_inc(&radv_ps5_latency.sync_calls);
+ #endif
+    return result;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -19,7 +19,7 @@
+ #include "addrlib/src/amdgpu_asic_addr.h"
+ #include "tools/radv_debug.h"
+ #include "util/disk_cache.h"
+-#include "util/os_time.h"
++#include "radv_ps5_clock.h"
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "ac_linux_drm.h"
+@@ -62,7 +62,7 @@
+       queue->stamps = (struct radv_ps5_memory){.physical = -1};
+    }
+    simple_mtx_init(&queue->submit_lock, mtx_plain);
+-   /* All sync deadlines use os_time_get_nano(), a monotonic clock. */
++   /* All sync deadlines use Mesa's monotonic clock domain. */
+    const bool have_lock = mtx_init(&queue->sync_lock, mtx_plain) == thrd_success;
+    if (!have_lock || u_cnd_monotonic_init(&queue->sync_cond) != thrd_success) {
+       if (have_lock)
+@@ -204,7 +204,7 @@
+    const uint64_t completed = submitted - lag;
+ #if PC5_TRACE
+    /* Record only advances already seen by a normal marker poll. */
+-   const uint64_t observed = completed > known ? os_time_get_nano() : 0;
++   const uint64_t observed = completed > known ? radv_ps5_monotonic_ns() : 0;
+ #endif
+    while (completed > known) {
+       const uint64_t seen = p_atomic_cmpxchg(&queue->completed_seq, known, completed);
+@@ -329,7 +329,7 @@
+       const uint64_t completed = radv_ps5_queue_poll(queue);
+       if (completed >= seq)
+          return true;
+-      const uint64_t now = os_time_get_nano();
++      const uint64_t now = radv_ps5_monotonic_ns();
+       if (now >= abs_timeout_ns)
+          return false;
+       if (completed != progress.completed)
