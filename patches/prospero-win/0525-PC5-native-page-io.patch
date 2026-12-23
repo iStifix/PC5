@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 02:52:00 +0700
+Subject: [PATCH] PC5: bind page transfers and record banks to libkernel
+
+Use SCE positioned I/O on native descriptors, including fault readback
+and file views. Decode kernel errors only on the exceptional path. Keep
+the logical offset, short counts and single-request ownership intact.
+Exercise one synchronous transfer in the existing unlinked scratch file.
+Allocate CPU-only index banks from the measured flexible pool.
+---
+diff --git a/wine/ps5/pw_wine_pager_io.h b/wine/ps5/pw_wine_pager_io.h
+--- a/wine/ps5/pw_wine_pager_io.h
++++ b/wine/ps5/pw_wine_pager_io.h
+@@ -3,15 +3,42 @@
+ #define PW_WINE_PAGER_IO_H
+ #include <unistd.h>
+ 
+-/* Native descriptors only. The PS5 PRX linker's --wrap=pread,pwrite
+- * binds __real_* to the libkernel POSIX imports. Keep the short count,
+- * offset and errno intact for the caller's own completion protocol. */
++/* All pager descriptors are native. The kernel returns a byte count
++ * or a SCE error in the low 32 bits. Keep the same short I/O and errno
++ * contract for both page faults and growing file sections. */
+ _Static_assert(sizeof(off_t) == 8, "64-bit pager offsets");
+ #ifdef __PROSPERO__
+-extern ssize_t __real_pread(int, void *, size_t, off_t);
+-extern ssize_t __real_pwrite(int, const void *, size_t, off_t);
+-#define pc5_pager_pread __real_pread
+-#define pc5_pager_pwrite __real_pwrite
++#include <errno.h>
++#include <stdint.h>
++#define PC5_NATIVE_POSITIONAL 1
++_Static_assert(sizeof(ssize_t) == 8 && sizeof(size_t) == 8, "PS5 transfer ABI");
++extern ssize_t sceKernelPread(int, void *, size_t, off_t);
++extern ssize_t sceKernelPwrite(int, const void *, size_t, off_t);
++
++static ssize_t __attribute__((cold, noinline)) pc5_io_error(ssize_t result)
++{
++    uint32_t code = (uint32_t)result;
++    unsigned error = code - UINT32_C(0x80020000);
++    /* Accept signed and zero extended kernel errors. Never turn a bad
++     * count or an unrelated status into a retryable interruption. */
++    errno = ((result == (ssize_t)code || result == (ssize_t)(int32_t)code) &&
++             error && error < 256) ? (int)error : EIO;
++    return -1;
++}
++
++static inline ssize_t pc5_pager_pread(int fd, void *buf, size_t bytes, off_t offset)
++{
++    if (bytes > INT32_MAX) return pc5_io_error(-1);
++    ssize_t n = sceKernelPread(fd, buf, bytes, offset);
++    return (size_t)n <= bytes ? n : pc5_io_error(n);
++}
++
++static inline ssize_t pc5_pager_pwrite(int fd, const void *buf, size_t bytes, off_t offset)
++{
++    if (bytes > INT32_MAX) return pc5_io_error(-1);
++    ssize_t n = sceKernelPwrite(fd, buf, bytes, offset);
++    return (size_t)n <= bytes ? n : pc5_io_error(n);
++}
+ #else
+ #define pc5_pager_pread pread
+ #define pc5_pager_pwrite pwrite
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -234,7 +234,13 @@
+ static inline uint64_t pc5_io_stamp(void)
+ {
+     struct timespec ts;
++#ifdef __PROSPERO__
++    extern int sceKernelClockGettime(clockid_t, struct timespec *);
++    _Static_assert(sizeof(struct timespec) == 16 && CLOCK_MONOTONIC == 4, "native clock ABI");
++    if (sceKernelClockGettime(CLOCK_MONOTONIC, &ts) && clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
++#else
+     if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
++#endif
+     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+ }
+ 
+@@ -627,7 +633,9 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_RECORD_BANKS)
+ #include <sys/mman.h>
+ extern int sceKernelAvailableFlexibleMemorySize(size_t *);
+-extern int sceKernelMunmap(void *, size_t);
++extern int sceKernelMapFlexibleMemory(void **, size_t, int, int);
++extern int sceKernelReleaseFlexibleMemory(void *, size_t);
++_Static_assert((PC5_STORE_BANK * sizeof(struct pc5_page_record)) % 16384 == 0, "whole PS5 pages");
+ 
+ /* virtual_mutex owns the free list and publication. Only an ordinary
+  * batch may provision another bank. Mandatory faults, held writes and
+@@ -644,14 +652,16 @@
+     if (!now || now < next) goto done;
+     next = now + UINT64_C(250000000);
+     if (sceKernelAvailableFlexibleMemorySize(&available) || available < floor + bytes) goto done;
+-    void *bank = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+-    if (bank == MAP_FAILED) goto done;
+-    if (!bank) {
+-        (void)sceKernelMunmap(bank, bytes);
++    /* A CPU index has no GPU mapping, direct allocation or file backing.
++     * Let the kernel select its address. Never publish a failed result. */
++    void *bank = NULL;
++    if (sceKernelMapFlexibleMemory(&bank, bytes, PROT_READ | PROT_WRITE, 0)) goto done;
++    if (!bank || bank == MAP_FAILED || ((uintptr_t)bank & 16383)) {
++        next = UINT64_MAX; /* Unknown ownership. Never unmap it or request another bank. */
+         goto done;
+     }
+     if ((sceKernelAvailableFlexibleMemorySize(&available) || available < floor) &&
+-        !sceKernelMunmap(bank, bytes)) goto done;
++        !sceKernelReleaseFlexibleMemory(bank, bytes)) goto done;
+     /* If the kernel refused to unmap, retain and use the valid mapping. */
+     pc5_store.banks[pc5_store.bank_count++] = bank;
+     next = 0;
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -143,6 +143,9 @@
+ /* Real round trip on a separate unlinked file before lending live pages.
+  * Never initialize or retune process-wide queues. The spare bank has no
+  * users until this check finishes. Poll from later pulses, never spin. */
++#ifdef PC5_NATIVE_POSITIONAL
++static unsigned pc5_position_verified;
++#endif
+ static void pc5_aio_probe(void)
+ {
+     struct pc5_aio_state *a = &pc5_aio;
+@@ -162,6 +165,17 @@
+         }
+         for (unsigned i = 0; i < bytes; ++i)
+             src[i] = (unsigned char)((i * 29u) ^ (i >> 7) ^ 0xa7u);
++#ifdef PC5_NATIVE_POSITIONAL
++        /* Cover synchronous SCE writes independently of the async
++         * round trip below. No live page, second file or extra bank.
++         * The two writes target disjoint ranges in this scratch file. */
++        pc5_position_verified = 0;
++        memset(dst, 0, PC5_CODEC_BYTES);
++        if (pc5_pager_pwrite(fd, src, PC5_CODEC_BYTES, 0) == PC5_CODEC_BYTES &&
++            pc5_pager_pread(fd, dst, PC5_CODEC_BYTES, 0) == PC5_CODEC_BYTES &&
++            !memcmp(src, dst, PC5_CODEC_BYTES))
++            pc5_position_verified = PC5_CODEC_BYTES;
++#endif
+         memset(dst, 0, bytes);
+         if (!pc5_aio_post(job, 1, fd, PC5_CODEC_BYTES, bytes)) {
+             __real_close(fd);
+@@ -252,8 +266,8 @@
+          * probe was refused. Only verified bytes count as read back. */
+         if (!a->last_report)
+             fprintf(stderr, "wine-ps5: pager_io mode=native direct_read=1 direct_write=1"
+-                    " readback=%u verified_bytes=%u aio_rc=%d\n",
+-                    a->enabled, a->enabled ? 2u * PC5_CODEC_BYTES : 0u, a->rc);
++                    " readback=%u verified_bytes=%u aio_rc=%d positioned_bytes=%u\n",
++                    a->enabled, a->enabled ? 2u * PC5_CODEC_BYTES : 0u, a->rc, pc5_position_verified);
+ #endif
+         a->last_report = now ? now : 1;
+ #define PC5_IO_U64(x) ((unsigned long long)(x))
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1321,6 +1321,9 @@
+                (uint64_t)pc5_store.bank_count * PC5_STORE_BANK * sizeof(struct pc5_page_record);
+ #ifdef PC5_SWAP_ASYNC
+     u->store += sizeof(pc5_banks) - sizeof(pc5_batch) + sizeof(pc5_aio);
++#ifdef PC5_AIO_PAIRS
++    u->store += sizeof(pc5_pairs);
++#endif
+ #ifdef PC5_PARALLEL_READ
+     u->store += sizeof(pc5_lane) + sizeof(pc5_read_buffer) + sizeof(pc5_reads);
+ #endif

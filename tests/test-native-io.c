@@ -17,6 +17,18 @@
  * The control calls prove that both link wrappers are really active. */
 /* The C compiler cannot see the linker's redirection of POSIX calls. */
 static volatile unsigned wrapped;
+extern ssize_t __real_pread(int, void *, size_t, off_t);
+extern ssize_t __real_pwrite(int, const void *, size_t, off_t);
+ssize_t sceKernelPread(int fd, void *dst, size_t n, off_t pos)
+{
+    ssize_t got = __real_pread(fd, dst, n, pos);
+    return got < 0 ? (ssize_t)(int32_t)(UINT32_C(0x80020000) | errno) : got;
+}
+ssize_t sceKernelPwrite(int fd, const void *src, size_t n, off_t pos)
+{
+    ssize_t put = __real_pwrite(fd, src, n, pos);
+    return put < 0 ? (ssize_t)(UINT32_C(0x80020000) | errno) : put;
+}
 ssize_t __wrap_pread(int fd, void *dst, size_t n, off_t pos)
 {
     ++wrapped;
@@ -41,6 +53,11 @@ int main(void)
     assert(pc5_pager_pwrite(fd, "z", 1, last) == 1);
     assert(pc5_pager_pread(fd, &byte, 1, last) == 1 && byte == 'z');
     assert(pc5_pager_pread(fd, &byte, 1, last + 1) == 0);
+    assert(pc5_pager_pwrite(fd, "abc", 3, 75) == 3);
+    char tail[3] = {0};
+    assert(pc5_pager_pread(fd, tail, 3, 75) == 3 && !memcmp(tail, "abc", 3));
+    assert(pc5_pager_pread(fd, tail, 3, last) == 1 && tail[0] == 'z');
+    assert(pc5_pager_pread(fd, tail, 0, last + 1) == 0);
     assert(!lseek(fd, 0, SEEK_CUR) && !close(fd));
     assert(pc5_pager_pread(-1, &byte, 1, 0) < 0 && errno == EBADF);
     assert(pc5_pager_pwrite(-1, &byte, 1, 0) < 0 && errno == EBADF);
@@ -59,20 +76,20 @@ enum { VALID, SHORT_IN, INTERRUPT, SHORT_OUT, CORRUPT, WRITE_ERROR };
 static unsigned scenario, native_in, native_out, posted, deleted;
 static struct pc5_aio_request *pending;
 
-ssize_t __real_pread(int fd, void *dst, size_t bytes, off_t offset)
+ssize_t sceKernelPread(int fd, void *dst, size_t bytes, off_t offset)
 {
     __atomic_fetch_add(&native_in, 1, __ATOMIC_RELAXED);
     assert(!pending);
-    if (scenario == INTERRUPT) { errno = EINTR; return -1; }
+    if (scenario == INTERRUPT) return (int32_t)(UINT32_C(0x80020000) | EINTR);
     ssize_t n = controlled_read(fd, dst, bytes, offset);
     if (scenario == CORRUPT) ((unsigned char *)dst)[bytes - 1] ^= 0x40;
     return n - (scenario == SHORT_IN);
 }
 
-ssize_t __real_pwrite(int fd, const void *src, size_t bytes, off_t offset)
+ssize_t sceKernelPwrite(int fd, const void *src, size_t bytes, off_t offset)
 {
     ++native_out;
-    if (scenario == WRITE_ERROR) { errno = ENOSPC; return -1; }
+    if (scenario == WRITE_ERROR) return UINT32_C(0x80020000) | ENOSPC;
     return pwrite(fd, src, bytes - (scenario == SHORT_OUT), offset);
 }
 
@@ -104,8 +121,8 @@ int sceKernelAioDeleteRequest(int id, int *status)
     return 0;
 }
 
-/* Every AIO result, including corrupt or truncated readback, must
- * issue one original scratch write and exactly one native read. */
+/* The scratch file has two disjoint ranges. A failed synchronous
+ * write must not prevent the independent AIO round trip. */
 static void check_probe(unsigned mode)
 {
     unsigned posts = posted, reads = native_in, writes = native_out;
@@ -118,9 +135,12 @@ static void check_probe(unsigned mode)
     pc5_aio_probe();
     assert(!pending && !pc5_aio.probing && !pc5_aio.pending);
     assert(posted == posts + 1 && deleted == posted);
-    assert(native_in == reads + 1 && native_out == writes);
-    assert(pc5_aio.enabled == (mode == VALID) && pc5_aio.disabled == (mode != VALID));
-    assert(pc5_aio.rc == (mode == VALID ? 0 : -6));
+    unsigned write_ok = mode != WRITE_ERROR && mode != SHORT_OUT;
+    unsigned aio_ok = mode == VALID || !write_ok;
+    assert(native_in == reads + 1 + write_ok && native_out == writes + 1);
+    assert(pc5_position_verified == (mode == VALID ? LEN : 0));
+    assert(pc5_aio.enabled == aio_ok && pc5_aio.disabled == !aio_ok);
+    assert(pc5_aio.rc == (aio_ok ? 0 : -6));
     scenario = VALID;
 }
 
@@ -136,11 +156,19 @@ static void native_transfers(void)
     assert(pc5_pager_pread(fd, dst, LEN, tail) == LEN);
     assert(!memcmp(src, dst, LEN) && !lseek(fd, 0, SEEK_CUR));
     scenario = INTERRUPT;
+    errno = 0;
     assert(pc5_pager_pread(fd, dst, LEN, tail) == -1 && errno == EINTR);
     scenario = SHORT_OUT;
     assert(pc5_pager_pwrite(fd, src, LEN, tail) == LEN - 1);
     scenario = WRITE_ERROR;
     assert(pc5_pager_pwrite(fd, src, LEN, tail) == -1 && errno == ENOSPC);
+    assert(native_in == reads + 2 && native_out == writes + 3);
+    assert(pc5_io_error(-1) == -1 && errno == EIO);
+    assert(pc5_io_error(0x80020000) == -1 && errno == EIO);
+    assert(pc5_io_error(0x180020004LL) == -1 && errno == EIO);
+    assert(pc5_io_error(0x80020104) == -1 && errno == EIO);
+    assert(pc5_pager_pwrite(fd, src, (size_t)INT32_MAX + 1, tail) == -1 && errno == EIO);
+    assert(pc5_pager_pread(fd, dst, (size_t)INT32_MAX + 1, tail) == -1 && errno == EIO);
     assert(native_in == reads + 2 && native_out == writes + 3);
     scenario = VALID;
     assert(!__real_close(fd));
@@ -218,6 +246,8 @@ int main(void)
     check_probe(SHORT_IN);
     check_probe(CORRUPT);
     check_probe(INTERRUPT);
+    check_probe(SHORT_OUT);
+    check_probe(WRITE_ERROR);
     /* A failed AIO check leaves both synchronous imports unchanged. */
     native_transfers();
     unsigned reads = native_in, writes = native_out;

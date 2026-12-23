@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -21,7 +24,33 @@ int sceKernelAvailableFlexibleMemorySize(size_t *n)
     *n = (pressure == 1 || (pressure == 2 && calls > 1)) ? (95u << 20) : (120u << 20);
     return 0;
 }
-int sceKernelMunmap(void *p, size_t n) { ++unmaps; return munmap(p, n); }
+static unsigned maps, refuse_map, refuse_free;
+int sceKernelMapFlexibleMemory(void **p, size_t n, int prot, int flags)
+{
+    assert(!*p && n && !(n & 16383) && prot == (PROT_READ | PROT_WRITE) && !flags);
+    ++maps;
+    if (refuse_map > 1) {
+        *p = refuse_map == 2 ? NULL : refuse_map == 3 ? MAP_FAILED : (void *)0x4001;
+        return 0;
+    }
+    if (refuse_map) {
+        *p = (void *)0x4000;
+        errno = ENOMEM;
+        return -1;
+    }
+    *p = aligned_alloc(16384, n);
+    assert(*p);
+    memset(*p, 0x5a, n);
+    return 0;
+}
+int sceKernelReleaseFlexibleMemory(void *p, size_t n)
+{
+    assert(p && !((uintptr_t)p & 16383) && n && !(n & 16383));
+    ++unmaps;
+    if (refuse_free) return -1;
+    free(p);
+    return 0;
+}
 int __real_open(const char *name, int flags, ...) { (void)name; (void)flags; abort(); }
 int __real_close(int fd) { (void)fd; abort(); }
 int __real_unlink(const char *name) { (void)name; abort(); }
@@ -77,6 +106,40 @@ int main(void)
     ++tick;
     pc5_prepare_records();
     assert(calls == 2 && unmaps == 1 && !pc5_store.bank_count);
+    assert(maps == 1);
+    /* No unmap of an untrusted result. Prevent repeated allocations
+     * even after the ordinary retry interval has expired. */
+    for (unsigned bad = 2; bad <= 4; ++bad) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            pressure = 0;
+            refuse_map = bad;
+            ++tick;
+            pc5_prepare_records();
+            ++tick;
+            pc5_prepare_records();
+            assert(maps == 2 && unmaps == 1 && !pc5_store.bank_count);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    ++tick;
+    calls = pressure = 0;
+    refuse_map = 1;
+    errno = EINTR;
+    pc5_prepare_records();
+    pc5_prepare_records();
+    assert(errno == EINTR && maps == 2 && !pc5_store.bank_count && unmaps == 1);
+    assert(pc5_store.disk.used == before && !spills);
+    ++tick;
+    calls = refuse_map = 0;
+    pressure = 2;
+    refuse_free = 1;
+    pc5_prepare_records();
+    assert(calls == 2 && maps == 3 && unmaps == 2 && pc5_store.bank_count == 1);
+    refuse_free = 0;
     ++tick;
     pressure = 0;
     for (unsigned i = PC5_STORE_RECORDS; i < PC5_STORE_MAX_RECORDS; ++i) {
@@ -102,7 +165,8 @@ int main(void)
     assert(!pc5_store_active() && !pc5_store.disk.used && !spills);
     pc5_swap_report();
     for (unsigned i = 0; i < PC5_STORE_BANKS; ++i)
-        assert(!munmap(pc5_store.banks[i], PC5_STORE_BANK * sizeof(struct pc5_page_record)));
+        assert(!sceKernelReleaseFlexibleMemory(pc5_store.banks[i], PC5_STORE_BANK * sizeof(struct pc5_page_record)));
+    assert(maps == PC5_STORE_BANKS + 2 && unmaps == PC5_STORE_BANKS + 2);
     printf("PC5 banks: base BSS %zu, %u IDs, %u banks, rollback before spill and full reuse passed\n",
            sizeof(pc5_store), PC5_STORE_MAX_RECORDS, PC5_STORE_BANKS);
 }
