@@ -798,12 +798,12 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                     event.update(method=api[1].decode("ascii"), stage=api[2].decode("ascii"))
             memory_events.append(event)
         if tag == "window32=1":
-            stage = re.search(rb"\bstage=(metadata|reserve|window|deadline|limit|available|allocate|map|misplaced|headroom|success)\b", line)
+            stage = re.search(rb"\bstage=(metadata|reserve|window|deadline|limit|available|allocate|map|misplaced|headroom|success|batch|changed)\b", line)
             keys = ("bytes", "direct", "blocks", "align", "phys_align", "pool", "first", "last", "rc", "unmap", "us")
             if stage and all(k in data for k in keys) and 0 <= data["direct"] <= data["bytes"]:
                 entry = dict(seq=n, t=round(tick / NS, 6), stage=stage[1].decode("ascii"),
                              **{k: data[k] for k in keys})
-                for k in ("page_level", "skipped"):
+                for k in ("page_level", "skipped", "groups", "mapped", "held", "reprobes", "budget_us"):
                     if k in data:
                         entry[k] = data[k]
                 windows.append(entry)
@@ -828,7 +828,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                                                         "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages", "joined_us",
                                                         "paired", "singles", "missed", "guard", "retained", "contended",
                                                         "waiters", "demand", "cohort", "reserved",
-                                                        "walk_first", "walk_last", "queries", "rebound")
+                                                        "walk_first", "walk_last", "queries", "rebound", "handoff")
                                   if k in data})
                 if tag in ("page_tail", "split refused"):
                     entry.update({k: data[k] for k in ("races", "reprobes", "shrinks", "stale",
@@ -896,6 +896,10 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     if windows:
         report.update(window_reports=len(windows), window_success=sum(w["stage"] == "success" for w in windows),
                       windows=windows[-6:])
+        if any("groups" in w for w in windows):
+            report.update(window_sampled_groups=sum(w.get("groups", 0) for w in windows),
+                          window_sampled_mapped=sum(w.get("mapped", 0) for w in windows),
+                          window_sampled_held=sum(w.get("held", 0) for w in windows))
         if any("page_level" in w for w in windows):
             report.update(window_native_success=sum(w["stage"] == "success" and w.get("page_level") == 1
                                                     for w in windows),

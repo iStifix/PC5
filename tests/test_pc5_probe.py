@@ -527,6 +527,9 @@ class Probe(unittest.TestCase):
         self.assertEqual(report["pthread_warnings"], [dict(seq=4, t=4.125)])
 
     def test_recovery(self):
+        fit = summarize("wine-ps5: UMA recover bytes=46661632 before=10600448 clean=0 private=38371328 hot=0 "
+                        "after=48971776 largest=180224 scanned=14893 retry=1 us=580000 handoff=1")
+        self.assertEqual(fit["recovery"][0]["handoff"], 1)
         sample = summarize("PC5 scratch growth=53084160 available=51380224 returned=2097152 count=2")
         self.assertEqual(sample["last"]["scratch"]["returned"], 2097152)
         report = summarize(
@@ -824,6 +827,14 @@ class Probe(unittest.TestCase):
         self.assertEqual(result["window_reports"], 2)
         self.assertEqual(result["window_native_success"], 1)
         self.assertEqual(result["window_skipped_queries"], 1600)
+        result = summarize(line.format("batch", 524288) + " groups=3 mapped=32 held=0 reprobes=1 budget_us=125000",
+                           line.format("changed", 0) + " groups=1 mapped=0 held=16 reprobes=0 budget_us=125000",
+                           line.format("success", 16793600).replace("blocks=5", "blocks=1025") +
+                           " groups=64 mapped=1024 held=0 reprobes=0 budget_us=175000")
+        self.assertEqual(result["window_sampled_groups"], 68)
+        self.assertEqual(result["window_sampled_mapped"], 1056)
+        self.assertEqual(result["window_sampled_held"], 16)
+        self.assertEqual(result["windows"][-1]["budget_us"], 175000)
 
     def test_remote_scope(self):
         calls = []
