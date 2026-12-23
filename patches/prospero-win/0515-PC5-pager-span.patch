@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 00:45:00 +0700
+Subject: [PATCH] PC5: coalesce adjacent cold pages into transactional physical spills
+
+Validate the FIFO prefix and pre-claim the records and consecutive
+staging slots under VM ownership. A failed claim or revoke preserves
+the guest range. Keep CPU faults scalar and independent of disk I/O.
+---
+diff --git a/wine/patches/1284-pc5-pager-span.patch b/wine/patches/1284-pc5-pager-span.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1284-pc5-pager-span.patch
+@@ -0,0 +1,76 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 00:45:00 +0700
++Subject: [PATCH] PC5: coalesce adjacent cold pages into transactional physical spills
++
++Validate the FIFO prefix and pre-claim the records and consecutive
++staging slots under VM ownership. A failed claim or revoke preserves
++the guest range. Keep CPU faults scalar and independent of disk I/O.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3926,6 +3926,7 @@
++ extern void __wine_ps5_batch_begin(void);
++ extern int __wine_ps5_batch_end(void);
++ extern int __wine_ps5_save_rw( void *addr );
+++extern int __wine_ps5_save_span( void *addr, unsigned int pages );
++ extern int __wine_ps5_load_rw( void *addr );
++ extern SIZE_T __wine_ps5_pool_available( SIZE_T threshold, SIZE_T *capacity, SIZE_T *extent );
++ 
++@@ -4231,7 +4232,7 @@
++ {
++     unsigned int taken = 0;
++     BOOL opened = FALSE, recycling = FALSE;
++-    unsigned int lend = 0, have = 0;
+++    unsigned int lend = 0, have = 0, next_span = 0;
++     *examined = 0;
++     if (mode == PS5_CAPTURE_GPU)
++     {
++@@ -4297,6 +4298,46 @@
++         {
++             __wine_ps5_fault_recycle( 0 );
++             recycling = FALSE;
+++        }
+++        /* Coalesce only an adjacent READY prefix in FIFO order. The
+++         * first page is already checked. Do not cross a protection
+++         * leaf, a VAlloc view, the cold floor, a loan, or the group's
+++         * existing scan limit. Mandatory CPU faults stay scalar. */
+++        if (taken >= next_span && !hot && !lend && !recycling && !ps5_pulse_io && mode != PS5_CAPTURE_LOCKED &&
+++            pages - taken >= 2 && ps5_depth > keep && host_page_size == 16384 &&
+++            ps5_history[ps5_head] == id + 1 && *examined < 8 * PS5_CLUSTER)
+++        {
+++            unsigned int n = 1, limit = pages - taken;
+++            if (limit > 16) limit = 16;
+++            if (voluntary_start && limit > 4) limit = 4;
+++            if (limit > 1 + ps5_depth - keep) limit = 1 + ps5_depth - keep;
+++            if (limit > 1 + 8 * PS5_CLUSTER - *examined) limit = 1 + 8 * PS5_CLUSTER - *examined;
+++            while (n < limit && (id >> HOST_PROT_LEAF_SHIFT) == ((id + n) >> HOST_PROT_LEAF_SHIFT) &&
+++                   ps5_history[(ps5_head + n - 1) & (PS5_HISTORY - 1)] == id + n &&
+++                   entry[n] == PS5_ZERO_READY && ps5_first_touch_rw( page + n * host_page_size )) ++n;
+++            if (n >= 2 && (UINT_PTR)page + n * host_page_size <= (UINT_PTR)view->base + view->size &&
+++                !__wine_ps5_save_span( page, n ))
+++            {
+++                memset( entry, PS5_ZERO_SAVED, n );
+++                ps5_head = (ps5_head + n - 1) & (PS5_HISTORY - 1);
+++                ps5_depth -= n - 1;
+++                *examined += n - 1;
+++                ps5_saved_pages = TRUE;
+++                taken += n;
+++                if (voluntary_start && taken < pages)
+++                {
+++                    ULONG64 now = ps5_uma_now();
+++                    if (now < voluntary_start || now - voluntary_start >= 2000000)
+++                    {
+++                        ++ps5_age_yields;
+++                        break;
+++                    }
+++                }
+++                continue;
+++            }
+++            /* Avoid preparing a full batch of doomed reservations on
+++             * a physically fragmented virtual streak. */
+++            if (n > 1) next_span = taken + (n < 8 ? n : 8);
++         }
++         if (__wine_ps5_save_rw( page ))
++         {
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -226,6 +226,7 @@
+ static uint64_t private_write_calls, private_write_bytes, private_clock_bad;
+ static uint64_t pc5_unlocked_runs, pc5_unlocked_pages, pc5_unlocked_reused;
+ static unsigned private_io_seq;
++static uint64_t pc5_span_count, pc5_span_pages, pc5_span_declined;
+ 
+ static inline uint64_t pc5_io_stamp(void)
+ {
+@@ -395,13 +396,16 @@
+                     " batch_count=%llu batch_us=%llu batch_pwrite_us=%llu batch_max_us=%llu batch_max_write_us=%llu"
+                     " batch_max_pages=%llu batch_max_calls=%llu batch_last_us=%llu batch_last_write_us=%llu"
+                     " unlocked_runs=%llu unlocked_pages=%llu unlocked_retired=%llu"
+-                    " batch_split=%llu disk_high=%u disk_holes=%u\n",
++                    " batch_split=%llu disk_high=%u disk_holes=%u"
++                    " spans=%llu span_pages=%llu span_declined=%llu\n",
+                     PC5_U64(reads), PC5_U64(in), PC5_U64(r_ns / 1000), PC5_U64(r_max / 1000), PC5_U64(r_bad),
+                     PC5_U64(writes), PC5_U64(out), PC5_U64(w_ns / 1000), PC5_U64(w_max / 1000), PC5_U64(w_bad),
+                     PC5_U64(hits), PC5_U64(clock_bad), PC5_U64(batches), PC5_U64(ns / 1000), PC5_U64(write_ns / 1000),
+                     PC5_U64(max_ns / 1000), PC5_U64(max_write_ns / 1000), PC5_U64(pages), PC5_U64(calls),
+                     PC5_U64(last_ns / 1000), PC5_U64(last_write_ns / 1000),
+-                    PC5_U64(unlocked), PC5_U64(pages_out), PC5_U64(reused), PC5_U64(split), high, holes);
++                    PC5_U64(unlocked), PC5_U64(pages_out), PC5_U64(reused), PC5_U64(split), high, holes,
++                    PC5_U64(PC5_GET(pc5_span_count)), PC5_U64(PC5_GET(pc5_span_pages)),
++                    PC5_U64(PC5_GET(pc5_span_declined)));
+ #ifdef PC5_PARALLEL_READ
+             if (PC5_GET(pc5_reads.issued))
+                 fprintf(stderr, "wine-ps5: fault_read issued=%llu joined=%llu busy=%llu stale=%llu invalid=%llu"
+@@ -746,6 +750,73 @@
+     errno = saved;
+     return 0;
+ }
++
++#if defined(__PROSPERO__) || defined(PC5_TEST_SPANS)
++extern int __wine_ps5_spill_span(void *, void *, unsigned);
++int __wine_ps5_save_span(void *addr, unsigned pages);
++
++/* The VM owns all BUSY records and the active bank until return. No
++ * unlocked operation, disk I/O or competing capture in this interval.
++ * Reserve a consecutive destination for the WORST case before touching
++ * the first PTE. The temporary mask only steers the disk allocator.
++ * It is restored before the physical transaction and is never submitted. */
++int __wine_ps5_save_span(void *addr, unsigned pages)
++{
++    const uintptr_t first = (uintptr_t)addr;
++    uint32_t ids[16];
++    unsigned held = 0;
++    int saved = errno;
++    const uint64_t mask = pc5_batch.mask;
++    const unsigned base = pc5_batch.base;
++    if (pages < 2 || pages > 16 || !first || first > UINTPTR_MAX - pages * PC5_CODEC_BYTES ||
++        fault_recycling || pc5_store.pending || !pc5_batch.active || pc5_batch.writing ||
++        pc5_batch.failed || mask == UINT64_MAX || (mask & (mask + 1))) return -1;
++#ifdef PC5_DEFERRED_WRITE
++    if (pc5_defer_session || pc5_defer_capture) return -1;
++#endif
++    unsigned offset = __builtin_ctzll(~mask);
++    if (pages > PC5_BATCH_PAGES - offset || pc5_capacity() - pc5_store.active < pages) return -1;
++    for (unsigned i = 0; i < pages; ++i) {
++        if (!pc5_store_begin(first + i * PC5_CODEC_BYTES, PC5_KIND_RW)) goto cancel;
++        uint32_t id = pc5_store.pending;
++        ids[held++] = id;
++        pc5_store.pending = 0; /* this transaction owns the reservation */
++        unsigned slot = pc5_record(id)->first - 1;
++        if (!pc5_batch.mask) pc5_batch.base = slot;
++        if (slot - pc5_batch.base != offset + i) goto cancel;
++        pc5_batch.mask |= UINT64_C(1) << (offset + i);
++    }
++    pc5_batch.mask = mask;
++    if (__wine_ps5_spill_span(addr, pc5_batch.pages[offset], pages)) goto cancel;
++
++    /* The original mapping is gone. All record IDs and positions are
++     * exclusive. A zero/packed page returns only its own slot. A raw
++     * page is already at its final offset, so publication cannot fail
++     * or call the file system. Keep per-page checksums and lifetimes. */
++    for (unsigned i = 0; i < pages; ++i) {
++        struct pc5_page_record *r = pc5_record(ids[i]);
++        pc5_invalidate_read(r->first - 1);
++        pc5_store.pending = ids[i];
++        pc5_store_finish(r->addr, pc5_batch.pages[offset + i]);
++        if (!r->length) ++pc5_live_zeros;
++    }
++    PRIVATE_TICK(pc5_span_count);
++    __atomic_store_n(&pc5_span_pages, __atomic_load_n(&pc5_span_pages, __ATOMIC_RELAXED) + pages, __ATOMIC_RELAXED);
++    __atomic_store_n(&private_saves, __atomic_load_n(&private_saves, __ATOMIC_RELAXED) + pages, __ATOMIC_RELAXED);
++    errno = saved;
++    return 0;
++cancel:
++    pc5_batch.mask = mask;
++    pc5_batch.base = base;
++    while (held) {
++        pc5_store.pending = ids[--held];
++        pc5_store_cancel(first + held * PC5_CODEC_BYTES);
++    }
++    PRIVATE_TICK(pc5_span_declined);
++    errno = saved;
++    return -1;
++}
++#endif
+ 
+ int __wine_ps5_save_closed(void *addr)
+ {

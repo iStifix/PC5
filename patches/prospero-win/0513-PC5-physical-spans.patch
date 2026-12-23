@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 00:36:00 +0700
+Subject: [PATCH] PC5: revoke a validated direct span in one physical transaction
+
+Only a single direct run and a fully reserved destination can qualify.
+Retain one-page callbacks for fault recycling, MEM_RESET and closed pages.
+Keep the byte count of every delayed alias and all post-revoke cleanup.
+---
+diff --git a/wine/ps5/pw_wine_dmem.c b/wine/ps5/pw_wine_dmem.c
+--- a/wine/ps5/pw_wine_dmem.c
++++ b/wine/ps5/pw_wine_dmem.c
+@@ -61,7 +61,8 @@
+ static int valid(const PwWineDmem *d, uintptr_t address, size_t bytes)
+ {
+     const size_t page = d->ops.page;
+-    if (!bytes || address % page || bytes % page || address + bytes < address) return 0;
++    /* The constructor rejects zero and non-power-of-two page sizes. */
++    if (!bytes || ((address | bytes) & (page - 1)) || address + bytes < address) return 0;
+     for (unsigned i = 0; i < d->regions; i++)
+         if (address >= d->region_low[i] && address + bytes <= d->region_high[i]) return 1;
+     return 0;
+@@ -777,15 +778,16 @@
+     return status;
+ }
+ 
+-/* Caller holds virtual_mutex and excludes outstanding GPU and I/O users.
+- * Each operation evicts one entire native page. Validate ownership and
+- * reserve the split slot before the adapter can revoke write access. */
+-int pw_wine_dmem_spill_page(PwWineDmem *d, uintptr_t address, void *contents,
+-                            int (*spill)(uintptr_t, int64_t, void *, PwWineDmemStats *));
+-int pw_wine_dmem_spill_page(PwWineDmem *d, uintptr_t address, void *contents,
+-                            int (*spill)(uintptr_t, int64_t, void *, PwWineDmemStats *))
+-{
+-    const size_t bytes = d->ops.page;
++/* Caller holds virtual_mutex, excludes outstanding GPU and I/O users
++ * and owns every destination byte. A single run proves physical and
++ * virtual continuity. Decide all metadata changes before the revoke. */
++typedef int (*PwSpillOne)(uintptr_t, int64_t, void *, PwWineDmemStats *);
++typedef int (*PwSpillSpan)(uintptr_t, int64_t, void *, size_t, PwWineDmemStats *);
++
++static inline int spill_owned(PwWineDmem *d, uintptr_t address, void *contents, unsigned pages,
++                              PwSpillOne one, PwSpillSpan span)
++{
++    const size_t bytes = d->ops.page * pages;
+     int status = -1;
+     lock_runs(d);
+     if (!valid(d, address, bytes)) goto done;
+@@ -795,15 +797,18 @@
+     if (run.address > address || run.offset == PW_WINE_DMEM_CALLER ||
+         end_of(&run) < address + bytes) goto done;
+     size_t left = address - run.address, right = end_of(&run) - address - bytes;
+-    /* Each surviving side consumes a record. Keep the original slot
+-     * available for a subsequent non-coalescing page restoration. */
++    /* Keep space for both surviving sides and the independent
++     * restoration of every page, even into disjoint physical offsets. */
+     uint32_t sides = (left != 0) + (right != 0);
+-    if (sides > d->run_capacity - d->run_count) {
++    if (sides + (pages - 1) > d->run_capacity - d->run_count) {
+         d->stats.table_full++;
+         goto done;
+     }
++    if (span && (run.offset < 0 || ((uint64_t)run.offset & (d->ops.page - 1)) ||
++                 run.bytes > (uint64_t)(INT64_MAX - run.offset))) goto done;
+     int64_t offset = run.offset + (int64_t)left;
+-    if (spill(address, offset, contents, &d->stats)) goto done;
++    if (span ? span(address, offset, contents, bytes, &d->stats)
++             : one(address, offset, contents, &d->stats)) goto done;
+     /* The snapshot is authoritative from here. All remaining operations
+      * use memory reserved before publication. No fallible callbacks. */
+     if (left) run_at(d, index)->bytes = left;
+@@ -819,6 +824,22 @@
+     return status;
+ }
+ 
++int pw_wine_dmem_spill_page(PwWineDmem *d, uintptr_t address, void *contents,
++                            int (*spill)(uintptr_t, int64_t, void *, PwWineDmemStats *));
++int pw_wine_dmem_spill_page(PwWineDmem *d, uintptr_t address, void *contents,
++                            int (*spill)(uintptr_t, int64_t, void *, PwWineDmemStats *))
++{
++    return spill_owned(d, address, contents, 1, spill, NULL);
++}
++
++int pw_wine_dmem_spill_span(PwWineDmem *, uintptr_t, void *, unsigned, PwSpillSpan);
++int pw_wine_dmem_spill_span(PwWineDmem *d, uintptr_t address, void *contents, unsigned pages, PwSpillSpan spill)
++{
++    if (pages < 2 || pages > 16 || !contents || !spill || !d->ops.page ||
++        d->ops.page > SIZE_MAX / pages) return -1;
++    return spill_owned(d, address, contents, pages, NULL, spill);
++}
++
+ /* A host protection byte alone cannot distinguish an untouched
+  * reservation from a committed anonymous or imported NOACCESS run.
+  * The caller serializes VM changes under virtual_mutex. Check the
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -297,7 +297,50 @@
+     errno = saved_errno;
+ }
+ 
+-static const PwWineDmemOps ops = { NULL, PAGE, reserve, allocate, map, protect, unmap, release, largest, split };
++/* A failed pre-revoke unmap leaves a second view of live DMEM. A
++ * concurrent decommit later holds this same run lock. If the alias
++ * still cannot be removed, defer exactly the overlapping ownership.
++ * Never recycle an offset that is accessible through the old alias. */
++static struct {
++    void *alias;
++    int64_t offset;
++    size_t bytes;
++    unsigned dropped;
++} spill_pending;
++
++static int spill_detach(void)
++{
++    if (spill_pending.alias) {
++        if (sceKernelMunmap(spill_pending.alias, spill_pending.bytes)) return -1;
++        spill_pending.alias = NULL;
++    }
++    while (spill_pending.dropped) {
++        unsigned bit = __builtin_ctz(spill_pending.dropped);
++        if (sceKernelReleaseDirectMemory(spill_pending.offset + bit * PAGE, PAGE)) return -1;
++        spill_pending.dropped &= ~(1u << bit);
++    }
++    spill_pending.bytes = 0;
++    return 0;
++}
++
++static int release_owned(void *context, int64_t offset, size_t bytes)
++{
++    if (spill_pending.bytes) {
++        uint64_t from = (uint64_t)offset, end = from + bytes;
++        uint64_t low = spill_pending.offset, high = low + spill_pending.bytes;
++        if (from < high && low < end && spill_detach()) {
++            int rc = 0;
++            if (from < low) rc = release(context, offset, low - from);
++            if (end > high) rc |= release(context, high, end - high);
++            for (uint64_t at = from > low ? from : low; at < high && at < end; at += PAGE)
++                spill_pending.dropped |= 1u << ((at - low) / PAGE);
++            return rc;
++        }
++    }
++    return release(context, offset, bytes);
++}
++
++static const PwWineDmemOps ops = { NULL, PAGE, reserve, allocate, map, protect, unmap, release_owned, largest, split };
+ static PwWineDmem dmem;
+ /* Fixed, uninitialized storage. There is no memset of the capacity,
+  * no concurrent table replacement, and no dependency on a giant commit
+@@ -1163,7 +1206,7 @@
+     pc5_usage.limit = dmem.run_capacity;
+     pc5_usage.full = stats->table_full;
+     pc5_usage.reserve = (uint64_t)CACHE_GET(fault_bank.count) * PAGE;
+-    pc5_usage.pending = zero_pending.bytes;
++    pc5_usage.pending = zero_pending.bytes + (uint64_t)__builtin_popcount(spill_pending.dropped) * PAGE;
+ }
+ 
+ /* The native pulse owns virtual_mutex. The private store is already
+@@ -1448,25 +1491,25 @@
+  * replaces the target without a vacant-address window. It also revokes
+  * concurrent stores before reading the first byte. Failure before that
+  * point leaves the application's original RW mapping and run untouched. */
+-static void *spill_alias_pending;
+-static int spill_page(uintptr_t address, int64_t offset, void *contents, PwWineDmemStats *stats)
++static int spill_bytes(uintptr_t address, int64_t offset, void *contents, size_t bytes, PwWineDmemStats *stats)
+ {
+     void *alias = NULL, *target = (void *)address;
+     int protection = map_protection;
+-    if (spill_alias_pending) {
+-        if (sceKernelMunmap(spill_alias_pending, PAGE)) return -1;
+-        spill_alias_pending = NULL;
+-    }
++    if (spill_pending.bytes && spill_detach()) return -1;
+     if (zero_pending.bytes && zero_cleanup(stats)) return -1;
+-    if (sceKernelMapDirectMemory(&alias, PAGE, protection, 0, offset, PAGE) ||
++    if (sceKernelMapDirectMemory(&alias, bytes, protection, 0, offset, PAGE) ||
+         !alias || alias == MAP_FAILED) return -1;
+-    if (sceKernelReserveVirtualRange(&target, PAGE, KERNEL_FIXED, PAGE) ||
++    if (sceKernelReserveVirtualRange(&target, bytes, KERNEL_FIXED, PAGE) ||
+         (uintptr_t)target != address) {
+-        if (sceKernelMunmap(alias, PAGE)) spill_alias_pending = alias;
++        if (sceKernelMunmap(alias, bytes)) {
++            spill_pending.alias = alias;
++            spill_pending.bytes = bytes;
++            spill_pending.offset = offset;
++        }
+         return -1;
+     }
+-    memcpy(contents, alias, PAGE);
+-    if (fault_recycling && !CACHE_GET(fault_bank.closing)) {
++    memcpy(contents, alias, bytes);
++    if (bytes == PAGE && fault_recycling && !CACHE_GET(fault_bank.closing)) {
+         unsigned n = CACHE_GET(fault_bank.count);
+         if (n < FAULT_SLOTS && !sceKernelMunmap(alias, PAGE)) {
+             /* No live alias remains. Do not release to the global pool
+@@ -1478,7 +1521,7 @@
+         }
+     }
+     zero_pending.alias = alias;
+-    zero_pending.bytes = PAGE;
++    zero_pending.bytes = bytes;
+     zero_pending.offset = offset;
+     zero_pending.address = address;
+     zero_pending.protection = protection;
+@@ -1486,6 +1529,32 @@
+      * incorrectly discard the only snapshot of an already revoked VA. */
+     (void)zero_cleanup(stats);
+     return 0;
++}
++
++static int spill_page(uintptr_t address, int64_t offset, void *contents, PwWineDmemStats *stats)
++{
++    return spill_bytes(address, offset, contents, PAGE, stats);
++}
++
++extern int pw_wine_dmem_spill_span(PwWineDmem *, uintptr_t, void *, unsigned,
++                                    int (*)(uintptr_t, int64_t, void *, size_t, PwWineDmemStats *));
++
++/* A nonzero result leaves every original page live. Once the guest
++ * range is revoked the snapshot always wins, including on delayed
++ * unmap or release. The caller has reserved contiguous pinned storage. */
++int __wine_ps5_spill_span(void *, void *, unsigned);
++int __wine_ps5_spill_span(void *addr, void *contents, unsigned pages)
++{
++    uintptr_t va = (uintptr_t)addr, dest = (uintptr_t)contents;
++    if (state <= 0 || pages < 2 || pages > 16 || fault_recycling || !addr || !contents || (va & (PAGE - 1)))
++        return -1;
++    size_t bytes = (size_t)pages * PAGE;
++    if (va > UINTPTR_MAX - bytes || dest > UINTPTR_MAX - bytes ||
++        (dest < va + bytes && va < dest + bytes)) return -1;
++    int saved = errno;
++    int result = pw_wine_dmem_spill_span(&dmem, va, contents, pages, spill_bytes);
++    errno = saved;
++    return result;
+ }
+ 
+ /* Probe the exact removal and publication operations with an independent
+@@ -1605,6 +1674,7 @@
+ {
+     void *target = (void *)va;
+     (void)unused;
++    if (spill_pending.bytes && spill_detach()) return -1;
+     if (zero_pending.bytes && zero_cleanup(stats)) return -1;
+     if (sceKernelReserveVirtualRange(&target, PAGE, KERNEL_FIXED, PAGE) || (uintptr_t)target != va) return -1;
+     zero_pending.alias = NULL;

@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 00:36:00 +0700
+Subject: [PATCH] PC5: use spare upload time inside a healthy cold-page pulse
+
+The title loop runs on a 16 ms cadence. Keep its input tick intact.
+Only confirmed GPU pressure and a fast wide capture can admit one
+extra group. Share the original capture clock, disk allowance, page
+budget and shutdown gate. Recheck demand after the unlocked submit.
+---
+diff --git a/wine/patches/1283-pc5-burst-cadence.patch b/wine/patches/1283-pc5-burst-cadence.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1283-pc5-burst-cadence.patch
+@@ -0,0 +1,110 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 00:36:00 +0700
++Subject: [PATCH] PC5: use spare upload time inside a healthy cold-page pulse
++
++The title loop runs on a 16 ms cadence. Keep its input tick intact.
++Only confirmed GPU pressure and a fast wide capture can admit one
++extra group. Share the original capture clock, disk allowance, page
++budget and shutdown gate. Recheck demand after the unlocked submit.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4912,7 +4912,8 @@
++     SIZE_T guard_ceiling = 0;
++     SIZE_T burst_gpu = 0, burst_low = 0, burst_high = 0;
++     unsigned int burst_pages = 0;
++-    ULONG64 burst_pulses = 0, burst_saved = 0, burst_wide = 0;
+++    static ULONG64 supplemental;
+++    ULONG64 burst_pulses = 0, burst_saved = 0, burst_wide = 0, burst_extra = 0;
++ #endif
++     if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) || !server_private_ready()) return;
++     start = ps5_uma_now();
++@@ -5052,6 +5053,7 @@
++      * stale or pinned hints without counting them as physical progress. */
++     if (rebuild)
++     {
+++        const ULONG64 initial_in = ps5_in;
++         unsigned int width = ps5_burst.fast >= 2 ? 2 * PS5_CLUSTER : PS5_CLUSTER;
++         if (width > ps5_idle_debt / host_page_size) width = ps5_idle_debt / host_page_size;
++         if (!width) goto unlock;
++@@ -5063,6 +5065,47 @@
++         if (now <= start || now - start > 4000000 || moved < width * host_page_size || errors != ps5_fault_errors)
++             ps5_burst.fast = 0;
++         else if (ps5_burst.fast < 2) ++ps5_burst.fast;
+++        /* The title sleeps 16 ms between calls. After two fast groups
+++         * and a complete wide transfer, spend the remaining part of the
+++         * same 2 ms capture window on at most one more cold group.
+++         * Recheck every shared limit after the unlocked submission.
+++         * One outstanding AIO leaves a second slot and confirms activity.
+++         * Zero is ambiguous (disabled, drained or synchronous). */
+++        else if (width == 2 * PS5_CLUSTER && now - start <= 1250000 && ps5_burst.gpu &&
+++                 ps5_burst.refill && ps5_idle_available < (32u << 20) && ps5_idle_available < ps5_burst.low &&
+++                 ps5_in == initial_in && !ps5_slow_streak && now >= ps5_backoff_ns && now >= ps5_cold.backoff &&
+++                 (!ps5_churn_active( now ) || ps5_churn.sample_in <= ps5_churn.sample_out / 4) &&
+++                 !ps5_foreground && !ps5_wait_count && !ps5_walking && !ps5_pulse_io &&
+++                 !__atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ) &&
+++                 ps5_depth >= 4096 + PS5_CLUSTER && ps5_idle_debt >= moved + PS5_CLUSTER * host_page_size &&
+++                 ps5_burst.allowance + PS5_CLUSTER * host_page_size <= ps5_burst.high)
+++        {
+++            unsigned int extra = PS5_CLUSTER;
+++            SIZE_T captured;
+++            if (ps5_idle_debt >= moved + width * host_page_size &&
+++                ps5_burst.allowance + width * host_page_size <= ps5_burst.high &&
+++                ps5_depth >= 4096 + width && now - start <= 900000) extra = width;
+++#ifdef __PROSPERO__
+++            extern int __wine_ps5_swap_room(void);
+++            if (!__wine_ps5_swap_room()) extra = 0;
+++#endif
+++            now = ps5_uma_now();
+++            if (extra && now > start && now - start <= (extra == PS5_CLUSTER ? 1250000 : 900000) &&
+++                now < ps5_check_ns && !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ))
+++            {
+++                captured = ps5_idle_batch( extra, 4096, start ) * host_page_size;
+++                moved += captured;
+++                ps5_burst.saved += captured;
+++                ps5_burst.allowance += captured;
+++#ifdef __PROSPERO__
+++                supplemental += captured;
+++#endif
+++                now = ps5_uma_now();
+++                if (now <= start || now - start >= 2000000 || captured < extra * host_page_size ||
+++                    errors != ps5_fault_errors || ps5_in != initial_in)
+++                    ps5_burst.fast = 0;
+++            }
+++        }
++     }
++     else if (ps5_cold.keep && !ps5_slow_streak && start >= ps5_cold.backoff &&
++              ps5_idle_debt >= 16 * host_page_size && (ps5_cold.extra || ps5_small_peak))
++@@ -5101,8 +5144,8 @@
++     now = ps5_uma_now();
++     elapsed = now >= start ? now - start : 0;
++     ps5_pressure_charge( start, now, ps5_idle_available );
++-    /* Keep one batch per heartbeat. Only fast cold batches may use
++-     * the next pulse. Slow I/O and errors retain the full backoff. */
+++    /* Only fast cold batches may use the next pulse.
+++     * Slow I/O and errors retain the full backoff. */
++     if (ps5_cold.keep && moved >= 16 * host_page_size && now > start &&
++         elapsed <= 12000000 && !ps5_slow_streak && ps5_fault_errors == errors &&
++         ps5_pressure_next > now + 4000000) ps5_pressure_next = now + 4000000;
++@@ -5161,16 +5204,17 @@
++         burst_pulses = ps5_burst.pulses;
++         burst_saved = ps5_burst.saved;
++         burst_wide = ps5_burst.wide;
+++        burst_extra = supplemental;
++     }
++ #endif
++     pthread_mutex_unlock( &virtual_mutex );
++     pthread_mutex_unlock( &ps5_pulse_gate );
++ #ifdef __PROSPERO__
++     if (report_streams && (burst_pages || burst_gpu || burst_pulses || burst_wide))
++-        fprintf( stderr, "wine-ps5: pressure_burst cpu_pages=%u gpu_kib=%zu low_kib=%zu high_kib=%zu pulses=%llu saved_kib=%llu wide=%llu\n",
+++        fprintf( stderr, "wine-ps5: pressure_burst cpu_pages=%u gpu_kib=%zu low_kib=%zu high_kib=%zu pulses=%llu saved_kib=%llu wide=%llu extra_kib=%llu\n",
++                  burst_pages, (size_t)(burst_gpu >> 10), (size_t)(burst_low >> 10), (size_t)(burst_high >> 10),
++                  (unsigned long long)burst_pulses, (unsigned long long)(burst_saved >> 10),
++-                 (unsigned long long)burst_wide );
+++                 (unsigned long long)burst_wide, (unsigned long long)(burst_extra >> 10) );
++     if (report_streams && (guard_active || guard_idle || guard_commit || guard_budget))
++         fprintf( stderr, "wine-ps5: refault_guard sample_in=%llu sample_out=%llu active=%u ceiling_kib=%zu idle=%llu commit=%llu budget=%llu\n",
++                  (unsigned long long)guard_in, (unsigned long long)guard_out, (unsigned int)guard_active,
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -289,6 +289,18 @@
+     errno = saved;
+     return pc5_aio.pending;
+ }
++/* An outstanding lease alone is not enough. A failed, timed-out or
++ * ambiguous request retains its immutable bank until actual retirement.
++ * Only the VM owner under the pulse gate may inspect the next slot. */
++int __wine_ps5_swap_room(void);
++int __wine_ps5_swap_room(void)
++{
++    if (!pc5_aio.enabled || pc5_aio.disabled || pc5_aio.probing || !pc5_aio.pending) return 0;
++    int pending = __wine_ps5_swap_poll();
++    return pending == 1 && pending < PC5_AIO_DEPTH && pc5_aio.enabled && !pc5_aio.disabled &&
++           !pc5_aio.probing && pc5_spare_bank() < PC5_STAGE_BANKS;
++}
++
+ /* Called under the VM and pulse gate after disabling all new submissions.
+  * No readahead or self-test reads during shutdown. */
+ int __wine_ps5_swap_stop(void);

@@ -174,6 +174,18 @@ int __wine_ps5_save_rw(void *p)
     ++budget;
     return 0;
 }
+static unsigned model_spans, model_groups, model_span_pages, model_span_refused;
+int __wine_ps5_save_span(void *p, unsigned n)
+{
+    if (!model_spans || io_error) return -1;
+    assert(n >= 2 && n <= 16 && !recycling && index_for(p) + n <= model_len / host_page_size);
+    if (model_spans == 2) { ++model_span_refused; return -1; }
+    for (unsigned j = 0; j < n; ++j)
+        assert(!__wine_ps5_save_rw((char *)p + j * host_page_size));
+    ++model_groups;
+    model_span_pages += n;
+    return 0;
+}
 int __wine_ps5_load_rw(void *p)
 {
     unsigned i = index_for(p);
@@ -1805,6 +1817,57 @@ static void test_exchange_stream(void)
     puts("Wine exchange stream: 17 mandatory restores, three batches, protected HOT pages and expiry passed");
 }
 
+static void test_adjacent_spill(struct file_view *view)
+{
+    const size_t p = host_page_size;
+    model_len = view->size = LENGTH;
+    view->base = start;
+    view->protect = VPROT_READ | VPROT_WRITE;
+    view->private = TRUE;
+    ps5_recent_count = ps5_foreground = ps5_pulse_io = ps5_contended = 0;
+    io_error = batch_error = 0;
+    subpage_guard = -1;
+    set_page_vprot(start, LENGTH, PS5_ZERO_RW);
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        ps5_head = PS5_HISTORY - 5;
+        ps5_depth = model_groups = model_span_pages = model_span_refused = 0;
+        model_spans = mode == 1 ? 2 : 1;
+        budget = 0;
+        host_prot_record(start, LENGTH, PS5_ZERO_READY);
+        for (unsigned i = 0; i < PAGES; ++i) {
+            live[i] = 1;
+            was_saved[i] = 0;
+            contents[i] = i ^ 0xd5;
+            ps5_queue_page(start + i * p);
+        }
+        host_prot_record(start + 7 * p, p, PS5_ZERO_PINNED);
+        host_prot_record(start + 21 * p, p, PS5_ZERO_HOT);
+        subpages(start + 33 * p)[3] = VPROT_GUARD;
+        unsigned scanned;
+        mutex_lock(&virtual_mutex);
+        ps5_foreground = mode != 3;
+        unsigned moved = ps5_capture_batch(64, 57, &scanned, FALSE, 0,
+                           mode == 2 ? PS5_CAPTURE_LOCKED : mode == 3 ? PS5_CAPTURE_IDLE : PS5_CAPTURE_GPU);
+        ps5_foreground = 0;
+        mutex_unlock(&virtual_mutex);
+        assert(moved == 64 && scanned == 67 && ps5_depth == PAGES - scanned);
+        assert(live[7] && live[21] && live[33] && live[67]);
+        assert(budget == 64 && !batch_open && !ps5_walking);
+        if (mode == 0 || mode == 3) assert(model_groups && model_span_pages >= 60);
+        else assert(!model_groups && (mode == 1 ? model_span_refused <= 14 && model_span_refused : !model_span_refused));
+        for (unsigned i = 0; i < PAGES; ++i) {
+            if (!live[i]) {
+                assert(*host_prot_entry((UINT_PTR)(start + i * p) >> 14, 0) == PS5_ZERO_SAVED);
+                assert(!__wine_ps5_load_rw(start + i * p));
+            }
+            assert(contents[i] == (i ^ 0xd5));
+        }
+        assert(!budget);
+    }
+    model_spans = 0;
+    puts("Wine VM cold spans: ring wrap, protection leaf, pin, HOT, guard, fragmented and fault isolation passed");
+}
+
 int main(void)
 {
     struct file_view view = {VPROT_READ | VPROT_WRITE, TRUE, start, LENGTH};
@@ -2054,6 +2117,7 @@ int main(void)
     test_vm_service_time();
     test_small_burst();
     test_quiet_interval(&view);
+    test_adjacent_spill(&view);
     puts("Wine demand-zero passed cross-leaf preparation, budgets, retry, guard and 16 concurrent imports");
     return 0;
 }

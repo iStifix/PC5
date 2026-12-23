@@ -168,6 +168,7 @@ static void *track_copy(void *dst, const void *src, size_t bytes);
 #define pread read_record
 #define clock_gettime test_clock
 #define fprintf capture_report
+#define PC5_TEST_SPANS 1
 #include "pw_wine_private_store.h"
 #undef fprintf
 #undef clock_gettime
@@ -177,6 +178,26 @@ static void *track_copy(void *dst, const void *src, size_t bytes);
 _Static_assert((int)PC5_STORE_DISK == DISK_SLOTS, "32 GiB logical swap limit");
 
 static unsigned staged, duplicate_copies;
+static unsigned span_transactions;
+int __wine_ps5_spill_span(void *addr, void *contents, unsigned pages)
+{
+    assert(pages >= 2 && pages <= 16 && !pc5_store.pending && pc5_batch.active && !pc5_batch.writing);
+    unsigned start = index_of(addr);
+    assert(start + pages <= N && !fault_recycling);
+    for (unsigned i = 0; i < pages; ++i) {
+        assert(!closed[start + i] && address[start + i] == (uintptr_t)addr + i * LEN);
+        uint32_t id = *pc5_store_find(address[start + i]);
+        assert(id && pc5_record(id)->length == PC5_STORE_BUSY);
+        unsigned bit = pc5_record(id)->first - 1 - pc5_batch.base;
+        assert(bit < 64 && !(pc5_batch.mask & (UINT64_C(1) << bit)));
+        assert(pc5_batch.pages[bit] == (unsigned char *)contents + i * LEN);
+        if ((int)(start + i) == fail_spill) return -1;
+    }
+    ++span_transactions;
+    memcpy(contents, source[start], pages * LEN);
+    memset(closed + start, 1, pages);
+    return 0;
+}
 static void *track_copy(void *dst, const void *src, size_t bytes)
 {
     if ((uintptr_t)dst - (uintptr_t)pc5_batch.pages < sizeof(pc5_batch.pages)) ++duplicate_copies;
@@ -387,6 +408,57 @@ static void load_rw(unsigned i)
     errno = EDOM;
     assert(!__wine_ps5_load_rw((void *)address[i]) && errno == EDOM);
     assert(!closed[i] && !memcmp(source[i], restored[i], LEN));
+}
+static void grouped_staging(void)
+{
+    for (unsigned pages = 2; pages <= 16; ++pages) {
+        fresh_batch();
+        save_rw(7);
+        unsigned before = span_transactions;
+        for (unsigned i = 0; i < pages; ++i) {
+            fail_spill = 8 + i;
+            assert(__wine_ps5_save_span((void *)address[8], pages) && errno == EDOM);
+            assert(!pc5_store.pending && pc5_store.active == 1 && pc5_batch.mask == 1);
+            assert(pc5_store.disk.used == 1 && !write_calls && before == span_transactions);
+        }
+        fail_spill = -1;
+        assert(!__wine_ps5_save_span((void *)address[8], pages));
+        assert(span_transactions == before + 1 && !pc5_store.pending && !write_calls);
+        assert(__wine_ps5_save_span((void *)address[8], pages));
+        assert(!__wine_ps5_batch_end() && write_calls == 1 && last_write == (pages + 1) * LEN);
+        for (unsigned j = pages + 1; j; --j) load_rw(6 + j);
+        empty();
+    }
+    fresh_batch();
+    save_rw(15); /* An interior conflict cancels all earlier BUSY claims. */
+    assert(__wine_ps5_save_span((void *)address[8], 16));
+    assert(pc5_store.active == 1 && pc5_store.disk.used == 1 && !pc5_store.pending && pc5_batch.mask == 1);
+    assert(!__wine_ps5_batch_end());
+    load_rw(15);
+    fresh_batch();
+    pc5_store.disk.high = PC5_STORE_DISK - 2;
+    assert(__wine_ps5_save_span((void *)address[8], 16));
+    assert(!pc5_store.active && !pc5_store.disk.used && !pc5_store.pending && !pc5_batch.mask);
+    assert(!__wine_ps5_batch_end());
+    fresh_batch();
+    memset(source[11], 0, LEN);
+    memset(source[13], 0x32, LEN);
+    assert(!__wine_ps5_save_span((void *)address[8], 16));
+    assert(!pc5_store.pending && pc5_live_zeros && pc5_store.ram.used);
+    assert(!__wine_ps5_batch_end());
+    for (unsigned i = 0; i < 16; ++i) load_rw(8 + (i * 7 % 16));
+    for (unsigned i = 8; i < 24; ++i)
+        for (unsigned j = 0; j < LEN; ++j) source[i][j] = (unsigned char)(j * 29 + i);
+    fresh_batch();
+    for (unsigned i = 0; i < 4; ++i) assert(!__wine_ps5_save_span((void *)address[8 + 16 * i], 16));
+    assert(pc5_batch.mask == UINT64_MAX && __wine_ps5_save_span((void *)address[72], 2) != 0);
+    short_write = 1;
+    assert(__wine_ps5_batch_end() && pc5_batch.failed && pc5_batch.mask == UINT64_MAX);
+    short_write = 0;
+    for (unsigned i = 0; i < 64; ++i) load_rw(8 + (i * 13 % 64));
+    empty();
+    assert(!pc5_batch.mask && !pc5_store.pending);
+    puts("Grouped staging: 2..16 pages, rollback at every slot, full, packed, zero and short writes passed");
 }
 static void direct_staging(void)
 {
@@ -1216,7 +1288,7 @@ static void batch_cost(void)
     assert(strstr(summary, " batch_max_us=84000 batch_max_write_us=72000 batch_max_pages=65 batch_max_calls=2"));
     assert(strstr(summary, " batch_last_us=2000 batch_last_write_us=0 unlocked_runs="));
     assert(strstr(summary, " unlocked_pages=") && strstr(summary, " unlocked_retired="));
-    assert(strstr(summary, " batch_split=1 disk_high=1 disk_holes=1\n"));
+    assert(strstr(summary, " batch_split=1 disk_high=1 disk_holes=1 spans=0 span_pages=0 span_declined=0\n"));
 
     /* Required faults retain the existing timestamps of the write
      * itself, with no new per-page or batch clocks. */
@@ -1285,6 +1357,7 @@ int main(void)
     assert(private_write_time.bad == errors + 2 && private_clock_bad == clocks + 2);
     assert(private_write_time.ns == ns + 200 && private_write_time.max_ns >= 200 && !(private_io_seq & 1));
     batch_cost();
+    grouped_staging();
     assert(staged > 256 && !duplicate_copies);
     printf("Private staging: %u direct captures, no secondary page copy\n", staged);
     assert(!rmdir(directory));

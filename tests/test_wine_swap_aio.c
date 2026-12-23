@@ -179,6 +179,7 @@ static void flight_lifetime(unsigned count)
     unsigned stage = pc5_stage;
     submit_run(4, count);
     assert(pc5_stage != stage && pc5_aio.pending == 1 && requests[0]->buf == flight(0)->pages[0]);
+    assert(__wine_ps5_swap_room());
     assert(flight(0)->writing == UINT64_MAX >> (64 - count));
     assert(!pc5_disk_is_free(&pc5_store.disk, 1));
     unsigned old_reads = read_calls;
@@ -204,6 +205,7 @@ static void flight_lifetime(unsigned count)
     check_counts(count - 2, 4);
     failed_poll = 1;
     assert(__wine_ps5_swap_poll() == 2 && flight(0)->writing && flight(1)->writing);
+    assert(!__wine_ps5_swap_room());
     failed_poll = 0;
     paused = 1;
     assert(__wine_ps5_swap_poll() == 1 && !flight(1)->writing && flight(0)->writing);
@@ -260,6 +262,7 @@ static void reuse_after_drop(void)
     assert(!flight(0)->mask && flight(0)->writing == 15);
     paused = 1;
     for (unsigned i = 0; i < 260; ++i) assert(__wine_ps5_swap_poll());
+    assert(pc5_aio.pending == 1 && !__wine_ps5_swap_room());
     assert(pc5_aio.disabled && pc5_aio.jobs[0].timeout && __wine_ps5_swap_stop());
     assert(pc5_swap_fd >= 0 && pc5_store.disk.used == 4);
     paused = 0;

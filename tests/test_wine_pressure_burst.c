@@ -1,7 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+static int pending, polls_aio;
+static unsigned long long poll_cost;
+static int __wine_ps5_swap_room(void);
 #define main demand_zero_suite
 #include "test_wine_demand_zero.c"
 #undef main
+
+static int __wine_ps5_swap_room(void)
+{
+    ++polls_aio;
+    model_clock += poll_cost;
+    return pending == 1;
+}
 
 enum { MIB = 1 << 20, SIZE = 64 * MIB };
 static const SIZE_T page = host_page_size, pool = (SIZE_T)12 << 30;
@@ -222,6 +232,80 @@ static void small(void)
     puts("Wine small burst: physical peak, capped pulse, no double debt, expiry and isolated samples passed");
 }
 
+static void single_lane(void)
+{
+    /* Identical active pressure with a full native queue. Only one
+     * ordinary 32/64-page capture is allowed on each title tick. */
+    free_pool = 4 * MIB;
+    pending = 2;
+    batch_ns = 800000;
+    ps5_burst_request(SIZE, model_clock);
+    for (unsigned i = 0; i < 4; ++i) {
+        model_clock += 16000000;
+        __wine_ps5_private_pulse();
+    }
+    assert(polls_aio == 2 && idle_batches == 4 && ps5_burst.pulses == 4);
+    assert(budget == 192 && ps5_burst.saved == 192 * page && ps5_burst.allowance == 192 * page);
+    puts("Wine pulse cadence: 192 pages over four model ticks with a full AIO queue");
+}
+
+static void cadence(void)
+{
+    /* Model the title tick, actual VM handoff and one remaining AIO
+     * slot. The two training groups may not issue a second capture. */
+    free_pool = 4 * MIB;
+    pending = 1;
+    batch_ns = 800000;
+    ps5_burst_request(SIZE, model_clock);
+    unsigned old = budget;
+    for (unsigned i = 0; i < 4; ++i) {
+        model_clock += 16000000;
+        unsigned before = budget;
+        __wine_ps5_private_pulse();
+        assert(budget - before == (i < 2 ? 32 : 128));
+    }
+    assert(polls_aio == 2 && idle_batches == 6 && ps5_burst.pulses == 4);
+    assert(budget - old == 320 && ps5_burst.saved == 320 * page && ps5_burst.allowance == 320 * page);
+    assert(ps5_idle_saved == ps5_burst.saved && ps5_idle_calls == 4);
+    assert(ps5_idle_debt + 320 * page == ps5_idle_target - free_pool);
+    /* A slower full capture can admit a half width under the same
+     * clock. A busy queue, disabled AIO or expensive poll cannot. */
+    for (unsigned i = 0; i < 12; ++i) {
+        ps5_burst.fast = 2; /* Independent trials after training. */
+        unsigned before = budget;
+        model_clock += 20000000;
+        batch_ns = i == 0 ? 1100000 : i == 4 ? 1450000 : 800000;
+        poll_cost = i == 3 ? 500000 : 0;
+        pending = i == 1 ? 0 : i == 2 ? 2 : 1;
+        ps5_backoff_ns = i == 5 ? model_clock + 8000000 : 0;
+        ps5_cold.backoff = i == 6 ? model_clock + 8000000 : 0;
+        ps5_churn.sample_in = i == 7 ? 400 : 0;
+        ps5_churn.sample_out = 100;
+        ps5_churn.until = model_clock + 50000000;
+        ps5_slow_streak = i == 8 ? 2 : 0;
+        if (i == 9) {
+            ps5_burst.allowance = ps5_burst.high - 96 * page;
+            ps5_idle_debt = 96 * page;
+        }
+        if (i == 10) {
+            ps5_burst.allowance = ps5_burst.high - 80 * page;
+            ps5_idle_debt = 80 * page;
+        }
+        if (i == 11) {
+            ps5_idle_debt = 0;
+            ps5_burst.allowance = ps5_burst.high;
+        }
+        ps5_check_ns = model_clock + 60000000;
+        __wine_ps5_private_pulse();
+        if (!i) assert(!ps5_burst.fast); /* 2.2 ms with a fixed per-batch service cost. */
+        assert(budget - before == (i == 0 || i == 9 ? 96 : i == 11 ? 0 : 64));
+        assert(ps5_burst.allowance <= ps5_burst.high);
+        assert(!ps5_urgent_out && !ps5_pulse_io && !ps5_walking && !batch_open);
+    }
+    assert(!ps5_idle_debt && ps5_idle_saved == ps5_burst.saved && ps5_burst.saved == budget * page);
+    puts("Wine pulse cadence: 320 vs 192 pages over four model ticks, queue limits, cost and refault guards passed");
+}
+
 static void slow(void)
 {
     /* A slow batch must not widen. A failed idle batch must respect
@@ -252,6 +336,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "cpu")) cpu();
     else if (!strcmp(argv[1], "limits")) limits();
     else if (!strcmp(argv[1], "small")) small();
+    else if (!strcmp(argv[1], "single")) single_lane();
+    else if (!strcmp(argv[1], "cadence")) cadence();
     else if (!strcmp(argv[1], "slow")) slow();
     else return 2;
     if (!batch_error && !ps5_fault_errors) verify();

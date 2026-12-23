@@ -17,6 +17,9 @@ static int physical, fault, pages, late_store, discard, allocation_error;
 static unsigned closed_maps, probes, allocation_calls;
 static size_t flex_available;
 static int flex_query_error;
+static unsigned map_calls, revoke_calls, detach_calls, return_calls;
+static size_t alias_bytes;
+static int deny_alias_unmap;
 
 int sceKernelAvailableFlexibleMemorySize(size_t *bytes)
 {
@@ -29,9 +32,11 @@ int sceKernelReserveVirtualRange(void **p, size_t bytes, int flags, size_t align
 {
     assert(dmem.lock && alignment == PAGE && (flags & KERNEL_FIXED));
     if (flags == KERNEL_FIXED) {
-        assert(bytes == PAGE && (alias || discard));
+        assert((alias && bytes == alias_bytes) || (discard && bytes == PAGE));
+        ++revoke_calls;
         if (fault == RESERVE_FAIL) return -1;
-        if (late_store) ((unsigned char *)*p)[PAGE - 1] = 0xa7;
+        if (late_store)
+            for (size_t i = PAGE; i <= bytes; i += PAGE) ((unsigned char *)*p)[i - 1] = 0xa7;
     }
     return mmap(*p, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != *p;
 }
@@ -66,7 +71,11 @@ int sceKernelMapDirectMemory(void **p, size_t bytes, int prot, int flags, int64_
     }
     *p = mmap(*p, bytes, prot, MAP_SHARED | (flags ? MAP_FIXED : 0), physical, offset);
     assert(*p != MAP_FAILED);
-    if (!flags) alias = *p;
+    if (!flags) {
+        alias = *p;
+        alias_bytes = bytes;
+        ++map_calls;
+    }
     return 0;
 }
 
@@ -75,7 +84,9 @@ int sceKernelMunmap(void *p, size_t bytes)
 {
     assert(dmem.lock);
     if (p == alias) {
-        if (fault == UNMAP_FAIL) return -1;
+        assert(bytes == alias_bytes);
+        if (fault == UNMAP_FAIL || deny_alias_unmap) return -1;
+        ++detach_calls;
         alias = NULL;
     }
     return munmap(p, bytes);
@@ -84,6 +95,7 @@ int sceKernelReleaseDirectMemory(int64_t offset, size_t bytes)
 {
     assert(dmem.lock && !alias);
     if (fault == RELEASE_FAIL) return -1;
+    ++return_calls;
     for (size_t i = 0; i < bytes; i += PAGE) {
         assert(occupied[(offset + i) / PAGE]);
         occupied[(offset + i) / PAGE] = 0;
@@ -424,6 +436,102 @@ static void test_fault_bank(void)
     assert(!pages && !alias && !dmem.run_count && !dmem.stats.backed_bytes);
 }
 
+/* The fixture maps one shared physical object twice. Writes issued
+ * immediately before the fixed reservation must survive on every page. */
+static void test_spill_spans(void)
+{
+    enum { N = 16 };
+    static unsigned char packed[N * PAGE + 2];
+    unsigned char *buffer = packed + 1;
+    assert(!__wine_ps5_zero_commit(base, N * PAGE));
+    assert(!__wine_ps5_zero_commit(base + N * PAGE, 2 * PAGE));
+    assert(dmem.run_count == 1 && pages == N + 2);
+    for (unsigned i = 0; i < N + 2; ++i) memset(base + i * PAGE, i + 1, PAGE);
+    unsigned old = map_calls;
+    assert(__wine_ps5_spill_span(NULL, buffer, 2));
+    assert(__wine_ps5_spill_span(base, NULL, 2));
+    assert(__wine_ps5_spill_span(base, buffer, 1));
+    assert(__wine_ps5_spill_span(base, buffer, 17));
+    assert(__wine_ps5_spill_span(base + 1, buffer, 2));
+    assert(__wine_ps5_spill_span(base, (void *)(UINTPTR_MAX - PAGE), 2));
+    assert(__wine_ps5_spill_span(base, base + 2 * PAGE - 1, 2));
+    assert(__wine_ps5_spill_span(base + 17 * PAGE, buffer, 2));
+    fault_recycling = 1;
+    assert(__wine_ps5_spill_span(base, buffer, 2));
+    fault_recycling = 0;
+    dmem.run_capacity = N + 1; /* two surviving sides plus N restorations */
+    assert(__wine_ps5_spill_span(base + PAGE, buffer, N));
+    dmem.run_capacity = RUNS;
+    assert(old == map_calls && pages == N + 2);
+    for (fault = ALIAS_FAIL; fault <= RESERVE_FAIL; ++fault) {
+        assert(__wine_ps5_spill_span(base, buffer, N));
+        assert(!alias && !zero_pending.bytes && dmem.run_count == 1 && pages == N + 2);
+        for (unsigned i = 0; i < N + 2; ++i) assert(base[i * PAGE] == i + 1);
+    }
+    for (unsigned n = 2; n <= N; ++n) {
+        unsigned first = n == 2 ? 0 : n == 3 ? N + 2 - n : 1;
+        unsigned char *start = base + first * PAGE;
+        packed[0] = packed[1 + n * PAGE] = 0x73;
+        map_calls = revoke_calls = detach_calls = return_calls = 0;
+        late_store = 1;
+        fault = n == 4 ? UNMAP_FAIL : n == 5 ? RELEASE_FAIL : OK;
+        errno = EDOM;
+        assert(!__wine_ps5_spill_span(start, buffer, n) && errno == EDOM);
+        assert(map_calls == 1 && revoke_calls == 1 && !dmem.lock);
+        assert(dmem.stats.backed_bytes == (N + 2 - n) * PAGE);
+        assert(!pw_wine_dmem_backed(&dmem, (uintptr_t)start, n * PAGE));
+        assert(packed[0] == 0x73 && packed[1 + n * PAGE] == 0x73);
+        for (unsigned i = 0; i < n; ++i) {
+            for (size_t j = 0; j < PAGE - 1; ++j)
+                assert(buffer[i * PAGE + j] == first + i + 1);
+            assert(buffer[(i + 1) * PAGE - 1] == 0xa7);
+        }
+        if (fault) {
+            assert(zero_pending.bytes == n * PAGE && !return_calls && pages == N + 2);
+            assert(__wine_ps5_restore_commit(start, buffer, n * PAGE));
+            assert(zero_pending.bytes == n * PAGE && pages == N + 2);
+        } else {
+            assert(detach_calls == 1 && return_calls == 1 && !alias && !zero_pending.bytes);
+            assert(pages == (int)(N + 2 - n));
+        }
+        fault = OK;
+        late_store = 0;
+        assert(!__wine_ps5_restore_commit(start, buffer, n * PAGE));
+        assert(!memcmp(start, buffer, n * PAGE));
+        assert(dmem.run_count == 1 && pages == N + 2);
+    }
+    /* Failure before revocation followed by a partial decommit. Keep
+     * dropped offsets out of the pool until the alias really detaches. */
+    fault = RESERVE_FAIL;
+    deny_alias_unmap = 1;
+    assert(__wine_ps5_spill_span(base, buffer, N) && spill_pending.bytes == N * PAGE);
+    assert(__wine_ps5_spill_commit(base, snapshot) && pages == N + 2);
+    fault = OK;
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base + 4 * PAGE, 2 * PAGE, 0));
+    assert(pages == N + 2 && spill_pending.dropped == 0x30);
+    deny_alias_unmap = 0;
+    fault = RELEASE_FAIL;
+    assert(__wine_ps5_spill_commit(base, snapshot));
+    assert(!alias && spill_pending.dropped == 0x30 && pages == N + 2);
+    fault = OK;
+    assert(!__wine_ps5_spill_commit(base, snapshot));
+    assert(!spill_pending.bytes && !spill_pending.dropped && pages == N - 1);
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, (N + 2) * PAGE, 0));
+    assert(!pages && !alias && !dmem.run_count);
+    /* Adjacent VA from two physically non-adjacent runs, then CALLER. */
+    assert(!__wine_ps5_zero_commit(base, PAGE));
+    assert(!__wine_ps5_zero_commit(base + 2 * PAGE, PAGE));
+    assert(!__wine_ps5_zero_commit(base + PAGE, PAGE));
+    assert(!pw_wine_dmem_adopt(&dmem, (uintptr_t)base + 3 * PAGE, 2 * PAGE));
+    old = map_calls;
+    assert(__wine_ps5_spill_span(base, buffer, 2));
+    assert(__wine_ps5_spill_span(base + 3 * PAGE, buffer, 2));
+    assert(old == map_calls && pages == 3);
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, 5 * PAGE, 0));
+    assert(!pages && !alias && !dmem.run_count && !dmem.stats.backed_bytes);
+    puts("Wine span spill: 2..16 pages, four native operations, late stores, split and deferred cleanup passed");
+}
+
 int main(int argc, char **argv)
 {
     unsigned char *raw = mmap(NULL, RAW_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -434,6 +542,7 @@ int main(int argc, char **argv)
     assert(!pw_wine_dmem_init(&dmem, &ops, runs, RUNS, 1));
     assert(!pw_wine_dmem_add_region(&dmem, (uintptr_t)base, PAGES * PAGE, 1));
     state = 1;
+    test_spill_spans();
     assert(!__wine_ps5_zero_commit(base, 5 * PAGE));
     for (unsigned i = 0; i < 5; ++i) memset(base + i * PAGE, i + 1, PAGE);
     assert(__wine_ps5_spill_commit(base, base + 1) == -1);
