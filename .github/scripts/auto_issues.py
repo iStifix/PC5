@@ -23,7 +23,9 @@ Each hour (.github/workflows/auto-issues.yml), with the repository variable AUTO
 - A confirmed failure goes to the results server (/v1/admin/confirmed) with the consoles it is
   confirmed on, and an issue's title and text: a linked console among them that asks
   (/v1/status) opens that issue as its player, or joins the game's open issue (one comment), and
-  says so (/v1/opened). Nobody linked: the summary lists it, and nothing is opened.
+  says so (/v1/opened). Nobody linked: nothing is opened, and the summary doesn't list it (only the
+  Action's log says it waits). A game PC5 doesn't support (its guide in .github/game-guides closes
+  its issues as not planned) is never confirmed.
 - A player's Report (PC5, a linked account) is an issue of its own, made as the player, with
   the PC5_REPORT mark; it is the game's issue for what follows.
 - One issue a game and signature (its key in a hidden mark); two for one key or game made at once
@@ -38,6 +40,16 @@ Each hour (.github/workflows/auto-issues.yml), with the repository variable AUTO
 - An automatic issue closes as fixed once a console played a build it failed with on a PC5 newer
   than its failures; a failure on a newer PC5 than those opens it again. (A "fix ready" issue a
   console plays the game of after the label is closed by compatibility_list.py.)
+- Only a console linked to its player's GitHub account (a report's "linked") closes, reopens or
+  takes "fix ready" off an issue; any console's failures count toward confirming one.
+- A new automatic issue whose game a linked console played, on the same build, on an earlier PC5
+  than the one it fails on since: the REGRESSION label and one line ("Worked on 2.7.0, failing
+  since 2.7.1.").
+- "fix ready" on a player's issue: its reporter is asked once to test the newest published PC5,
+  once one newer than the PC5 it was reported on is out (TEST_FIX); their own linked console (the results server's account hash for it) playing the game
+  on that PC5 or newer afterwards closes it as fixed (compatibility_list.close_fixed).
+- The summary lists where crashes happen most across games (a module in several games' crash
+  signatures, from linked consoles, the last SUMMARY_DAYS): the top PLACES.
 - Everything that goes on GitHub is cleaned first: public addresses, Steam ids, e-mail and MAC
   addresses and account names out; never a console's id.
 
@@ -58,6 +70,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import compatibility_list as listing   # noqa: E402  the same names and reading of an issue's game
+import game_guides                      # noqa: E402  the games PC5 doesn't support (a guide closing as not planned)
+import issue_triage as triage           # noqa: E402  a duplicate's details on the issue it duplicates
 
 SERVER = os.environ.get("PC5_RESULTS_SERVER", "https://pc5-results.pc5-results.workers.dev")
 FAIL_CONSOLES = 2          # consoles failing now with one build and signature: an issue
@@ -82,6 +96,11 @@ OLD_WORKER = re.compile(r"<!-- pc5-results: (\S+) -->")
 PC5_REPORT = re.compile(r"<!-- pc5-report: (\{.*?\}) -->")
 REPORT_LABEL = "reported in PC5"
 REPORT_ABOUT = "Reported from PC5 by a player with a linked GitHub account"   # 100 at most
+REGRESSION = "regression"
+REGRESSION_ABOUT = "Worked on an earlier PC5 version and fails on a newer one"   # 100 at most
+TEST_FIX = re.compile(r"<!-- pc5-test-fix: (\S+) -->")   # the reporter asked to test the fix in that PC5
+SUMMARY_DAYS = 14          # the summary's history, and the crashes its crash places count
+PLACES = 5                 # crash places the summary lists at most
 # The light Wine logging a wanted entry may ask for: server/results/src/index.js's DEBUG_CHANNELS
 # (the server refuses anything else; PC5 checks it again).
 DEBUG_BASE = "+seh,+tid,+timestamp,+loaddll,err+all,fixme-all"
@@ -386,13 +405,13 @@ def fixed_now(state: dict, rows: list) -> bool:
     builds, newest = set(state.get("builds") or []), state.get("newest") or ""
     if str(state.get("sig", "")).startswith(("report:", "cause:")):
         return False   # a player's report of a game that runs, or a cause no newer PC5 changes: by hand
-    return any(r.get("level") == "playable" and r["game"] == state.get("game") and build_of(r) in builds
+    return any(r.get("linked") and r.get("level") == "playable" and r["game"] == state.get("game") and build_of(r) in builds
                and version_key(r.get("pc5")) > version_key(newest) for r in rows)
 
 
 def fails_again(state: dict, rows: list, closed_at: int) -> list:
     """Failures with an automatic issue's signature since it was closed, on a PC5 newer than its failures."""
-    return [r for r in rows if r["game"] == state.get("game") and r.get("signature") == state.get("sig")
+    return [r for r in rows if r.get("linked") and r["game"] == state.get("game") and r.get("signature") == state.get("sig")
             and r.get("ending") in BAD and int(r.get("at") or 0) > closed_at
             and version_key(r.get("pc5")) > version_key(state.get("newest") or "")]
 
@@ -405,7 +424,7 @@ def fix_failures(game: str, sigs: set, rows: list, labelled_at: int) -> list:
     if not sigs:
         return []
     newest = max((r.get("pc5") or "" for r in rows if int(r.get("at") or 0) <= labelled_at), key=version_key, default="")
-    return [r for r in rows if r["game"] == game and r.get("ending") in BAD and int(r.get("at") or 0) > labelled_at
+    return [r for r in rows if r.get("linked") and r["game"] == game and r.get("ending") in BAD and int(r.get("at") or 0) > labelled_at
             and r.get("level") != "playable"   # it was played before it crashed: that session ran
             and r.get("signature") in sigs and not r.get("detailed")
             and (not newest or version_key(r.get("pc5")) > version_key(newest))]
@@ -418,6 +437,97 @@ def fix_log_due(comments: list, digest: str, now: int) -> bool:
             if found_digest == digest or now - int(at) < FIX_LOG_EVERY:
                 return False
     return True
+
+
+def regression(game: str, sig: str, builds, rows: list):
+    """(worked, since) when a linked console played the game, on one of builds, on an earlier PC5 than
+    the one failing with sig since (the oldest failing PC5 after the newest one it played on), and
+    nothing played it on that PC5 or newer; None otherwise."""
+    builds = set(builds)
+    fails = [r for r in rows if r["game"] == game and r.get("signature") == sig and r.get("ending") in BAD
+             and build_of(r) in builds and version_key(r.get("pc5")) >= (0,)]
+    if not fails:
+        return None
+    newest_fail = max((r.get("pc5") or "" for r in fails), key=version_key)
+    played = [r.get("pc5") or "" for r in rows if r.get("linked") and r["game"] == game and r.get("level") == "playable"
+              and build_of(r) in builds and (0,) <= version_key(r.get("pc5")) < version_key(newest_fail)]
+    if not played:
+        return None
+    worked = max(played, key=version_key)
+    since = min((r.get("pc5") or "" for r in fails if version_key(r.get("pc5")) > version_key(worked)), key=version_key)
+    if any(r["game"] == game and r.get("level") == "playable" and build_of(r) in builds
+           and version_key(r.get("pc5")) >= version_key(since) for r in rows):
+        return None
+    return worked, since
+
+
+def crash_places(rows: list, now: int, days: int = SUMMARY_DAYS, top: int = PLACES) -> list:
+    """Where crashes happen most across games: [(module, games)], a module in the crash signatures of
+    two games or more, from linked consoles, the last days (not run again with more logging, not a
+    game PC5 doesn't support, not a game's own program), most games first, top at most."""
+    games, skip = {}, {}
+    for row in rows:
+        if not row.get("linked") or row.get("detailed") or row.get("ending") not in BAD or int(row.get("at") or 0) < now - days * 86400:
+            continue
+        module = (row.get("signature") or "").partition("@")[2]
+        if not module or module == "game" or module.endswith(".exe"):
+            continue
+        if row["game"] not in skip:
+            skip[row["game"]] = row_unsupported(row)
+        if not skip[row["game"]]:
+            games.setdefault(module, set()).add(row["game"])
+    return sorted(((m, len(g)) for m, g in games.items() if len(g) >= 2), key=lambda item: (-item[1], item[0]))[:top]
+
+
+def issue_server_games(issue: dict, rows: list, named: dict) -> set:
+    """The results server's keys of the games an issue is about: its marks', or its games' names'."""
+    keys = triage.issue_keys(issue, named)
+    games = {key[1] for key in keys if isinstance(key, tuple)}
+    names = {key for key in keys if not isinstance(key, tuple)}
+    if names:
+        games |= {r["game"] for r in rows if listing.game_key(game_name(r)) in names}
+    return games
+
+
+def test_fix_comment(version: str) -> str:
+    return (f"A fix for this is in PC5 {version}. Please update, try the game again and let us know how it goes. "
+            f"If your linked console shows the game running on {version} or newer, this closes automatically."
+            f"\n\n<!-- pc5-test-fix: {version} -->")
+
+
+def reported_on(issue: dict) -> str:
+    """The PC5 an issue was reported on: its marks' (the newest failing PC5, or Report's), else its
+    "PC5 version" field; "" when it doesn't say."""
+    body = issue.get("body") or ""
+    for mark, key in ((MARK, "newest"), (PC5_REPORT, "pc5")):
+        found = mark.search(body)
+        if found:
+            try:
+                version = json.loads(found.group(1)).get(key) or ""
+            except ValueError:
+                version = ""
+            if version_key(version) >= (0,):
+                return version
+    found = re.match(r"\s*(?:PC5\s*)?v?(\d+\.\d+\.\d+(?:-test\d+)?)", listing.answers(body).get("PC5 version", ""), re.I)
+    return found.group(1) if found else ""
+
+
+def fix_to_test(issue: dict, newest_release: str) -> bool:
+    """The newest published PC5 may have the fix: one newer than the PC5 the issue was reported on
+    (a PC5 it was reported on can't have it: the next release will)."""
+    reported = reported_on(issue)
+    return bool(newest_release) and (not reported or version_key(newest_release) > version_key(reported))
+
+
+def reporter_played(issue: dict, games: set, version: str, since: int, rows: list) -> list:
+    """The issue's reporter's own linked console (the server's hash of the account it's linked to)
+    playing one of its games on PC5 version or newer, after since."""
+    login = ((issue.get("user") or {}).get("login") or "").lower()
+    if not login or not games:
+        return []
+    account = hashlib.sha256(login.encode()).hexdigest()
+    return [r for r in rows if r.get("account") == account and r.get("linked") and r.get("level") == "playable"
+            and r["game"] in games and int(r.get("at") or 0) > since and version_key(r.get("pc5")) >= version_key(version)]
 
 
 # ---- the results server and GitHub ---------------------------------------------------------------
@@ -475,6 +585,30 @@ def game_name(row: dict) -> str:
     return listing.tidy_title(title)[0]
 
 
+_UNSUPPORTED = None
+
+
+def unsupported(*names) -> bool:
+    """A game PC5 doesn't support: one whose guide in .github/game-guides closes its issues as not
+    planned. Such a game is never confirmed, opened, joined or listed in the summary."""
+    global _UNSUPPORTED
+    if _UNSUPPORTED is None:
+        _UNSUPPORTED = [(names_, {listing.game_key(n) for n in names_})
+                        for _, names_, _, close in game_guides.guides() if close]
+    for name in names:
+        name = re.sub(r"\.exe$", "", (name or "").strip(), flags=re.I)
+        if not name:
+            continue
+        key = listing.game_key(name)
+        if any(key in keys or game_guides.names_game(name, guide) for guide, keys in _UNSUPPORTED):
+            return True
+    return False
+
+
+def row_unsupported(row: dict) -> bool:
+    return unsupported(game_name(row), row.get("title"), row.get("product"), row.get("exe"))
+
+
 # ---- issue text --------------------------------------------------------------------------------
 
 def counts_text(state: dict, rows: list) -> str:
@@ -528,7 +662,8 @@ def issue_body(name: str, state: dict, found: dict, row: dict, log: str, rows: l
         f"### PC5 version\n\n{state['newest']}",
         f"### Firmware\n\n{row.get('firmware') or '_No response_'}",
         f"### Where is your copy from?\n\n{store}",
-        f"### What goes wrong\n\n{signature_words(state['sig'])[:1].upper() + signature_words(state['sig'])[1:]}",
+        f"### What goes wrong\n\n{signature_words(state['sig'])[:1].upper() + signature_words(state['sig'])[1:]}"
+        + (f"\n\nWorked on {state['regression'][0]}, failing since {state['regression'][1]}." if state.get("regression") else ""),
         "### What happened\n\nPC5's automatic reports from consoles. Why this issue was opened: "
         + "; ".join(found["why"]) + "." + said,
         f"### What PC5 saw\n\nSignature: `{state['sig']}`\n" + (f"Its line: `{listing.cell(scrub(row.get('detail') or '', consoles), 300)}`\n" if row.get("detail") else "")
@@ -642,12 +777,16 @@ def main() -> int:
     if run.live:
         listing.make_label(*repo.split("/"), LABEL, "5319e7", LABEL_ABOUT)
         listing.make_label(*repo.split("/"), REPORT_LABEL, "0e8a16", REPORT_ABOUT)
+        listing.make_label(*repo.split("/"), REGRESSION, "d93f0b", REGRESSION_ABOUT)
 
     def duplicate(issue: dict, first: dict) -> None:
+        if triage.trusted(issue):
+            return   # the repository's own people's issues are theirs to close
         run.note("duplicate", f"#{issue['number']}", f"same as #{first['number']}")
-        run.act("POST", f"repos/{repo}/issues/{issue['number']}/comments", {"body":
-            f"Thanks for the report! This has an open issue already, #{first['number']}: please follow it there. "
-            "This one is closed as a duplicate."})
+        if run.live and not any(triage.ALSO_SEEN.format(issue["number"]) in (c.get("body") or "")
+                                for c in gh_pages(f"repos/{repo}/issues/{first['number']}/comments")):
+            gh("POST", f"repos/{repo}/issues/{first['number']}/comments", {"body": triage.also_seen(issue)})
+        run.act("POST", f"repos/{repo}/issues/{issue['number']}/comments", {"body": triage.duplicate_note(first["number"])})
         run.act("PATCH", f"repos/{repo}/issues/{issue['number']}", {"state": "closed", "state_reason": "duplicate"})
         issue["state"] = "closed"
         for homes in by_game.values():
@@ -664,6 +803,12 @@ def main() -> int:
         if best[0]["state"] == "open" and LABEL not in {l_["name"] for l_ in best[0].get("labels") or []}:
             run.note("label", f"#{best[0]['number']}", LABEL)
             run.act("POST", f"repos/{repo}/issues/{best[0]['number']}/labels", {"labels": [LABEL]})
+        # Opened from a confirmed failure that worked on an earlier PC5: labelled so, once.
+        if best[0]["state"] == "open" and best[1].get("regression") and not any(
+                l_["name"].casefold() == REGRESSION for l_ in best[0].get("labels") or []):
+            worked, since = best[1]["regression"]
+            run.note("regression", f"#{best[0]['number']}", f"{best[0]['title'].partition(':')[0]}: worked on PC5 {worked}, fails since {since}")
+            run.act("POST", f"repos/{repo}/issues/{best[0]['number']}/labels", {"labels": [REGRESSION]})
     # PC5's Report issues: labelled; two for one game at once: the newer goes. The oldest asks for a
     # full log with the logging its kind calls for (it has an issue: the rule for a full log).
     for game, made in made_by_pc5.items():
@@ -684,6 +829,9 @@ def main() -> int:
     for (game, sig), found in sorted(confirmed(rows).items(), key=lambda item: item[1]["last"]):
         row = max(found["rows"], key=lambda r: int(r.get("at") or 0))
         name = game_name(row)
+        if row_unsupported(row):
+            print(f"auto issues: {name}: not supported in PC5, left out")
+            continue
         key = f"{game}|{sig}"
         state = {"game": game, "sig": sig, "builds": found["builds"], "newest": found["newest"], "last": found["last"]}
         item = {"key": key, "game": game, "sig": sig, "words": signature_words(sig), "debug": debug_channels(sig),
@@ -691,6 +839,8 @@ def main() -> int:
         if (game, sig) in ours:
             issue, old = ours[(game, sig)]
             state["builds"] = sorted(set(old.get("builds") or []) | set(state["builds"]))
+            if old.get("regression"):
+                state["regression"] = old["regression"]   # said when it opened; not worked out again
             if issue["state"] == "closed":
                 closed_at = int(datetime.fromisoformat(issue["closed_at"].replace("Z", "+00:00")).timestamp())
                 again = fails_again(old, rows, closed_at)
@@ -699,8 +849,7 @@ def main() -> int:
                     run.note("reopen", f"#{issue['number']}", f"{name}: fails again on PC5 {newest}")
                     run.act("PATCH", f"repos/{repo}/issues/{issue['number']}", {"state": "open"})
                     run.act("POST", f"repos/{repo}/issues/{issue['number']}/comments", {"body":
-                        f"Opened again: it still {signature_words(sig)} on PC5 {newest}, on "
-                        f"{len({r['console'] for r in again})} console(s).\n\n" + log_block(report_log(again[-1]), consoles)})
+                        f"Reopened: it still {signature_words(sig)} on PC5 {newest}.\n\n" + log_block(report_log(again[-1]), consoles)})
                     issue["state"] = "open"
             if issue["state"] == "open":
                 body = issue.get("body") or ""
@@ -725,8 +874,12 @@ def main() -> int:
                                                     "sig": sig, "debug": debug_channels(sig)})
             continue
         title = f"{name}: {signature_words(sig)}"[:240]
-        run.note("waiting for a linked player", title,
-                 "; ".join(found["why"]) + f"; on {len(found['consoles'])} console(s), opened once a linked one asks")
+        worked = regression(game, sig, found["builds"], rows)
+        if worked:
+            state["regression"] = list(worked)
+        # Nobody can act on it until a linked player's console asks: the Action's log only, not the summary.
+        print(f"auto issues: waiting for a linked player: {title} ({'; '.join(found['why'])}; "
+              f"on {len(found['consoles'])} console(s))")
         published.append(dict(item, issue=0, title=title,
                               body=issue_body(name, state, found, row, report_log(row), rows, consoles)))
     if run.live:
@@ -735,13 +888,13 @@ def main() -> int:
     # Automatic issues: closed once a console played a failing build on a newer PC5.
     for (game, sig), (issue, state) in ours.items():
         if issue["state"] == "open" and fixed_now(state, rows):
-            played = [r for r in rows if r["game"] == game and r.get("level") == "playable"
+            played = [r for r in rows if r.get("linked") and r["game"] == game and r.get("level") == "playable"
                       and build_of(r) in set(state["builds"]) and version_key(r.get("pc5")) > version_key(state["newest"])]
             newest = max((r.get("pc5") or "" for r in played), key=version_key)
             run.note("close", f"#{issue['number']}", f"played on PC5 {newest}")
             run.act("POST", f"repos/{repo}/issues/{issue['number']}/comments", {"body":
-                f"PC5's automatic reports show consoles playing this build on PC5 {newest}, newer than the PC5 it failed "
-                f"on ({state['newest']}), so this is closed as fixed. A failure on a newer PC5 opens it again."})
+                f"Fixed: this build now plays on PC5 {newest} (it failed on {state['newest']}). "
+                f"If it fails again on a newer PC5, this issue reopens."})
             run.act("PATCH", f"repos/{repo}/issues/{issue['number']}", {"state": "closed", "state_reason": "completed"})
             issue["state"] = "closed"
             if run.live:
@@ -786,12 +939,39 @@ def main() -> int:
             continue
         run.note("fix failed", f"#{issue['number']}", f"fails on PC5 {row.get('pc5')}")
         run.act("POST", f"repos/{repo}/issues/{issue['number']}/comments", {"body": "\n\n".join(filter(None, [
-            f"PC5's automatic reports: the fix doesn't seem to be enough. A console failed with this game on PC5 "
-            f"{row.get('pc5')}, after `fix ready` was added: it {signature_words(row.get('signature') or '')} "
-            f"(signature `{row.get('signature')}`), firmware {row.get('firmware') or '?'}, build "
-            f"`{build_of(row).split(':')[0][:12]}`. `fix ready` is taken off.",
+            f"The fix doesn't resolve this yet: on PC5 {row.get('pc5')} it still "
+            f"{signature_words(row.get('signature') or '')} (`{row.get('signature')}`, firmware {row.get('firmware') or '?'}, "
+            f"build `{build_of(row).split(':')[0][:12]}`). Removing `fix ready`.",
             log_block(log, consoles), settings_table(row), f"<!-- pc5-auto-fix-log: {digest} {now} -->"]))})
         run.act("DELETE", f"repos/{repo}/issues/{issue['number']}/labels/{urllib.parse.quote(listing.FIX_LABEL)}")
+
+    # "fix ready" on a player's issue: its reporter asked once to test the newest PC5; their own linked
+    # console playing the game on it (or newer) since then closes it as fixed.
+    releases = listing.published_releases(*repo.split("/"))
+    newest_release = releases[-1][1] if releases else ""
+    for issue in issues:
+        labels = {label["name"].casefold() for label in issue.get("labels") or []}
+        if (issue["state"] != "open" or listing.FIX_LABEL not in labels or issue["title"] == SUMMARY_TITLE
+                or triage.trusted(issue)):
+            continue
+        comments = list(gh_pages(f"repos/{repo}/issues/{issue['number']}/comments"))
+        asked = [c for c in comments if TEST_FIX.search(c.get("body") or "")]
+        game = listing.cell(issue["title"].partition(":")[0], 80)
+        if not asked:
+            if fix_to_test(issue, newest_release):
+                run.note("test fix", f"#{issue['number']}", f"{game}: PC5 {newest_release}")
+                run.act("POST", f"repos/{repo}/issues/{issue['number']}/comments", {"body": test_fix_comment(newest_release)})
+            continue
+        version = TEST_FIX.search(asked[-1]["body"]).group(1)
+        since = int(datetime.fromisoformat(asked[-1]["created_at"].replace("Z", "+00:00")).timestamp())
+        played = reporter_played(issue, issue_server_games(issue, rows, named), version, since, rows)
+        if not played:
+            continue
+        newest = max((r.get("pc5") or "" for r in played), key=version_key)
+        run.note("close", f"#{issue['number']}", f"{game}: played on PC5 {newest}")
+        if run.live and listing.close_fixed({"id": issue["node_id"], "number": issue["number"]}, {"playable_on": newest},
+                                            *repo.split("/")):
+            issue["state"] = "closed"
 
     # Full logs consoles sent for an issue (never an issue of their own).
     full = server("GET", "/v1/admin/full-logs?after=0")["full_logs"] if run.live else []
@@ -832,17 +1012,62 @@ def main() -> int:
             print(f"::warning::auto issues: the compatibility list wasn't asked for ({error})")
     return 0
 
-def summary_body(history: list) -> str:
-    """The summary issue's text: the results server's four badges (online now, consoles, reports, games),
-    then what was done on GitHub, by day; no other text."""
+SUMMARY_INTRO = "Daily summary of crash reports from players with a linked GitHub account. Updated automatically."
+WAITING = "waiting for a linked player"   # older history entries: never shown
+
+
+def plain_line(what: str, where: str, why: str):
+    """One of the summary's lines, short: "Baldur's Gate 3 — closed as fixed (#123)"; None: not shown."""
+    game, _, detail = why.partition(": ")
+    if not detail:
+        game, detail = "", why
+    found = re.search(r"PC5 (\S+)", detail)
+    version = f" on PC5 {found.group(1)}" if found else ""
+    words = {"update": "new crash reports", "join": "reported again", "reopen": "crashing again" + version,
+             "close": "fixed" + version, "fix failed": "fix not working" + version, "full log": "full log added",
+             "test fix": "asked to test the fix" + version.replace(" on ", " in "), "regression": "marked as a regression",
+             "duplicate": f"closed as duplicate of {detail.replace('same as ', '')}"}.get(what)
+    if not words:
+        return None
+    return (f"{listing.cell(game, 120)} — " if game else "") + f"{words[:1].upper() + words[1:] if not game else words} ({where})"
+
+
+def entry_game(where: str, why: str) -> str:
+    """The game a history entry is about: "<game>: ..." in where (waiting) or why (an issue's)."""
+    return (why if where.startswith("#") else where).partition(": ")[0]
+
+
+def clean_history(history: list) -> list:
+    """One entry a day for each thing on each issue (the newest wins); none waiting for a linked
+    player, and none for a game PC5 doesn't support."""
+    kept = {}
+    for entry in history:
+        when, what, where, why = entry
+        if what == WAITING or unsupported(entry_game(where, why)):
+            continue
+        kept.pop((when, what, where), None)
+        kept[(when, what, where)] = entry
+    return list(kept.values())
+
+
+def summary_body(history: list, places=()) -> str:
+    """The summary issue's text: what it is, the results server's four badges (online now, consoles,
+    reports, games), where crashes happen most across games (crash_places: only when there are some),
+    then what was done on GitHub, by day, newest first."""
     badges = " ".join(f"![{name}]({SERVER}/v1/badge/{name}.svg)" for name in ("online", "consoles", "reports", "games"))
-    lines = [SUMMARY_MARK, "", badges]
-    day = None
-    for when, what, where, why in reversed(history):
-        if when != day:
-            lines += ["", f"### {when}", ""]
-            day = when
-        lines.append(f"- {what}: {listing.cell(where, 200)}" + (f" ({listing.cell(why, 300)})" if why else ""))
+    lines = [SUMMARY_MARK, "", SUMMARY_INTRO, "", badges]
+    if places:
+        lines += ["", "### Most common crash places", ""] + [f"- `{listing.cell(module, 80)}` — {count} games"
+                                                             for module, count in places]
+    by_day = {}
+    for when, what, where, why in history:
+        line = plain_line(what, listing.cell(where, 200), why)
+        if line and line not in by_day.get(when, []):
+            by_day.setdefault(when, []).append(line)
+    for when in sorted(by_day, reverse=True):
+        lines += ["", f"### {when}", ""] + [f"- {line}" for line in by_day[when]]
+    if not by_day:
+        lines += ["", "No new reports."]
     lines += ["", f"<!-- pc5-auto-history: {json.dumps(history, separators=(',', ':'))} -->"]
     return "\n".join(lines)
 
@@ -859,7 +1084,8 @@ def write_summary(run: Run, issues: list, rows: list, mode: str, now: int) -> No
     today = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
     if run.live and mode == "on":
         history += [[today, what, where, why] for what, where, why in run.done]
-    history = [h for h in history if h[0] >= datetime.fromtimestamp(now - 14 * 86400, timezone.utc).strftime("%Y-%m-%d")][-300:]
+    history = [h for h in history if h[0] >= datetime.fromtimestamp(now - SUMMARY_DAYS * 86400, timezone.utc).strftime("%Y-%m-%d")]
+    history = clean_history(history)[-300:]
     repo = run.repo
 
     def pin(node_id: str, on: bool) -> None:
@@ -876,7 +1102,7 @@ def write_summary(run: Run, issues: list, rows: list, mode: str, now: int) -> No
             gh("PATCH", f"repos/{repo}/issues/{summary['number']}", {"state": "closed", "state_reason": "completed"})
             print("auto issues: not on: the summary issue is closed")
         return
-    body = summary_body(history)
+    body = summary_body(history, crash_places(rows, now))
     if summary:
         if summary["state"] != "open":
             gh("PATCH", f"repos/{repo}/issues/{summary['number']}", {"state": "open"})

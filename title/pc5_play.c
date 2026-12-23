@@ -322,6 +322,7 @@ int pc5_play_report(Pc5Buf *out, const Pc5PlayResult *result, const Pc5LogIssue 
         pc5_buf_puts(out, "},\"mode\":") || json_text(out, result->mode) ||
         pc5_buf_puts(out, ",\"settings\":") || json_pairs(out, result->settings) ||
         (result->detailed ? pc5_buf_puts(out, ",\"detailed\":true") : 0) ||
+        (game->linked ? pc5_buf_puts(out, ",\"linked\":true") : 0) ||
         pc5_buf_puts(out, ",\"log\":") || json_string(out, log ? log : "", log ? log_length : 0) ||
         pc5_buf_puts(out, "}"))
         return -1;
@@ -566,6 +567,7 @@ int pc5_play_note(const char *root, const char *text, size_t length, const Pc5Lo
 
     if (pc5_play_read(text, length, issue, &result) || !result.tracked) return 1;
     if (pc5_play_game_info(root, issue, random, &game)) return -1;
+    game.linked = pc5_github_linked(root);
     if (!(log = malloc(log_length + 1))) return -1;
     memcpy(log, text + (length - log_length), log_length);
     pc5_logs_scrub_ids((unsigned char *)log, log_length);
@@ -773,6 +775,75 @@ int pc5_github_linked(const char *root)
     Pc5GithubToken token;
     pc5_play_account(root, login, sizeof(login));
     return login[0] && !pc5_github_token_load(root, &token);
+}
+
+int pc5_github_login_hash(const char *login, char out[65])
+{
+    Pc5Sha256 sha;
+    uint8_t digest[32];
+    out[0] = 0;
+    if (!login || !login[0]) return -1;
+    pc5_sha256_init(&sha);
+    for (const char *p = login; *p; p++) {
+        char c = *p >= 'A' && *p <= 'Z' ? (char)(*p - 'A' + 'a') : *p;
+        pc5_sha256_update(&sha, &c, 1);
+    }
+    pc5_sha256_final(&sha, digest);
+    for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", digest[i]);
+    return 0;
+}
+
+int pc5_github_linked_body(const char *root, int (*random)(void *data, size_t size), const char *token, char *out,
+                           size_t size)
+{
+    static const char allowed[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+    char id[33];
+    size_t n = token ? strlen(token) : 0;
+    if (n < 20 || n > 255 || strspn(token, allowed) != n || pc5_play_console_id(root, random, id)) return -1;
+    return pc5_format(out, size, "{\"console\":\"%s\",\"token\":\"%s\"}", id, token);
+}
+
+/* github-linked.txt's time and hash: 0, or -1 when nothing was sent. */
+static int linked_sent(const char *root, int64_t *at, char hash[65])
+{
+    Pc5Buf text;
+    long long when = 0;
+    int rc;
+    *at = 0;
+    hash[0] = 0;
+    if (read_pc5_file(root, "github-linked.txt", &text, 256)) return -1;
+    rc = sscanf((const char *)text.data, "%lld %64[0-9a-f]", &when, hash) == 2 && strlen(hash) == 64 ? 0 : -1;
+    pc5_buf_free(&text);
+    *at = (int64_t)when;
+    return rc;
+}
+
+int pc5_github_linked_due(const char *root, int64_t now, const char *hash)
+{
+    int64_t at;
+    char sent[65];
+    if (linked_sent(root, &at, sent)) return 1;
+    return strcmp(sent, hash) || now < at || now - at >= 86400;
+}
+
+int pc5_github_linked_mark(const char *root, int64_t now, const char *hash)
+{
+    char text[96];
+    if (pc5_format(text, sizeof(text), "%lld\n%s\n", (long long)now, hash)) return -1;
+    return write_pc5_file(root, "github-linked.txt", text, strlen(text));
+}
+
+int pc5_github_linked_told(const char *root)
+{
+    int64_t at;
+    char sent[65];
+    return !linked_sent(root, &at, sent);
+}
+
+void pc5_github_linked_clear(const char *root)
+{
+    char path[PC5_PATH];
+    if (!pc5_file(root, "github-linked.txt", path, sizeof(path))) unlink(path);
 }
 
 static int hex_digit(int c)
@@ -1265,10 +1336,10 @@ int pc5_my_issues_load(const char *root, Pc5MyIssue *list, int max)
     if (read_pc5_file(root, "github-issues.txt", &text, 256 * 1024)) return 0;
     for (line = strtok_r((char *)text.data, "\n", &save); line && count < max; line = strtok_r(NULL, "\n", &save)) {
         Pc5MyIssue *m = &list[count];
-        char *field[9], *p = line, *tab;
+        char *field[10], *p = line, *tab;
         int n = 0;
         memset(m, 0, sizeof(*m));
-        while (n < 9) {
+        while (n < 10) {
             field[n++] = p;
             if (!(tab = strchr(p, '\t'))) break;
             *tab = 0;
@@ -1283,6 +1354,7 @@ int pc5_my_issues_load(const char *root, Pc5MyIssue *list, int max)
         m->comments = strtoll(field[6], NULL, 10);
         pc5_copy(m->key, sizeof(m->key), field[7]);
         pc5_copy(m->title, sizeof(m->title), field[8]);
+        if (n > 9) pc5_copy(m->fix_version, sizeof(m->fix_version), field[9]);   /* not in an older list */
         count++;
     }
     pc5_buf_free(&text);
@@ -1300,13 +1372,15 @@ int pc5_my_issues_save(const char *root, const Pc5MyIssue *list, int count)
     Pc5Buf text = { 0 };
     int rc = 0;
     for (int i = 0; i < count && !rc; i++) {
-        char key[160], title[PC5_NAME];
+        char key[160], title[PC5_NAME], fix[24];
         pc5_copy(key, sizeof(key), list[i].key[0] ? list[i].key : "-");
         pc5_copy(title, sizeof(title), list[i].title[0] ? list[i].title : "-");
+        pc5_copy(fix, sizeof(fix), list[i].fix_version);
         no_tabs(key);
         no_tabs(title);
-        rc = pc5_buf_printf(&text, "%d\t%d\t%d\t%d\t%d\t%d\t%lld\t%s\t%s\n", list[i].number, list[i].opened, list[i].open,
-                            list[i].fix_ready, list[i].fixed, list[i].news, (long long)list[i].comments, key, title);
+        no_tabs(fix);
+        rc = pc5_buf_printf(&text, "%d\t%d\t%d\t%d\t%d\t%d\t%lld\t%s\t%s\t%s\n", list[i].number, list[i].opened, list[i].open,
+                            list[i].fix_ready, list[i].fixed, list[i].news, (long long)list[i].comments, key, title, fix);
     }
     if (!rc) rc = write_pc5_file(root, "github-issues.txt", text.data ? (const char *)text.data : "", text.len);
     pc5_buf_free(&text);
@@ -1349,6 +1423,61 @@ int pc5_my_issues_has_key(const char *root, const char *key)
     return found;
 }
 
+static int by_number(const void *a, const void *b)
+{
+    const Pc5MyIssue *x = a, *y = b;
+    return (x->number > y->number) - (x->number < y->number);
+}
+
+int pc5_my_issues_merge(Pc5MyIssue *list, int count, int max, const Pc5MyIssue *found, int found_count)
+{
+    Pc5MyIssue *all;
+    int total = count;
+    if (count < 0 || max <= 0 || !(all = calloc((size_t)(count + (found_count > 0 ? found_count : 0)) + 1, sizeof(*all))))
+        return count < 0 ? 0 : count;
+    memcpy(all, list, sizeof(*all) * (size_t)count);
+    for (int i = 0; i < found_count; i++) {
+        int there = found[i].number <= 0;
+        for (int k = 0; k < total && !there; k++) there = all[k].number == found[i].number;
+        if (!there) all[total++] = found[i];
+    }
+    if (total > count) qsort(all, (size_t)total, sizeof(*all), by_number);
+    if (total > max) {   /* the newest kept */
+        memmove(all, all + (total - max), sizeof(*all) * (size_t)max);
+        total = max;
+    }
+    memcpy(list, all, sizeof(*all) * (size_t)total);
+    free(all);
+    return total;
+}
+
+void pc5_my_issue_state(const Pc5MyIssue *issue, char *out, size_t size)
+{
+    if (!issue->open)
+        pc5_tf(out, size, issue->fixed ? "Fixed" : "Closed");
+    else if (issue->fix_ready && issue->fix_version[0])
+        pc5_tf(out, size, "Fix out in %s \xe2\x80\x94 please test", issue->fix_version);
+    else if (issue->fix_ready)
+        pc5_tf(out, size, "Fix out \xe2\x80\x94 please test");
+    else
+        pc5_tf(out, size, "Being looked at");
+}
+
+void pc5_test_fix_version(const char *comment, char *out, size_t size)
+{
+    const char *mark = comment ? strstr(comment, "<!-- pc5-test-fix: ") : NULL;
+    size_t n = 0;
+    if (size) out[0] = 0;
+    if (!mark || !size) return;
+    mark += strlen("<!-- pc5-test-fix: ");
+    while (n + 1 < size && ((mark[n] >= '0' && mark[n] <= '9') || mark[n] == '.' || mark[n] == '-' ||
+                            (mark[n] >= 'a' && mark[n] <= 'z')))
+        n++;
+    if (mark[n] != ' ') n = 0;   /* not the mark's whole version */
+    memcpy(out, mark, n);
+    out[n] = 0;
+}
+
 void pc5_issue_news(const Pc5MyIssue *before, const Pc5MyIssue *now, int owner_said, int log_asked, int not_enough,
                     char *out, size_t size)
 {
@@ -1360,6 +1489,9 @@ void pc5_issue_news(const Pc5MyIssue *before, const Pc5MyIssue *now, int owner_s
         pc5_tf(out, size, "Your report on %s (#%d) was opened again.", game, now->number);
     else if (not_enough)
         pc5_tf(out, size, "The fix for %s (#%d) doesn't seem to be enough yet: it's being looked at again.", game, now->number);
+    else if (now->fix_version[0] && strcmp(before->fix_version, now->fix_version))
+        pc5_tf(out, size, "A fix for %s (#%d) is out in PC5 %s: please update and test it.", game, now->number,
+               now->fix_version);
     else if (!before->fix_ready && now->fix_ready)
         pc5_tf(out, size, "A fix for %s (#%d) is ready: update PC5 and try it again.", game, now->number);
     else if (log_asked)

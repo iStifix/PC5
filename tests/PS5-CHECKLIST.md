@@ -785,9 +785,12 @@ controller's speaker.
 | 506 | test13: unlinked, open PC5 four times | the notice that reporting needs a GitHub account the first three times only | `PC5 github notice=1` to `3`; `github_notices = 3` in `pc5/settings.txt` |
 | 507 | test13: a game whose issue wants a detailed log (/v1/wanted), after it fails | "Run … once more with detailed logging?"; Run now starts it; its log is sent whole | `PC5 detailed set game=… issue=…`, the game's `PC5 detailed log issue=… debug=…`, then `pc5/full-logs/` emptied |
 | 508 | test13: open PC5 and leave it on the library; start a game and play 10 minutes | `/v1/stats` online counts the console | `PC5 net` none failing for `/v1/ping`; the server keeps only the random id, version and time |
+| 509 | 2.7.2: linked to GitHub and online, open PC5 and leave it on the library for a minute; play a game, exit it, wait another minute (#1040) | PC5 stays open both times | no `issue-…_launcher.zip` in `logs/` the next time PC5 opens |
+| 510 | 2.7.2: linked, a game just played: Report a problem | it checks for an open issue and goes on to what went wrong; PC5 stays open | `PC5 net` none failing for the results server |
+| 511 | After 2.7.2: linked, Settings › Network › GitHub account: Cancel (chosen first) or ○; then the row again and Unlink | "Unlink @… from PC5?"; Cancel and ○ go back to the row, still linked; Unlink says it's unlinked | `PC5 github unlink ask`, then `PC5 github link forget` only for Unlink |
 
 ## File cache on expansion storage
 
 | # | Do | Expect | In the log |
 |---|----|--------|------------|
-| 509 | In a Debug build with Read data files Off and Path of Exile 2 installed from Steam on `/mnt/ext1`, enter a zone, move through it and return to character selection | The game renders the zone and returns to the menu | Check that `PC5 file cache` shows increasing `reads`, `errors=0` and `resident_kib` at most 655360. The normal limit is 393216 KiB. Check the game log for failed file mappings and the PC5 log for unrecovered allocation failures. |
+| 512 | In a Debug build with Read data files Off and Path of Exile 2 installed from Steam on `/mnt/ext1`, enter a zone, move through it and return to character selection | The game renders the zone and returns to the menu | Check that `PC5 file cache` shows increasing `reads`, `errors=0` and `resident_kib` at most 655360. The normal limit is 393216 KiB. Check the game log for failed file mappings and the PC5 log for unrecovered allocation failures. |

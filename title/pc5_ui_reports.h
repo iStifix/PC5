@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* PC5's GitHub side, included at the end of pc5_ui.c:
  *   - Settings › Network › GitHub account: linked with GitHub's device flow, straight with GitHub.
- *     The token stays on the console (pc5_play.h); PC5's results server never sees the account.
+ *     The token is kept on the console (pc5_play.h); PC5's results server is shown it only to check
+ *     with GitHub whose it is, and keeps only the account's name's hash (github_linked_sync).
  *   - Report: a problem with the game just played, opened on GitHub as the player (or added to
  *     the issue open about it), after checks that may make it needless.
  *   - The confirmed failures the results server names for this console (/v1/status), opened or
@@ -10,7 +11,7 @@
  *   - A game run once more with detailed logging when its issue wants the log (/v1/wanted).
  * Issues need a linked account: an unlinked console only sends its anonymous results. */
 
-enum { LINK_IDLE, LINK_ASKING, LINK_SHOWING, LINK_DONE, LINK_FAILED, LINK_UNLINKED };
+enum { LINK_IDLE, LINK_ASKING, LINK_SHOWING, LINK_DONE, LINK_FAILED, LINK_UNLINKED, LINK_UNLINK_ASK };
 
 /* Report's steps (ui->rep.step, on S_REPORTING). */
 enum { REP_LINK_ASK, REP_CHECKING, REP_JOIN_ASK, REP_WORKS_ASK, REP_KIND, REP_TYPING, REP_SENDING };
@@ -328,14 +329,73 @@ static int text_has(const char *text, const char *word)
     return 0;
 }
 
-/* Each issue of the player's asked about again; what changed in words into notices (a line each). */
+/* The issues the linked account opened through PC5 (PC5 Reports, the GitHub App), newest first, as
+ * GitHub lists them: into found (their state and labels as they are now, so nothing reads as new).
+ * How many, or -1 when GitHub didn't answer. */
+static int github_mine(const char *root, Pc5MyIssue *found, int max)
+{
+    char login[64], path[200];
+    Pc5Buf answer;
+    Pc5Json json;
+    int status = 0, count = 0;
+    pc5_play_account(root, login, sizeof(login));
+    if (!login[0] || strspn(login, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-") != strlen(login) ||
+        pc5_format(path, sizeof(path), "/repos/%s/issues?creator=%s&state=all&sort=created&direction=desc&per_page=%d",
+                   PC5_GITHUB_REPO, login, max))
+        return -1;
+    if (github_api(root, path, NULL, &answer, 1 << 22, &status) || status != 200 || !answer.data ||
+        pc5_json_parse(&json, (const char *)answer.data, answer.len, 32768)) {
+        pc5_buf_free(&answer);
+        return -1;
+    }
+    for (uint32_t i = 0; count < max; i++) {
+        uint32_t issue = pc5_json_item(&json, 0, i), app, labels;
+        char slug[64] = "", text[64];
+        if (!issue) break;
+        app = pc5_json_get(&json, issue, "performed_via_github_app");
+        if (app) json_text_of(&json, app, "slug", slug, sizeof(slug));
+        if (strcmp(slug, "pc5-reports") || pc5_json_get(&json, issue, "pull_request")) continue;
+        Pc5MyIssue *mine = &found[count];
+        memset(mine, 0, sizeof(*mine));
+        json_text_of(&json, issue, "number", text, sizeof(text));
+        mine->number = atoi(text);
+        mine->opened = 1;
+        json_text_of(&json, issue, "state", text, sizeof(text));
+        mine->open = strcmp(text, "closed") != 0;
+        labels = pc5_json_get(&json, issue, "labels");
+        mine->fix_ready = labels && has_label(&json, labels, "fix ready");
+        mine->fixed = labels && has_label(&json, labels, "fixed (automatic)");
+        json_text_of(&json, issue, "comments", text, sizeof(text));
+        mine->comments = atoll(text);
+        json_text_of(&json, issue, "title", mine->title, sizeof(mine->title));
+        if (mine->number > 0) count++;
+    }
+    pc5_json_free(&json);
+    pc5_buf_free(&answer);
+    return count;
+}
+
+/* Each issue of the player's asked about again (and the ones they opened through PC5 that the list
+ * hasn't got, from GitHub); what changed in words into notices (a line each). */
 static void github_poll(const char *root, char *notices, size_t size)
 {
-    Pc5MyIssue *list = calloc(PC5_MY_ISSUES, sizeof(*list));
-    int count, changed = 0;
+    Pc5MyIssue *list = calloc(PC5_MY_ISSUES, sizeof(*list)), *found = calloc(PC5_MY_ISSUES, sizeof(*found));
+    int count, changed = 0, mine;
     notices[0] = 0;
-    if (!list) return;
+    if (!list || !found) {
+        free(list);
+        free(found);
+        return;
+    }
     count = pc5_my_issues_load(root, list, PC5_MY_ISSUES);
+    mine = github_mine(root, found, PC5_MY_ISSUES);
+    for (int i = 0; i < mine && !changed; i++) {   /* one the list hasn't got: added, and the list saved */
+        int there = 0;
+        for (int k = 0; k < count && !there; k++) there = list[k].number == found[i].number;
+        changed = !there;
+    }
+    if (changed) count = pc5_my_issues_merge(list, count, PC5_MY_ISSUES, found, mine);
+    free(found);
     for (int i = 0; i < count; i++) {
         Pc5MyIssue now = list[i];
         Pc5Buf answer;
@@ -390,6 +450,11 @@ static void github_poll(const char *root, char *notices, size_t size)
                     }
                     if (text_has(body, "fix doesn't seem to be enough") || text_has(body, "fix doesn\xe2\x80\x99t seem to be enough"))
                         not_enough = 1;
+                    {   /* the player asked to test the fix in a PC5 (.github/scripts/auto_issues.py) */
+                        char version[sizeof(now.fix_version)];
+                        pc5_test_fix_version(body, version, sizeof(version));
+                        if (version[0]) pc5_copy(now.fix_version, sizeof(now.fix_version), version);
+                    }
                     free(body);
                 }
                 pc5_json_free(&json);
@@ -409,13 +474,68 @@ static void github_poll(const char *root, char *notices, size_t size)
     free(list);
 }
 
+/* ---- the linked account on PC5's results server ------------------------------------------------------ */
+
+/* Issues opened on GitHub's site are kept only from accounts linked to PC5 on a console
+ * (.github/scripts/linked_check.py asks the server). Linked: the console's token goes to the server
+ * over HTTPS when it's linked (force) and once a day after; the server asks GitHub whose it is and
+ * keeps only that account's name's hash (pc5_github_linked_body), so no console can claim another
+ * account. The name is asked of GitHub again here too (a renamed account: told again at once). Not
+ * linked any more, or GitHub refused the token: what was told is taken back. login: the account's
+ * name when it was just linked. */
+static void github_linked_sync(const char *root, const char *login, int force)
+{
+    char id[33], body[400], hash[65], name[64] = "", auth[300];
+    int status = 0, rc = 0;
+    int64_t now = (int64_t)time(NULL);
+    if (pc5_github_linked(root)) {
+        if (login && login[0]) pc5_copy(name, sizeof(name), login);
+        else pc5_play_account(root, name, sizeof(name));
+        if (pc5_github_login_hash(name, hash) || (!force && !pc5_github_linked_due(root, now, hash))) return;
+        if (!login || !login[0]) {   /* the account as GitHub has it now */
+            Pc5Buf user;
+            Pc5Json json;
+            rc = github_api(root, "/user", NULL, &user, 65536, &status);
+            if (!rc && status == 200 && user.data && !pc5_json_parse(&json, (const char *)user.data, user.len, 2048)) {
+                json_text_of(&json, 0, "login", name, sizeof(name));
+                pc5_json_free(&json);
+            } else if (!rc) {
+                name[0] = 0;
+            }
+            pc5_buf_free(&user);
+            if (rc == -1 || (!rc && !name[0])) return;   /* offline, or no answer worth keeping: next time */
+            if (!rc && pc5_github_login_hash(name, hash)) return;
+        }
+        if (!rc) {
+            /* the token as it is now (renewed above when it had run out), without "Bearer " */
+            rc = github_auth(root, auth, sizeof(auth), 0) || strncmp(auth, "Bearer ", 7) ||
+                 pc5_github_linked_body(root, pc5_net_random, auth + 7, body, sizeof(body));
+            memset(auth, 0, sizeof(auth));
+            if (rc || results_call("/v1/linked", body, NULL, &status) || status != 200) {
+                memset(body, 0, sizeof(body));
+                return;
+            }
+            memset(body, 0, sizeof(body));
+            (void)pc5_github_linked_mark(root, now, hash);
+            return;
+        }
+        /* rc -2: GitHub refused the token: not linked as far as anyone can tell */
+    }
+    if (!pc5_github_linked_told(root) || pc5_play_console_id(root, pc5_net_random, id) ||
+        pc5_format(body, sizeof(body), "{\"console\":\"%s\"}", id))
+        return;
+    if (!results_call("/v1/link/forget", body, NULL, &status) && status == 200) pc5_github_linked_clear(root);
+}
+
 /* ---- the sender's thread: after the results, the player's issues --------------------------------- */
 
-/* Called on the results' thread once they are sent: the detailed logs waiting, and when the console is
- * linked, Report's issues waiting and the confirmed failures. */
+/* Called on the results' thread once they are sent: the detailed logs waiting, the linked account
+ * on the results server, and when the console is linked, Report's issues waiting and the confirmed
+ * failures. */
 static void github_after_send(const char *root)
 {
     (void)pc5_play_send_dir(root, "full-logs", PC5_FULL_LOG_URL, share_post, NULL);
+    github_linked_sync(root, NULL, 0);
     if (!pc5_github_linked(root)) return;
     outbox_send(root);
     github_auto(root);
@@ -441,9 +561,11 @@ static void *link_worker(void *arg)
         char id[33], body[96];
         pc5_github_forget(job->root);
         result = LINK_UNLINKED;
-        /* what an older PC5 linked through PC5's results server, forgotten there too */
-        if (!pc5_play_console_id(job->root, pc5_net_random, id) && !pc5_format(body, sizeof(body), "{\"console\":\"%s\"}", id))
-            (void)results_call("/v1/link/forget", body, NULL, &status);
+        /* forgotten on PC5's results server too (and what an older PC5 linked through it): offline,
+         * github_linked_sync takes it back later */
+        if (!pc5_play_console_id(job->root, pc5_net_random, id) && !pc5_format(body, sizeof(body), "{\"console\":\"%s\"}", id) &&
+            !results_call("/v1/link/forget", body, NULL, &status) && status == 200)
+            pc5_github_linked_clear(job->root);
         goto done;
     }
     if (pc5_format(form, sizeof(form), "client_id=%s", PC5_GITHUB_CLIENT_ID) ||
@@ -487,6 +609,7 @@ static void *link_worker(void *arg)
                 if (login[0] && !pc5_play_account_set(job->root, login)) {
                     pc5_copy(ui->link.login, sizeof(ui->link.login), login);
                     result = LINK_DONE;
+                    github_linked_sync(job->root, login, 1);   /* offline: once PC5 has sent its results */
                 } else {
                     pc5_github_forget(job->root);
                 }
@@ -508,9 +631,9 @@ done:
     return NULL;
 }
 
-/* Settings › Network › GitHub account: linked, it's unlinked; not, GitHub's code to enter is asked
- * for and shown with a QR code of GitHub's page for it. */
-static void github_link_open(Pc5Ui *ui)
+/* Linked, the account is unlinked; not, GitHub's code to enter is asked for and shown with a QR
+ * code of GitHub's page for it. */
+static void github_link_start(Pc5Ui *ui)
 {
     LinkJob *job;
     pthread_t thread;
@@ -533,13 +656,38 @@ static void github_link_open(Pc5Ui *ui)
     go(ui, S_GITHUB_LINK);
 }
 
+/* Settings › Network › GitHub account: linked, unlinking it is asked about first (Cancel chosen);
+ * not, linking starts. */
+static void github_link_open(Pc5Ui *ui)
+{
+    if (atomic_load(&ui->link.busy)) return;
+    if (!pc5_github_linked(ui->root)) {
+        github_link_start(ui);
+        return;
+    }
+    pc5_play_account(ui->root, ui->link.login, sizeof(ui->link.login));
+    atomic_store(&ui->link.state, LINK_UNLINK_ASK);
+    ui->button = 0;
+    say(ui, "PC5 github unlink ask");
+    go(ui, S_GITHUB_LINK);
+}
+
 static void github_link_update(Pc5Ui *ui, uint32_t k, uint32_t accept, uint32_t back)
 {
     int state = atomic_load(&ui->link.state);
+    if (state == LINK_UNLINK_ASK) {
+        if (k & (PC5_KEY_LEFT | PC5_KEY_RIGHT)) { ui->button = !ui->button; ui->dirty = 1; }
+        if ((k & accept) && ui->button) {
+            github_link_start(ui);
+            return;
+        }
+    }
     if (k & (back | accept)) {
         SettingRow rows[PAGE_ROWS];
         int count = page_rows(&ui->settings, PAGE_NETWORK, 0, rows), at = 0;
-        if ((k & accept) && state != LINK_DONE && state != LINK_FAILED && state != LINK_UNLINKED) return;
+        if ((k & accept) && state != LINK_DONE && state != LINK_FAILED && state != LINK_UNLINKED &&
+            state != LINK_UNLINK_ASK)
+            return;
         atomic_store(&ui->link.stop, 1);
         for (int i = 0; i < count; i++)
             if (rows[i] == SR_GITHUB) at = i;
@@ -558,6 +706,13 @@ static void github_link_screen(Pc5Ui *ui, Pc5Canvas *c)
     int state = atomic_load(&ui->link.state), tx = (int)x + 80, at = (int)y + 190;
     char line[300];
     settings_screen(ui, c);
+    if (state == LINK_UNLINK_ASK) {
+        pc5_tf(line, sizeof(line), "Unlink @%s from PC5?", ui->link.login);
+        confirm_dialog(ui, c, line, T("You can't report a problem, and updates about your reports stop, until you link an "
+                                      "account again. Reports you already made stay on GitHub."),
+                       T("Cancel"), T("Unlink"), 1, NULL);
+        return;
+    }
     dim(c, 170);
     panel(c, x, y, w, h);
     pc5_text(c, &ui->fonts, PC5_FACE_HEAD, tx, (int)y + 100, C_TEXT, T("GitHub account"), 0, 0);
@@ -568,8 +723,8 @@ static void github_link_screen(Pc5Ui *ui, Pc5Canvas *c)
                                  T("Scan the code with your phone, or open github.com/login/device on a PC, sign in and enter:"), 0) + 40;
         pc5_text(c, &ui->fonts, PC5_FACE_TITLE, tx, at + 50, C_ACCENT, ui->link.code, 0, 0);
         pc5_text_wrap(c, &ui->fonts, PC5_FACE_BODY, tx, at + 140, tw, 4, 42, C_DIM,
-                      T("The account stays on this console: PC5's server never learns it. Keep this window open until it "
-                        "says linked."), 0);
+                      T("The account's key stays on this console. PC5's server is told it's linked, never its name. Keep "
+                        "this window open until it says linked."), 0);
     } else {
         const char *text = state == LINK_ASKING ? T("Asking GitHub...")
                          : state == LINK_UNLINKED ? T("Unlinked. Reporting a problem needs a linked account again.")
@@ -951,8 +1106,8 @@ static void reports_draw(Pc5Ui *ui, Pc5Canvas *c)
     case REP_LINK_ASK:
         confirm_dialog(ui, c, T("Reporting a problem needs a GitHub account"),
                        T("Link yours in Settings \xe2\x80\xba Network \xe2\x80\xba GitHub account: the report is opened as you, "
-                         "and you get updates about it right here in PC5. Without one, PC5 still sends its anonymous "
-                         "results, which open an issue by themselves when a game keeps failing on several consoles."),
+                         "and you get updates about it right here in PC5. Without one, PC5 still shares its anonymous "
+                         "results for the compatibility list, but can't report a problem."),
                        T("Link now"), T("Back"), 0, NULL);
         break;
     case REP_CHECKING:
@@ -997,9 +1152,8 @@ static void my_reports_open(Pc5Ui *ui)
 static void my_report_row(Pc5Ui *ui, Pc5Canvas *c, int i, float x, float y, float w, int chosen)
 {
     const Pc5MyIssue *mine = &ui->mine[ui->mine_count - 1 - i];   /* newest first */
-    char line[300];
-    const char *state = !mine->open ? (mine->fixed ? T("Fixed") : T("Closed"))
-                      : mine->fix_ready ? T("Fix ready: update PC5 and try again") : T("Open");
+    char line[300], state[120];
+    pc5_my_issue_state(mine, state, sizeof(state));
     (void)chosen;
     pc5_tf(line, sizeof(line), "#%d \xc2\xb7 %s \xc2\xb7 %s%s", mine->number, mine->opened ? T("opened by you") : T("joined"),
              state, mine->news ? T(" \xc2\xb7 new") : "");

@@ -6,10 +6,23 @@
 //   POST /v1/report        a console's result (JSON, pc5_play_report's)
 //   POST /v1/flag          {console, game}: Report on the console: its newest result there looked at
 //   GET  /v1/games         every game's counts: consoles that got it to boot, its menu, played it
-//                          (playable_last: when one last played it, seconds since 1970; 0 if none)
+//                          (playable_last: when one last played it, seconds since 1970; 0 if none;
+//                          linked_playable, linked_playable_last, linked_playable_on: the same from
+//                          consoles linked to GitHub, the only ones that may change a game's status
+//                          beyond "needs testing" (compatibility_list.py))
 //   GET  /v1/link/client   {client_id}: the GitHub App's client id (public), for PC5's own device flow
 //   POST /v1/link/start, /v1/link/poll: gone (410): PC5 links with GitHub itself from 2.6.3-test13 on
-//   POST /v1/link/forget   {console}: what an older PC5 linked, forgotten
+//   POST /v1/link/forget   {console}: the console's linked account forgotten (an older PC5's too)
+//   POST /v1/linked        {console, token}: the console is linked to a GitHub account in PC5. token:
+//                          the account's GitHub user token (PC5 Reports'), over HTTPS, checked with
+//                          GitHub (POST /applications/<client id>/token, the App's client id and
+//                          secret): only a token of PC5 Reports' counts, and GitHub says whose it is.
+//                          Kept: the SHA-256 of that account's name in lower case (hex), never the
+//                          token or the name (neither is logged). A bare hash isn't taken. Sent when
+//                          it's linked and once a day while it is (a renamed account follows);
+//                          20 consoles an address an hour
+//   GET  /v1/linked/<sha256>  {linked: true | false}: whether a console is linked to that account, for
+//                          the check on issues opened on GitHub's site (linked_check.py) (public)
 //   GET  /v1/log/<id>      a report with its log (Authorization: Bearer ADMIN_TOKEN)
 //   GET  /v1/log/<id>/<key>.log  the log alone, for anyone with its link: the link goes on the game's
 //                          issue, so others can help. Paths were taken out on the console.
@@ -38,7 +51,9 @@
 //                          one for each: the entry is then done, and no other console is asked
 //
 // For PC5's automatic issues (.github/scripts/auto_issues.py, a GitHub Action), with ADMIN_TOKEN:
-//   GET  /v1/admin/reports?after=<id>&limit=<n>   reports in id order, without their logs
+//   GET  /v1/admin/reports?after=<id>&limit=<n>   reports in id order, without their logs; account: the
+//                          hash of the GitHub account the console is linked to now ("" none), so the
+//                          Action can tell an issue's reporter's own console (POST /v1/linked)
 //   POST /v1/admin/signature  {items: [{id, signature}]}: a report's crash signature, worked out
 //                          from its log by the Action, kept so each log is read once
 //   GET  /v1/admin/mode, POST /v1/admin/mode {mode}: "action" (auto_issues.py works on GitHub) or
@@ -89,6 +104,7 @@ const KINDS = ["crash", "sound", "picture", "controls", "performance", "other"];
 const MAX_BODY = 1 << 20;
 const PER_CONSOLE_HOUR = 30;
 const PER_IP_HOUR = 120;
+const LINKED_PER_IP_HOUR = 20;
 const LEVELS = ["none", "boots", "menu", "playable"];
 const ENDINGS = ["closed", "crashed", "failed", "unknown"];
 
@@ -113,6 +129,7 @@ export default {
     await env.DB.prepare("DELETE FROM pings WHERE last_seen < ?").bind(now - LOG_DAYS * DAY).run();
     // The sender's hashed address is only for the hourly limit: forgotten after the logs' time.
     await env.DB.prepare("UPDATE reports SET ip = '' WHERE ip != '' AND at < ?").bind(now - LOG_DAYS * DAY).run();
+    await env.DB.prepare("UPDATE linked_accounts SET ip = '' WHERE ip != '' AND at < ?").bind(now - DAY).run();
   },
 };
 
@@ -190,6 +207,8 @@ async function route(request, env, ctx) {
   if (request.method === "GET" && path === "/v1/check") return check(request, env);
   if (request.method === "GET" && path === "/v1/wanted") return wantedList(env);
   if (request.method === "GET" && path === "/v1/link/client") return json({ client_id: env.GITHUB_CLIENT_ID || "" });
+  const account = /^\/v1\/linked\/([0-9a-f]{64})$/.exec(path);
+  if (request.method === "GET" && account) return linkedRead(env, account[1]);
   if (request.method === "GET" && path === "/v1/stats") return json(await stats(env), 200, NO_CACHE);
   const badgeName = /^\/v1\/badge\/(online|consoles|reports|games)\.svg$/.exec(path);
   if (request.method === "GET" && badgeName) {
@@ -234,9 +253,10 @@ async function route(request, env, ctx) {
   if (path === "/v1/report") return report(request, env, ctx, body);
   if (path === "/v1/flag") return flag(env, ctx, body);
   // Older PC5s linked an account through here: a PC5 from 2.6.3-test13 on links with GitHub itself,
-  // and nothing about an account is kept here any more.
+  // and only says that it's linked, with the account's name's hash (/v1/linked).
   if (path === "/v1/link/start" || path === "/v1/link/poll") return json({ error: "update PC5" }, 410);
   if (path === "/v1/link/forget") return linkForget(env, body);
+  if (path === "/v1/linked") return linkedSet(request, env, body);
   if (path === "/v1/ban") return ban(request, env, body);
   if (path === "/v1/full-log") return fullLog(env, body);
   if (path.startsWith("/v1/admin/")) {
@@ -287,6 +307,7 @@ function int(value) {
 }
 
 const isConsole = (id) => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
+export const isAccountHash = (hash) => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash);
 const isGame = (id) => typeof id === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(id);
 
 async function sha256Hex(data) {
@@ -373,15 +394,16 @@ async function report(request, env, ctx, body) {
     report_kind: reported ? said.kind : "",
     report_text: reported ? said.text : "",
     detailed: body.detailed === true ? 1 : 0,
+    linked: body.linked === true ? 1 : 0,   // the console is linked to its player's GitHub account (PC5 says so)
   };
   if (row.log) row.log_key = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
   const inserted = await env.DB.prepare(
     `INSERT OR IGNORE INTO reports (at, console, ip, game, build, exe, pc5, firmware, started, seconds, level, ending,
-       reported, problem, detail, mode, settings, log, exit_code, pc5_id, cause, log_key, report_kind, report_text, detailed)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       reported, problem, detail, mode, settings, log, exit_code, pc5_id, cause, log_key, report_kind, report_text, detailed, linked)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(now, row.console, ip, row.game, row.build, row.exe, row.pc5, row.firmware, row.started, row.seconds, row.level,
          row.ending, reported ? 1 : 0, row.problem, row.detail, row.mode, row.settings, row.log, row.exit_code, row.pc5_id, row.cause, row.log_key,
-         row.report_kind, row.report_text, row.detailed).run();
+         row.report_kind, row.report_text, row.detailed, row.linked).run();
   if (!inserted.meta.changes) return json({ ok: true, duplicate: true }, 200);
   const reportId = inserted.meta.last_row_id;
   await env.DB.prepare(
@@ -452,8 +474,9 @@ async function adminReports(env, url) {
   const { results } = await env.DB.prepare(
     `SELECT r.id, r.at, r.console, r.game, r.pc5_id, r.build, r.exe, r.pc5, r.firmware, r.started, r.seconds, r.level,
        r.ending, r.reported, r.problem, r.cause, r.detail, r.mode, r.settings, r.exit_code, r.report_kind, r.report_text,
-       r.signature, r.detailed, r.log IS NOT NULL AS has_log, g.title, g.steam_appid, g.gog_id, g.product
-     FROM reports r JOIN games g ON g.id = r.game
+       r.signature, r.detailed, r.linked, r.log IS NOT NULL AS has_log, g.title, g.steam_appid, g.gog_id, g.product,
+       COALESCE(la.account, '') AS account
+     FROM reports r JOIN games g ON g.id = r.game LEFT JOIN linked_accounts la ON la.console = r.console
      WHERE r.id > ? AND r.console NOT IN (SELECT console FROM bans) ORDER BY r.id LIMIT ?`
   ).bind(after, limit).all();
   return json({ reports: results, next: results.length === limit ? results[results.length - 1].id : 0 });
@@ -602,18 +625,23 @@ async function games(env) {
        COUNT(DISTINCT CASE WHEN r.level != 'none' THEN r.console END) AS boots,
        COUNT(DISTINCT CASE WHEN r.ending IN ('crashed', 'failed') THEN r.console END) AS failing,
        COUNT(DISTINCT r.build) AS builds, MAX(r.at) AS last,
-       COALESCE(MAX(CASE WHEN r.level = 'playable' THEN r.at END), 0) AS playable_last
+       COALESCE(MAX(CASE WHEN r.level = 'playable' THEN r.at END), 0) AS playable_last,
+       COUNT(DISTINCT CASE WHEN r.level = 'playable' AND r.linked = 1 THEN r.console END) AS linked_playable,
+       COALESCE(MAX(CASE WHEN r.level = 'playable' AND r.linked = 1 THEN r.at END), 0) AS linked_playable_last
      FROM games g JOIN reports r ON r.game = g.id
      WHERE r.console NOT IN (SELECT console FROM bans)
      GROUP BY g.id ORDER BY g.title`
   ).all();
   const newest = await env.DB.prepare(
-    `SELECT game, pc5 FROM reports WHERE level = 'playable' AND console NOT IN (SELECT console FROM bans) GROUP BY game, pc5`
+    `SELECT game, pc5, MAX(linked) AS linked FROM reports WHERE level = 'playable' AND console NOT IN (SELECT console FROM bans) GROUP BY game, pc5`
   ).all();
-  const best = {};
-  for (const r of newest.results) if (!best[r.game] || versionCompare(r.pc5, best[r.game]) > 0) best[r.game] = r.pc5;
+  const best = {}, bestLinked = {};
+  for (const r of newest.results) {
+    if (!best[r.game] || versionCompare(r.pc5, best[r.game]) > 0) best[r.game] = r.pc5;
+    if (r.linked && (!bestLinked[r.game] || versionCompare(r.pc5, bestLinked[r.game]) > 0)) bestLinked[r.game] = r.pc5;
+  }
   return json(
-    { games: results.map((g) => ({ ...g, issue_open: !!g.issue_open, playable_on: best[g.id] || "" })), at: nowS() },
+    { games: results.map((g) => ({ ...g, issue_open: !!g.issue_open, playable_on: best[g.id] || "", linked_playable_on: bestLinked[g.id] || "" })), at: nowS() },
     200,
     { "cache-control": "public, max-age=300", "access-control-allow-origin": "*" }
   );
@@ -662,8 +690,84 @@ async function linkForget(env, body) {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM accounts WHERE console = ?").bind(body.console),
     env.DB.prepare("DELETE FROM links WHERE console = ?").bind(body.console),
+    env.DB.prepare("DELETE FROM linked_accounts WHERE console = ?").bind(body.console),
   ]);
   return json({ ok: true });
+}
+
+// The account a PC5 Reports user token belongs to, as GitHub says (POST /applications/<client id>/token,
+// basic auth with the App's client id and secret): its name, or "" when GitHub says the token isn't
+// one of the App's (or it ran out). Throws when GitHub can't be asked or the secret isn't set. The
+// token goes to GitHub only: never kept, never logged.
+export async function githubTokenLogin(env, token, fetcher = fetch) {
+  // Without the App's client secret, GitHub's /user names the token's account: only someone holding a
+  // valid sign-in of that account can send it, which is what makes the link trustworthy.
+  if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
+    const response = await fetcher("https://api.github.com/user", {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github+json",
+        "user-agent": "pc5-results",
+        "x-github-api-version": "2022-11-28",
+      },
+    });
+    if (response.status === 401 || response.status === 403) return "";
+    if (!response.ok) throw new Error(`GitHub: ${response.status}`);
+    const user = await response.json();
+    return user && typeof user.login === "string" ? user.login : "";
+  }
+  const response = await fetcher(`https://api.github.com/applications/${encodeURIComponent(env.GITHUB_CLIENT_ID)}/token`, {
+    method: "POST",
+    headers: {
+      authorization: `Basic ${btoa(`${env.GITHUB_CLIENT_ID}:${env.GITHUB_CLIENT_SECRET}`)}`,
+      accept: "application/vnd.github+json",
+      "content-type": "application/json",
+      "user-agent": "pc5-results",
+      "x-github-api-version": "2022-11-28",
+    },
+    body: JSON.stringify({ access_token: token }),
+  });
+  if (response.status === 404 || response.status === 422) return "";   // not the App's token, or not one any more
+  if (!response.ok) throw new Error(`GitHub: ${response.status}`);
+  const answer = await response.json();
+  const login = answer && answer.user && typeof answer.user.login === "string" ? answer.user.login : "";
+  const app = answer && answer.app && answer.app.client_id;
+  return login && (!app || app === env.GITHUB_CLIENT_ID) ? login : "";
+}
+
+export const isUserToken = (token) => typeof token === "string" && /^[A-Za-z0-9_]{20,255}$/.test(token);
+
+// A console linked to a GitHub account in PC5: {console, token}. The token is checked with GitHub
+// (githubTokenLogin), and only its account's name's SHA-256 (in lower case) is kept, for
+// GET /v1/linked/<sha256>. A bare hash ({console, account}) is refused: anyone could send one.
+export async function linkedSet(request, env, body, fetcher = fetch) {
+  if (!body || !isConsole(body.console) || !isUserToken(body.token)) return json({ error: "bad request" }, 400);
+  if (await env.DB.prepare("SELECT 1 FROM bans WHERE console = ?").bind(body.console).first()) return json({ ok: true }, 202);
+  const now = nowS();
+  const ip = await sha256Hex(`${env.IP_SALT || ""}:${request.headers.get("cf-connecting-ip") || ""}`);
+  const others = await env.DB.prepare("SELECT COUNT(*) AS n FROM linked_accounts WHERE ip = ? AND at > ? AND console != ?")
+    .bind(ip, now - 3600, body.console).first();
+  if (others.n >= LINKED_PER_IP_HOUR) return json({ error: "too many" }, 429, { "retry-after": "3600" });
+  let login;
+  try {
+    login = await githubTokenLogin(env, body.token, fetcher);
+  } catch (error) {
+    console.log("linked: GitHub couldn't check a token:", String((error && error.message) || error).slice(0, 100));
+    return json({ error: "github" }, 503, { "retry-after": "3600" });
+  }
+  if (!login) return json({ error: "not linked" }, 401);
+  await env.DB.prepare(
+    `INSERT INTO linked_accounts (console, account, ip, at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(console) DO UPDATE SET account = excluded.account, ip = excluded.ip, at = excluded.at`
+  ).bind(body.console, await sha256Hex(login.toLowerCase()), ip, now).run();
+  return json({ ok: true });
+}
+
+async function linkedRead(env, account) {
+  const row = await env.DB.prepare(
+    "SELECT 1 FROM linked_accounts WHERE account = ? AND console NOT IN (SELECT console FROM bans) LIMIT 1"
+  ).bind(account).first();
+  return json({ linked: !!row }, 200, NO_CACHE);
 }
 
 // ---- the GitHub App --------------------------------------------------------------------------

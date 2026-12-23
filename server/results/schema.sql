@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS reports (
     report_kind TEXT NOT NULL DEFAULT '',   -- a player's Report: crash, sound, picture, controls, performance, other
     report_text TEXT NOT NULL DEFAULT '',   -- and their words (500 characters at most)
     signature TEXT NOT NULL DEFAULT '',     -- the crash's signature (auto_issues.py works it out from the log)
-    detailed INTEGER NOT NULL DEFAULT 0     -- run again with more logging for a wanted entry: never counted
+    detailed INTEGER NOT NULL DEFAULT 0,    -- run again with more logging for a wanted entry: never counted
+    linked INTEGER NOT NULL DEFAULT 0       -- from a console linked to GitHub: may change a game's status
 );
 CREATE INDEX IF NOT EXISTS reports_console ON reports (console, at);
 CREATE INDEX IF NOT EXISTS reports_ip ON reports (ip, at);
@@ -50,12 +51,25 @@ CREATE TABLE IF NOT EXISTS games (
     updated INTEGER NOT NULL
 );
 
--- A console linked to a GitHub account (the device flow): only the account's name is kept.
+-- A console linked to a GitHub account through an older PC5 (the device flow here): not used any more,
+-- emptied by /v1/link/forget.
 CREATE TABLE IF NOT EXISTS accounts (
     console TEXT PRIMARY KEY,
     login TEXT NOT NULL,
     at INTEGER NOT NULL
 );
+
+-- A console linked to a GitHub account in PC5 (/v1/linked): the account's name's SHA-256 (in lower
+-- case), never the name or its token, for the check on issues opened on GitHub's site
+-- (linked_check.py). The name is GitHub's answer for the console's token (checked, not taken on trust).
+CREATE TABLE IF NOT EXISTS linked_accounts (
+    console TEXT PRIMARY KEY,
+    account TEXT NOT NULL,          -- SHA-256 of the account's name in lower case, in hex
+    ip TEXT NOT NULL,               -- the sender's address, salted and hashed (the hourly limit)
+    at INTEGER NOT NULL             -- when the console last said so (once a day while linked)
+);
+CREATE INDEX IF NOT EXISTS linked_accounts_account ON linked_accounts (account);
+CREATE INDEX IF NOT EXISTS linked_accounts_ip ON linked_accounts (ip, at);
 
 -- A link being made: GitHub's device code, until it expires.
 CREATE TABLE IF NOT EXISTS links (

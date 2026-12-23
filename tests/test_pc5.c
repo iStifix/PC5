@@ -194,6 +194,20 @@ static void test_json(void)
     CHECK(pc5_json_parse(&json, "{\"a\":\"b", 7, 10), "open string refused");
     CHECK(pc5_json_parse(&json, "[[[[[[1]]]]]]", 13, 3), "token limit");
 
+    /* An answer handed on with its JSON (results_call): its text is read after the buffer it came
+     * in is freed, which crashed PC5 on every console linked to GitHub (#1040). */
+    CHECK(!pc5_buf_puts(&data, "{\"items\":[{\"key\":\"steam-1|x\",\"issue\":7}]}") && !pc5_json_take(&json, &data, 100),
+          "an answer taken");
+    CHECK(!data.data && !data.len, "the answer is the JSON's");
+    pc5_buf_free(&data);
+    uint32_t item = pc5_json_item(&json, pc5_json_get(&json, 0, "items"), 0);
+    pc5_json_text(&json, pc5_json_get(&json, item, "key"), text, sizeof(text));
+    CHECK(!strcmp(text, "steam-1|x"), "read after the buffer is freed: %s", text);
+    pc5_json_free(&json);
+    CHECK(!json.text && !json.kept.data, "the answer freed with its JSON");
+    CHECK(!pc5_buf_puts(&data, "{\"items\":") && pc5_json_take(&json, &data, 100) && !data.data, "a cut answer refused");
+    CHECK(pc5_json_take(&json, &data, 100), "no answer refused");
+
     path(file, sizeof(file), "%s/gog-catalog.json", fixtures);
     CHECK(!pc5_read_file(file, &data, 1 << 20), "gog fixture");
     CHECK(!pc5_json_parse(&json, (char *)data.data, data.len, 10000), "gog parses");
@@ -10799,6 +10813,35 @@ static void test_install_folder_screens(const char *fonts)
     pc5_ui_draw(ui, &canvas);
     save_shot(&canvas, "settings-network");
     CHECK(!cuts_after(ui, 0, &canvas), "Network's rows: no text cut short");
+    {
+        /* GitHub account, linked: unlinking is asked about, Cancel chosen first; Back and Cancel keep
+         * the link, Unlink takes it away. */
+        Pc5GithubToken token = { 0 };
+        pc5_copy(token.access, sizeof(token.access), "ghu_test");
+        CHECK(!pc5_github_token_save(root, &token) && !pc5_play_account_set(root, "octo-cat"), "linked");
+        for (int i = 0; i < 2; i++) press(ui, PC5_KEY_DOWN, &canvas);
+        press(ui, PC5_KEY_ACCEPT, &canvas);
+        CHECK(!strcmp(pc5_ui_screen(ui), "github-link") && pc5_github_linked(root), "unlinking asked about: %s", pc5_ui_screen(ui));
+        pc5_ui_draw(ui, &canvas);
+        save_shot(&canvas, "github-unlink");
+        CHECK(!cuts_after(ui, 0, &canvas), "the question: no text cut short");
+        press(ui, PC5_KEY_ACCEPT, &canvas);
+        CHECK(!strcmp(pc5_ui_screen(ui), "settings") && pc5_github_linked(root), "Cancel: still linked: %s", pc5_ui_screen(ui));
+        press(ui, PC5_KEY_ACCEPT, &canvas);
+        press(ui, PC5_KEY_RIGHT, &canvas);
+        press(ui, PC5_KEY_BACK, &canvas);
+        CHECK(!strcmp(pc5_ui_screen(ui), "settings") && pc5_github_linked(root), "Back: still linked: %s", pc5_ui_screen(ui));
+        press(ui, PC5_KEY_ACCEPT, &canvas);
+        press(ui, PC5_KEY_RIGHT, &canvas);
+        press(ui, PC5_KEY_ACCEPT, &canvas);
+        /* on a thread; then Done, back to the row */
+        for (int i = 0; i < 5000 && strcmp(pc5_ui_screen(ui), "settings"); i++) {
+            usleep(1000);
+            press(ui, PC5_KEY_ACCEPT, &canvas);
+        }
+        CHECK(!strcmp(pc5_ui_screen(ui), "settings") && !pc5_github_linked(root), "Unlink: unlinked: %s", pc5_ui_screen(ui));
+        for (int i = 0; i < 2; i++) press(ui, PC5_KEY_UP, &canvas);
+    }
     run("python3 -I -c \"import ftplib, sys\n"
         "for user, word in (('kevin', 'nope'), ('other', 'pass word'), ('anonymous', '')):\n"
         "    f = ftplib.FTP(); f.connect('127.0.0.1', 2125, timeout=10)\n"
@@ -13590,6 +13633,34 @@ static void test_github_side(void)
         pc5_play_account(root_dir, out, sizeof(out));
         CHECK(!pc5_github_linked(root_dir) && !out[0], "unlinked: token and name gone");
     }
+    /* the linked account on the results server: its name's hash only, told once a day */
+    {
+        char hash[65], body[200];
+        int64_t at = 1800000000;
+        CHECK(!pc5_github_login_hash("Octo-Cat", hash) &&
+                  !strcmp(hash, "3f933810bd3fee96fc529897306d9007545645440f183e33730d8bf18b92e1f7"),
+              "the lower-case name's SHA-256: %s", hash);
+        CHECK(pc5_github_login_hash("", hash) == -1 && !hash[0], "no name, no hash");
+        pc5_github_login_hash("octo-cat", hash);
+        CHECK(!pc5_github_linked_body(root_dir, play_random, "ghu_abcdefghijklmnopqrstuvwxyz0123456789", body, sizeof(body)) &&
+                  strstr(body, "\"token\":\"ghu_abcdefghijklmnopqrstuvwxyz0123456789\"") && !strstr(body, "octo") &&
+                  !strstr(body, "account") && !strncmp(body, "{\"console\":\"", 12),
+              "the console and the token, for the server to check with GitHub: %s", body);
+        CHECK(pc5_github_linked_body(root_dir, play_random, hash, body, sizeof(body)) == 0, "any token-shaped text");
+        CHECK(pc5_github_linked_body(root_dir, play_random, "octo-cat", body, sizeof(body)) == -1 &&
+                  pc5_github_linked_body(root_dir, play_random, "ghu_abc\",\"account\":\"x0000000000000", body, sizeof(body)) == -1 &&
+                  pc5_github_linked_body(root_dir, play_random, NULL, body, sizeof(body)) == -1,
+              "nothing that isn't a token goes in it");
+        pc5_github_linked_clear(root_dir);
+        CHECK(!pc5_github_linked_told(root_dir) && pc5_github_linked_due(root_dir, at, hash), "nothing told yet");
+        CHECK(!pc5_github_linked_mark(root_dir, at, hash) && pc5_github_linked_told(root_dir), "told");
+        CHECK(!pc5_github_linked_due(root_dir, at + 3600, hash), "not again the same day");
+        CHECK(pc5_github_linked_due(root_dir, at + 86400, hash), "again a day later");
+        CHECK(pc5_github_linked_due(root_dir, at + 60, "0000000000000000000000000000000000000000000000000000000000000000"),
+              "again for another account");
+        pc5_github_linked_clear(root_dir);
+        CHECK(!pc5_github_linked_told(root_dir), "taken back");
+    }
     /* a detailed run: once, and only light logging */
     {
         char debug[256], dir[PC5_PATH];
@@ -13656,6 +13727,56 @@ static void test_github_side(void)
         CHECK(strstr(out, "reply"), "a reply: %s", out);
         pc5_issue_news(&was, &now, 0, 0, 1, out, sizeof(out));
         CHECK(strstr(out, "enough"), "not enough: %s", out);
+        /* asked to test the fix in a PC5: said once, with the version */
+        pc5_copy(now.fix_version, sizeof(now.fix_version), "2.7.2");
+        now.fix_ready = was.fix_ready = 1;
+        pc5_issue_news(&was, &now, 0, 0, 0, out, sizeof(out));
+        CHECK(strstr(out, "PC5 2.7.2") && strstr(out, "test"), "test the fix: %s", out);
+        was = now;
+        pc5_issue_news(&was, &now, 0, 0, 0, out, sizeof(out));
+        CHECK(!out[0], "said once: %s", out);
+        /* how it stands, in words */
+        Pc5MyIssue state = one;
+        state.open = 1, state.fix_ready = 0, state.fix_version[0] = 0;
+        pc5_my_issue_state(&state, out, sizeof(out));
+        CHECK(!strcmp(out, "Being looked at"), "open: %s", out);
+        state.fix_ready = 1;
+        pc5_my_issue_state(&state, out, sizeof(out));
+        CHECK(!strcmp(out, "Fix out \xe2\x80\x94 please test"), "fix ready: %s", out);
+        pc5_copy(state.fix_version, sizeof(state.fix_version), "2.7.2");
+        pc5_my_issue_state(&state, out, sizeof(out));
+        CHECK(!strcmp(out, "Fix out in 2.7.2 \xe2\x80\x94 please test"), "fix ready, its PC5: %s", out);
+        state.open = 0;
+        pc5_my_issue_state(&state, out, sizeof(out));
+        CHECK(!strcmp(out, "Closed"), "closed: %s", out);
+        state.fixed = 1;
+        pc5_my_issue_state(&state, out, sizeof(out));
+        CHECK(!strcmp(out, "Fixed"), "fixed: %s", out);
+        /* the version from the Action's comment, and only from its mark */
+        pc5_test_fix_version("A fix for this is in PC5 2.7.2.\n\n<!-- pc5-test-fix: 2.7.2 -->", out, sizeof(out));
+        CHECK(!strcmp(out, "2.7.2"), "the mark's version: %s", out);
+        pc5_test_fix_version("<!-- pc5-test-fix: 2.6.3-test13 -->", out, sizeof(out));
+        CHECK(!strcmp(out, "2.6.3-test13"), "a test's: %s", out);
+        pc5_test_fix_version("Fixed in 2.7.2, please test", out, sizeof(out));
+        CHECK(!out[0], "no mark: %s", out);
+        pc5_test_fix_version("<!-- pc5-test-fix: 2.7.2\"><b> -->", out, sizeof(out));
+        CHECK(!out[0], "nothing but a version: %s", out);
+        /* kept with the list; a list from before it was kept reads too */
+        Pc5MyIssue kept[PC5_MY_ISSUES];
+        CHECK(!pc5_my_issues_save(root_dir, &state, 1) && pc5_my_issues_load(root_dir, kept, PC5_MY_ISSUES) == 1 &&
+                  !strcmp(kept[0].fix_version, "2.7.2"), "the version kept");
+        path(out, sizeof(out), "%s/pc5/github-issues.txt", root_dir);
+        write_text(out, "812\t1\t1\t1\t0\t0\t2\tsteam-220|abc\tHalf-Life 2\n");
+        CHECK(pc5_my_issues_load(root_dir, kept, PC5_MY_ISSUES) == 1 && kept[0].number == 812 && kept[0].fix_ready &&
+                  !kept[0].fix_version[0] && !strcmp(kept[0].title, "Half-Life 2"), "an older list");
+        /* the ones opened through PC5 that the list hasn't got: added, in the order of their numbers */
+        Pc5MyIssue found[3] = { { 0 } };
+        found[0].number = 812, found[1].number = 700, found[2].number = 950;
+        pc5_copy(found[1].title, sizeof(found[1].title), "Older one");
+        int merged = pc5_my_issues_merge(kept, 1, PC5_MY_ISSUES, found, 3);
+        CHECK(merged == 3 && kept[0].number == 700 && kept[1].number == 812 && kept[1].fix_ready && kept[2].number == 950 &&
+                  !strcmp(kept[0].title, "Older one"), "merged: %d", merged);
+        CHECK(pc5_my_issues_merge(kept, 3, 2, found, 0) == 2 && kept[0].number == 812 && kept[1].number == 950, "the newest kept");
     }
     /* one Report a game a day */
     CHECK(pc5_report_day_ok(root_dir, "dirt3", 20000) && !pc5_report_day_mark(root_dir, "dirt3", 20000) &&

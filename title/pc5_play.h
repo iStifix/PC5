@@ -82,6 +82,8 @@ typedef struct Pc5PlayGame {
     uint64_t folder_bytes;      /* the game's folder as PC5 installed it: its size and files (0: not known) */
     uint32_t folder_files;
     int reported;               /* the player asked for it to be looked at (Report) */
+    int linked;                 /* the console is linked to its player's GitHub account: only such a
+                                   console's results may change a game's status beyond needs testing */
 } Pc5PlayGame;
 
 /* What a report says about the game whose session issue is (its title, store ids, program's build,
@@ -130,8 +132,9 @@ int pc5_play_account_set(const char *root, const char *login);   /* "" forgets i
  *
  * A problem goes on GitHub only from a console linked to its player's GitHub account, as the
  * player: PC5 links it itself with GitHub's device flow (PC5 Reports, the GitHub App: issues on
- * PC5's repository only), and keeps the account's token on the console alone. The results
- * server never sees an account or a token: it only says which failures are confirmed
+ * PC5's repository only), and keeps the account's token on the console. The results server keeps
+ * no token or account name (only the name's hash, which it gets by checking the token with GitHub:
+ * pc5_github_linked_body); it only says which failures are confirmed
  * (/v1/status), which issue a game has (/v1/issue-for) and which logs are wanted (/v1/wanted).
  * A console not linked sends its anonymous results and nothing else. */
 #define PC5_GITHUB_CLIENT_ID "Iv23liOgEDi2BDHBQS3d"   /* PC5 Reports' client id (public, as any device flow's) */
@@ -168,6 +171,26 @@ int pc5_github_token_save(const char *root, const Pc5GithubToken *token);
 void pc5_github_forget(const char *root);
 /* 1 when the console is linked: an account's name and its token. */
 int pc5_github_linked(const char *root);
+
+/* The linked account on PC5's results server, for the check on issues opened on GitHub's site
+ * (.github/scripts/linked_check.py): {"console": the reports' random id, "token": the account's
+ * PC5 Reports user token}, over HTTPS. The server checks the token with GitHub (it is PC5 Reports'
+ * and whose it is) and keeps only the SHA-256 of that account's name in lower case, never the token
+ * or the name: a console can't say it is linked to an account it isn't. Sent when the console is
+ * linked, once a day while it stays linked (POST /v1/linked: a renamed account follows), and taken
+ * back when it isn't (POST /v1/link/forget). <root>/pc5/github-linked.txt says what was sent:
+ * "<time>\n<hash>\n" (the hash, worked out here too, only to see that the account changed).
+ * pc5_github_login_hash: the hash in hex (65 with its 0), -1 for an empty name.
+ * pc5_github_linked_body: -1 for a token that isn't one (letters, digits and _ only). */
+int pc5_github_login_hash(const char *login, char out[65]);
+int pc5_github_linked_body(const char *root, int (*random)(void *data, size_t size), const char *token, char *out,
+                           size_t size);
+/* 1 when the server should be told again (nothing sent, a day since, or another account). */
+int pc5_github_linked_due(const char *root, int64_t now, const char *hash);
+int pc5_github_linked_mark(const char *root, int64_t now, const char *hash);
+/* 1 when something was sent and not taken back yet (the server still has it). */
+int pc5_github_linked_told(const char *root);
+void pc5_github_linked_clear(const char *root);
 
 /* key's value in an x-www-form-urlencoded answer (GitHub's device flow), decoded into out: 0, or -1
  * when it isn't there. */
@@ -212,6 +235,8 @@ typedef struct Pc5MyIssue {
     int64_t comments;           /* its comments, as last seen */
     char key[160];              /* the game and signature (game|sig), or the game's key for a Report */
     char title[PC5_NAME];       /* the game's */
+    char fix_version[24];       /* the PC5 the player was asked to test the fix in ("<!-- pc5-test-fix: X -->",
+                                   .github/scripts/auto_issues.py), "" none */
 } Pc5MyIssue;
 int pc5_my_issues_load(const char *root, Pc5MyIssue *list, int max);   /* how many */
 int pc5_my_issues_save(const char *root, const Pc5MyIssue *list, int count);
@@ -219,10 +244,20 @@ int pc5_my_issues_save(const char *root, const Pc5MyIssue *list, int count);
 int pc5_my_issues_add(const char *root, const Pc5MyIssue *issue);
 /* 1 when the player already joined or opened one for key. */
 int pc5_my_issues_has_key(const char *root, const char *key);
+/* The issues the player opened through PC5 that the list hasn't got (another console's, or a list
+ * lost): each of found added unless its number is there, then the list in the order of its numbers,
+ * the newest PC5_MY_ISSUES kept. How many there are now (at most max). */
+int pc5_my_issues_merge(Pc5MyIssue *list, int count, int max, const Pc5MyIssue *found, int found_count);
+/* How an issue stands, in words for My reports: "Fixed", "Closed", "Fix out in 2.7.2 — please test"
+ * (fix_ready, with the PC5 the player was asked to test), "Being looked at". */
+void pc5_my_issue_state(const Pc5MyIssue *issue, char *out, size_t size);
+/* The PC5 version a comment asks the player to test a fix in ("<!-- pc5-test-fix: X -->"), into out
+ * ("" when it doesn't). */
+void pc5_test_fix_version(const char *comment, char *out, size_t size);
 
 /* What changed on an issue since it was last seen, in words for a notice ("" none): it was
- * closed (fixed when fixed), a fix is ready (update PC5 and try again), the owner replied, a log
- * was asked for, or the fix wasn't enough. owner_said: the repository owner commented since;
+ * closed (fixed when fixed), a fix is ready (update PC5 and try again), the player was asked to test
+ * it in a PC5 (fix_version), the owner replied, a log was asked for, or the fix wasn't enough. owner_said: the repository owner commented since;
  * log_asked: a comment since asks for a log; not_enough: "fix doesn't seem to be enough". */
 void pc5_issue_news(const Pc5MyIssue *before, const Pc5MyIssue *now, int owner_said, int log_asked, int not_enough,
                     char *out, size_t size);
