@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 23:07:00 +0700
+Subject: [PATCH] PC5: protect contiguous fault writeback across intervening GPU captures
+
+Keep revocable leases on unused disk positions behind a live CPU prefix.
+Reuse existing contiguous holes first and grant at most 63 positions per
+bank. These are logical slots only. They cannot be read, submitted, or
+counted as live pages. Return the unused range before submission, on
+cancellation and on AIO shutdown. A full store may take the lease back.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -41,6 +41,9 @@
+ };
+ struct pc5_disk_list {
+     uint32_t high, used, hint;
++#ifdef PC5_DEFERRED_WRITE
++    unsigned reserved; /* Revocable suffixes. Neither live pages nor ordinary holes. */
++#endif
+     uint32_t free[PC5_STORE_DISK / 32];
+     struct pc5_disk_index any, full;
+ #ifdef PC5_BATCHED_DISK
+@@ -158,17 +161,102 @@
+  * still consumes any hole first, including during GPU writeback. */
+ enum { PC5_DISK_GAP_LIMIT = PC5_STORE_DISK_BASE / 64, PC5_DISK_GAP_MAX = PC5_STORE_DISK_BASE / 8 };
+ 
++static inline unsigned pc5_disk_holes(const struct pc5_disk_list *list)
++{
++    unsigned vacant = list->high - list->used;
++#ifdef PC5_DEFERRED_WRITE
++    vacant -= list->reserved;
++#endif
++    return vacant;
++}
++
+ static inline int pc5_disk_can_extend(const struct pc5_disk_list *list)
+ {
+     unsigned budget = PC5_DISK_GAP_LIMIT + list->used / 4;
+     if (budget > PC5_DISK_GAP_MAX) budget = PC5_DISK_GAP_MAX;
+-    return list->high < PC5_STORE_DISK && list->high - list->used < budget;
++    return list->high < PC5_STORE_DISK && pc5_disk_holes(list) < budget;
+ }
+ 
+ static inline int pc5_disk_is_free(const struct pc5_disk_list *list, unsigned slot)
+ {
+     return slot < list->high && (list->free[slot >> 5] & (UINT32_C(1) << (slot & 31)));
+ }
++
++#ifdef PC5_DEFERRED_WRITE
++/* virtual_mutex protects the bitmap and both endpoints. A lease is
++ * [reserve_first, reserve_end), in zero-based disk positions. No file
++ * allocation or new physical buffer is required. Each group update
++ * touches the same indices as disk_take/put, at most three groups. */
++static inline void pc5_disk_range(struct pc5_disk_list *list, unsigned first, unsigned end, int release)
++{
++    while (first < end) {
++        unsigned group = first >> 5, bit = first & 31;
++        unsigned n = end - first;
++        if (n > 32 - bit) n = 32 - bit;
++        uint32_t bits = (UINT32_MAX >> (32 - n)) << bit;
++        uint32_t old = list->free[group];
++        if (old == UINT32_MAX) pc5_disk_full(list, group, 0);
++        uint32_t next = release ? old | bits : old & ~bits;
++        list->free[group] = next;
++        if (!old || !next) pc5_disk_mark(&list->any, group, !!next);
++        if (next == UINT32_MAX) pc5_disk_full(list, group, 1);
++        pc5_disk_refresh(list, group);
++        first += n;
++    }
++}
++
++static void pc5_disk_unreserve(struct pc5_disk_list *list, struct pc5_stage_bank *b)
++{
++    if (!b->reserve_end) return;
++    unsigned first = b->reserve_first, end = b->reserve_end;
++    pc5_disk_range(list, first, end, 1);
++    list->reserved -= end - first;
++    b->reserve_first = b->reserve_end = 0;
++}
++
++static void pc5_disk_unreserve_all(struct pc5_disk_list *list)
++{
++    for (unsigned i = PC5_NORMAL_BANKS; i < PC5_STAGE_BANKS; ++i)
++        pc5_disk_unreserve(list, &pc5_banks[i]);
++}
++
++/* Reserve only after the first raw capture. An all-zero, packed or
++ * refused first page must never change future placement. Stop at the
++ * first occupied slot, including holes pinned by retired reads/writes. */
++static void pc5_disk_reserve(struct pc5_disk_list *list, struct pc5_stage_bank *b)
++{
++    unsigned first = b->base + 1, end = first, stop = b->base + PC5_BATCH_PAGES;
++    if (stop > PC5_STORE_DISK) stop = PC5_STORE_DISK;
++    while (end < stop && end < list->high) {
++        unsigned bit = end & 31, n = stop - end;
++        if (n > 32 - bit) n = 32 - bit;
++        if (n > list->high - end) n = list->high - end;
++        uint32_t occupied = (~list->free[end >> 5] >> bit) & (UINT32_MAX >> (32 - n));
++        if (occupied) { end += __builtin_ctz(occupied); break; }
++        end += n;
++    }
++    if (end != first) {
++        if (list->hint > first && list->hint <= end) list->hint = 0;
++        pc5_disk_range(list, first, end, 0);
++    }
++    if (end == list->high && end < stop && pc5_disk_can_extend(list))
++        list->high = end = stop;
++    if (end == first) return;
++    list->reserved += end - first;
++    b->reserve_first = first;
++    b->reserve_end = end;
++    /* Invalidate cached and in-flight speculative bytes from an older
++     * generation before any of the logical positions are claimed. */
++    for (unsigned i = 0; i < PC5_READ_PAGES; ++i) {
++        unsigned slot = pc5_window.base + i;
++        if (slot >= first && slot < end) pc5_window.valid &= ~(1u << i);
++#ifdef PC5_PARALLEL_READ
++        slot = pc5_lane[0].base + i;
++        if (pc5_lane_active && slot >= first && slot < end) pc5_lane[0].valid &= ~(1u << i);
++#endif
++    }
++}
++#endif
+ 
+ /* The final group often ends in a slot just returned by compression.
+  * Reuse that suffix before extending into fresh slots. */
+@@ -192,7 +280,17 @@
+      * disk slot changes, never a page's physical owner. */
+ #ifdef PC5_DEFERRED_WRITE
+     int deferred = pc5_defer_capture != NULL;
+-    const struct pc5_stage_bank *dest = deferred ? pc5_defer_capture : &pc5_batch;
++    struct pc5_stage_bank *dest = deferred ? pc5_defer_capture : &pc5_batch;
++    if (deferred && dest->reserve_first < dest->reserve_end &&
++        dest->reserve_first == dest->base + (unsigned)__builtin_popcountll(dest->writing)) {
++        --list->reserved;
++        ++list->used;
++        return ++dest->reserve_first;
++    }
++    /* A speculative lease never denies a real request the last slot.
++     * The current writer has not yet detached its source page. */
++    if (list->reserved && list->high == PC5_STORE_DISK && !list->any.root)
++        pc5_disk_unreserve_all(list);
+     if (deferred || (dest->active && (fault_recycling != 1 || dest->mask))) {
+         uint64_t mask = deferred ? dest->writing : dest->mask;
+         unsigned base = dest->base;
+@@ -227,7 +325,7 @@
+                  * such run, a new contiguous tail is cheaper. At the
+                  * actual limit every slot, even a singleton, is usable. */
+                 unsigned stop = list->high == PC5_STORE_DISK ? 0 :
+-                                list->high - list->used > list->used ? 1 : 2;
++                                pc5_disk_holes(list) > list->used ? 1 : 2;
+                 group = pc5_disk_run(list, 4, stop, &bit);
+                 if (group == limit && stop) goto extend;
+             }
+@@ -423,6 +521,24 @@
+     return 1;
+ }
+ 
++/* A zero or packed page consumes no position. Restore the tentative
++ * slot to the same CPU suffix without exposing a hole to other writers.
++ * A failed capture instead cancels its slot and releases the suffix. */
++static inline void pc5_disk_unclaim(uint32_t id)
++{
++#ifdef PC5_DEFERRED_WRITE
++    struct pc5_stage_bank *b = pc5_defer_capture;
++    if (b && b->reserve_end && b->reserve_first == id &&
++        b->base + (unsigned)__builtin_popcountll(b->writing) + 1 == id) {
++        --b->reserve_first;
++        ++pc5_store.disk.reserved;
++        --pc5_store.disk.used;
++        return;
++    }
++#endif
++    pc5_disk_put(&pc5_store.disk, id);
++}
++
+ /* A BUSY capture may be in an unpublished staging slot. A HELD record
+  * always owns the permanent capture buffer, including on a failed retry. */
+ static void pc5_store_finish(uintptr_t addr, const unsigned char *captured)
+@@ -434,7 +550,7 @@
+         if (pc5_store_is_zero(captured)) {
+             /* Empty length and no chain identify a metadata-only page.
+              * CRC32C of 16 KiB of zeros, verified again on readback. */
+-            pc5_disk_put(&pc5_store.disk, r->first);
++            pc5_disk_unclaim(r->first);
+             r->first = 0;
+             r->crc = UINT32_C(0x94640b85);
+             r->length = 0;
+@@ -447,7 +563,7 @@
+         if (len) {
+             /* cap guaranteed space for the complete chain before the
+              * first cell was acquired. No fragmentation or compaction. */
+-            pc5_disk_put(&pc5_store.disk, r->first);
++            pc5_disk_unclaim(r->first);
+             uint32_t *link = &r->first;
+             for (size_t pos = 0; pos < len; pos += PC5_STORE_CELL) {
+                 uint32_t id = pc5_store_take(&pc5_store.ram, pc5_store.ram_next, PC5_STORE_CELLS);
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -36,17 +36,22 @@
+  * retains the entire affected run including any successfully written prefix. */
+ #if defined(__PROSPERO__) || defined(PC5_TEST_SWAP_AIO)
+ #define PC5_SWAP_ASYNC 1
++#if defined(__PROSPERO__) || defined(PC5_TEST_DEFERRED_WRITE)
++#define PC5_DEFERRED_WRITE 1
++#endif
+ #endif
+ struct pc5_stage_bank {
+     unsigned active, failed, base;
++#ifdef PC5_DEFERRED_WRITE
++    unsigned reserve_first, reserve_end;
++#endif
+     /* The writer pins disk slots and bytes even after a concurrent
+      * discard. Only the VM owner may change mask or writing. */
+     uint64_t mask, writing;
+     unsigned char pages[PC5_BATCH_PAGES][PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+ };
+ #ifdef PC5_SWAP_ASYNC
+-#if defined(__PROSPERO__) || defined(PC5_TEST_DEFERRED_WRITE)
+-#define PC5_DEFERRED_WRITE 1
++#ifdef PC5_DEFERRED_WRITE
+ enum { PC5_DEFER_BANKS = 2 };
+ #else
+ enum { PC5_DEFER_BANKS = 0 };
+@@ -72,6 +77,14 @@
+ } pc5_defer_stats;
+ 
+ static int pc5_defer_room(const struct pc5_stage_bank *b);
++static inline int pc5_defer_reserved(unsigned slot)
++{
++    for (unsigned n = PC5_NORMAL_BANKS; n < PC5_STAGE_BANKS; ++n) {
++        const struct pc5_stage_bank *b = &pc5_banks[n];
++        if (slot >= b->reserve_first && slot < b->reserve_end) return 1;
++    }
++    return 0;
++}
+ static void pc5_defer_begin(void);
+ static void pc5_defer_select(void);
+ static void pc5_defer_empty(struct pc5_stage_bank *b);
+@@ -497,6 +510,9 @@
+ 
+ static int pc5_disk_read(unsigned slot, void *page)
+ {
++#ifdef PC5_DEFERRED_WRITE
++    if (pc5_defer_reserved(slot)) return -1;
++#endif
+ #ifdef PC5_SWAP_ASYNC
+     struct pc5_stage_bank *bank = pc5_find_flight(slot);
+     if (bank) {
+@@ -523,6 +539,10 @@
+         if (pc5_window.streak >= 3 && slot < pc5_window.high) {
+             count = step < 0 ? slot + 1 : pc5_window.high - slot;
+             if (count > PC5_READ_PAGES) count = PC5_READ_PAGES;
++#ifdef PC5_DEFERRED_WRITE
++            for (unsigned n = 1; n < count; ++n)
++                if (pc5_defer_reserved(step < 0 ? slot - n : slot + n)) { count = n; break; }
++#endif
+         }
+         if (count > 1) {
+             pc5_window.valid = 0;
+@@ -559,7 +579,7 @@
+ {
+     unsigned high = pc5_store.disk.high;
+     __atomic_store_n(&pc5_batch_cost.disk_high, high, __ATOMIC_RELAXED);
+-    __atomic_store_n(&pc5_batch_cost.disk_holes, high - pc5_store.disk.used, __ATOMIC_RELAXED);
++    __atomic_store_n(&pc5_batch_cost.disk_holes, pc5_disk_holes(&pc5_store.disk), __ATOMIC_RELAXED);
+ }
+ 
+ #if defined(__PROSPERO__) || defined(PC5_TEST_RECORD_BANKS)
+@@ -623,7 +643,13 @@
+         pc5_defer_select();
+ #endif
+     unsigned char *buf = pc5_store_begin((uintptr_t)addr, kind);
+-    if (!buf) { errno = saved; return -1; }
++    if (!buf) {
++#ifdef PC5_DEFERRED_WRITE
++        if (pc5_defer_capture) pc5_disk_unreserve(&pc5_store.disk, pc5_defer_capture);
++#endif
++        errno = saved;
++        return -1;
++    }
+     const struct pc5_page_record *captured = pc5_record(pc5_store.pending);
+     unsigned slot = captured->first - 1;
+     pc5_invalidate_read(slot);
+@@ -634,6 +660,7 @@
+         unsigned i = slot - b->base;
+         if (i >= PC5_BATCH_PAGES || i != (unsigned)__builtin_popcountll(b->writing)) {
+             pc5_store_cancel((uintptr_t)addr);
++            pc5_disk_unreserve(&pc5_store.disk, b);
+             errno = saved;
+             return -1;
+         }
+@@ -662,6 +689,9 @@
+     }
+     if (kind == PC5_KIND_RW ? __wine_ps5_spill_commit(addr, buf) : __wine_ps5_closed_spill(addr, buf)) {
+         pc5_store_cancel((uintptr_t)addr);
++#ifdef PC5_DEFERRED_WRITE
++        if (pc5_defer_capture) pc5_disk_unreserve(&pc5_store.disk, pc5_defer_capture);
++#endif
+         errno = saved;
+         PRIVATE_TICK(private_errors);
+         return -1;
+@@ -669,6 +699,13 @@
+     /* The selected buffer now owns the only live copy. Finish publishes
+      * a packed record, a raw slot or a recoverable HELD record. */
+     pc5_store_finish((uintptr_t)addr, buf);
++#ifdef PC5_DEFERRED_WRITE
++    if (pc5_defer_capture) {
++        if (pc5_store.pending) pc5_disk_unreserve(&pc5_store.disk, pc5_defer_capture);
++        else if (captured->length == PC5_CODEC_BYTES && pc5_defer_capture->writing == 1)
++            pc5_disk_reserve(&pc5_store.disk, pc5_defer_capture);
++    }
++#endif
+     if (!captured->length) ++pc5_live_zeros;
+     if (pc5_store.pending) PRIVATE_TICK(private_errors);
+     PRIVATE_TICK(private_saves);
+@@ -703,6 +740,7 @@
+  * A posted bank has active=0 and cannot be modified until retire. */
+ static void pc5_defer_finish(struct pc5_stage_bank *b, int failed)
+ {
++    pc5_disk_unreserve(&pc5_store.disk, b);
+     uint64_t old = b->writing;
+     uint64_t holes = old & ~b->mask;
+     for (; holes; holes &= holes - 1)
+@@ -728,6 +766,7 @@
+ {
+     if (!b->active || b->failed || b->writing == UINT64_MAX) return 0;
+     unsigned next = b->base + (unsigned)__builtin_popcountll(b->writing);
++    if (next == b->reserve_first && next < b->reserve_end) return 1;
+     return next < PC5_STORE_DISK && (next == pc5_store.disk.high ||
+                                     pc5_disk_is_free(&pc5_store.disk, next));
+ }
+@@ -815,6 +854,7 @@
+         if (job->pending) continue;
+         int fd = pc5_swap_fd;
+         off_t offset = (off_t)b->base * PC5_CODEC_BYTES;
++        pc5_disk_unreserve(&pc5_store.disk, b);
+         b->active = 0;
+         unlock();
+         int queued = pc5_aio_post(job, bank, fd, offset, (size_t)count * PC5_CODEC_BYTES);
+@@ -824,7 +864,7 @@
+             PRIVATE_TICK(pc5_defer_stats.submitted);
+             PC5_DEFER_ADD(posted, count);
+         } else pc5_defer_finish(b, 1);
+-        pc5_defer_ready = !!pc5_aio.enabled;
++        pc5_defer_refresh();
+         errno = saved;
+         return queued;
+     }
+@@ -864,6 +904,9 @@
+         const struct pc5_stage_bank *b = &pc5_batch;
+ #endif
+         unsigned bit = slot - b->base;
++#ifdef PC5_DEFERRED_WRITE
++        if (slot >= b->reserve_first && slot < b->reserve_end) return 1;
++#endif
+         if (bit < PC5_BATCH_PAGES && ((b->mask | b->writing) & (UINT64_C(1) << bit)))
+             return 1;
+     }
+@@ -1168,6 +1211,9 @@
+         unlock();
+         int queued = pc5_aio_post(job, pc5_stage, fd, (off_t)base * PC5_CODEC_BYTES, bytes);
+         lock();
++#ifdef PC5_DEFERRED_WRITE
++        pc5_defer_refresh();
++#endif
+         if (queued) {
+             pc5_batch_start.write_ns += __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) - prior_ns;
+             pc5_batch_start.calls += __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) - prior_calls;
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -270,13 +270,23 @@
+     errno = saved;
+ }
+ 
++#ifdef PC5_DEFERRED_WRITE
++/* Only the VM owner may return suffixes. AIO failures may be detected
++ * while unlocked, so publish the updated state after reacquiring VM. */
++static void pc5_defer_refresh(void)
++{
++    pc5_defer_ready = !!pc5_aio.enabled;
++    if (!pc5_defer_ready) pc5_disk_unreserve_all(&pc5_store.disk);
++}
++#endif
++
+ int __wine_ps5_swap_poll(void);
+ int __wine_ps5_swap_poll(void)
+ {
+     int saved = errno;
+     pc5_aio_reap();
+ #ifdef PC5_DEFERRED_WRITE
+-    pc5_defer_ready = !!pc5_aio.enabled;
++    pc5_defer_refresh();
+ #endif
+     errno = saved;
+     return pc5_aio.pending;
+@@ -290,7 +300,7 @@
+     pc5_aio.enabled = 0;
+     pc5_aio.disabled = 1;
+ #ifdef PC5_DEFERRED_WRITE
+-    pc5_defer_ready = 0;
++    pc5_defer_refresh();
+ #endif
+ #ifdef PC5_PARALLEL_READ
+     pc5_lane_stop = 1;

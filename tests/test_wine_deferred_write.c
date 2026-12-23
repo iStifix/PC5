@@ -51,6 +51,7 @@ static void finish_test(void)
 {
     for (unsigned i = 0; i < N; ++i) if (closed[i]) load_rw(i);
     assert(!pc5_aio.pending && !pc5_store.pending && !pc5_store.disk.used);
+    assert(!pc5_store.disk.reserved);
     check_counts(0, 0);
     empty();
 }
@@ -299,6 +300,174 @@ static void gpu_lending(void)
     finish_test();
 }
 
+static void interleaved_writers(void)
+{
+    begin_test();
+    paused = 3;
+    submit_run(4, 2);
+    submit_run(6, 2);
+    assert(pc5_aio.pending == 2);
+    unsigned before = write_calls;
+    uint64_t flushes = pc5_defer_stats.flushes, breaks = pc5_defer_stats.breaks;
+    unsigned adjacent = 0;
+    for (unsigned i = 0; i < 64; ++i) {
+        exchange_pages(8 + i, 1, 1);
+        submit_run(72 + i, 1);
+        if (slot_of(8 + i) == slot_of(8) + i) ++adjacent;
+    }
+    printf("Mixed CPU/GPU: 64 exchanges, contiguous=%u, locked flushes=%llu, breaks=%llu, writes=%u\n",
+           adjacent, (unsigned long long)(pc5_defer_stats.flushes - flushes),
+           (unsigned long long)(pc5_defer_stats.breaks - breaks), write_calls - before);
+    assert(adjacent == 64 && write_calls == before + 64);
+    assert(pc5_defer_stats.flushes == flushes && pc5_defer_stats.breaks == breaks);
+    assert(!pc5_store.disk.reserved && pc5_aio.pending == 2);
+    paused = 0;
+    assert(!__wine_ps5_swap_poll());
+    assert(pump() && requests[0]->nbyte == 64 * LEN);
+    assert(!__wine_ps5_swap_poll());
+    finish_test();
+}
+
+/* Exercise every start alignment with a real occupied neighbour.
+ * Releasing the range must restore all 2-64 slot indices exactly. */
+static void reserve_boundaries(void)
+{
+    static struct pc5_disk_list d, before;
+    static struct pc5_stage_bank b;
+    for (unsigned offset = 0; offset < 32; ++offset) {
+        for (unsigned available = 1; available < 64; ++available) {
+            memset(&d, 0, sizeof(d));
+            d.high = d.used = 256;
+            b.base = 31 + offset;
+            b.writing = b.mask = 1;
+            for (unsigned i = 0; i < available; ++i) pc5_disk_put(&d, b.base + 2 + i);
+            /* Exercise pair and run indices on both sides of the lease. */
+            for (unsigned i = 160; i < 256; ++i) pc5_disk_put(&d, i + 1);
+            before = d;
+            pc5_disk_reserve(&d, &b);
+            assert(d.reserved == available && b.reserve_first == b.base + 1);
+            assert(b.reserve_end == b.reserve_first + available && d.used == before.used);
+            assert(pc5_disk_holes(&d) == 96 && d.hint == before.hint);
+            for (unsigned i = 0; i < available; ++i)
+                assert(!pc5_disk_is_free(&d, b.base + 1 + i));
+            pc5_disk_unreserve(&d, &b);
+            assert(!b.reserve_end && !b.reserve_first && !memcmp(&d, &before, sizeof(d)));
+        }
+    }
+}
+
+static void reserve_holes(void)
+{
+    begin_test();
+    struct pc5_disk_list *d = &pc5_store.disk;
+    /* Slots 1..31 and 96 are modelled live. Slots 32..95 are free. */
+    d->high = d->used = 97;
+    for (unsigned i = 32; i < 96; ++i) pc5_disk_put(d, i + 1);
+    pc5_window.base = 32;
+    pc5_window.valid = 255;
+    pc5_lane[0].base = 91;
+    pc5_lane[0].valid = 255;
+    pc5_lane_active = 1;
+    exchange_pages(4, 1, 1);
+    assert(slot_of(4) == 32 && d->reserved == 63 && !d->hint && !d->any.root && !d->pair.root);
+    assert(!pc5_window.valid && pc5_lane[0].valid == 224);
+    pc5_lane[0].valid = pc5_lane_active = 0;
+    assert(pc5_slot_busy(95) && !pc5_slot_busy(96));
+    unsigned reads = read_calls;
+    assert(pc5_disk_read(95, restored[0]) && read_calls == reads);
+    /* A real adjacent write is allowed beyond the reserved suffix. */
+    save_rw(5);
+    assert(slot_of(5) == 97 && d->reserved == 63);
+    pc5_window.last = 97;
+    pc5_window.direction = -1;
+    pc5_window.streak = 2;
+    assert(pc5_read_span(96) == 1);
+    pc5_window.last = 97;
+    assert(!pc5_disk_read(96, restored[0]) && read_calls == reads + 1);
+    assert(!pc5_window.valid);
+    discard(4);
+    assert(!d->reserved && pc5_disk_pick(&d->pair) == 1 && !pc5_slot_busy(95));
+    d->used -= 32; /* Remove the synthetic live positions. */
+    finish_test();
+}
+
+static void last_position(void)
+{
+    begin_test();
+    struct pc5_disk_list *d = &pc5_store.disk;
+    d->high = d->used = PC5_STORE_DISK - 2;
+    exchange_pages(4, 1, 1);
+    assert(d->high == PC5_STORE_DISK && d->reserved == 1 && d->used == PC5_STORE_DISK - 1);
+    assert(slot_of(4) == PC5_STORE_DISK - 2 && pc5_slot_busy(PC5_STORE_DISK - 1));
+    /* A different writer has priority over the speculative final slot.
+     * It cannot take the live one even when the file is completely full. */
+    assert(pc5_disk_take(d) == PC5_STORE_DISK && !d->reserved);
+    assert(!pc5_disk_take(d) && d->used == PC5_STORE_DISK);
+    assert(!pc5_defer_room(&pc5_banks[3]));
+    pc5_disk_put(d, PC5_STORE_DISK);
+    assert(pc5_defer_room(&pc5_banks[3]));
+    exchange_pages(5, 1, 1);
+    assert(slot_of(5) == PC5_STORE_DISK - 1 && !pc5_disk_take(d));
+    d->used -= PC5_STORE_DISK - 3;
+    finish_test();
+}
+
+static void nonraw_lease(void)
+{
+    begin_test();
+    struct pc5_disk_list *d = &pc5_store.disk;
+    exchange_pages(4, 1, 1);
+    assert(d->reserved == 63 && d->used == 2);
+    /* Packed pages and zero pages leave the contiguous prefix intact. */
+    for (unsigned i = 5; i < 7; ++i) {
+        memset(source[i], i == 5 ? 0 : 0x37, LEN);
+        exchange_pages(i, 1, 1);
+        assert(d->reserved == 63 && d->used == 2);
+        load_rw(i);
+        for (unsigned j = 0; j < LEN; ++j) source[i][j] = (unsigned char)(j * 29 + i);
+    }
+    save_rw(7);
+    exchange_pages(5, 1, 1);
+    assert(slot_of(5) == slot_of(4) + 1 && slot_of(7) == slot_of(4) + 64);
+    assert(d->reserved == 62 && d->used == 4);
+    fail_spill = 6;
+    fault_recycling = 1;
+    __wine_ps5_batch_begin();
+    assert(__wine_ps5_save_rw((void *)address[6]) == -1 && !closed[6]);
+    assert(!__wine_ps5_batch_end());
+    fault_recycling = 0;
+    fail_spill = -1;
+    assert(!d->reserved && d->used == 4 && pc5_disk_holes(d) == 62);
+    assert(pc5_disk_is_free(d, slot_of(5) + 1));
+    finish_test();
+}
+
+static void capture_during_post(void)
+{
+    deferred_unlock();
+    assert(!pc5_store.disk.reserved && pc5_banks[3].writing == 255);
+    exchange_pages(12, 1, 1);
+    assert(pc5_store.disk.reserved);
+}
+
+static void disable_with_lease(int shutdown)
+{
+    begin_test();
+    exchange_pages(4, 8, 2);
+    if (shutdown) assert(!__wine_ps5_swap_stop());
+    else {
+        refused = 1;
+        assert(!__wine_ps5_deferred_pump(capture_during_post, deferred_lock));
+        refused = 0;
+    }
+    assert(!pc5_defer_ready && pc5_aio.disabled && !pc5_store.disk.reserved);
+    assert(!pc5_banks[3].reserve_end && !pc5_banks[4].reserve_end);
+    deny_read = 1;
+    for (unsigned i = 4; i <= 12; ++i) if (closed[i]) load_rw(i);
+    deny_read = 0;
+    finish_test();
+}
+
 int main(void)
 {
     char directory[] = "/tmp/pc5-deferred-XXXXXX";
@@ -321,6 +490,13 @@ int main(void)
     retire_empty_bank(1);
     gpu_pumps_deferred();
     gpu_lending();
+    interleaved_writers();
+    reserve_boundaries();
+    reserve_holes();
+    last_position();
+    nonraw_lease();
+    disable_with_lease(0);
+    disable_with_lease(1);
     alarm(0);
     assert(submits == deletes && !duplicate_copies);
     assert(!rmdir(directory));
