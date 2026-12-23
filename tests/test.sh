@@ -308,6 +308,9 @@ cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined
 cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
     -DPC5_TEST_AIO_WAIT=1 -I"$PW/wine/ps5" tests/test_wine_wide_aio.c -o "$out/test_wine_aio_wait"
 "$out/test_wine_aio_wait"
+cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -DPC5_TEST_AIO_WAIT=1 -DPC5_TEST_CPU_LOANS=1 -I"$PW/wine/ps5" tests/test_wine_wide_aio.c -o "$out/test_wine_cpu_loans"
+"$out/test_wine_cpu_loans"
 for case_name in test_wine_file_cache test_wine_file_frames test_wine_large_views test_wine_growing_file test_wine_dmem_compact test_wine_dmem_gap test_pc5_pacing; do
     cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         -pthread -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
@@ -354,7 +357,7 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-s
     tests/test_wine_spill_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_spill_commit"
 "$out/test_wine_spill_commit"
 "$out/test_wine_spill_commit" --deny-probe
-for check in page_codec page_store private_store swap_aio wide_aio fault_reuse record_banks parallel_restore deferred_write; do
+for check in page_codec page_store private_store swap_aio wide_aio neighbor_mask fault_reuse record_banks parallel_restore deferred_write; do
     cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined \
         -fno-sanitize-recover=all -I"$PW/wine/ps5" "tests/test_wine_$check.c" -o "$out/test_wine_$check"
     "$out/test_wine_$check"

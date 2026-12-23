@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 04:00:00 +0700
+Subject: [PATCH] PC5: scan pinned banks once per speculative read span
+
+Only snapshot the nearby slot ownership after locating two candidates.
+Keep a single neighbor on the scalar path and check reservations in
+all banks, including CPU loans. Never publish the mask to another fault.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -1161,56 +1161,115 @@
+     return prediction;
+ }
+ 
+-static inline int pc5_read_available(unsigned slot)
+-{
+-    if (slot >= pc5_store.disk.high || pc5_disk_is_free(&pc5_store.disk, slot) ||
+-        pc5_slot_busy(slot) || pc5_read_bit(slot, pc5_window.base, pc5_window.valid) ||
+-        pc5_read_bit(slot, pc5_second.base, pc5_second.valid)) return 0;
++/* The VM lock protects this snapshot for just one span decision. Bit
++ * seven is the demand slot. A posted or discarded page still owns its
++ * writing bit, and a CPU loan can reserve a suffix in any bank. */
++enum { PC5_RADIUS = PC5_READ_PAGES - 1, PC5_NEIGHBORS = PC5_RADIUS * 2 + 1 };
++_Static_assert(PC5_NEIGHBORS < 32, "one register for both directions");
++static unsigned pc5_neighbor_mask(unsigned slot)
++{
++#ifdef PC5_TEST_NEIGHBOR_MASK
++    ++pc5_test_neighbor_maps;
++#endif
++    const int64_t low = (int64_t)slot - PC5_RADIUS;
++    unsigned busy = 0;
++#ifdef PC5_SWAP_ASYNC
++    for (unsigned i = 0; i < PC5_STAGE_BANKS; ++i) {
++        const struct pc5_stage_bank *b = pc5_banks + i;
++#else
++    {
++        const struct pc5_stage_bank *b = &pc5_batch;
++#endif
++        int64_t shift = (int64_t)b->base - low;
++        if (shift > -PC5_BATCH_PAGES && shift < PC5_NEIGHBORS) {
++            uint64_t used = b->mask | b->writing;
++            busy |= (unsigned)(shift < 0 ? used >> -shift : used << shift);
++        }
++#ifdef PC5_DEFERRED_WRITE
++        if (b->reserve_first < b->reserve_end) {
++            int64_t first = (int64_t)b->reserve_first - low;
++            int64_t end = (int64_t)b->reserve_end - low;
++            if (first < PC5_NEIGHBORS && end > 0) {
++                if (first < 0) first = 0;
++                if (end > PC5_NEIGHBORS) end = PC5_NEIGHBORS;
++                busy |= (1u << end) - (1u << first);
++            }
++        }
++#endif
++    }
++    if (pc5_lane_active) {
++        for (unsigned i = 0; i < PC5_READ_LANES; ++i) {
++            const struct pc5_read_lane *r = pc5_lane + i;
++            uint64_t bit = (uint64_t)((int64_t)r->first - 1 - low);
++            if (r->refs && r->first && bit < PC5_NEIGHBORS) busy |= 1u << bit;
++        }
++    }
++    return busy & ((1u << PC5_NEIGHBORS) - 1);
++}
++
++/* A single candidate keeps the scalar, early-out check. */
++static inline int pc5_neighbor_busy(unsigned slot)
++{
++    if (pc5_slot_busy(slot)) return 1;
+     if (pc5_lane_active)
+         for (unsigned i = 0; i < PC5_READ_LANES; ++i)
+-            if (pc5_lane[i].refs && pc5_lane[i].first == slot + 1) return 0;
+-    return 1;
+-}
+-
+-/* The ordinary 3-slot stream remains the cheapest option. If another
+- * stream interrupted it, verify each predicted neighbor in the live RW
+- * index. Two interleaved observations permit only one extra page. */
++            if (pc5_lane[i].refs && pc5_lane[i].first == slot + 1) return 1;
++    return 0;
++}
++
++/* Validate two actual neighbors before visiting the banks. If the
++ * second one is absent, cached, free or from a different stream we
++ * need only one scalar check. Never retain a mask across a VM unlock. */
++static inline unsigned pc5_read_prefix(uintptr_t addr, unsigned slot, unsigned limit,
++                                       int reverse, int stream)
++{
++    unsigned count = 1, busy = 0;
++    const unsigned first = reverse ? slot - 1 : slot + 1;
++    const unsigned first_bit = reverse ? PC5_RADIUS - 1 : PC5_RADIUS + 1;
++    if (limit > PC5_READ_PAGES) limit = PC5_READ_PAGES;
++    while (count < limit) {
++        unsigned next = reverse ? slot - count : slot + count;
++        unsigned bit = reverse ? PC5_RADIUS - count : PC5_RADIUS + count;
++        if ((busy & (1u << bit)) || next >= pc5_window.high || next >= pc5_store.disk.high ||
++            pc5_disk_is_free(&pc5_store.disk, next) ||
++            pc5_read_bit(next, pc5_window.base, pc5_window.valid) ||
++            pc5_read_bit(next, pc5_second.base, pc5_second.valid)) break;
++        if (stream) {
++            if (reverse) {
++                if (addr < PC5_CODEC_BYTES) break;
++                addr -= PC5_CODEC_BYTES;
++            } else {
++                if (addr > UINTPTR_MAX - PC5_CODEC_BYTES) break;
++                addr += PC5_CODEC_BYTES;
++            }
++            const uint32_t *link = pc5_store_find(addr);
++            if (!link || !*link) break;
++            const struct pc5_page_record *r = pc5_record(*link);
++            if (r->kind != PC5_KIND_RW || r->length != PC5_CODEC_BYTES || r->first != next + 1) break;
++        }
++        if (count == 2) {
++            busy = pc5_neighbor_mask(slot);
++            if (busy & (1u << first_bit)) return 1;
++            if (busy & (1u << bit)) return 2;
++        }
++        ++count;
++    }
++    if (count == 2 && pc5_neighbor_busy(first)) return 1;
++    return count;
++}
++
+ static unsigned pc5_stream_span(uintptr_t addr, unsigned slot, int prediction)
+ {
+     if (!prediction || pc5_lane[0].refs || slot >= pc5_window.high) return 1;
+-    unsigned count = 1, bound = prediction < 0 ? -prediction : prediction;
+-    while (count < bound) {
+-        unsigned next = prediction < 0 ? slot - count : slot + count;
+-        if (next >= pc5_window.high || !pc5_read_available(next)) break;
+-        if (prediction < 0) {
+-            if (addr < PC5_CODEC_BYTES) break;
+-            addr -= PC5_CODEC_BYTES;
+-        } else {
+-            if (addr > UINTPTR_MAX - PC5_CODEC_BYTES) break;
+-            addr += PC5_CODEC_BYTES;
+-        }
+-        const uint32_t *link = pc5_store_find(addr);
+-        if (!link || !*link) break;
+-        const struct pc5_page_record *r = pc5_record(*link);
+-        if (r->kind != PC5_KIND_RW || r->length != PC5_CODEC_BYTES || r->first != next + 1) break;
+-        ++count;
+-    }
+-    return count;
++    unsigned bound = prediction < 0 ? 0u - (unsigned)prediction : (unsigned)prediction;
++    return pc5_read_prefix(addr, slot, bound, prediction < 0, 1);
+ }
+ 
+ static unsigned pc5_read_span(unsigned slot)
+ {
+     int step = pc5_train_window(slot);
+-    unsigned count = 1;
+-    if (pc5_window.streak >= 3 && slot < pc5_window.high && !pc5_lane[0].refs) {
+-        unsigned end = step < 0 ? slot + 1 : pc5_window.high - slot;
+-        while (count < end && count < PC5_READ_PAGES) {
+-            unsigned next = step < 0 ? slot - count : slot + count;
+-            if (!pc5_read_available(next)) break;
+-            ++count;
+-        }
+-    }
+-    return count;
++    if (pc5_window.streak < 3 || slot >= pc5_window.high || pc5_lane[0].refs) return 1;
++    return pc5_read_prefix(0, slot, PC5_READ_PAGES, step < 0, 0);
+ }
+ 
+ /* VM lock spans this loan through restore_commit. A failed physical
