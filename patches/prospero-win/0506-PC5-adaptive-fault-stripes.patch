@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 23:55:00 +0700
+Subject: [PATCH] PC5: admit bounded full fault stripes after measured short writes
+
+Train only on successful forced synchronous flushes. Reuse long
+extents immediately. For a fragmented CPU stream, allow a bounded
+suffix beyond the ordinary hole budget while keeping the 32 GiB
+limit, the existing AIO leases and both writeback banks.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -43,6 +43,8 @@
+     uint32_t high, used, hint;
+ #ifdef PC5_DEFERRED_WRITE
+     unsigned reserved; /* Revocable suffixes. Neither live pages nor ordinary holes. */
++    unsigned short_writes, wide_left, wide_first;
++    uint64_t last_forced;
+     /* A 16-way tree in breadth-first order. Each leaf describes the
+      * longest run STARTING in its group, including unaligned spans
+      * through two more groups. Zero initialization denotes no holes. */
+@@ -270,11 +272,15 @@
+     return vacant;
+ }
+ 
++static inline unsigned pc5_disk_budget(const struct pc5_disk_list *list)
++{
++    unsigned budget = PC5_DISK_GAP_LIMIT + list->used / 4;
++    return budget < PC5_DISK_GAP_MAX ? budget : PC5_DISK_GAP_MAX;
++}
++
+ static inline int pc5_disk_can_extend(const struct pc5_disk_list *list)
+ {
+-    unsigned budget = PC5_DISK_GAP_LIMIT + list->used / 4;
+-    if (budget > PC5_DISK_GAP_MAX) budget = PC5_DISK_GAP_MAX;
+-    return list->high < PC5_STORE_DISK && pc5_disk_holes(list) < budget;
++    return list->high < PC5_STORE_DISK && pc5_disk_holes(list) < pc5_disk_budget(list);
+ }
+ 
+ static inline int pc5_disk_is_free(const struct pc5_disk_list *list, unsigned slot)
+@@ -283,6 +289,56 @@
+ }
+ 
+ #ifdef PC5_DEFERRED_WRITE
++/* A pass of the display loop can be delayed by the VM. Two successful
++ * short synchronous writes in a quarter second justify up to eight
++ * full CPU batches. Continued synchronous pressure can renew one at a
++ * time. Submission, cancellation and ordinary writes earn no credit. */
++enum { PC5_WIDE_GAPS = 16384, PC5_WIDE_STARTS = 8, PC5_WIDE_NS = 250000000 };
++static void pc5_disk_feedback(struct pc5_disk_list *list, unsigned count, uint64_t now)
++{
++    if (!now || !list->last_forced || now < list->last_forced ||
++        now - list->last_forced > PC5_WIDE_NS)
++        list->short_writes = list->wide_left = 0;
++    list->last_forced = now;
++    if (!now) return;
++    if (count < PC5_BATCH_PAGES / 2) {
++        if (list->short_writes) list->wide_left = PC5_WIDE_STARTS;
++        list->short_writes = 1;
++    } else {
++        list->short_writes = 0;
++        if (list->wide_left && list->wide_left < PC5_WIDE_STARTS) ++list->wide_left;
++    }
++}
++
++/* A long session can leave more holes than the initial 256 MiB
++ * allowance. Scale the extra credit with live data and cap it at
++ * 2 GiB. No bytes are allocated until a real page is written. */
++static inline unsigned pc5_disk_slack(const struct pc5_disk_list *list)
++{
++    unsigned extra = PC5_WIDE_GAPS + list->used;
++    return extra > PC5_STORE_DISK / 16 ? PC5_STORE_DISK / 16 : extra;
++}
++
++/* Count all
++ * current leases as if released and even charge the next live page as
++ * a hole. The worst-case budget therefore holds on an immediate drop.
++ * The physical file is only written through a published live prefix. */
++static int pc5_disk_wide(struct pc5_disk_list *list, unsigned tail, uint64_t now)
++{
++    if (!list->wide_left || list->longest[0] >= PC5_BATCH_PAGES / 2 ||
++        pc5_disk_can_extend(list)) return 0;
++    if (!now || now < list->last_forced || now - list->last_forced > PC5_WIDE_NS) {
++        list->short_writes = list->wide_left = 0;
++        return 0;
++    }
++    if (tail > PC5_STORE_DISK - PC5_BATCH_PAGES ||
++        tail + PC5_BATCH_PAGES > list->used + pc5_disk_budget(list) + pc5_disk_slack(list)) {
++        PRIVATE_TICK(pc5_defer_stats.capped);
++        return 0;
++    }
++    return 1;
++}
++
+ /* virtual_mutex protects the bitmap and both endpoints. A lease is
+  * [reserve_first, reserve_end), in zero-based disk positions. No file
+  * allocation or new physical buffer is required. Each group update
+@@ -339,8 +395,16 @@
+         if (list->hint > first && list->hint <= end) list->hint = 0;
+         pc5_disk_range(list, first, end, 0);
+     }
+-    if (end == list->high && end < stop && pc5_disk_can_extend(list))
+-        list->high = end = stop;
++    if (end == list->high && end < stop) {
++        if (list->wide_first == first && list->wide_left) {
++            /* Only a raw first page commits the provisional decision.
++             * No other VM owner can allocate between take and reserve. */
++            --list->wide_left;
++            PRIVATE_TICK(pc5_defer_stats.wide);
++            list->high = end = stop;
++        } else if (pc5_disk_can_extend(list)) list->high = end = stop;
++    }
++    list->wide_first = 0;
+     if (end == first) return;
+     list->reserved += end - first;
+     b->reserve_first = first;
+@@ -381,6 +445,7 @@
+ #ifdef PC5_DEFERRED_WRITE
+     int deferred = pc5_defer_capture != NULL;
+     struct pc5_stage_bank *dest = deferred ? pc5_defer_capture : &pc5_batch;
++    list->wide_first = 0;
+     if (deferred && dest->reserve_first < dest->reserve_end &&
+         dest->reserve_first == dest->base + (unsigned)__builtin_popcountll(dest->writing)) {
+         --list->reserved;
+@@ -413,8 +478,15 @@
+          * tail while a longer reusable range exists. An outstanding
+          * prefix must still extend exactly at its next slot. */
+         if (deferred && !mask && list->longest[0] &&
+-            (list->longest[0] >= PC5_BATCH_PAGES / 2 || !pc5_disk_can_extend(list)))
+-            group = pc5_disk_longest(list, &bit);
++            (list->longest[0] >= PC5_BATCH_PAGES / 2 || !pc5_disk_can_extend(list))) {
++            unsigned tail = pc5_disk_tail(list);
++            if (pc5_disk_wide(list, tail, pc5_defer_stamp[dest - pc5_banks])) {
++                list->wide_first = tail + 1;
++                if (tail == list->high) goto extend;
++                group = tail >> 5;
++                bit = UINT32_C(1) << (tail & 31);
++            } else group = pc5_disk_longest(list, &bit);
++        }
+ #endif
+         if (group == limit) group = pc5_disk_pick(&list->pair);
+         if (group == limit) group = pc5_disk_pick(&list->full);
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -73,7 +73,7 @@
+ static uint64_t pc5_defer_stamp[PC5_STAGE_BANKS];
+ static struct {
+     uint64_t pages, submitted, posted, flushes, flushed, blocked_ns, worst_ns;
+-    uint64_t singles, cancelled, failed, blocked, breaks;
++    uint64_t singles, cancelled, failed, blocked, breaks, wide, capped;
+ } pc5_defer_stats;
+ 
+ static int pc5_defer_room(const struct pc5_stage_bank *b);
+@@ -399,11 +399,12 @@
+             if (PC5_GET(pc5_defer_stats.pages) || PC5_GET(pc5_defer_stats.singles))
+                 fprintf(stderr, "wine-ps5: deferred_write pages=%llu submitted=%llu posted=%llu flushes=%llu"
+                         " flushed=%llu blocked_us=%llu worst_us=%llu singles=%llu cancelled=%llu"
+-                        " failed=%llu blocked=%llu breaks=%llu\n",
++                        " failed=%llu blocked=%llu breaks=%llu wide=%llu capped=%llu\n",
+                         PC5_DEFER_STAT(pages), PC5_DEFER_STAT(submitted), PC5_DEFER_STAT(posted),
+                         PC5_DEFER_STAT(flushes), PC5_DEFER_STAT(flushed), PC5_DEFER_STAT(blocked_ns) / 1000,
+                         PC5_DEFER_STAT(worst_ns) / 1000, PC5_DEFER_STAT(singles), PC5_DEFER_STAT(cancelled),
+-                        PC5_DEFER_STAT(failed), PC5_DEFER_STAT(blocked), PC5_DEFER_STAT(breaks));
++                        PC5_DEFER_STAT(failed), PC5_DEFER_STAT(blocked), PC5_DEFER_STAT(breaks),
++                        PC5_DEFER_STAT(wide), PC5_DEFER_STAT(capped));
+ #undef PC5_DEFER_STAT
+ #endif
+ #undef PC5_U64
+@@ -729,6 +730,10 @@
+         __real_close(pc5_swap_fd);
+         pc5_swap_fd = -1;
+         pc5_window.high = pc5_window.valid = pc5_window.streak = 0;
++#ifdef PC5_DEFERRED_WRITE
++        pc5_store.disk.short_writes = pc5_store.disk.wide_left = pc5_store.disk.wide_first = 0;
++        pc5_store.disk.last_forced = 0;
++#endif
+     }
+ }
+ 
+@@ -813,6 +818,7 @@
+             if (end - start > __atomic_load_n(&pc5_defer_stats.worst_ns, __ATOMIC_RELAXED))
+                 __atomic_store_n(&pc5_defer_stats.worst_ns, end - start, __ATOMIC_RELAXED);
+         }
++        pc5_disk_feedback(&pc5_store.disk, count, !failed && start && end >= start ? end : 0);
+         pc5_defer_finish(b, failed);
+         if (failed) return;
+         PC5_DEFER_ADD(flushed, count);

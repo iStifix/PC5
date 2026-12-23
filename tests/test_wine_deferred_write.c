@@ -498,8 +498,11 @@ static void demand_fragmentation(void)
     printf("Deferred at high=%u holes=%u: %u captures, %u sync flushes, %llu breaks, growth=%u slots\n",
            HIGH, HOLES, LOOPS * PAGES, write_calls - before,
            (unsigned long long)(pc5_defer_stats.breaks - breaks), d->high - HIGH);
-    assert(write_calls - before == 7 * LOOPS && pc5_defer_stats.breaks - breaks == 7 * LOOPS);
-    assert(d->high == HIGH && pc5_disk_holes(d) == HOLES && !d->reserved);
+    /* The first two confirmed short writes train the policy. A third
+     * short prefix was already open. Subsequent rounds reuse both full
+     * ranges without any further extension or synchronous write. */
+    assert(write_calls - before == 3 && pc5_defer_stats.breaks - breaks == 3);
+    assert(d->high == HIGH + 128 && pc5_disk_holes(d) == HOLES + 128 && !d->reserved);
     paused = 0;
     assert(!__wine_ps5_swap_poll());
     d->used = 5;
@@ -589,6 +592,152 @@ static void isolated_holes(void)
     finish_test();
 }
 
+static void intermittent_pressure(unsigned high, unsigned holes)
+{
+    enum { PAGES = 128, ROUNDS = 32 };
+    begin_test();
+    paused = 3;
+    submit_run(4, 2);
+    submit_run(6, 2);
+    struct pc5_disk_list *d = &pc5_store.disk;
+    d->high = d->used = high;
+    for (unsigned i = 0; i < 128; ++i)
+        for (unsigned j = 0; j < 10; ++j) pc5_disk_put(d, 512 + i * 16 + j + 1);
+    for (unsigned i = 0; i < holes - 128 * 10; ++i) pc5_disk_put(d, 4096 + i * 2 + 1);
+    assert(pc5_disk_holes(d) == holes && !pc5_disk_can_extend(d));
+    uint64_t breaks = pc5_defer_stats.breaks, flushes = pc5_defer_stats.flushes;
+    for (unsigned pass = 0; pass < ROUNDS; ++pass) {
+        for (unsigned i = 0; i < PAGES; ++i) {
+            exchange_pages(8 + i, 1, 1);
+            if ((i & 15) == 7) {
+                /* GPU owner has both IDs busy. It still needs a fresh
+                 * slot between mandatory exchanges of the same CPU bank. */
+                submit_run(140, 1);
+                load_rw(140);
+            }
+            assert(pc5_aio.pending == 2);
+        }
+        for (unsigned i = 8; i < 8 + PAGES; ++i) load_rw(i);
+        assert(pc5_defer_stats.breaks == breaks + 3 && d->high == high + 128);
+    }
+    printf("Intermittent pressure high=%u holes=%u: %u CPU captures, %u GPU, %llu forced, %llu short, +%u slots\n",
+           high, holes, PAGES * ROUNDS, PAGES * ROUNDS / 16,
+           (unsigned long long)(pc5_defer_stats.flushes - flushes),
+           (unsigned long long)(pc5_defer_stats.breaks - breaks), d->high - high);
+    assert(pc5_defer_stats.breaks == breaks + 3 && pc5_defer_stats.flushes == flushes + 3);
+    assert(d->high == high + 128 && pc5_disk_holes(d) == holes + 128 && !d->reserved);
+    paused = 0;
+    assert(!__wine_ps5_swap_poll());
+    d->used = 5;
+    finish_test();
+}
+
+static void pressure_limits(void)
+{
+    static struct pc5_disk_list d;
+    const unsigned high = 65406;
+    const uint64_t t = UINT64_C(3000000000);
+    d.high = high;
+    d.used = high - 20330;
+    d.longest[0] = 12;
+    assert(!pc5_disk_can_extend(&d));
+    assert(!pc5_disk_wide(&d, high, t));
+    pc5_disk_feedback(&d, 10, t);
+    assert(!pc5_disk_wide(&d, high, t));
+    pc5_disk_feedback(&d, 11, t + PC5_WIDE_NS + 1);
+    assert(!pc5_disk_wide(&d, high, t + PC5_WIDE_NS + 2));
+    pc5_disk_feedback(&d, 12, t + PC5_WIDE_NS + 2);
+    assert(pc5_disk_wide(&d, high, t + PC5_WIDE_NS + 3));
+    /* An elapsed or reversed clock disarms the controller. A failed
+     * pwrite contributes no observation, even between short successes. */
+    assert(!pc5_disk_wide(&d, high, t));
+    pc5_disk_feedback(&d, 1, t);
+    pc5_disk_feedback(&d, 1, 0);
+    pc5_disk_feedback(&d, 1, t + 1);
+    assert(!pc5_disk_wide(&d, high, t + 1));
+    pc5_disk_feedback(&d, 1, t + 2);
+    assert(!pc5_disk_wide(&d, high, t + PC5_WIDE_NS + 3));
+    pc5_disk_feedback(&d, 1, t + 3);
+    pc5_disk_feedback(&d, 1, t + 4);
+    assert(pc5_disk_wide(&d, high, t + 5));
+    d.longest[0] = 32;
+    assert(!pc5_disk_wide(&d, high, t + 5));
+    d.longest[0] = 31;
+    /* Count leased positions against the cap, independently of whether
+     * they are included in the ordinary free-hole sample. */
+    d.reserved = 63;
+    assert(pc5_disk_slack(&d) == PC5_WIDE_GAPS + d.used);
+    d.high = d.used + pc5_disk_budget(&d) + pc5_disk_slack(&d) - 64;
+    assert(pc5_disk_wide(&d, d.high, t + 5));
+    ++d.high;
+    assert(!pc5_disk_wide(&d, d.high, t + 5));
+    d.used = PC5_STORE_DISK / 4;
+    assert(pc5_disk_slack(&d) == PC5_STORE_DISK / 16);
+    d.high = d.used + pc5_disk_budget(&d) + pc5_disk_slack(&d) - 64;
+    assert(pc5_disk_wide(&d, d.high, t + 5));
+    ++d.high;
+    assert(!pc5_disk_wide(&d, d.high, t + 5));
+    d.used = PC5_STORE_DISK - 40000;
+    d.high = PC5_STORE_DISK - 64;
+    assert(pc5_disk_wide(&d, d.high, t + 5));
+    ++d.high;
+    assert(!pc5_disk_wide(&d, d.high, t + 5));
+}
+
+static void pressure_start(void)
+{
+    begin_test();
+    struct pc5_disk_list *d = &pc5_store.disk;
+    const unsigned high = 65406;
+    d->high = d->used = high;
+    for (unsigned i = 0; i < 20330; ++i) pc5_disk_put(d, 4096 + i * 2 + 1);
+    uint64_t before = pc5_defer_stats.wide;
+    /* Return an unused suffix under pressure through real
+     * captures and short AIO posts. No AIO post may grant new credit. */
+    uint64_t now = pc5_io_stamp();
+    pc5_disk_feedback(d, 8, now);
+    pc5_disk_feedback(d, 9, now);
+    assert(d->wide_left == PC5_WIDE_STARTS);
+    exchange_pages(4, 8, 2);
+    assert(d->high == high + 64 && d->reserved == 56 && d->wide_left == PC5_WIDE_STARTS - 1);
+    assert(pump() && requests[0]->nbyte == 8 * LEN && !__wine_ps5_swap_poll());
+    assert(!d->reserved && d->longest[0] == 56);
+    exchange_pages(12, 8, 2);
+    assert(slot_of(12) == high + 8 && d->high == high + 64 && d->reserved == 48);
+    assert(pump() && !__wine_ps5_swap_poll() && d->wide_left == PC5_WIDE_STARTS - 1);
+    assert(pc5_defer_stats.wide == before + 1);
+    d->used = 17;
+    finish_test();
+    assert(!d->last_forced && !d->wide_left);
+}
+
+static void credit_exhaustion(void)
+{
+    begin_test();
+    struct pc5_disk_list *d = &pc5_store.disk;
+    const unsigned high = 65406;
+    d->high = d->used = high;
+    for (unsigned i = 0; i < 20330; ++i) pc5_disk_put(d, 4096 + i * 2 + 1);
+    uint64_t now = pc5_io_stamp(), before = pc5_defer_stats.wide;
+    pc5_disk_feedback(d, 10, now);
+    pc5_disk_feedback(d, 10, now);
+    /* Keep just the leading pages from each posted bank in the model.
+     * Reoccupy the released suffix to force the next independent start. */
+    for (unsigned i = 0; i < PC5_WIDE_STARTS; ++i) {
+        exchange_pages(4 + i * 8, 8, 2);
+        assert(pump() && !__wine_ps5_swap_poll());
+        assert(d->high == high + 64 * (i + 1) && !d->reserved);
+        pc5_disk_range(d, d->high - 56, d->high, 0);
+        d->used += 56;
+        assert(d->wide_left == PC5_WIDE_STARTS - i - 1);
+    }
+    exchange_pages(100, 1, 1);
+    assert(slot_of(100) < high && d->high == high + 64 * PC5_WIDE_STARTS);
+    assert(pc5_defer_stats.wide == before + PC5_WIDE_STARTS);
+    d->used = 2 + 8 * PC5_WIDE_STARTS;
+    finish_test();
+}
+
 int main(void)
 {
     char directory[] = "/tmp/pc5-deferred-XXXXXX";
@@ -619,6 +768,11 @@ int main(void)
     arbitrary_runs();
     isolated_holes();
     demand_fragmentation();
+    intermittent_pressure(65406, 20330);
+    intermittent_pressure(154997, 74273);
+    pressure_limits();
+    pressure_start();
+    credit_exhaustion();
     disable_with_lease(0);
     disable_with_lease(1);
     alarm(0);
