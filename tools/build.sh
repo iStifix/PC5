@@ -609,6 +609,7 @@ radv_cache_revision() {
                 c51726b06864e2688a5787bea148dc382b01e9e01a0113bab080ec1d23fa1a3f) ;; # 0117, batched virtual unmapping
                 049a9af94f669905a643513de65a1ce51ffd81388c58822e39926050b3d368eb) ;; # 0118, direct CPU monotonic clock
                 8538a9152fc026ed00a8c71d12be76b440da8df6f5a7ada5763d5bab699493a3) ;; # 0119, CPU presentation buffers
+                e26ca258c81a40463458838fdd61bab98dfe3a2a4cd7339d93a4a988599a201f) ;; # 0120, host command allocation
                 *) continue ;;
             esac
         fi

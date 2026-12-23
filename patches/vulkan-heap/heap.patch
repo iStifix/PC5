@@ -4,7 +4,7 @@
     int64_t direct_start;
 +   bool quarantined;
  };
-@@ -59,6 +60,37 @@
+@@ -59,6 +60,38 @@
  static size_t mapped_bytes, peak_bytes;
  static unsigned long long libc_fallbacks;
  
@@ -14,7 +14,7 @@
 +void *pc5_mspace_map_exact(mspace space, size_t bytes);
 +static unsigned long long pc5_batch_calls, pc5_batch_ok, pc5_batch_parts;
 +static unsigned long long pc5_batch_refused, pc5_batch_quarantine;
-+static unsigned long long pc5_peer, pc5_exact, pc5_split, pc5_parts, pc5_aborted, pc5_lost;
++static unsigned long long pc5_early, pc5_peer, pc5_exact, pc5_split, pc5_parts, pc5_aborted, pc5_lost;
 +#define PC5_READ(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
 +#define PC5_ADD(v, n) __atomic_fetch_add(&(v), (n), __ATOMIC_RELAXED)
 +
@@ -30,19 +30,20 @@
 +   const unsigned long long calls = PC5_READ(pc5_batch_calls), ok = PC5_READ(pc5_batch_ok);
 +   const unsigned long long batch_parts = PC5_READ(pc5_batch_parts);
 +   const unsigned long long refused = PC5_READ(pc5_batch_refused), held = PC5_READ(pc5_batch_quarantine);
-+   const unsigned long long total = peer + exact + aborted + lost + split + parts +
++   const unsigned long long early = PC5_READ(pc5_early);
++   const unsigned long long total = early + peer + exact + aborted + lost + split + parts +
 +                                    calls + ok + batch_parts + refused + held;
 +   if (total == __atomic_exchange_n(&last, total, __ATOMIC_RELAXED))
 +      return;
 +   fprintf(stderr, "radv/ps5: heap_relief peer=%llu exact=%llu split=%llu parts=%llu aborted=%llu lost=%llu"
-+                   " batch_calls=%llu batch_ok=%llu batch_parts=%llu batch_refused=%llu batch_quarantine=%llu\n",
-+           peer, exact, split, parts, aborted, lost, calls, ok, batch_parts, refused, held);
++                   " batch_calls=%llu batch_ok=%llu batch_parts=%llu batch_refused=%llu batch_quarantine=%llu early=%llu\n",
++           peer, exact, split, parts, aborted, lost, calls, ok, batch_parts, refused, held, early);
 +}
 +
  static uintptr_t range_base;
  static size_t range_bytes;
  
-@@ -88,6 +120,189 @@
+@@ -88,6 +121,189 @@
     return false;
  }
  
@@ -232,7 +233,7 @@
  static void *
  heap_map_locked(size_t bytes)
  {
-@@ -106,9 +321,13 @@
+@@ -106,9 +322,13 @@
        return (void *)-1;
  
     int64_t start = -1;
@@ -248,7 +249,7 @@
     void *const at = (void *)(range_base + offset);
     void *mapped = at;
     if (sceKernelMapDirectMemory(&mapped, bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start,
-@@ -154,21 +373,35 @@
+@@ -154,21 +374,35 @@
     size_t covered = 0;
     while (last < segment_count && covered < bytes &&
            segments[last].offset == offset + covered) {
@@ -292,7 +293,7 @@
     return 0;
  }
  
-@@ -276,20 +509,64 @@
+@@ -276,20 +510,94 @@
     __atomic_fetch_add(&libc_fallbacks, 1, __ATOMIC_RELAXED);
  }
  
@@ -333,6 +334,27 @@
 +   return pc5_pressure_malloc(NULL, bytes, false);
 +}
 +
++/* Before growing an arena by 4 MiB, reuse a resident block when the
++ * existing RADV pressure sample calls for it. Limit the scan to the
++ * same host allocation class as the exact mapping policy. The local
++ * try releases its lock even on a miss. Each peer is tried alone.
++ * A miss retains the ordinary growth and post-failure recovery paths. */
++static inline void *
++pc5_before_growth(mspace local, size_t bytes)
++{
++   extern unsigned radv_ps5_cs_pressure __attribute__((weak));
++   if (bytes < 32768 || bytes > 1048576 || !&radv_ps5_cs_pressure ||
++       !PC5_READ(radv_ps5_cs_pressure) || !local)
++      return NULL;
++   void *block = pc5_mspace_try_resident(local, bytes);
++   if (block)
++      return block;
++   block = pc5_pressure_malloc(local, bytes, false);
++   if (block)
++      PC5_ADD(pc5_early, 1);
++   return block;
++}
++
  /* ------------------------------------------------------------ the heap */
  
  void *
@@ -340,7 +362,10 @@
  {
     const mspace space = title_heap();
 -   return space ? mspace_malloc(space, bytes) : NULL;
-+   void *block = space ? mspace_malloc(space, bytes) : NULL;
++   void *block = pc5_before_growth(space, bytes);
++   if (block)
++      return block;
++   block = space ? mspace_malloc(space, bytes) : NULL;
 +   return block ? block : pc5_pressure_malloc(space, bytes, true);
  }
  
@@ -349,12 +374,18 @@
  {
     const mspace space = title_heap();
 -   return space ? mspace_calloc(space, count, bytes) : NULL;
-+   void *block = space ? mspace_calloc(space, count, bytes) : NULL;
-+   if (block || (count && bytes > SIZE_MAX / count))
-+      return block;
-+   block = pc5_pressure_malloc(space, count * bytes, true);
++   size_t total;
++   if (__builtin_mul_overflow(count, bytes, &total))
++      return NULL;
++   void *block = pc5_before_growth(space, total);
++   if (!block) {
++      block = space ? mspace_calloc(space, count, bytes) : NULL;
++      if (block)
++         return block;
++      block = pc5_pressure_malloc(space, total, true);
++   }
 +   if (block)
-+      memset(block, 0, count * bytes);
++      memset(block, 0, total);
 +   return block;
  }
  

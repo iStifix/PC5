@@ -67,6 +67,7 @@ static bool refuse_slot;
 /* The SDK wrapper owns both direct and libc words. A failed shrink
  * preserves the old allocation. No caller may resize a borrowed block. */
 static size_t available, requested, calls, shrinks, wrapped, frees;
+static size_t direct_frees, libc_frees;
 static bool no_libc, refuse_shrink;
 static void *borrowed;
 static void *ps5_heap_malloc(size_t n) {
@@ -82,12 +83,16 @@ static void *ps5_heap_realloc(void *p, size_t n) {
 static void *fallback(size_t n) {
     ++wrapped;
     requested = n;
-    if (n <= available) return malloc(n);
+    /* The linked SDK's __wrap_malloc always enters the PS5 heap
+     * before libc, even when a preceding direct call just missed. */
+    void *p = ps5_heap_malloc(n);
+    if (p) return p;
     assert(!borrowed || no_libc);
     return no_libc ? NULL : (borrowed = malloc(n));
 }
 static void release(void *p) {
-    if (p == borrowed) borrowed = NULL;
+    if (p && p == borrowed) { borrowed = NULL; ++libc_frees; }
+    else if (p) ++direct_frees;
     ++frees;
     free(p);
 }
@@ -157,7 +162,7 @@ static void shrinking(void)
     assert(cs->base.buf == old && cs->base.max_dw == 2 * MIN_DW && shrinks == 1);
     refuse_shrink = false;
     reset(cs, 8);
-    assert(cs->base.max_dw == MIN_DW && shrinks == 2 && !wrapped && calls == before);
+    assert(cs->base.max_dw == MIN_DW && shrinks == 2 && wrapped == 1 && calls == before);
     assert(radv_ps5_cs_shrink == 1 && !radv_ps5_cs_trims);
     radv_ps5_cs_destroy(&cs->base);
 
@@ -217,7 +222,9 @@ static void refusals(void)
     radv_ps5_cs_pressure = 1;
     no_libc = true;
     available = 0;
+    size_t refused = calls;
     assert(!radv_ps5_cs_create(NULL, IP, false) && radv_ps5_cs_create_fail == 1);
+    assert(calls == refused + 1);
     available = MAX_DW * 4;
     struct radv_ps5_cs *cs = create();
     uint32_t *first = cs->base.buf;
@@ -240,6 +247,7 @@ static void refusals(void)
     for (unsigned i = 0; i < 8; ++i) {
         available = (MIN_DW + i + 16) * 4;
         grow(cs, MIN_DW + i);
+        ++before;
         assert(cs->base.max_dw == MIN_DW + i + 16 && requested == available && calls == before);
         reset(cs, 1);
     }
@@ -258,11 +266,40 @@ static void refusals(void)
     radv_ps5_cs_destroy(&cs->base);
 }
 
+static void required_storage(void)
+{
+    radv_ps5_cs_pressure = 1;
+    no_libc = false;
+    refuse_slot = false;
+    available = 0;
+    size_t before = calls, fallback_frees = libc_frees;
+    unsigned checks = probes;
+    struct radv_ps5_cs *cs = create();
+    assert(cs->base.buf == borrowed && calls == before + 1 && probes == checks);
+    radv_ps5_cs_destroy(&cs->base);
+    assert(!borrowed && libc_frees == fallback_frees + 1);
+
+    available = MIN_DW * 4;
+    cs = create();
+    assert(!borrowed && calls == before + 2);
+    size_t native_frees = direct_frees;
+    /* A mandatory packet larger than a doubled buffer still has only
+     * one native attempt, followed by libc if necessary. */
+    cs->growth_hold = 3;
+    grow(cs, 3 * MIN_DW);
+    assert(calls == before + 3 && probes == checks && cs->growth_hold == 3);
+    assert(cs->base.max_dw == 3 * MIN_DW + 16 && cs->base.buf == borrowed);
+    radv_ps5_cs_destroy(&cs->base);
+    assert(!borrowed && libc_frees == fallback_frees + 2 && direct_frees >= native_frees + 1);
+    puts("RADV mandatory storage: one PS5 heap attempt each for create, oversized packet and exhaustion");
+}
+
 int main(void)
 {
     shrinking();
     cycles();
     refusals();
+    required_storage();
     puts("RADV recording passed both heap owners, 14739 trim cycles, growth backoff, reuse and rollback");
 }
 """

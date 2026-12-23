@@ -67,6 +67,13 @@ void test_heap_release(const void *owner)
             exe = work / ("r109" if baseline else "generated")
             options = ["-DBASELINE"] if baseline else []
             if not baseline:
+                # Call the SDK wrappers explicitly. The host kernel and
+                # sanitizer runtime must keep their own libc allocators.
+                wrapper = work / "heap_wrap.o"
+                real = [f"-D__real_{fn}={fn}" for fn in ("malloc", "free", "calloc", "realloc", "posix_memalign")]
+                subprocess.run([*common, *warnings, *real, "-c", platform / "src/heap_wrap.c", "-o", wrapper],
+                               check=True, timeout=30)
+                objects.append(wrapper)
                 options.extend(["-Wl,--wrap=sceKernelMunmap", "-Wl,--wrap=sceKernelReleaseDirectMemory",
                                 "-Wl,--wrap=sceKernelMapDirectMemory", "-Wl,--wrap=sceKernelQueryMemoryProtection"])
             subprocess.run([*common, *warnings, *options, here.with_suffix(".c"), *objects,
@@ -75,13 +82,15 @@ void test_heap_release(const void *owner)
                          "query", "stalled", "false_refusal")
             cases = ("peer", "split") if baseline else (
                 "peer", "split", "allocate", "map", "unmap", "reserve", "release", "stress",
-                "sizes", "scalar", "refuse", *ambiguous)
+                "early_peer", "early_busy", "early_split", "wrapper", "sizes", "scalar", "refuse", *ambiguous)
             for case in cases:
                 # The external deadline also catches an allocator lock cycle.
-                run = subprocess.run([exe, case], stderr=subprocess.PIPE, timeout=30 if case == "stress" else 10)
+                run = subprocess.run([exe, case], stderr=subprocess.PIPE, timeout=30 if case in ("stress", "early_busy") else 10)
                 if run.returncode:
                     sys.stderr.buffer.write(run.stderr)
                     run.check_returncode()
+                if case == "early_peer":
+                    assert b" early=3" in run.stderr and b" peer=0 " in run.stderr, run.stderr
                 if case in ("sizes", "refuse", *ambiguous):
                     lines = [line for line in run.stderr.splitlines() if line.startswith(b"radv/ps5: heap_relief ")]
                     assert len(lines) == 1, run.stderr

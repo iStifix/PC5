@@ -22,6 +22,7 @@ static pthread_barrier_t sync_point;
 /* A separate denial gate leaves the serial fault-injection counters
  * untouched while the eight-worker stress test runs. */
 static unsigned no_growth, denied_growth;
+unsigned radv_ps5_cs_pressure;
 extern void *pc5_heap_try_growth(size_t bytes);
 #endif
 
@@ -267,6 +268,9 @@ static void test_peer(void)
     memset(peer, 0x39, UNIT);
     check_heap(2, 2, 2 * STEP);
     limit = 0;
+#ifndef BASELINE
+    if (radv_ps5_cs_pressure) limit = STEP; /* Growth would succeed. */
+#endif
     rendezvous();
     assert(!pthread_join(thread, NULL));
     assert(!pthread_barrier_destroy(&sync_point));
@@ -278,7 +282,14 @@ static void test_peer(void)
 #else
     check_record(record);
     ps5_heap_free(record);
-    puts("Vulkan heap: 80 KiB peer allocation, calloc, overflow, realloc and free without growth passed");
+    if (radv_ps5_cs_pressure) {
+        assert(!regular && !compact && !units && !successes);
+        pc5_heap_report();
+        puts("Vulkan heap: a free peer supplied all three 80 KiB requests before any 4 MiB kernel call");
+    } else {
+        assert(regular == 3);
+        puts("Vulkan heap: 80 KiB peer allocation, calloc, overflow, realloc and free without growth passed");
+    }
 #endif
     ps5_heap_free(peer);
     ps5_heap_free(full);
@@ -554,6 +565,35 @@ static void test_batch_failure(enum batch_fault mode)
     printf("Vulkan heap: batch status %u disables future submissions and preserves owners\n", (unsigned)mode);
 }
 
+extern void *__wrap_malloc(size_t);
+extern void __wrap_free(void *);
+
+static void test_sdk_wrapper(void)
+{
+    struct ps5_heap_stats stats;
+    fill_arena();
+    radv_ps5_cs_pressure = 1;
+    limit = 0;
+    unsigned char *borrowed = __wrap_malloc(PM4);
+    assert(borrowed && !ps5_heap_owns(borrowed) && regular == 1 && compact == 1);
+    memset(borrowed, 0x71, PM4);
+
+    limit = UNIT;
+    record = __wrap_malloc(PM4);
+    fill_record(record);
+    assert(regular == 2 && compact == 2 && successes == 2);
+    ps5_heap_stats(&stats);
+    assert(stats.libc_fallbacks == 1 && stats.mapped_bytes == STEP + 2 * UNIT);
+    __wrap_free(record);
+    ps5_heap_stats(&stats);
+    assert(stats.mapped_bytes == STEP && host_direct_allocations() == 1);
+    for (size_t i = 0; i < PM4; ++i) assert(borrowed[i] == 0x71);
+    __wrap_free(borrowed);
+    assert(host_direct_allocations() == 1);
+    __wrap_free(full);
+    puts("Vulkan heap: SDK malloc/free dispatch returned a split recording and a libc recording to their owners");
+}
+
 static void test_scalar_only(void)
 {
     fill_arena();
@@ -592,8 +632,19 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "reserve")) test_teardown(FAIL_RESERVE);
     else if (!strcmp(argv[1], "release")) test_teardown(FAIL_RELEASE);
     else if (!strcmp(argv[1], "stress")) test_stress();
+    else if (!strcmp(argv[1], "early_peer")) {
+        radv_ps5_cs_pressure = 1;
+        test_peer();
+    } else if (!strcmp(argv[1], "early_busy")) {
+        radv_ps5_cs_pressure = 1;
+        test_stress();
+    } else if (!strcmp(argv[1], "early_split")) {
+        radv_ps5_cs_pressure = 1;
+        test_fragmented(HOST_CALL_NONE);
+    }
     else if (!strcmp(argv[1], "sizes")) test_batch_sizes();
     else if (!strcmp(argv[1], "scalar")) test_scalar_only();
+    else if (!strcmp(argv[1], "wrapper")) test_sdk_wrapper();
     else if (!strcmp(argv[1], "refuse")) test_batch_failure(BATCH_REFUSE);
     else if (!strcmp(argv[1], "partial")) test_batch_failure(BATCH_PARTIAL);
     else if (!strcmp(argv[1], "bad_count")) test_batch_failure(BATCH_BAD_COUNT);

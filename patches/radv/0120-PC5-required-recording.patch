@@ -1,0 +1,46 @@
+Subject: [PATCH] radv/ps5: avoid probing the same heap twice for mandatory command storage
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1000,8 +1000,11 @@
+    /* A refused doubling predicts little space for the next few chunks.
+     * Still allocate the full packet and keep the standard libc fallback.
+     * Probe normal growth again after eight attempts or pressure relief. */
+-   if (cs->growth_hold && max_dw > required &&
+-       __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
++   if (max_dw == required) {
++      /* A mandatory packet has no smaller alternative. The platform's
++       * malloc wrapper already tries the PS5 heap before libc. */
++      words = malloc((size_t)max_dw * sizeof(*words));
++   } else if (cs->growth_hold && __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
+       --cs->growth_hold;
+       max_dw = required;
+       __atomic_fetch_add(&radv_ps5_cs_limited, 1, __ATOMIC_RELAXED);
+@@ -1012,8 +1015,7 @@
+        * committing backing for a speculative doubling. An ordinary
+        * SDK link keeps the original allocation path. */
+       extern void *pc5_heap_try_growth(size_t bytes) __attribute__((weak));
+-      if (max_dw > required && __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED) &&
+-          pc5_heap_try_growth)
++      if (__atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED) && pc5_heap_try_growth)
+          words = pc5_heap_try_growth((size_t)max_dw * sizeof(*words));
+       else
+          words = ps5_heap_malloc((size_t)max_dw * sizeof(*words));
+@@ -1021,11 +1023,9 @@
+       words = malloc((size_t)max_dw * sizeof(*words));
+ #endif
+       if (!words) {
+-         if (required < max_dw) {
+-            max_dw = required;
+-            cs->growth_hold = 8;
+-            __atomic_fetch_add(&radv_ps5_cs_retries, 1, __ATOMIC_RELAXED);
+-         }
++         max_dw = required;
++         cs->growth_hold = 8;
++         __atomic_fetch_add(&radv_ps5_cs_retries, 1, __ATOMIC_RELAXED);
+          words = malloc((size_t)max_dw * sizeof(*words));
+       }
+    }
