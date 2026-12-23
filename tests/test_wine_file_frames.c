@@ -31,6 +31,59 @@ static void check_page(struct file_cache_view *v, unsigned char *base, unsigned 
     assert(io.calls == calls);
 }
 
+static void test_simultaneous_parts(unsigned char *base, int fd, const char *path)
+{
+    enum { N = 3 };
+    pthread_t readers[N];
+    struct fault_request req[N] = {{base + FILE_BLOCK, -1}, {base + FILE_BLOCK + FILE_FRAME_BYTES, -1},
+                                    {base + FILE_BLOCK + 16385, -1}};
+    assert(!pthread_mutex_init(&vm, NULL));
+    available = 2u << 30;
+    file_limit = FILE_NORMAL_SLOTS;
+    readable = 1;
+    current = __wine_ps5_file_begin(base, 4 * FILE_BLOCK, 0, fd, path);
+    assert(current && file_frames.count);
+    assert(!file_drop(&file_slots[file_slot_id(current, 0) - 1], 1, 0, NULL));
+    fill_rest();
+    unsigned parallel = file_frames.parallel, joined = file_frames.joined;
+    for (unsigned stale = 0; stale <= 1; ++stale) {
+        block_reads();
+        for (unsigned j = 0; j < N; ++j) {
+            assert(!pthread_create(readers + j, NULL, fault_worker, req + j));
+            await_reads(j + 1, j ? 2 : 1);
+        }
+        assert(!pthread_mutex_lock(&vm));
+        assert(!file_inflight && file_frames.inflight == 2 && current->pins == 2);
+        assert(current->slots[1 + stale] == (FILE_PARTIAL | 0x30));
+        assert(file_frames.joined == ++joined);
+        assert(file_frames.parallel == (parallel += 2));
+        int oldfd = current->fd;
+        if (stale) {
+            __wine_ps5_file_end(current);
+            current = NULL;
+            assert(!file_views && file_frames.alias && fcntl(oldfd, F_GETFD) >= 0);
+        }
+        resume_reads();
+        assert(!pthread_mutex_unlock(&vm));
+        for (unsigned j = 0; j < N; ++j) {
+            assert(!pthread_join(readers[j], NULL));
+            assert(req[j].result == (stale ? -EAGAIN : 0));
+            req[j].address = (const char *)req[j].address + FILE_BLOCK;
+        }
+        assert(io.calls == 2 && !file_frames.inflight);
+        if (!stale) {
+            assert(current->slots[1] == (FILE_PARTIAL | 3));
+            assert(base[FILE_BLOCK] == 5 && base[FILE_BLOCK + FILE_FRAME_BYTES] == 6);
+            assert(!current->pins && count == 128 && cache_bytes == 8 * FILE_BLOCK);
+        } else {
+            assert(!file_frames.alias && !file_frames.count && !cache_bytes && !count);
+            assert(fcntl(oldfd, F_GETFD) < 0 && errno == EBADF);
+        }
+    }
+    release_rest();
+    assert(!pthread_mutex_destroy(&vm));
+}
+
 static void test_replaced_readers(unsigned char *base, int fd, const char *path)
 {
     enum { N = 2 };
@@ -152,6 +205,7 @@ int main(void)
     assert(!count && !file_used && !cache_bytes && !file_views && !file_frames.held);
     for (unsigned j = 0; j < POOL; ++j) assert(!occupied[j]);
     test_replaced_readers(base, fd, path);
+    test_simultaneous_parts(base, fd, path);
     /* Initialization uses the largest group available inside the normal
      * physical budget. Losing a release quarantines the full group. */
     available = 2u << 30;
