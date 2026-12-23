@@ -23,7 +23,7 @@ enum { FALSE, TRUE, VPROT_READ = 1, VPROT_WRITE = 2, VPROT_WRITECOPY = 8,
 #ifdef PC5_RECOMMIT_STRESS
 #define N 196608ul
 #else
-#define N 520ul
+#define N 2304ul
 #endif
 #define __PROSPERO__ 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
@@ -78,9 +78,19 @@ static void set_page_vprot(void *p, SIZE_T n, BYTE prot)
 }
 static NTSTATUS set_protection(struct file_view *, void *, SIZE_T, ULONG);
 static unsigned ps5_prepare_refused, inject_phase, inject_failures, inject_calls, inject_refusal;
+static int ps5_closing, restored_case;
 static unsigned rescues, deny_rescue, bad_reservation;
+static char *rescue_base;
+static SIZE_T rescue_bytes, rescue_fresh;
+static int reject_after_rescue;
 static BOOL ps5_commit_reclaim(void *p, SIZE_T n, SIZE_T fresh, unsigned phase)
 {
+    if (rescue_base) {
+        assert(p == rescue_base && n == rescue_bytes && fresh == rescue_fresh && !phase && !rescues);
+        ++rescues;
+        if (reject_after_rescue) reserved = 0;
+        return !deny_rescue;
+    }
     assert(p == base && n == 257 * P && fresh == (phase ? 0 : n) && phase == inject_phase);
     assert(!rescues && inject_calls == 1 && !bad_reservation);
     ++rescues;
@@ -95,9 +105,10 @@ static void release(void *p) { assert(allocations > 0); --allocations; free(p); 
 #undef free
 
 static BYTE *entry(unsigned i) { return host_prot_entry((UINT_PTR)base / P + i, 0); }
-static unsigned edges, fail_edge, remaps, fail_remap, restores;
+static unsigned edges, fail_edge, remaps, fail_remap, restores, fail_again;
 static int edge_errno;
-static char *edge_at[2];
+static char *edge_at[2], *attempts[4];
+static unsigned edge_count;
 static SIZE_T edge_len[2];
 
 static NTSTATUS set_protection(struct file_view *v, void *p, SIZE_T n, ULONG prot)
@@ -118,11 +129,14 @@ static NTSTATUS set_protection(struct file_view *v, void *p, SIZE_T n, ULONG pro
         }
         return FALLBACK;
     }
-    assert(prot == PAGE_READWRITE && edges < 2 && edge_at[edges] == p && edge_len[edges] == n);
+    unsigned index = rescues && !restored_case ? edges - fail_edge : edges;
+    assert(prot == PAGE_READWRITE && edges < 4 && index < edge_count);
+    assert(edge_at[index] == p && edge_len[index] == n);
     assert(host_prot_matches(host_prot_pages(p, n), PROT_NONE));
+    attempts[edges] = ROUND_ADDR(p, P - 1);
     set_page_vprot(p, n, PS5_ZERO_RW);
     ++edges;
-    if (edges == fail_edge) {
+    if (edges == fail_edge || edges == fail_again) {
         host_prot_record(p, n, 0);
         errno = edge_errno;
         return STATUS_ACCESS_DENIED;
@@ -135,8 +149,11 @@ static void *anon_mmap_fixed(void *p, SIZE_T n, int prot, int flags)
 {
     assert(prot == PROT_NONE && !flags && !(((uintptr_t)p | n) & (P - 1)));
     if (bad_reservation) return MAP_FAILED;
-    if (edge_at[0]) {
-        assert(n == P && remaps < edges && p == ROUND_ADDR(edge_at[edges - remaps - 1], P - 1));
+    if (edge_at[0] && !restored_case) {
+        unsigned first = rescues ? fail_edge : 0;
+        assert(n == P && remaps < edges && p == attempts[edges - 1 - (remaps - first)]);
+        for (unsigned i = 0; i < 4; ++i)
+            assert(!(guest[((char *)p - base) / SUB + i] & VPROT_COMMITTED));
         ++remaps;
         if (remaps == fail_remap) { errno = EIO; return MAP_FAILED; }
     }
@@ -216,15 +233,18 @@ static void test_budget(void)
  * on either edge are allowed to acquire PS5_ZERO_RW. */
 static char *edge_layout(unsigned left, unsigned pages, unsigned right, SIZE_T *bytes)
 {
-    char *low = base + (N / 2 - 128) * P;
+    char *low = base + (N / 2 - pages / 2) * P;
     char *from = low + left * SUB;
     char *first = low + !!left * P;
     char *last = first + pages * P;
     char *end = last + right * SUB;
     unsigned count = 0;
-    assert(pages && pages <= 257 && left < 4 && right < 4 && (left || right));
+    assert(pages && pages <= 1121 && left < 4 && right < 4 && (left || right));
     assert(end <= base + N * P);
     edges = remaps = restores = fail_edge = fail_remap = 0;
+    rescues = deny_rescue = reject_after_rescue = fail_again = 0;
+    rescue_base = NULL;
+    edge_count = !!left + !!right;
     edge_errno = ENOMEM;
     edge_at[0] = edge_at[1] = NULL;
     if (left) {
@@ -274,8 +294,7 @@ static void test_edges(void)
 
     char *from = edge_layout(1, 256, 1, &n);
     char *low = from - SUB, *high = low + 258 * P;
-    /* A committed neighbour outside the request disqualifies the whole
-     * optimization. It may hold data even when the host cache says NONE. */
+    /* A committed neighbour cannot be reconciled with a NONE cache. */
     set_page_vprot(low, SUB, PS5_ZERO_RW);
     rejected(from, n, PAGE_READWRITE);
     set_page_vprot(low, SUB, 3);
@@ -311,19 +330,209 @@ static void test_edges(void)
             ULONG64 issued = zero_deferred;
             int before = fallback;
             fail_edge = fail;
+            rescue_base = from;
+            rescue_bytes = n;
+            rescue_fresh = 2 * P;
+            deny_rescue = 1;
             if (mode == 1) edge_errno = EINVAL;
             if (mode == 2) fail_remap = fail;
-            NTSTATUS want = mode == 0 ? FALLBACK : mode == 1 ? STATUS_ACCESS_DENIED : STATUS_COMMITMENT_LIMIT;
+            NTSTATUS want = mode == 1 ? STATUS_ACCESS_DENIED : STATUS_COMMITMENT_LIMIT;
             assert(commit_pages(&view, from, n, PAGE_READWRITE) == want);
-            assert(fallback == before + (mode == 0) && edges == fail && remaps == fail);
+            assert(rescues == (mode == 0) && fallback == before && edges == fail && remaps == fail);
             assert(restores == (mode == 2) && issued == zero_deferred);
             for (char *q = low; q < high; q += SUB) assert(guest[(q - base) / SUB] == 3);
             assert(host_prot_matches(host_prot_pages(low, high - low), PROT_NONE));
         }
     edge_at[0] = NULL;
+    rescue_base = NULL;
+    deny_rescue = rescues = 0;
     fail_edge = fail_remap = 0;
     assert(cases == 45);
     puts("Fresh commit: 45 layouts incl. 4210688 bytes, shared edges, ownership and rollback passed");
+}
+
+/* Resident edge pages hold private data outside this request. The
+ * fixture rejects *any* native mapping call on such a page. The first
+ * and last guest slices can independently be reserved or live RW. */
+static void shared_edges(void)
+{
+    SIZE_T n;
+    PwWineDmemRun runs[2];
+    unsigned layouts = 0;
+    for (unsigned left = 0; left < 4; ++left)
+        for (unsigned right = 0; right < 4; ++right) {
+            if (!left && !right) continue;
+            for (unsigned mask = 1; mask < 16; ++mask) {
+                char *from = edge_layout(left, 1121, right, &n);
+                char *low = ROUND_ADDR(from, P - 1);
+                char *end = from + n;
+                char *last = ROUND_ADDR(end, P - 1);
+                char *high = last + !!right * P;
+                BYTE prior[sizeof(guest)];
+                unsigned active = 0;
+                int before = fallback;
+                ULONG64 issued = zero_deferred;
+                dmem.runs = runs;
+                dmem.run_count = 0;
+                for (unsigned i = 0; i < edge_count; ++i) {
+                    char *edge = ROUND_ADDR(edge_at[i], P - 1);
+                    unsigned live = 0;
+                    for (unsigned j = 0; j < 4; ++j) {
+                        char *part = edge + j * SUB;
+                        if (part >= from && part < end) continue;
+                        if (!(mask & (1u << j))) continue;
+                        set_page_vprot(part, SUB, PS5_ZERO_RW);
+                        ++live;
+                    }
+                    if (live) {
+                        runs[dmem.run_count++] = (PwWineDmemRun){(uintptr_t)edge, P, P * (int64_t)(i + 1)};
+                        host_prot_record(edge, P, HOST_PROT_KNOWN | PROT_READ | PROT_WRITE);
+                    } else {
+                        edge_at[active] = edge_at[i];
+                        edge_len[active++] = edge_len[i];
+                    }
+                }
+                edge_count = active;
+                /* Allow exactly one run per fresh page plus the native
+                 * split reserve. A live edge must not be charged twice. */
+                dmem.run_capacity = dmem.run_count + 32 + 1121 + active;
+                memcpy(prior, guest, sizeof(prior));
+                assert(commit_pages(&view, from, n, PAGE_READWRITE) == STATUS_SUCCESS);
+                assert(edges == active && !remaps && !restores && !rescues && before == fallback);
+                assert(zero_deferred == issued + 1121 * P);
+                for (char *p = low; p < high; p += SUB) {
+                    unsigned off = (unsigned)((p - base) / SUB);
+                    assert(guest[off] == (p >= from && p < end ? PS5_ZERO_RW : prior[off]));
+                    BYTE host = p < low + !!left * P || p >= last ?
+                        HOST_PROT_KNOWN | PROT_READ | PROT_WRITE : PS5_ZERO_PENDING;
+                    assert(*entry(off / 4) == host);
+                }
+                if (!left && right == 2) assert(n == 18374656);
+                ++layouts;
+            }
+        }
+    assert(layouts == 225);
+    dmem.runs = NULL;
+    dmem.run_count = 0;
+    dmem.run_capacity = 1048576;
+    /* Reject conflicts even when the *last* unrequested guest slice
+     * alone has a different permission, guard, pending or pinned state. */
+    char *from = edge_layout(0, 1121, 2, &n), *end = from + n;
+    assert(n == 18374656);
+    set_page_vprot(end, 2 * SUB, PS5_ZERO_RW);
+    host_prot_record(end, SUB, HOST_PROT_KNOWN | PROT_READ | PROT_WRITE);
+    set_page_vprot(end + SUB, SUB, VPROT_COMMITTED | VPROT_READ);
+    rejected(from, n, PAGE_READWRITE);
+    set_page_vprot(end + SUB, SUB, PS5_ZERO_RW | VPROT_GUARD);
+    rejected(from, n, PAGE_READWRITE);
+    set_page_vprot(end + SUB, SUB, PS5_ZERO_RW);
+    const BYTE states[] = {0, PS5_ZERO_PENDING, PS5_ZERO_READY, PS5_ZERO_PINNED, PS5_ZERO_HOT, PS5_ZERO_SAVED,
+                           HOST_PROT_KNOWN, HOST_PROT_KNOWN | PROT_READ};
+    for (unsigned i = 0; i < ARRAY_SIZE(states); ++i) {
+        host_prot_record(end, SUB, states[i]);
+        rejected(from, n, PAGE_READWRITE);
+    }
+    host_prot_record(end, SUB, HOST_PROT_KNOWN | PROT_READ | PROT_WRITE);
+    closed = end + SUB;
+    rejected(from, n, PAGE_READWRITE);
+    closed = NULL;
+    assert(!edges && !remaps);
+    puts("Private mixed edges passed 225 layouts, 18374656 bytes, live neighbours, cached permissions and guards");
+}
+
+static void retry_edges(void)
+{
+    /* A single failure can request exactly one recovery. A second
+     * refusal or changed reservation cannot trigger a full-range retry. */
+    for (unsigned config = 0; config < 4; ++config)
+        for (unsigned trial = 0; trial < 4; ++trial) {
+            SIZE_T n;
+            char *from = edge_layout(config == 0 ? 0 : 1, 1121, 2, &n);
+            char *low = ROUND_ADDR(from, P - 1), *end = from + n;
+            char *last = end - 2 * SUB;
+            char *resident = config == 2 ? low : config == 3 ? last : NULL;
+            BYTE prior[sizeof(guest)];
+            int before = fallback;
+            ULONG64 issued = zero_deferred;
+            if (resident) {
+                set_page_vprot(resident == low ? low : end, SUB, PS5_ZERO_RW);
+                host_prot_record(resident, P, HOST_PROT_KNOWN | PROT_READ | PROT_WRITE);
+                edge_count = 1;
+                if (resident == low) {
+                    edge_at[0] = edge_at[1];
+                    edge_len[0] = edge_len[1];
+                }
+            }
+            if (!config) assert(n == 18374656);
+            memcpy(prior, guest, sizeof(prior));
+            rescue_base = from;
+            rescue_bytes = n;
+            rescue_fresh = edge_count * P;
+            fail_edge = edge_count;
+            fail_again = trial == 1 ? fail_edge * 2 : 0;
+            deny_rescue = trial == 2;
+            reject_after_rescue = trial == 3;
+            NTSTATUS status = commit_pages(&view, from, n, PAGE_READWRITE);
+            assert(status == (trial ? STATUS_COMMITMENT_LIMIT : STATUS_SUCCESS));
+            assert(rescues == 1 && fallback == before && !restores);
+            assert(edges == edge_count * (trial < 2 ? 2 : 1));
+            assert(remaps == edge_count * (trial == 1 ? 2 : 1));
+            assert(zero_deferred == issued + (trial ? 0 : 1121 * P));
+            if (trial) assert(!memcmp(guest, prior, sizeof(guest)));
+            if (resident) {
+                assert(host_prot_matches(host_prot_pages(resident, P), PROT_READ | PROT_WRITE));
+                assert(guest[((resident == low ? low : end) - base) / SUB] == PS5_ZERO_RW);
+            }
+            assert(*entry((unsigned)((last - P - base) / P)) ==
+                   (trial ? HOST_PROT_KNOWN : PS5_ZERO_PENDING));
+            reserved = 1;
+        }
+    rescue_base = edge_at[0] = NULL;
+    fail_edge = fail_again = reject_after_rescue = deny_rescue = rescues = 0;
+    puts("Private edge recovery passed one retry, repeated OOM, failed admission and changed reservation");
+}
+
+static void restored_interior(void)
+{
+    restored_case = 1;
+    for (unsigned left = 0; left < 4; ++left)
+        for (unsigned fail = 0; fail < 3; ++fail) {
+            SIZE_T n;
+            char *from = edge_layout(left, 1121, 2, &n);
+            char *first = (char *)ROUND_SIZE(0, from, P - 1);
+            char *end = from + n;
+            unsigned orig = fallback;
+            ULONG64 issued = zero_deferred;
+            if (!left) assert(n == 18374656);
+            /* The final 8 KiB lie at the very end of the view.
+             * Unknown interior cache entries become reliable only
+             * after a real fixed remap of the fresh pages. */
+            view.size = end - base;
+            host_prot_record(first + 43 * P, P, 0);
+            set_page_vprot(end, SUB, PS5_ZERO_RW | VPROT_GUARD);
+            inject_phase = inject_calls = inject_refusal = 0;
+            inject_failures = 1;
+            fail_edge = fail == 1 ? edge_count : 0;
+            ps5_closing = fail == 2;
+            rescue_base = from;
+            rescue_bytes = n;
+            rescue_fresh = edge_count * P;
+            NTSTATUS rc = commit_pages(&view, from, n, PAGE_READWRITE);
+            assert(rc == (fail ? STATUS_COMMITMENT_LIMIT : STATUS_SUCCESS));
+            assert(inject_calls == 1 && fallback == (int)orig + 1 && rescues == 1);
+            assert(edges == (fail == 2 ? 0 : edge_count));
+            assert(guest[(end - base) / SUB] == (PS5_ZERO_RW | VPROT_GUARD));
+            assert(zero_deferred == issued + (fail ? 0 : 1121 * P));
+            for (char *q = from; q < end; q += SUB)
+                assert(guest[(q - base) / SUB] == (fail ? 3 : PS5_ZERO_RW));
+            for (char *q = first; q < end - 2 * SUB; q += P)
+                assert(*entry((q - base) / P) == (fail ? HOST_PROT_KNOWN : PS5_ZERO_PENDING));
+            view.size = N * P;
+        }
+    ps5_closing = restored_case = inject_failures = 0;
+    rescue_base = edge_at[0] = NULL;
+    fail_edge = rescues = 0;
+    puts("Restored interior: 1121 fresh pages, 8 KiB final slice, rollback and shutdown passed");
 }
 
 static void commit_shortage(void)
@@ -415,6 +624,9 @@ int main(void)
     reserved = 0; rejected(base, N * P, PAGE_READWRITE); reserved = 1;
     ps5_demand_mode = 0; rejected(base, N * P, PAGE_READWRITE); ps5_demand_mode = -1;
     test_edges();
+    shared_edges();
+    retry_edges();
+    restored_interior();
     commit_shortage();
     test_budget();
     assert(!allocations && !zero_filled);

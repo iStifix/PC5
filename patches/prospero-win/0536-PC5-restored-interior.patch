@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 05:18:00 +0700
+Subject: [PATCH] Wine: admit a newly restored private interior on commit failure
+
+A failed eager commit may have started with a fragmented host protection
+cache or a view ending inside a native page. The normal compensation
+reinstalls each entirely fresh host page with PROT_NONE. Revalidate that
+reservation and the full backing budget before retrying only the edges.
+Never discard an edge or publish partial demand-zero ownership.
+---
+diff --git a/wine/patches/1294-pc5-commit-restored.patch b/wine/patches/1294-pc5-commit-restored.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1294-pc5-commit-restored.patch
+@@ -0,0 +1,128 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 05:18:00 +0700
++Subject: [PATCH] Wine: admit a newly restored private interior on commit failure
++
++A failed eager commit may have started with a fragmented host protection
++cache or a view ending inside a native page. The normal compensation
++reinstalls each entirely fresh host page with PROT_NONE. Revalidate that
++reservation and the full backing budget before retrying only the edges.
++Never discard an edge or publish partial demand-zero ownership.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -6418,11 +6418,11 @@
++     if (!(start = ps5_uma_now())) return FALSE;
++     available = __wine_ps5_pool_available( goal, &pool, NULL );
++     if (!pool || goal > pool) return FALSE;
++-    if (available >= goal) return TRUE;
+++    if (available >= goal) return !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE );
++     clean = __wine_ps5_file_emergency( goal - available );
++     if (clean) available = __wine_ps5_pool_available( goal, &pool, NULL );
++     if (!pool) return FALSE;
++-    if (available >= goal) return TRUE;
+++    if (available >= goal) return !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE );
++ 
++     /* Use the physical deficit only. Never let the next allocation
++      * force out its own prepared prefix, or draw from the HOT queue. */
++@@ -6689,6 +6689,78 @@
++     ps5_kept_bytes += kept;
++     return TRUE;
++ }
+++
+++/* Only after the ordinary failure transaction has demonstrably restored
+++ * every guest protection and remapped the entire fresh interior. Edges
+++ * may belong to other subpages. Do not infer their contents, protection
+++ * or physical ownership from the interior. Use the ordinary Wine path
+++ * on exactly the requested slices, even on the last page of a view. */
+++static BOOL __attribute__((cold, noinline)) ps5_commit_restored( struct file_view *view,
+++        const struct ps5_commit_run *r, NTSTATUS *status )
+++{
+++    extern int __wine_ps5_can_defer_total( void *, size_t, size_t );
+++    char *base = r->base, *end = base + r->size;
+++    char *first, *last, *part[2];
+++    SIZE_T bytes[2], total, i, n = 0;
+++    static unsigned int reports;
+++    if (host_page_size != 16384 || page_size != 4096 || r->size < PS5_PRIVATE_MIN ||
+++        (r->vprot & ~(VPROT_READ | VPROT_WRITE)) ||
+++        (((UINT_PTR)base | r->size) & (page_size - 1)) ||
+++        base < (char *)view->base || end > (char *)view->base + view->size ||
+++        !is_view_valloc( view ) || !ps5_defer_commit( r->size )) return FALSE;
+++    first = (char *)ROUND_SIZE( 0, base, host_page_mask );
+++    last = ROUND_ADDR( end, host_page_mask );
+++    if (first >= last || !ps5_zero_validate( view, first, last - first )) return FALSE;
+++    if (first != base) { part[n] = base; bytes[n++] = first - base; }
+++    if (last != end) { part[n] = last; bytes[n++] = end - last; }
+++    total = last - first + n * host_page_size;
+++    if ((ps5_saved_pages && __wine_ps5_closed_range( ROUND_ADDR( base, host_page_mask ), total, 3 )) ||
+++        !__wine_ps5_can_defer_total( first, last - first, total )) return FALSE;
+++
+++    /* Capacity is advisory. Reclaim cannot replace a target page and
+++     * does not drop the VM. A concurrent free may make a retry viable
+++     * even when the physical sample was inconclusive. */
+++    if (n) ps5_commit_reclaim( base, r->size, n * host_page_size, 0 );
+++    if (__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) ||
+++        (n && !__wine_ps5_can_defer_total( first, last - first, total )))
+++    {
+++        *status = STATUS_COMMITMENT_LIMIT;
+++        return TRUE;
+++    }
+++    for (i = 0; i < n; ++i)
+++    {
+++        int saved;
+++        errno = 0;
+++        ps5_prepare_refused = 0;
+++        *status = set_protection( view, part[i], bytes[i], PAGE_READWRITE );
+++        if (!*status) continue;
+++        saved = errno;
+++        /* No full-page remap is legal on an edge. If preparation failed
+++         * there has been no write to this edge's guest flags either. */
+++        if (!ps5_prepare_refused) ++i;
+++        while (i)
+++        {
+++            --i;
+++            set_page_vprot( part[i], bytes[i], r->vprot );
+++            if (mprotect_range( part[i], bytes[i], 0, 0 ))
+++                ERR( "cannot restore shared commit slice %p\n", part[i] );
+++        }
+++        if (*status == STATUS_ACCESS_DENIED && saved == ENOMEM) *status = STATUS_COMMITMENT_LIMIT;
+++        errno = saved;
+++        return TRUE;
+++    }
+++    ps5_zero_publish( first, last - first );
+++    *status = STATUS_SUCCESS;
+++    if (reports < 8)
+++    {
+++        int saved = errno;
+++        ++reports;
+++        fprintf( stderr, "wine-ps5: commit_restored bytes=%llu pending=%llu edges=%u\n",
+++                 (unsigned long long)r->size, (unsigned long long)(last - first), (unsigned int)n );
+++        errno = saved;
+++    }
+++    return TRUE;
+++}
++ #endif
++ 
++ /***********************************************************************
++@@ -6789,6 +6861,12 @@
++             ERR( "cannot restore the protection of %p-%p\n", base, (char *)base + size - 1 );
++         }
++ #ifdef __PROSPERO__
+++        if (!retry && restored && count == 1 && fresh == size && protect == PAGE_READWRITE &&
+++            ps5_commit_restored( view, runs, &status ))
+++        {
+++            retry = 1;
+++            goto report_commit;
+++        }
++ prepare_failed:
++         if (!retry && restored && is_view_valloc( view ) && !(protect & PAGE_NOACCESS) &&
++             ps5_commit_reclaim( base, size, fresh, phase ))
++@@ -6800,6 +6878,7 @@
++         status = STATUS_COMMITMENT_LIMIT;
++     }
++ #ifdef __PROSPERO__
+++report_commit:
++     if (retry || status == STATUS_COMMITMENT_LIMIT)
++     {
++         static unsigned int reports[2];

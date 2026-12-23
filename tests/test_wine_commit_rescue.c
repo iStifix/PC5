@@ -188,6 +188,14 @@ static void test_limits(void)
     closing_at = 1;
     assert(!reclaim(start, REQUEST, REQUEST, 0) && !budget && !batches);
     setup(N);
+    closing_at = 1;
+    recount_base = REQUEST;
+    assert(!reclaim(start, REQUEST, REQUEST, 0) && !budget && !batches);
+    setup(N);
+    closing_at = 2;
+    clean_pool = REQUEST;
+    assert(!reclaim(start, REQUEST, REQUEST, 0) && !budget && !batches);
+    setup(N);
     assert(reclaim(address_of(N / 2), 64u << 20, 64u << 20, 0));
     assert(sampled_goal == 32u << 20 && budget == 2048 && batches == 32);
     setup(N);
