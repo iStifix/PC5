@@ -194,6 +194,34 @@ static void limits(void)
     puts("Wine burst model: flat measurements, 128 MiB cap, stale samples and backwards clock passed");
 }
 
+static void small(void)
+{
+    /* Two nearby physical refusals are a peak, not additive debt. */
+    ps5_short_recovery(MIB, model_clock);
+    model_clock += 1000000;
+    ps5_short_recovery(9175040, model_clock);
+    assert(!ps5_burst_sample(model_clock));
+    model_clock += 32000000;
+    ps5_short_recovery(4063232, model_clock);
+    assert(ps5_burst_sample(model_clock) && ps5_burst.gpu == 9175040);
+    assert(ps5_burst_target(pool, 0) == 24 * MIB + 9175040);
+    free_pool = MIB;
+    batch_ns = 1000000;
+    __wine_ps5_private_pulse();
+    assert(budget && budget <= PS5_CLUSTER && ps5_burst.saved == budget * page);
+    SIZE_T paid = ps5_burst.allowance;
+    model_clock += 20000000;
+    ps5_short_recovery(4063232, model_clock);
+    assert(ps5_burst_sample(model_clock) && ps5_burst.allowance == paid);
+    model_clock += 750000000;
+    assert(!ps5_burst_sample(model_clock) && !ps5_burst.short_peak && !ps5_idle_debt);
+    ps5_short_recovery(8 * MIB, model_clock);
+    model_clock += period + 1;
+    ps5_short_recovery(8 * MIB, model_clock);
+    assert(!ps5_burst_sample(model_clock));
+    puts("Wine small burst: physical peak, capped pulse, no double debt, expiry and isolated samples passed");
+}
+
 static void slow(void)
 {
     /* A slow batch must not widen. A failed idle batch must respect
@@ -223,6 +251,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "gpu")) gpu();
     else if (!strcmp(argv[1], "cpu")) cpu();
     else if (!strcmp(argv[1], "limits")) limits();
+    else if (!strcmp(argv[1], "small")) small();
     else if (!strcmp(argv[1], "slow")) slow();
     else return 2;
     if (!batch_error && !ps5_fault_errors) verify();

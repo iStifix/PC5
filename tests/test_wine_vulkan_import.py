@@ -19,7 +19,7 @@ def main():
     begin = src.index("static VkResult win32u_vkAllocateMemory(")
     helper = section("static void release_external_host_memory(", "static VkExternalMemoryHandleTypeFlagBits")
     setup = section("    if (pointer_info &&", "    if (import_win32)", begin)
-    alloc = section("    if ((res = device->p_vkAllocateMemory(", "    if (export_info)", begin)
+    alloc = "#ifdef __PROSPERO__\n" + section("    /* The advisory turn covers", "    if (export_info)", begin)
     small = section("    /* Small allocations are counted", "#endif", begin)
     failed = section("failed:", "\n}", begin)
     assert "memory->vm_map = mapping;" in src[begin:src.index("failed:", begin)]
@@ -89,6 +89,12 @@ static void __wine_ps5_gpu_budget(size_t size)
     assert(size == 16385);
     ++traffic;
 }
+static unsigned __wine_ps5_gpu_turn(size_t size)
+{
+    assert(!owned && fault >= 9 && fault < 15 && size == (32u << 20));
+    assert(!attempts && !ticket);
+    return ticket = 37;
+}
 static int __wine_ps5_gpu_recover(size_t size)
 {
     assert(!owned && size == (expected_need ? expected_need : (32u << 20)));
@@ -98,7 +104,7 @@ static int __wine_ps5_gpu_recover(size_t size)
 }
 static void __wine_ps5_gpu_retry_done(unsigned value)
 {
-    assert(ticket == 42 && value == ticket && attempts == 2);
+    assert(ticket == value && ((value == 37 && attempts == 1) || (value == 42 && attempts == 2)));
     ticket = 0;
 }
 static char storage;
@@ -131,7 +137,7 @@ static int allocate(int d, VkMemoryAllocateInfo *info, void *unused, int *out) {
     ++attempts;
     if (fault >= 9) {
         assert(info->allocationSize == (32u << 20) && !owned);
-        assert(ticket == (attempts == 2 ? 42u : 0u));
+        assert(ticket == (attempts == 2 ? 42u : fault < 15 ? 37u : 0u));
         *out = 7;
         if (fault == 13) return -4;
         if (fault == 14) return -1;

@@ -855,6 +855,8 @@ static void test_verified_recovery(void)
     competing = 0;
     recount_calls = 0;
     assert(!recover_complete(request) && !recount_calls);
+    /* A flat cooldown cannot trigger a series of full walks. */
+    assert(!recover_complete(request) && !recount_calls);
     model_clock += 100000000;
     ps5_foreground = 1;
     assert(!recover_complete(request) && !recount_calls);
@@ -915,6 +917,45 @@ static void test_uma_accounting(void)
     largest_extent = ~(SIZE_T)0;
     model_clock = 0;
     puts("Wine shared pool counted clean releases, 50 spare pages and concurrent CPU publications");
+}
+
+static void test_first_turn_and_rebound(void)
+{
+    const SIZE_T mib = 1u << 20, target = 8 * mib + 32 * host_page_size;
+    model_clock = 18000000000ULL;
+    ps5_owner = 0;
+    ps5_foreground = 0;
+    assert(!__wine_ps5_gpu_turn(32 * mib));
+    ps5_owner = model_clock;
+    ps5_foreground = 1;
+    ps5_recovery_epoch(model_clock);
+    sleeps = finish_after = release_every = 0;
+    assert(!__wine_ps5_gpu_turn(mib) && !sleeps);
+    assert(!__wine_ps5_gpu_turn(8 * mib) && sleeps == 16);
+    assert(!ps5_wait_count && !ps5_retry_owner && ps5_foreground);
+    sleeps = 0;
+    finish_after = 6;
+    errno = EDOM;
+    unsigned turn = __wine_ps5_gpu_turn(8 * mib);
+    assert(turn > 1 && ps5_retry_owner == turn && sleeps == 6 && errno == EDOM);
+    assert(!ps5_wait_count && !ps5_wait_bytes && !ps5_foreground);
+    __wine_ps5_gpu_retry_done(turn);
+    assert(!ps5_retry_owner);
+    finish_after = sleeps = 0;
+    ps5_depth = ps5_recent_count = 0;
+    force_recount = 0;
+    clean_pool = 0;
+    free_pool = 2621440;
+    assert(!recover_complete(target));
+    unsigned walks = recount_calls;
+    /* Physical rollback from a competing request without new ps5_out. */
+    model_clock += 3000000;
+    free_pool = target + mib;
+    assert(recover_complete(target) && recount_calls == walks + 2);
+    assert(!ps5_retry_owner && !ps5_wait_count);
+    free_pool = 10ull << 30;
+    model_clock = 0;
+    puts("Wine UMA initial turn: no idle wait, 16 polls, native release and verified recovery within cooldown");
 }
 
 static void test_concurrent_leader(void)
@@ -1998,6 +2039,7 @@ int main(void)
     test_refault_isolation();
     test_verified_recovery();
     test_uma_accounting();
+    test_first_turn_and_rebound();
     test_concurrent_leader();
     test_recovery_shutdown_and_clock();
     test_recovery_queue_metadata();

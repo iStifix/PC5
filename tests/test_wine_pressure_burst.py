@@ -24,7 +24,7 @@ def main():
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-pthread", "-Wall", "-Wextra", "-Werror",
                         *flags, "-UNDEBUG", "-I", tmp, Path(__file__).with_suffix(".c"), "-o", exe],
                        check=True, timeout=30)
-        for case in ("quiet", "gpu", "cpu", "limits", "slow"):
+        for case in ("quiet", "gpu", "cpu", "limits", "small", "slow"):
             subprocess.run([exe, case], check=True, timeout=10)
 
 
