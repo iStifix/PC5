@@ -468,6 +468,127 @@ static void disable_with_lease(int shutdown)
     finish_test();
 }
 
+static void demand_fragmentation(void)
+{
+    enum { HIGH = 66948, HOLES = 20724, PAGES = 128, LOOPS = 16 };
+    begin_test();
+    paused = 3;
+    submit_run(4, 2);
+    submit_run(6, 2);
+    assert(pc5_aio.pending == 2);
+    struct pc5_disk_list *d = &pc5_store.disk;
+    d->high = d->used = HIGH;
+    /* Model one measured high-water mark and hole count. The ordering
+     * is synthetic: earlier eight-page runs, later 15-page runs, an
+     * occupied tail and scattered holes elsewhere. */
+    for (unsigned i = 0; i < 128; ++i)
+        for (unsigned j = 0; j < 8; ++j) pc5_disk_put(d, 512 + i * 16 + j + 1);
+    for (unsigned i = 0; i < 16; ++i)
+        for (unsigned j = 0; j < 15; ++j) pc5_disk_put(d, 4095 + i * 64 + j + 1);
+    for (unsigned i = 0; i < HOLES - 128 * 8 - 16 * 15 - 1; ++i)
+        pc5_disk_put(d, 8192 + i * 2 + 1);
+    pc5_disk_put(d, HIGH - 2);
+    assert(pc5_disk_holes(d) == HOLES && !pc5_disk_can_extend(d));
+    unsigned before = write_calls;
+    uint64_t breaks = pc5_defer_stats.breaks;
+    for (unsigned pass = 0; pass < LOOPS; ++pass) {
+        for (unsigned i = 8; i < 8 + PAGES; ++i) exchange_pages(i, 1, 1);
+        for (unsigned i = 8; i < 8 + PAGES; ++i) load_rw(i);
+    }
+    printf("Deferred at high=%u holes=%u: %u captures, %u sync flushes, %llu breaks, growth=%u slots\n",
+           HIGH, HOLES, LOOPS * PAGES, write_calls - before,
+           (unsigned long long)(pc5_defer_stats.breaks - breaks), d->high - HIGH);
+    assert(write_calls - before == 7 * LOOPS && pc5_defer_stats.breaks - breaks == 7 * LOOPS);
+    assert(d->high == HIGH && pc5_disk_holes(d) == HOLES && !d->reserved);
+    paused = 0;
+    assert(!__wine_ps5_swap_poll());
+    d->used = 5;
+    finish_test();
+}
+
+static void verify_longest(const struct pc5_disk_list *list, unsigned first, unsigned stop)
+{
+    unsigned used = 0, best = 0;
+    for (unsigned i = first; i < stop; ++i) {
+        if (pc5_disk_is_free(list, i)) ++used;
+        else used = 0;
+        if (used > best) best = used;
+    }
+    if (best > 64) best = 64;
+    uint32_t bit = 0;
+    unsigned group = pc5_disk_longest(list, &bit);
+    assert(best == list->longest[0]);
+    if (!best) {
+        assert(group == PC5_STORE_DISK / 32);
+        return;
+    }
+    assert(group < PC5_STORE_DISK / 32 && bit && !(bit & (bit - 1)));
+    unsigned start = (group << 5) + __builtin_ctz(bit);
+    assert(start >= first && start + best <= stop);
+    for (unsigned i = 0; i < best; ++i) assert(pc5_disk_is_free(list, start + i));
+}
+
+static void arbitrary_runs(void)
+{
+    static struct pc5_disk_list slots;
+    slots.high = slots.used = PC5_STORE_DISK;
+    /* Run lengths straddle the 16-way tree boundaries near the end of
+     * the file, with shorter full-aligned and isolated competitors. */
+    for (unsigned i = 0; i < 32; ++i) {
+        unsigned first = PC5_STORE_DISK - 640;
+        unsigned start = first + 128 - i;
+        pc5_disk_range(&slots, first, first + 32, 1);
+        pc5_disk_range(&slots, PC5_STORE_DISK - 1, PC5_STORE_DISK, 1);
+        for (unsigned n = 1; n <= 67; ++n) {
+            pc5_disk_range(&slots, start + n - 1, start + n, 1);
+            verify_longest(&slots, first, PC5_STORE_DISK);
+        }
+        for (unsigned n = 67; n > 0; --n) {
+            pc5_disk_range(&slots, start + n - 1, start + n, 0);
+            verify_longest(&slots, first, PC5_STORE_DISK);
+        }
+        pc5_disk_range(&slots, first, first + 32, 0);
+        pc5_disk_range(&slots, PC5_STORE_DISK - 1, PC5_STORE_DISK, 0);
+        verify_longest(&slots, first, PC5_STORE_DISK);
+    }
+    unsigned seed = 0x199503u;
+    const unsigned first = 131072 - 256, end = first + 512;
+    for (unsigned pass = 0; pass < 10000; ++pass) {
+        seed = 1664525u * seed + 1013904223u;
+        unsigned start = first + ((seed >> 9) % 448);
+        unsigned n = 1 + ((seed >> 20) & 63);
+        pc5_disk_range(&slots, start, start + n, seed & 1);
+        verify_longest(&slots, first, end);
+    }
+}
+
+static void isolated_holes(void)
+{
+    begin_test();
+    struct pc5_disk_list *d = &pc5_store.disk;
+    d->high = d->used = 32768;
+    for (unsigned i = 0; i < 12000; ++i) pc5_disk_put(d, 4 + 2 * i);
+    pc5_disk_put(d, d->high);
+    assert(!pc5_disk_can_extend(d));
+    for (unsigned pass = 0; pass < 64; ++pass) {
+        exchange_pages(4, 2, 2);
+        assert(!d->reserved && d->high == 32768 && slot_of(4) != slot_of(5));
+        load_rw(4);
+        load_rw(5);
+        assert(pc5_disk_holes(d) == 12001 && d->longest[0] == 1);
+    }
+    /* An unaligned 64-page free strip beats an earlier aligned group
+     * and the isolated tail. No new disk slots may be allocated. */
+    for (unsigned i = 0; i < 32; ++i) pc5_disk_put(d, 24576 + i + 1);
+    for (unsigned i = 0; i < 64; ++i) pc5_disk_put(d, 25009 + i + 1);
+    exchange_pages(4, 64, 2);
+    assert(slot_of(4) == 25009 && slot_of(67) == 25072 && d->high == 32768);
+    assert(d->longest[0] == 32 && !d->reserved);
+    assert(pump() && requests[0]->nbyte == 64 * LEN && !__wine_ps5_swap_poll());
+    d->used = 65;
+    finish_test();
+}
+
 int main(void)
 {
     char directory[] = "/tmp/pc5-deferred-XXXXXX";
@@ -495,6 +616,9 @@ int main(void)
     reserve_holes();
     last_position();
     nonraw_lease();
+    arbitrary_runs();
+    isolated_holes();
+    demand_fragmentation();
     disable_with_lease(0);
     disable_with_lease(1);
     alarm(0);

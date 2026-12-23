@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 23:45:00 +0700
+Subject: [PATCH] PC5: pick the longest reusable extent for fault writeback
+
+The aligned full-group map and the first matching power-of-two class
+can both strand longer unaligned runs. A short tail also bypasses the
+hole budget. Track the exact best prefix up to 64 slots and preserve
+the ordinary one-page and GPU policies. Update only intersecting
+groups and the four levels of their maximum index.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -43,6 +43,10 @@
+     uint32_t high, used, hint;
+ #ifdef PC5_DEFERRED_WRITE
+     unsigned reserved; /* Revocable suffixes. Neither live pages nor ordinary holes. */
++    /* A 16-way tree in breadth-first order. Each leaf describes the
++     * longest run STARTING in its group, including unaligned spans
++     * through two more groups. Zero initialization denotes no holes. */
++    unsigned char longest[1 + 16 + 256 + 4096 + PC5_STORE_DISK / 32];
+ #endif
+     uint32_t free[PC5_STORE_DISK / 32];
+     struct pc5_disk_index any, full;
+@@ -121,10 +125,106 @@
+     }
+ }
+ 
++#ifdef PC5_DEFERRED_WRITE
++enum { PC5_LONGEST_LEAF = 1 + 16 + 256 + 4096 };
++_Static_assert(PC5_STORE_DISK / 32 == 16 * 16 * 16 * 16, "four levels of 16 groups");
++
++/* Return the length and optionally the first bit of a longest run.
++ * Interior runs use at most five doubling and four refinement steps.
++ * A boundary run starts at the high-bit suffix of the first group. */
++static inline unsigned pc5_disk_width(const struct pc5_disk_list *list, unsigned group, uint32_t *bit)
++{
++    uint32_t word = list->free[group];
++    if (!word) return 0;
++    unsigned suffix = word == UINT32_MAX ? 32 : (unsigned)__builtin_clz(~word);
++    unsigned across = suffix;
++    if (suffix && group + 1 < PC5_STORE_DISK / 32) {
++        uint32_t next = list->free[group + 1];
++        across += next == UINT32_MAX ? 32 : (unsigned)__builtin_ctz(~next);
++        if (next == UINT32_MAX && group + 2 < PC5_STORE_DISK / 32) {
++            next = list->free[group + 2];
++            across += next == UINT32_MAX ? 32 : (unsigned)__builtin_ctz(~next);
++        }
++    }
++    if (across < 32 - suffix) {
++        uint32_t spans[5] = {word};
++        unsigned level = 0;
++        while (level < 4) {
++            uint32_t both = spans[level] & (spans[level] >> (1u << level));
++            if (!both) break;
++            spans[++level] = both;
++        }
++        unsigned n = 1u << level;
++        uint32_t starts = spans[level];
++        while (level) {
++            uint32_t longer = starts & (spans[--level] >> n);
++            if (longer) {
++                starts = longer;
++                n += 1u << level;
++            }
++        }
++        if (n >= across) {
++            if (bit) *bit = starts & (0u - starts);
++            return n;
++        }
++    }
++    if (bit) *bit = UINT32_C(1) << (32 - suffix);
++    return across < PC5_BATCH_PAGES ? across : PC5_BATCH_PAGES;
++}
++
++/* A growing child can raise its parents directly. A shrinking child
++ * costs a sibling scan only if it was a maximum. Equal widths stop
++ * propagation, including the common case of scattered single holes. */
++static inline void pc5_disk_update_longest(struct pc5_disk_list *list, unsigned group)
++{
++    unsigned width = pc5_disk_width(list, group, NULL);
++    unsigned i = PC5_LONGEST_LEAF + group;
++    for (;;) {
++        unsigned old = list->longest[i];
++        if (old == width) return;
++        list->longest[i] = width;
++        if (!i) return;
++        i = (i - 1) >> 4;
++        unsigned best = list->longest[i];
++        if (width <= best) {
++            if (old < best || width == best) return;
++            const unsigned char *children = list->longest + 16 * i + 1;
++            for (unsigned k = 0; k < 16; ++k)
++                if (children[k] > width) width = children[k];
++        }
++    }
++}
++
++static unsigned pc5_disk_longest(const struct pc5_disk_list *list, uint32_t *bit)
++{
++    unsigned i = 0, width = list->longest[0];
++    if (!width) return PC5_STORE_DISK / 32;
++    while (i < PC5_LONGEST_LEAF) {
++        unsigned first = 16 * i + 1;
++        for (i = first; i < first + 16; ++i)
++            if (list->longest[i] == width) break;
++        if (i == first + 16) return PC5_STORE_DISK / 32;
++    }
++    unsigned group = i - PC5_LONGEST_LEAF;
++    return pc5_disk_width(list, group, bit) == width ? group : PC5_STORE_DISK / 32;
++}
++#endif
++
+ static inline void pc5_disk_refresh(struct pc5_disk_list *list, unsigned group)
+ {
+     pc5_disk_runs(list, group);
+-    if (group && (list->free[group - 1] & (UINT32_C(1) << 31))) pc5_disk_runs(list, group - 1);
++#ifdef PC5_DEFERRED_WRITE
++    pc5_disk_update_longest(list, group);
++#endif
++    if (group && (list->free[group - 1] & (UINT32_C(1) << 31))) {
++        pc5_disk_runs(list, group - 1);
++#ifdef PC5_DEFERRED_WRITE
++        pc5_disk_update_longest(list, group - 1);
++        if (group >= 2 && list->free[group - 1] == UINT32_MAX &&
++            (list->free[group - 2] & (UINT32_C(1) << 31)))
++            pc5_disk_update_longest(list, group - 2);
++#endif
++    }
+ }
+ 
+ static inline unsigned pc5_disk_run(const struct pc5_disk_list *list, unsigned first, unsigned stop,
+@@ -308,6 +408,14 @@
+                 bit = UINT32_C(1) << (gap & 31);
+             } else if (gap == list->high && list->high < PC5_STORE_DISK) goto extend;
+         }
++#ifdef PC5_DEFERRED_WRITE
++        /* Never start another short CPU prefix at an isolated file
++         * tail while a longer reusable range exists. An outstanding
++         * prefix must still extend exactly at its next slot. */
++        if (deferred && !mask && list->longest[0] &&
++            (list->longest[0] >= PC5_BATCH_PAGES / 2 || !pc5_disk_can_extend(list)))
++            group = pc5_disk_longest(list, &bit);
++#endif
+         if (group == limit) group = pc5_disk_pick(&list->pair);
+         if (group == limit) group = pc5_disk_pick(&list->full);
+         if (group == limit && list->runs[4].root)
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -767,7 +767,7 @@
+     if (!b->active || b->failed || b->writing == UINT64_MAX) return 0;
+     unsigned next = b->base + (unsigned)__builtin_popcountll(b->writing);
+     if (next == b->reserve_first && next < b->reserve_end) return 1;
+-    return next < PC5_STORE_DISK && (next == pc5_store.disk.high ||
++    return next < PC5_STORE_DISK && ((next == pc5_store.disk.high && pc5_disk_can_extend(&pc5_store.disk)) ||
+                                     pc5_disk_is_free(&pc5_store.disk, next));
+ }
+ 
