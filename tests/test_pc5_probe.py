@@ -31,6 +31,25 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_private_notice_and_display(self):
+        r = summarize("WINESERVER wine-ps5: notice phase=open kind=memory buttons=0",
+                      "wine-ps5: notice phase=return button=11",
+                      "wine-ps5: notice phase=open kind=PrivateMarker buttons=0",
+                      "wine-ps5: notice phase=open kind=device buttons=1 PrivateMarker",
+                      "PW_WINE64 vulkan frames show failed=-2",
+                      "PW_WINE64 gdi pending seq=42 status=-2 attempts=4 delay_ms=256",
+                      "wsi/videoout: desktop stage=allocate bytes=20971520 rc=0x8002000c",
+                      "wsi/videoout: desktop stage=register set=1 buffers=2 rc=0xffffffff",
+                      "wsi/videoout: desktop stage=registered set=1 buffers=2 bytes=20971520",
+                      "PW_WINE64 gdi retry seq=42 status=0 attempts=5")
+        self.assertEqual(r["notices"], [dict(seq=1, t=1.125, phase="open", kind="memory", buttons=0),
+                                         dict(seq=2, t=2.125, phase="return", button=11)])
+        self.assertNotIn("PrivateMarker", json.dumps(r))
+        e = r["display_events"]
+        self.assertEqual([x["stage"] for x in e], ["show", "pending", "allocate", "register", "registered", "retry"])
+        self.assertEqual((e[1]["frame_seq"], e[1]["seq"], e[2]["rc"]), (42, 6, 0x8002000c))
+        self.assertEqual(len(summarize(*["PW_WINE64 vulkan frames show failed=-2"] * 30)["display_events"]), 12)
+
     def test_dmem_burst_across_reads(self):
         def sample(n, t, what):
             return f"REC seq={n} t={t} WINESERVER wine-ps5: {what}".encode()

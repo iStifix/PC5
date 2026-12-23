@@ -134,6 +134,34 @@ OBJECT_KINDS = dict(zip("QWIEMSTPDKFOZX", ("message", "message_set", "completion
                                            "other", "no_objects", "mixed")))
 OBJECTS = re.compile(rb"wine-ps5: objects tid4=([.qwiemstpdkfozx]{1,256})(?=\s|$)", re.I)
 DIALOG = re.compile(rb"wine-ps5: dialog tid=([\da-fA-F]{4,8}) width=(\d{1,5}) height=(\d{1,5}) desktop=(\d{1,5})x(\d{1,5})\b")
+NOTICE = re.compile(rb"wine-ps5: notice phase=(?:open kind=(unknown|fatal|device|memory) buttons=([0-6]|9)|"
+                    rb"return button=([0-7]|10|11))\r?$")
+DESKTOP = re.compile(rb"wsi/videoout: desktop stage=(?:(allocate|map) bytes=(\d{1,16}) rc=(0x[\da-f]{1,8}|0)|"
+                     rb"register set=(\d) buffers=(\d) rc=(0x[\da-f]{1,8}|0)|"
+                     rb"registered set=(\d) buffers=(\d) bytes=(\d{1,16})|sets count=(\d))\r?$")
+GDI = re.compile(rb"PW_WINE64 (?:vulkan frames show failed=(-[1-4])|gdi (pending|retry) seq=(\d{1,20}) "
+                 rb"status=(-[1-4]|[0-2]) attempts=(\d{1,10})(?: delay_ms=(16|32|64|128|256))?)\r?$")
+
+
+def display_event(line):
+    if match := DESKTOP.search(line):
+        if match[1]:
+            return dict(stage=match[1].decode(), bytes=int(match[2]), rc=int(match[3], 0))
+        if match[4]:
+            return dict(stage="register", set=int(match[4]), buffers=int(match[5]), rc=int(match[6], 0))
+        if match[7]:
+            return dict(stage="registered", set=int(match[7]), buffers=int(match[8]), bytes=int(match[9]))
+        return dict(stage="sets", count=int(match[10]))
+    if match := GDI.search(line):
+        if match[1]:
+            return dict(stage="show", status=int(match[1]))
+        event = dict(stage=match[2].decode(), frame_seq=int(match[3]), status=int(match[4]), attempts=int(match[5]))
+        if match[6]:
+            event["delay_ms"] = int(match[6])
+        return event
+    return None
+
+
 SPARSE_FAILURE = re.compile(rb"radv/ps5: sparse (bind|unbind) of (\d{1,20}) bytes at \S+ failed\b")
 DEVICE_LOSS = re.compile(rb"err:vkd3d-proton:[^\r\n]*, vr -4\.\r?$")
 
@@ -409,7 +437,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     exhaustion = []
     park = base.get("park")
     objects = base.get("objects")
-    dialogs = []
+    dialogs, notices, display_events = [], [], []
     sparse = []
     device_loss = base.get("device_loss")
     loss_reports = 0
@@ -522,6 +550,16 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             sample = OBJECTS.search(line)
             objects = (tick, sample[1].decode()) if sample else None
             continue
+        if b"wine-ps5: notice " in line:
+            if notice := NOTICE.search(line):
+                data = (dict(phase="open", kind=notice[1].decode(), buttons=int(notice[2])) if notice[1]
+                        else dict(phase="return", button=int(notice[3])))
+                notices.append(dict(seq=n, t=round(tick / NS, 6), **data))
+            continue
+        if b"wsi/videoout: desktop " in line or b"PW_WINE64 " in line:
+            if event := display_event(line):
+                display_events.append(dict(seq=n, t=round(tick / NS, 6), **event))
+                continue
         if dialog := DIALOG.search(line):
             dialogs.append(dict(seq=n, t=round(tick / NS, 6), tid=dialog[1].decode().lower(),
                                 width=int(dialog[2]), height=int(dialog[3]),
@@ -748,6 +786,10 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         report.update(pthread_warnings=exhaustion[-6:])
     if blocked:
         report.update(blocked=blocked[-6:])
+    if notices:
+        report.update(notices=notices[-12:])
+    if display_events:
+        report.update(display_events=display_events[-12:])
     if dialogs:
         report.update(dialogs=dialogs[-6:])
     if sparse:
