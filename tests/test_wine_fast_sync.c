@@ -1278,6 +1278,8 @@ static void test_park_samples(void)
 }
 #endif
 
+#include "test-native-sync.h"
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--bench-handoff")) {
@@ -1388,6 +1390,7 @@ int main(int argc, char **argv)
     test_handoff_fallback();
     test_local_sets();
     test_wait_set_owners();
+    test_native_sync();
     puts("Local event/semaphore queries, 64-object WaitAny/WaitAll and contended claims passed");
     puts("PS5 alert publication, TID bounds, thread alerts, event transfer, repeated sets, tagged reuse, access and semaphore bounds passed");
     return 0;

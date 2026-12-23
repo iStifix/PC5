@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 06:04:00 +0700
+Subject: [PATCH] PC5: filter native event and semaphore wakes by object generation
+
+Keep local registrations in the aligned slot. Avoid touching a separate
+stripe counter on the signaling path and broadcasting to a stripe when
+only unrelated objects have waiters. Keep all cross-stripe wake links.
+---
+diff --git a/wine/patches/1275-pc5-object-wake.patch b/wine/patches/1275-pc5-object-wake.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1275-pc5-object-wake.patch
+@@ -0,0 +1,157 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Wed, 23 Dec 2026 06:04:00 +0700
++Subject: [PATCH] PC5: filter native event and semaphore wakes by object generation
++
++Keep local registrations in the aligned slot. Avoid touching a separate
++stripe counter on the signaling path and broadcasting to a stripe when
++only unrelated objects have waiters. Keep all cross-stripe wake links.
++---
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -1252,6 +1252,7 @@
++     ULONGLONG       generation;
++     ULONGLONG       linked;  /* only stripes with active secondary waits */
++     BOOL            queryable; /* explicit right on this generation of the handle */
+++    unsigned int    local_waiters; /* registered on this slot's own stripe */
++ };
++ 
++ static struct ps5_fast_sem ps5_fast_sems[PS5_FSEM_SLOTS];
++@@ -1302,6 +1303,15 @@
++         pthread_cond_broadcast( &ps5_fast_conds[stripe] );
++ }
++ 
+++/* A stripe serves up to 64 different slots. Consult the object on its
+++ * already locked cache line before waking unrelated threads. Keep the
+++ * broadcast when there are local registrations: the shared condition
+++ * variable can also contain sleepers for other objects and wait sets. */
+++static inline void ps5_fast_notify_locked( const struct ps5_fast_sem *s )
+++{
+++    if (s->local_waiters) pthread_cond_broadcast( &ps5_fast_conds[ps5_fast_sem_stripe( s )] );
+++}
+++
++ static inline struct ps5_fast_sem *ps5_fast_sem_slot( HANDLE h )
++ {
++     ULONG_PTR v = (ULONG_PTR)h;
++@@ -1349,13 +1359,18 @@
++ }
++ 
++ /* The caller holds every participating stripe in ascending order. Each
++- * secondary links to the first waiter's stripe while the wait is parked.
++- * Multiple callers can independently register the same pair of stripes. */
+++ * member registers on the first stripe, including the first object
+++ * and every secondary sharing its stripe. A wake never changes membership
+++ * until the waiter can check the whole set again under the same locks. */
++ static void ps5_fast_link_locked( struct ps5_fast_sem *s, unsigned int stripe )
++ {
++     ULONGLONG bit = (ULONGLONG)1 << stripe;
++     unsigned int *users = &ps5_link_users[s - ps5_fast_sems][stripe];
++-    if (stripe == ps5_fast_sem_stripe( s )) return;
+++    if (stripe == ps5_fast_sem_stripe( s ))
+++    {
+++        ++s->local_waiters;
+++        return;
+++    }
++     if (s->linked & bit) ++*users;
++     else
++     {
++@@ -1367,7 +1382,13 @@
++ static void ps5_fast_unlink_locked( struct ps5_fast_sem *s, unsigned int stripe, ULONGLONG generation )
++ {
++     ULONGLONG bit = (ULONGLONG)1 << stripe;
++-    if (s->generation != generation || !(s->linked & bit)) return;
+++    if (s->generation != generation) return;
+++    if (stripe == ps5_fast_sem_stripe( s ))
+++    {
+++        --s->local_waiters;
+++        return;
+++    }
+++    if (!(s->linked & bit)) return;
++     if (!--ps5_link_users[s - ps5_fast_sems][stripe]) s->linked &= ~bit;
++ }
++ 
++@@ -1462,7 +1483,7 @@
++         for (locks = mask; locks; locks &= locks - 1)
++             pthread_mutex_lock( &ps5_fast_locks[__builtin_ctzll( locks )] );
++         if (registered)
++-            for (i = 1; i < count; ++i)
+++            for (i = 0; i < count; ++i)
++                 ps5_fast_unlink_locked( slots[i], first, generations[i] );
++         for (i = 0; i < count; ++i)
++         {
++@@ -1506,7 +1527,7 @@
++         if (wrc && wrc != EINTR) goto release;
++         if (!registered)
++             for (i = 0; i < count; ++i) generations[i] = slots[i]->generation;
++-        for (i = 1; i < count; ++i) ps5_fast_link_locked( slots[i], first );
+++        for (i = 0; i < count; ++i) ps5_fast_link_locked( slots[i], first );
++         registered = TRUE;
++         ps5_fast_change_sleepers( first, 1 );
++         for (locks = mask & ~((ULONGLONG)1 << first); locks; locks &= locks - 1)
++@@ -1591,7 +1612,7 @@
++         s->state = 0;
++         s->linked = 0;
++         ps5_publish_slot( s );
++-        ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
+++        ps5_fast_notify_locked( s );
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++     if (links) ps5_fast_sem_wake_links( links );
++@@ -1647,7 +1668,7 @@
++         s->state = 2;
++         s->linked = 0;
++         ps5_publish_slot( s );
++-        ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
+++        ps5_fast_notify_locked( s );
++     }
++     pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++     if (links) ps5_fast_sem_wake_links( links );
++@@ -1742,6 +1763,7 @@
++             s->max    = max;
++             s->queryable = !!(access & SEMAPHORE_QUERY_STATE) && !(access & MAXIMUM_ALLOWED);
++             ++s->generation;
+++            s->local_waiters = 0;
++             s->linked = 0;
++             ps5_publish_slot( s );
++             installed = TRUE;
++@@ -1894,7 +1916,7 @@
++             {
++                 ULONGLONG links = s->linked;
++                 s->count = prev + count;
++-                ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
+++                ps5_fast_notify_locked( s );
++                 pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++                 if (links) ps5_fast_sem_wake_links( links );
++             }
++@@ -1985,6 +2007,7 @@
++             s->max    = 1;
++             s->queryable = !!(access & EVENT_QUERY_STATE) && !(access & MAXIMUM_ALLOWED);
++             ++s->generation;
+++            s->local_waiters = 0;
++             s->linked = 0;
++             ps5_publish_slot( s );
++             installed = TRUE;
++@@ -2065,7 +2088,7 @@
++             {
++                 links = s->linked;
++                 s->count = 1;
++-                ps5_fast_broadcast_locked( ps5_fast_sem_stripe( s ) );
+++                ps5_fast_notify_locked( s );
++             }
++             pthread_mutex_unlock( ps5_fast_sem_lock( s ) );
++             if (links) ps5_fast_sem_wake_links( links );
++@@ -3411,10 +3434,13 @@
++             {
++                 unsigned int stripe = ps5_fast_sem_stripe( s );
++                 parked = TRUE;
+++                ++s->local_waiters;
++                 ps5_fast_change_sleepers( stripe, 1 );
++                 if (tmode == 0) PS5_TIME_WAIT( PS5_SINGLE, wrc = pthread_cond_wait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe] ) );
++                 else PS5_TIME_WAIT( PS5_SINGLE, wrc = pthread_cond_timedwait( &ps5_fast_conds[stripe], &ps5_fast_locks[stripe], &ts ) );
++                 ps5_fast_change_sleepers( stripe, -1 );
+++                /* A close and reuse starts a fresh counter before publication. */
+++                if (generation == s->generation) --s->local_waiters;
++             }
++             if (s->generation != generation || !ps5_fast_sem_matches( s, handle ))
++             {
