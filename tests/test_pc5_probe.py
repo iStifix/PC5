@@ -5,7 +5,9 @@ import argparse
 import json
 from pathlib import Path
 import runpy
+import struct
 import subprocess
+import time
 import sys
 import tempfile
 import unittest
@@ -31,6 +33,73 @@ def summarize(*messages):
 
 
 class Probe(unittest.TestCase):
+    def test_live_title_layout(self):
+        class Stream:
+            def __init__(self, reply):
+                self.data = reply
+                self.sent = []
+
+            def sendall(self, command):
+                magic, cmd, size, pid = struct.unpack("<IIII", command)
+                self.assertion = (magic, size, pid)
+                self.sent.append(cmd)
+
+            def settimeout(self, seconds):
+                assert 0 < seconds <= 5
+
+            def recv(self, size):
+                n = min(71, size)
+                block, self.data = self.data[:n], self.data[n:]
+                return block
+        ok = struct.pack("<I", 0x80000000)
+
+        def info(pid=8, title=b"PPSA11018"):
+            return ok + struct.pack("<I104x16s64x", pid, title)
+
+        def vm(start, size, prot):
+            return struct.pack("<32sQQQH", b"PrivateMarker", start, start + size, 12, prot)
+
+        def profile(data):
+            source = Stream(data)
+            result = PROBE["process_layout"](source, 8, time.monotonic() + 6)
+            self.assertEqual(source.assertion, (0xFFAABBCC, 4, 8))
+            self.assertNotIn("PrivateMarker", json.dumps(result))
+            return result, source.sent
+
+        header = info() + ok + struct.pack("<I", 4)
+        rows = vm(1024, 16384, 3) + vm(2048, 65536, 3) + vm(70000, 16384, 0) + vm(90000, 2 << 20, 5)
+        result, commands = profile(header + rows + info())
+        self.assertEqual(commands, [0xBDAA000A, 0xBDAA0004, 0xBDAA000A])
+        self.assertEqual(result["rw_le64_kib"], 2)
+        self.assertEqual(result["unordered_or_overlap"], 1)
+        self.assertEqual(sum(result["sizes_kib"].values()), result["entries"])
+        self.assertEqual(profile(info(9))[1], [0xBDAA000A])
+        self.assertEqual(profile(info(8, b"Other"))[1], [0xBDAA000A])
+        self.assertEqual(profile(header + rows + info(9))[0], {"status": "changed"})
+        self.assertEqual(profile(info() + ok + struct.pack("<I", 1048577))[0], {"status": "invalid"})
+        with self.assertRaises(EOFError):
+            profile(header + rows[:-1])
+        with self.assertRaises(TimeoutError):
+            PROBE["process_layout"](Stream(info()), 8, time.monotonic() - 1)
+
+    def test_spans_and_dialog_labels(self):
+        r = summarize("WINE wine-ps5: notice phase=attach bits=64",
+                      "WINE wine-ps5: notice phase=static kind=memory",
+                      "WINE wine-ps5: notice phase=static kind=memory PrivateMarker",
+                      "WINE wine-ps5: notice phase=attach bits=77",
+                      "wine-ps5: swap_io spans=2 span_pages=6 span_declined=1",
+                      "wine-ps5: swap_io spans=7 span_pages=43 span_declined=8",
+                      "radv/ps5: heap_relief peer=2 early=1",
+                      "wine-ps5: pressure_burst cpu_pages=2 extra_kib=512",
+                      "PC5 api_failure method=dxgi_vk_swap_chain_ResizeBuffers stage=resize hr=0x8007000e")
+        self.assertEqual(r["notices"], [dict(seq=1, t=1.125, phase="attach", bits=64),
+                                        dict(seq=2, t=2.125, phase="static", kind="memory")])
+        self.assertNotIn("PrivateMarker", json.dumps(r))
+        self.assertEqual(r["last"]["heap_relief"]["early"], 1)
+        self.assertEqual(r["last"]["pressure_burst"]["extra_kib"], 512)
+        self.assertEqual(r["deltas"]["spill_spans"]["span_pages"], 37)
+        self.assertEqual(r["memory_events"][-1]["method"], "dxgi_vk_swap_chain_ResizeBuffers")
+
     def test_private_notice_and_display(self):
         r = summarize("WINESERVER wine-ps5: notice phase=open kind=memory buttons=0",
                       "wine-ps5: notice phase=return button=11",

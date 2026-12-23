@@ -22,6 +22,8 @@ import math
 from pathlib import Path
 import re
 import runpy
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -51,6 +53,7 @@ COUNTERS = {
     "restore_streams": ("interleaved", "short_span", "second_hits", "sibling", "sibling_retry"),
     "writeback_extents": ("wide", "capped"),
     "frame_readers": ("parallel", "joined"),
+    "spill_spans": ("spans", "span_pages", "span_declined"),
     "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
     "swap_aio": ("submitted", "completed", "bytes", "fallbacks", "errors", "from_bank", "retired"),
     "heap_relief": ("peer", "exact", "split", "parts", "aborted", "lost"),
@@ -94,7 +97,7 @@ GAUGES = {
                   "upload_retired_kib", "gs_retired_kib", "arenas", "cmd_drop", "cmd_trim",
                   "shader_fit", "shader_fit_kib", "shader_grow", "cs_create_fail", "cs_grow_fail", "cs_backoff",
                   "cs_limited", "cs_reused", "cs_shrink"),
-    "heap_relief": COUNTERS["heap_relief"] + ("batch_calls", "batch_ok", "batch_parts", "batch_refused", "batch_quarantine"),
+    "heap_relief": COUNTERS["heap_relief"] + ("batch_calls", "batch_ok", "batch_parts", "batch_refused", "batch_quarantine", "early"),
     "batch_probe": ("unit", "count", "processed", "rc", "stage", "held", "enabled"),
     "batch_tail": ("bytes", "calls", "mapped", "fallback", "misplaced", "held", "ns", "blocks"),
     "fault_read": COUNTERS["fault_read"] + COUNTERS["restore_streams"] + COUNTERS["fault_banks"] + ("peak", "max_us"),
@@ -104,7 +107,7 @@ GAUGES = {
     "pager_io": ("tested", "direct_read", "direct_write", "read_ns", "native_read_ns",
                  "write_ns", "native_write_ns"),
     "refault_guard": COUNTERS["refault_guard"] + ("sample_in", "sample_out", "active", "ceiling_kib"),
-    "pressure_burst": COUNTERS["pressure_burst"] + ("cpu_pages", "gpu_kib", "low_kib", "high_kib"),
+    "pressure_burst": COUNTERS["pressure_burst"] + ("cpu_pages", "gpu_kib", "low_kib", "high_kib", "extra_kib"),
     "deferred_write": COUNTERS["deferred_write"] + COUNTERS["writeback_extents"] + ("worst_us",),
     "batch_map": ("ok", "count", "size", "scalar_ns", "batch_ns", "processed", "stage", "rc", "held_kib", "cleanup"),
     "pthread_failure": ("stage", "rc", "active"),
@@ -116,7 +119,7 @@ GAUGES = {
     "direct": ("direct_free_mib", "largest_free_mib"),
     "swap_io": ("pread_max_us", "pwrite_max_us", "batch_max_us", "batch_max_write_us", "batch_max_pages",
                 "batch_max_calls", "batch_last_us", "batch_last_write_us", "unlocked_runs",
-                "unlocked_pages", "unlocked_retired", "batch_split", "disk_high", "disk_holes"),
+                "unlocked_pages", "unlocked_retired", "batch_split", "disk_high", "disk_holes") + COUNTERS["spill_spans"],
     "cache": ("resident_kib", "worst_us"),
     "swap_aio": ("enabled", "pending", "rc", "submitted", "completed", "bytes", "fallbacks",
                  "errors", "from_bank", "retired", "max_observed_us"),
@@ -134,6 +137,8 @@ OBJECT_KINDS = dict(zip("QWIEMSTPDKFOZX", ("message", "message_set", "completion
                                            "other", "no_objects", "mixed")))
 OBJECTS = re.compile(rb"wine-ps5: objects tid4=([.qwiemstpdkfozx]{1,256})(?=\s|$)", re.I)
 DIALOG = re.compile(rb"wine-ps5: dialog tid=([\da-fA-F]{4,8}) width=(\d{1,5}) height=(\d{1,5}) desktop=(\d{1,5})x(\d{1,5})\b")
+ATTACHED = re.compile(rb"wine-ps5: notice phase=attach bits=(32|64)\r?$")
+STATIC = re.compile(rb"wine-ps5: notice phase=static kind=(unknown|fatal|device|memory)\r?$")
 NOTICE = re.compile(rb"wine-ps5: notice phase=(?:open kind=(unknown|fatal|device|memory) buttons=([0-6]|9)|"
                     rb"return button=([0-7]|10|11))\r?$")
 DESKTOP = re.compile(rb"wsi/videoout: desktop stage=(?:(allocate|map) bytes=(\d{1,16}) rc=(0x[\da-f]{1,8}|0)|"
@@ -193,6 +198,70 @@ def kernel_summary(data, pid):
                              ("pid_gpu", rb"gpu|videoout|sceagc")):
             if re.search(pattern, line, re.I):
                 result[key] += 1
+    return result
+
+
+def process_layout(sock, pid, deadline):
+    """Read only the live PC5 title's VM metadata. Discard names, offsets and addresses."""
+    def receive(length):
+        data = bytearray()
+        while len(data) < length:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            sock.settimeout(min(5.0, left))
+            block = sock.recv(length - len(data))
+            if not block:
+                raise EOFError
+            data.extend(block)
+        return data
+
+    def request(cmd):
+        sock.sendall(struct.pack("<IIII", 0xFFAABBCC, cmd, 4, pid))
+        if struct.unpack("<I", receive(4))[0] != 0x80000000:
+            raise ValueError("status")
+
+    def same_title():
+        request(0xBDAA000A)
+        owner, title = struct.unpack("<I104x16s64x", receive(188))
+        return owner == pid and title.split(b"\0", 1)[0] == b"PPSA11018"
+
+    if not 0 < pid < 2 ** 31 or not same_title():
+        return {"status": "inactive"}
+    request(0xBDAA0004)
+    entries, = struct.unpack("<I", receive(4))
+    if not 0 < entries <= 1048576:
+        return {"status": "invalid"}
+    # The debugger can include overlapping views and out-of-order entries.
+    # No sum of virtual spans is a physical residency or a free-space estimate.
+    counts = dict(none=0, le16=0, le64=0, le256=0, le1024=0, larger=0)
+    small_rw = previous_end = unordered = 0
+    for first in range(0, entries, 2048):
+        packet = receive(min(2048, entries - first) * 58)
+        for start, end, prot in struct.iter_unpack("<32xQQ8xH", packet):
+            if end <= start:
+                return {"status": "invalid"}
+            unordered += start < previous_end
+            previous_end = end
+            size = end - start
+            small_rw += (prot & 3) == 3 and size <= 65536
+            category = ("none" if not prot else "le16" if size <= 16384 else "le64" if size <= 65536
+                        else "le256" if size <= 262144 else "le1024" if size <= 1048576 else "larger")
+            counts[category] += 1
+    if not same_title():
+        return {"status": "changed"}
+    return dict(status="sample", entries=entries, sizes_kib=counts, rw_le64_kib=small_rw,
+                unordered_or_overlap=unordered)
+
+
+def read_pc5_layout(host, pid):
+    started = time.monotonic()
+    try:
+        with socket.create_connection((str(host), 744), timeout=5) as sock:
+            result = process_layout(sock, pid, started + 6)
+    except (OSError, EOFError, ValueError, struct.error):
+        return {"status": "unavailable"}
+    result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
     return result
 
 
@@ -555,6 +624,10 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 data = (dict(phase="open", kind=notice[1].decode(), buttons=int(notice[2])) if notice[1]
                         else dict(phase="return", button=int(notice[3])))
                 notices.append(dict(seq=n, t=round(tick / NS, 6), **data))
+            elif notice := ATTACHED.search(line):
+                notices.append(dict(seq=n, t=round(tick / NS, 6), phase="attach", bits=int(notice[1])))
+            elif notice := STATIC.search(line):
+                notices.append(dict(seq=n, t=round(tick / NS, 6), phase="static", kind=notice[1].decode()))
             continue
         if b"wsi/videoout: desktop " in line or b"PW_WINE64 " in line:
             if event := display_event(line):
@@ -677,6 +750,9 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             counters["frame_readers"].append((tick, data))
         if tag == "fault_read" and all(data.get(k, -1) >= 0 for k in COUNTERS["fault_banks"]):
             counters["fault_banks"].append((tick, data))
+        if tag == "swap_io" and all(data.get(k, -1) >= 0 for k in COUNTERS["spill_spans"]):
+            if data["spans"] * 2 <= data["span_pages"] <= data["spans"] * 16:
+                counters["spill_spans"].append((tick, data))
         if tag == "swap_io" and all(data.get(k, -1) >= 0 for k in COUNTERS["swap_batches"]):
             counters["swap_batches"].append((tick, data))
         if tag in COUNTERS and all(data.get(k, -1) >= 0 for k in COUNTERS[tag]):
@@ -706,7 +782,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             if stage:
                 event["stage"] = stage[1].decode("ascii")
             if tag == "api_failure":
-                api = re.search(rb"\bmethod=(d3d12_[A-Za-z0-9_]{1,96}) stage=([a-z_]{1,32})\b", line)
+                api = re.search(rb"\bmethod=((?:d3d12_|dxgi_vk_swap_chain_)[A-Za-z0-9_]{1,96}) stage=([a-z_]{1,32})\b", line)
                 if api:
                     event.update(method=api[1].decode("ascii"), stage=api[2].decode("ascii"))
             memory_events.append(event)
@@ -741,7 +817,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                                                         "stop", "peak", "goal", "cpu_zero", "cpu_restore", "exchange_pages", "joined_us",
                                                         "paired", "singles", "missed", "guard", "retained", "contended",
                                                         "waiters", "demand", "cohort", "reserved",
-                                                        "walk_first", "walk_last", "queries")
+                                                        "walk_first", "walk_last", "queries", "rebound")
                                   if k in data})
                 if tag in ("page_tail", "split refused"):
                     entry.update({k: data[k] for k in ("races", "reprobes", "shrinks", "stale",
@@ -878,6 +954,8 @@ def main(argv=None):
     parser.add_argument("--local", type=Path)
     parser.add_argument("--archive", help="Имя ZIP-отчёта PC5 в logs на консоли или в каталоге --local")
     parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--vm-layout", action="store_true",
+                        help="Снять распределение размеров отображений PC5 через ps5debug-NG. Только один текущий снимок")
     parser.add_argument("--klog", action="store_true",
                         help="Дополнительно читать 5 секунд журнала ps5debug-NG. Только сводные счётчики")
     parser.add_argument("--archive-klog", action="store_true",
@@ -886,6 +964,8 @@ def main(argv=None):
     parser.add_argument("--since-t", type=float, help="Начало по времени t, с. Включать только полные интервалы HUD")
     parser.add_argument("--until-t", type=float, help="Конец по времени t, с")
     args = parser.parse_args(argv)
+    if args.vm_layout and (args.local or args.archive or args.samples != 1 or args.since_t is not None or args.until_t is not None):
+        parser.error("--vm-layout требует один текущий снимок PC5")
     if args.klog and (args.archive or args.local):
         parser.error("--klog читает текущий поток на консоли. Для архива укажите --archive-klog")
     if args.archive_klog and not args.archive:
@@ -914,6 +994,8 @@ def main(argv=None):
             raise ValueError("Уменьшение seq внутри одного поколения")
         summary, baseline = summarize(slot, identity, records, after, baseline, since, until)
         summary["scope"] = "session" if changed else "new"
+        if args.vm_layout:
+            summary["vm_layout"] = read_pc5_layout(args.host, summary["pid"])
         if args.klog:
             summary["kernel"] = read_kernel_sample(args.host, summary["pid"])
         if kernel_archive is not None:
