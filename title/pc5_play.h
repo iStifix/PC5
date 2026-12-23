@@ -172,7 +172,9 @@ void pc5_github_forget(const char *root);
 /* 1 when the console is linked: an account's name and its token. */
 int pc5_github_linked(const char *root);
 
-/* The linked account on PC5's results server, for the check on issues opened on GitHub's site
+/* Upstream protocol retained for interoperability tests. This client only
+ * retries a pending unlink. It does not send a token to the results service.
+ * The linked account on PC5's results server, for the check on issues opened on GitHub's site
  * (.github/scripts/linked_check.py): {"console": the reports' random id, "token": the account's
  * PC5 Reports user token}, over HTTPS. The server checks the token with GitHub (it is PC5 Reports'
  * and whose it is) and keeps only the SHA-256 of that account's name in lower case, never the token

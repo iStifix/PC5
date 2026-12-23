@@ -1642,7 +1642,7 @@ msgstr "Не удаётся обновить %s"
 
 #: title/pc5_ui.c:2268 title/pc5_ui.c:3677 title/pc5_ui.c:5334
 #: title/pc5_ui.c:6130 title/pc5_ui.c:6929 title/pc5_ui.c:9331
-#: title/pc5_ui_reports.h:961 title/pc5_ui_reports.h:1103
+#: title/pc5_ui_reports.h:924 title/pc5_ui_reports.h:1066
 msgid "The game"
 msgstr "Игра"
 
@@ -2073,7 +2073,7 @@ msgid "Hidden"
 msgstr "Скрыта"
 
 #. A menu row's name (about 30 characters fit).
-#: title/pc5_ui.c:2915 title/pc5_ui_reports.h:718
+#: title/pc5_ui.c:2915 title/pc5_ui_reports.h:681
 msgid "GitHub account"
 msgstr "Аккаунт GitHub"
 
@@ -2095,7 +2095,7 @@ msgid "Link"
 msgstr "Привязать"
 
 #. A menu row's name (about 30 characters fit).
-#: title/pc5_ui.c:2929 title/pc5_ui_reports.h:1230
+#: title/pc5_ui.c:2929 title/pc5_ui_reports.h:1193
 msgid "My reports"
 msgstr "Мои отчёты"
 
@@ -3513,8 +3513,8 @@ msgstr "Игр пока нет"
 #: title/pc5_ui_enhancements_draw.h:158 title/pc5_ui_gog.h:415
 #: title/pc5_ui_gog.h:425 title/pc5_ui_gog.h:494 title/pc5_ui_gog.h:557
 #: title/pc5_ui_steam.h:624 title/pc5_ui_steam.h:634 title/pc5_ui_steam.h:739
-#: title/pc5_ui_steam.h:810 title/pc5_ui_reports.h:1111
-#: title/pc5_ui_reports.h:1133 title/pc5_ui_reports.h:1228
+#: title/pc5_ui_steam.h:810 title/pc5_ui_reports.h:1074
+#: title/pc5_ui_reports.h:1096 title/pc5_ui_reports.h:1191
 msgid "Back"
 msgstr "Назад"
 
@@ -3576,7 +3576,7 @@ msgstr "Изменить"
 #: title/pc5_ui.c:9617 title/pc5_ui.c:9698 title/pc5_ui.c:9775
 #: title/pc5_ui.c:10078 title/pc5_ui_gog.h:421 title/pc5_ui_gog.h:557
 #: title/pc5_ui_steam.h:630 title/pc5_ui_steam.h:810
-#: title/pc5_ui_reports.h:1133
+#: title/pc5_ui_reports.h:1096
 msgid "Choose"
 msgstr "Выбрать"
 
@@ -4223,7 +4223,7 @@ msgid "Report a problem"
 msgstr "Сообщить о проблеме"
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui.c:8320 title/pc5_ui_reports.h:1107
+#: title/pc5_ui.c:8320 title/pc5_ui_reports.h:1070
 msgid "Reporting a problem needs a GitHub account"
 msgstr "Для отчёта нужен аккаунт GitHub"
 
@@ -5222,7 +5222,7 @@ msgstr ""
 "работает ли игра, можно только при запуске."
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
-#: title/pc5_ui.c:9034 title/pc5_ui.c:9367 title/pc5_ui_reports.h:740
+#: title/pc5_ui.c:9034 title/pc5_ui.c:9367 title/pc5_ui_reports.h:703
 msgid "Done"
 msgstr "Готово"
 
@@ -5243,7 +5243,7 @@ msgstr "Обновить с USB: %s"
 
 #: title/pc5_ui.c:9048 title/pc5_ui.c:9960 title/pc5_ui.c:10032
 #: title/pc5_ui.c:10136 title/pc5_ui.c:10171 title/pc5_ui.c:10212
-#: title/pc5_ui.c:10278 title/pc5_ui_reports.h:1375
+#: title/pc5_ui.c:10278 title/pc5_ui_reports.h:1338
 msgid "the game"
 msgstr "игра"
 
@@ -5507,8 +5507,8 @@ msgstr "Ожидание файла"
 #: title/pc5_ui.c:10201 title/pc5_ui.c:10218 title/pc5_ui_gog.h:464
 #: title/pc5_ui_gog.h:551 title/pc5_ui_steam.h:674 title/pc5_ui_steam.h:689
 #: title/pc5_ui_steam.h:693 title/pc5_ui_steam.h:804 title/pc5_ui_unpack.h:405
-#: title/pc5_ui_reports.h:713 title/pc5_ui_reports.h:740
-#: title/pc5_ui_reports.h:1123 title/pc5_ui_reports.h:1129
+#: title/pc5_ui_reports.h:676 title/pc5_ui_reports.h:703
+#: title/pc5_ui_reports.h:1086 title/pc5_ui_reports.h:1092
 msgid "Cancel"
 msgstr "Отмена"
 
@@ -6417,7 +6417,7 @@ msgstr ""
 "не изменятся."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui.c:10177 title/pc5_ui_reports.h:1379
+#: title/pc5_ui.c:10177 title/pc5_ui_reports.h:1342
 msgid "Not now"
 msgstr "Не сейчас"
 
@@ -7530,13 +7530,13 @@ msgstr ""
 msgid "Unpack"
 msgstr "Распаковать"
 
-#: title/pc5_ui_reports.h:710
+#: title/pc5_ui_reports.h:673
 #, c-format
 msgid "Unlink @%s from PC5?"
 msgstr "Отвязать @%s от PC5?"
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:711
+#: title/pc5_ui_reports.h:674
 msgid ""
 "You can't report a problem, and updates about your reports stop, until you "
 "link an account again. Reports you already made stay on GitHub."
@@ -7544,11 +7544,11 @@ msgstr ""
 "Чтобы сообщать о проблемах и получать ответы, понадобится снова привязать "
 "аккаунт. Прежние обращения останутся на GitHub."
 
-#: title/pc5_ui_reports.h:713
+#: title/pc5_ui_reports.h:676
 msgid "Unlink"
 msgstr "Отвязать"
 
-#: title/pc5_ui_reports.h:723
+#: title/pc5_ui_reports.h:686
 msgid ""
 "Scan the code with your phone, or open github.com/login/device on a PC, "
 "sign in and enter:"
@@ -7556,7 +7556,7 @@ msgstr ""
 "Отсканируйте QR-код телефоном или откройте github.com/login/device на "
 "компьютере, войдите в аккаунт и введите этот код"
 
-#: title/pc5_ui_reports.h:726
+#: title/pc5_ui_reports.h:689
 msgid ""
 "The account's key stays on this console. PC5's server is told it's linked, "
 "never its name. Keep this window open until it says linked."
@@ -7564,21 +7564,21 @@ msgstr ""
 "Ключ аккаунта хранится на консоли. Сервер PC5 узнает о привязке без имени "
 "аккаунта. Дождитесь подтверждения в этом окне."
 
-#: title/pc5_ui_reports.h:729
+#: title/pc5_ui_reports.h:692
 msgid "Asking GitHub..."
 msgstr "Запрос к GitHub…"
 
-#: title/pc5_ui_reports.h:730
+#: title/pc5_ui_reports.h:693
 msgid "Unlinked. Reporting a problem needs a linked account again."
 msgstr "Аккаунт отвязан. Чтобы сообщить о проблеме, привяжите аккаунт снова."
 
-#: title/pc5_ui_reports.h:731
+#: title/pc5_ui_reports.h:694
 msgid "That didn't work: check the console's network and try again."
 msgstr ""
 "Не удалось выполнить запрос. Проверьте подключение консоли к сети и "
 "повторите попытку."
 
-#: title/pc5_ui_reports.h:733
+#: title/pc5_ui_reports.h:696
 #, c-format
 msgid ""
 "Linked as @%s. You can report a problem after playing a game, and you get "
@@ -7587,11 +7587,11 @@ msgstr ""
 "Аккаунт @%s привязан. После игры можно сообщить о проблеме. Обновления по "
 "вашим отчётам появятся в PC5."
 
-#: title/pc5_ui_reports.h:902
+#: title/pc5_ui_reports.h:865
 msgid "Play it first"
 msgstr "Сначала запустите игру"
 
-#: title/pc5_ui_reports.h:903
+#: title/pc5_ui_reports.h:866
 msgid ""
 "Report sends the log of the game you just played. Play it until the "
 "problem happens, then come back to PC5 and report it."
@@ -7599,12 +7599,12 @@ msgstr ""
 "В отчёт попадёт журнал последнего запуска. Дождитесь, пока проблема "
 "повторится, вернитесь в PC5 и отправьте отчёт."
 
-#: title/pc5_ui_reports.h:915
+#: title/pc5_ui_reports.h:878
 #, c-format
 msgid "%s has anti-cheat"
 msgstr "В %s используется античит"
 
-#: title/pc5_ui_reports.h:916
+#: title/pc5_ui_reports.h:879
 msgid ""
 "Its anti-cheat doesn't run under Wine, on the console or on Linux, so no "
 "copy of it can run in PC5. Nothing was sent."
@@ -7612,12 +7612,12 @@ msgstr ""
 "Античит этой игры не работает под Wine ни на консоли, ни в Linux. В PC5 не "
 "запустится ни одна версия игры. Отчёт не отправлен."
 
-#: title/pc5_ui_reports.h:921
+#: title/pc5_ui_reports.h:884
 #, c-format
 msgid "PC5 can't run %s without its store's app"
 msgstr "Для запуска %s нужно приложение магазина"
 
-#: title/pc5_ui_reports.h:922
+#: title/pc5_ui_reports.h:885
 msgid ""
 "This copy needs its store's app running beside it, which can't run on the "
 "console. A copy from a store that doesn't need its app may run. Nothing "
@@ -7627,12 +7627,12 @@ msgstr ""
 "консоли. Версия из магазина без такого требования может запуститься. Отчёт "
 "не отправлен."
 
-#: title/pc5_ui_reports.h:927
+#: title/pc5_ui_reports.h:890
 #, c-format
 msgid "%s was reported today"
 msgstr "Сегодня вы уже отправили отчёт об игре %s"
 
-#: title/pc5_ui_reports.h:928
+#: title/pc5_ui_reports.h:891
 msgid ""
 "One report a game a day: you'll hear about it in My reports. Try again "
 "tomorrow if it's something else."
@@ -7640,12 +7640,12 @@ msgstr ""
 "Об одной игре можно сообщить один раз в сутки. Следите за ответом в "
 "разделе «Мои отчёты». Если возникла другая проблема, сообщите о ней завтра."
 
-#: title/pc5_ui_reports.h:966
+#: title/pc5_ui_reports.h:929
 #, c-format
 msgid "%s is fixed in a newer PC5"
 msgstr "В новой версии PC5 проблема с %s исправлена"
 
-#: title/pc5_ui_reports.h:968
+#: title/pc5_ui_reports.h:931
 #, c-format
 msgid ""
 "The same copy plays on PC5 %s. Update PC5 in Settings › System, then play "
@@ -7654,7 +7654,7 @@ msgstr ""
 "Такая же версия игры работает в PC5 %s. Обновите PC5 в разделе «Настройки "
 "› Система» и запустите игру снова. Отчёт не отправлен."
 
-#: title/pc5_ui_reports.h:971
+#: title/pc5_ui_reports.h:934
 #, c-format
 msgid ""
 "A fix for it is in PC5 %s. Update PC5 in Settings › System, then play it "
@@ -7663,17 +7663,17 @@ msgstr ""
 "Исправление вошло в PC5 %s. Обновите PC5 в разделе «Настройки › Система» и "
 "запустите игру снова. Отчёт не отправлен."
 
-#: title/pc5_ui_reports.h:1002
+#: title/pc5_ui_reports.h:965
 #, c-format
 msgid "Added to issue #%d"
 msgstr "Добавлено к обращению №%d"
 
-#: title/pc5_ui_reports.h:1002
+#: title/pc5_ui_reports.h:965
 #, c-format
 msgid "Reported as issue #%d"
 msgstr "Зарегистрировано обращение №%d"
 
-#: title/pc5_ui_reports.h:1003
+#: title/pc5_ui_reports.h:966
 #, c-format
 msgid ""
 "It's at github.com/%s/issues/%d. PC5 tells you here when someone answers "
@@ -7682,11 +7682,11 @@ msgstr ""
 "Откройте github.com/%s/issues/%d. PC5 сообщит здесь об ответе или "
 "исправлении. Все отчёты доступны в разделе «Настройки › Сеть › Мои отчёты»."
 
-#: title/pc5_ui_reports.h:1008
+#: title/pc5_ui_reports.h:971
 msgid "Kept until the console is online"
 msgstr "Сохранено до подключения к сети"
 
-#: title/pc5_ui_reports.h:1009
+#: title/pc5_ui_reports.h:972
 msgid ""
 "GitHub couldn't be reached. PC5 sends it the next time it can, after you "
 "play a game."
@@ -7694,11 +7694,11 @@ msgstr ""
 "Не удалось связаться с GitHub. После следующего запуска игры PC5 отправит "
 "отчёт, как только появится связь."
 
-#: title/pc5_ui_reports.h:1013
+#: title/pc5_ui_reports.h:976
 msgid "Link your GitHub account again"
 msgstr "Привяжите аккаунт GitHub заново"
 
-#: title/pc5_ui_reports.h:1014
+#: title/pc5_ui_reports.h:977
 msgid ""
 "GitHub didn't take the account's key any more. Link it again in Settings › "
 "Network › GitHub account, then report it."
@@ -7706,68 +7706,68 @@ msgstr ""
 "GitHub больше не принимает ключ аккаунта. Откройте «Настройки › Сеть › "
 "Аккаунт GitHub», повторите привязку и отправьте отчёт."
 
-#: title/pc5_ui_reports.h:1018
+#: title/pc5_ui_reports.h:981
 msgid "GitHub didn't take the report"
 msgstr "GitHub не принял отчёт"
 
-#: title/pc5_ui_reports.h:1018
+#: title/pc5_ui_reports.h:981
 msgid "Try again later."
 msgstr "Попробуйте позже."
 
-#: title/pc5_ui_reports.h:1025
+#: title/pc5_ui_reports.h:988
 msgid "It crashes or closes"
 msgstr "Игра вылетает или закрывается"
 
-#: title/pc5_ui_reports.h:1025
+#: title/pc5_ui_reports.h:988
 msgid "Sound"
 msgstr "Звук"
 
-#: title/pc5_ui_reports.h:1025
+#: title/pc5_ui_reports.h:988
 msgid "Picture"
 msgstr "Изображение"
 
-#: title/pc5_ui_reports.h:1026
+#: title/pc5_ui_reports.h:989
 msgid "Controls"
 msgstr "Управление"
 
-#: title/pc5_ui_reports.h:1026
+#: title/pc5_ui_reports.h:989
 msgid "It runs too slowly"
 msgstr "Игра тормозит"
 
-#: title/pc5_ui_reports.h:1026
+#: title/pc5_ui_reports.h:989
 msgid "Something else"
 msgstr "Другое"
 
-#: title/pc5_ui_reports.h:1028
+#: title/pc5_ui_reports.h:991
 msgid "It stops, closes, or the console ends it"
 msgstr "Игра зависает, закрывается сама или её завершает консоль"
 
-#: title/pc5_ui_reports.h:1028
+#: title/pc5_ui_reports.h:991
 msgid "No sound, crackling, or sound that cuts out"
 msgstr "Нет звука, слышен треск или звук прерывается"
 
-#: title/pc5_ui_reports.h:1029
+#: title/pc5_ui_reports.h:992
 msgid "Black screen, wrong colours, flicker, or missing pictures"
 msgstr "Чёрный экран, неверные цвета, мерцание или пропадающее изображение"
 
-#: title/pc5_ui_reports.h:1029
+#: title/pc5_ui_reports.h:992
 msgid "Buttons that don't work or do the wrong thing"
 msgstr "Кнопки не работают или выполняют другие действия"
 
-#: title/pc5_ui_reports.h:1030
+#: title/pc5_ui_reports.h:993
 msgid "Low frame rate, stutter, or long loading"
 msgstr "Низкая частота кадров, рывки или долгая загрузка"
 
-#: title/pc5_ui_reports.h:1030
+#: title/pc5_ui_reports.h:993
 msgid "Anything else that goes wrong"
 msgstr "Другая проблема"
 
 #. The title of the console's on-screen keyboard.
-#: title/pc5_ui_reports.h:1074
+#: title/pc5_ui_reports.h:1037
 msgid "What happened? (500 letters at most)"
 msgstr "Что произошло? До 500 символов"
 
-#: title/pc5_ui_reports.h:1108
+#: title/pc5_ui_reports.h:1071
 msgid ""
 "Link yours in Settings › Network › GitHub account: the report is opened as "
 "you, and you get updates about it right here in PC5. Without one, PC5 "
@@ -7778,33 +7778,33 @@ msgstr ""
 "имени. Ответы можно читать в PC5. Без аккаунта PC5 по-прежнему отправляет "
 "анонимные данные для списка совместимости, но сообщить о проблеме нельзя."
 
-#: title/pc5_ui_reports.h:1111
+#: title/pc5_ui_reports.h:1074
 msgid "Link now"
 msgstr "Привязать сейчас"
 
-#: title/pc5_ui_reports.h:1114
+#: title/pc5_ui_reports.h:1077
 msgid "Checking"
 msgstr "Проверка"
 
-#: title/pc5_ui_reports.h:1114
+#: title/pc5_ui_reports.h:1077
 msgid "Whether it's known, fixed, or plays elsewhere"
 msgstr ""
 "Известна ли проблема, есть ли исправление и работает ли игра у других"
 
-#: title/pc5_ui_reports.h:1117
+#: title/pc5_ui_reports.h:1080
 msgid "Sending to GitHub"
 msgstr "Отправка на GitHub"
 
-#: title/pc5_ui_reports.h:1117
+#: title/pc5_ui_reports.h:1080
 msgid "As your account"
 msgstr "От имени вашего аккаунта"
 
-#: title/pc5_ui_reports.h:1120
+#: title/pc5_ui_reports.h:1083
 #, c-format
 msgid "%s has an open issue"
 msgstr "По игре %s есть открытое обращение"
 
-#: title/pc5_ui_reports.h:1121
+#: title/pc5_ui_reports.h:1084
 #, c-format
 msgid ""
 "Issue #%d is about it already. Your log and what you say are added to it, "
@@ -7814,16 +7814,16 @@ msgstr ""
 "комментарий. Вы также будете получать обновления."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1123
+#: title/pc5_ui_reports.h:1086
 msgid "Add mine"
 msgstr "Добавить мой отчёт"
 
-#: title/pc5_ui_reports.h:1126
+#: title/pc5_ui_reports.h:1089
 #, c-format
 msgid "%s plays on other consoles"
 msgstr "На других консолях %s работает"
 
-#: title/pc5_ui_reports.h:1127
+#: title/pc5_ui_reports.h:1090
 #, c-format
 msgid ""
 "The same copy played on %d other consoles with PC5. Check the game's "
@@ -7835,53 +7835,53 @@ msgstr ""
 "можно отправить."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1129
+#: title/pc5_ui_reports.h:1092
 msgid "Report anyway"
 msgstr "Всё равно сообщить"
 
-#: title/pc5_ui_reports.h:1134
+#: title/pc5_ui_reports.h:1097
 #, c-format
 msgid "What goes wrong in %s?"
 msgstr "Какая проблема возникла в %s?"
 
 #. · separates parts of a line; keep it.
-#: title/pc5_ui_reports.h:1158
+#: title/pc5_ui_reports.h:1121
 #, c-format
 msgid "#%d · %s · %s%s"
 msgstr "№%d · %s · %s%s"
 
-#: title/pc5_ui_reports.h:1158
+#: title/pc5_ui_reports.h:1121
 msgid "opened by you"
 msgstr "создано вами"
 
-#: title/pc5_ui_reports.h:1158
+#: title/pc5_ui_reports.h:1121
 msgid "joined"
 msgstr "вы присоединились"
 
 #. Keep the space at the start or end: the text is joined to another.
 #. · separates parts of a line; keep it.
-#: title/pc5_ui_reports.h:1159
+#: title/pc5_ui_reports.h:1122
 msgid " · new"
 msgstr " · новое"
 
-#: title/pc5_ui_reports.h:1200
+#: title/pc5_ui_reports.h:1163
 msgid "Said it works now"
 msgstr "Вы сообщили, что всё работает"
 
-#: title/pc5_ui_reports.h:1200
+#: title/pc5_ui_reports.h:1163
 msgid "Said it still fails"
 msgstr "Вы сообщили, что проблема осталась"
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
-#: title/pc5_ui_reports.h:1228
+#: title/pc5_ui_reports.h:1191
 msgid "Answer"
 msgstr "Ответить"
 
-#: title/pc5_ui_reports.h:1230
+#: title/pc5_ui_reports.h:1193
 msgid "No reports yet"
 msgstr "Отчётов пока нет"
 
-#: title/pc5_ui_reports.h:1231
+#: title/pc5_ui_reports.h:1194
 msgid ""
 "The problems you report, and those PC5 opens or joins for you, show here "
 "with what happened to them."
@@ -7889,28 +7889,28 @@ msgstr ""
 "Здесь появятся ваши отчёты, обращения, которые PC5 создал или к которым "
 "присоединился от вашего имени, и ответы на них."
 
-#: title/pc5_ui_reports.h:1236
+#: title/pc5_ui_reports.h:1199
 #, c-format
 msgid "How is it now? (#%d)"
 msgstr "Проблема осталась? (№%d)"
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1237
+#: title/pc5_ui_reports.h:1200
 msgid "Play it again first. Your answer goes on the issue as you."
 msgstr ""
 "Сначала снова запустите игру. Ответ будет добавлен к обращению от вашего "
 "имени."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1237
+#: title/pc5_ui_reports.h:1200
 msgid "Still fails"
 msgstr "Проблема осталась"
 
-#: title/pc5_ui_reports.h:1238
+#: title/pc5_ui_reports.h:1201
 msgid "Works now"
 msgstr "Теперь работает"
 
-#: title/pc5_ui_reports.h:1299
+#: title/pc5_ui_reports.h:1262
 msgid ""
 "Reporting a problem now needs a GitHub account. Link yours in Settings › "
 "Network › GitHub account. You'll get updates about your reports right here "
@@ -7919,12 +7919,12 @@ msgstr ""
 "Теперь для отчёта нужен аккаунт GitHub. Привяжите его в разделе «Настройки "
 "› Сеть › Аккаунт GitHub». Ответы на отчёты появятся прямо в PC5."
 
-#: title/pc5_ui_reports.h:1374
+#: title/pc5_ui_reports.h:1337
 #, c-format
 msgid "Run %s once more with detailed logging?"
 msgstr "Снова запустить %s с подробной записью журнала?"
 
-#: title/pc5_ui_reports.h:1376
+#: title/pc5_ui_reports.h:1339
 #, c-format
 msgid ""
 "Its issue (#%d) needs a fuller log to find the cause. Play it until it "
@@ -7938,7 +7938,7 @@ msgstr ""
 "сейчас», подробный журнал будет записан при следующем запуске."
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1379
+#: title/pc5_ui_reports.h:1342
 msgid "Run now"
 msgstr "Запустить сейчас"
 

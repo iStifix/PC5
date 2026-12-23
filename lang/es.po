@@ -1660,7 +1660,7 @@ msgstr "No se puede actualizar %s"
 
 #: title/pc5_ui.c:2268 title/pc5_ui.c:3677 title/pc5_ui.c:5334
 #: title/pc5_ui.c:6130 title/pc5_ui.c:6929 title/pc5_ui.c:9331
-#: title/pc5_ui_reports.h:961 title/pc5_ui_reports.h:1103
+#: title/pc5_ui_reports.h:924 title/pc5_ui_reports.h:1066
 msgid "The game"
 msgstr "El juego"
 
@@ -2097,7 +2097,7 @@ msgid "Hidden"
 msgstr ""
 
 #. A menu row's name (about 30 characters fit).
-#: title/pc5_ui.c:2915 title/pc5_ui_reports.h:718
+#: title/pc5_ui.c:2915 title/pc5_ui_reports.h:681
 msgid "GitHub account"
 msgstr ""
 
@@ -2116,7 +2116,7 @@ msgid "Link"
 msgstr ""
 
 #. A menu row's name (about 30 characters fit).
-#: title/pc5_ui.c:2929 title/pc5_ui_reports.h:1230
+#: title/pc5_ui.c:2929 title/pc5_ui_reports.h:1193
 msgid "My reports"
 msgstr ""
 
@@ -3536,8 +3536,8 @@ msgstr "Aún no hay juegos"
 #: title/pc5_ui_enhancements_draw.h:158 title/pc5_ui_gog.h:415
 #: title/pc5_ui_gog.h:425 title/pc5_ui_gog.h:494 title/pc5_ui_gog.h:557
 #: title/pc5_ui_steam.h:624 title/pc5_ui_steam.h:634 title/pc5_ui_steam.h:739
-#: title/pc5_ui_steam.h:810 title/pc5_ui_reports.h:1111
-#: title/pc5_ui_reports.h:1133 title/pc5_ui_reports.h:1228
+#: title/pc5_ui_steam.h:810 title/pc5_ui_reports.h:1074
+#: title/pc5_ui_reports.h:1096 title/pc5_ui_reports.h:1191
 msgid "Back"
 msgstr "Atrás"
 
@@ -3599,7 +3599,7 @@ msgstr "Cambiar"
 #: title/pc5_ui.c:9617 title/pc5_ui.c:9698 title/pc5_ui.c:9775
 #: title/pc5_ui.c:10078 title/pc5_ui_gog.h:421 title/pc5_ui_gog.h:557
 #: title/pc5_ui_steam.h:630 title/pc5_ui_steam.h:810
-#: title/pc5_ui_reports.h:1133
+#: title/pc5_ui_reports.h:1096
 msgid "Choose"
 msgstr "Elegir"
 
@@ -4281,7 +4281,7 @@ msgid "Report a problem"
 msgstr "Informar de un problema"
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui.c:8320 title/pc5_ui_reports.h:1107
+#: title/pc5_ui.c:8320 title/pc5_ui_reports.h:1070
 msgid "Reporting a problem needs a GitHub account"
 msgstr ""
 
@@ -5254,7 +5254,7 @@ msgstr ""
 "probándolo."
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
-#: title/pc5_ui.c:9034 title/pc5_ui.c:9367 title/pc5_ui_reports.h:740
+#: title/pc5_ui.c:9034 title/pc5_ui.c:9367 title/pc5_ui_reports.h:703
 msgid "Done"
 msgstr "Listo"
 
@@ -5275,7 +5275,7 @@ msgstr "Actualizar %s desde USB"
 
 #: title/pc5_ui.c:9048 title/pc5_ui.c:9960 title/pc5_ui.c:10032
 #: title/pc5_ui.c:10136 title/pc5_ui.c:10171 title/pc5_ui.c:10212
-#: title/pc5_ui.c:10278 title/pc5_ui_reports.h:1375
+#: title/pc5_ui.c:10278 title/pc5_ui_reports.h:1338
 msgid "the game"
 msgstr "el juego"
 
@@ -5536,8 +5536,8 @@ msgstr "Esperando un archivo"
 #: title/pc5_ui.c:10201 title/pc5_ui.c:10218 title/pc5_ui_gog.h:464
 #: title/pc5_ui_gog.h:551 title/pc5_ui_steam.h:674 title/pc5_ui_steam.h:689
 #: title/pc5_ui_steam.h:693 title/pc5_ui_steam.h:804 title/pc5_ui_unpack.h:405
-#: title/pc5_ui_reports.h:713 title/pc5_ui_reports.h:740
-#: title/pc5_ui_reports.h:1123 title/pc5_ui_reports.h:1129
+#: title/pc5_ui_reports.h:676 title/pc5_ui_reports.h:703
+#: title/pc5_ui_reports.h:1086 title/pc5_ui_reports.h:1092
 msgid "Cancel"
 msgstr "Cancelar"
 
@@ -6453,7 +6453,7 @@ msgid ""
 msgstr ""
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui.c:10177 title/pc5_ui_reports.h:1379
+#: title/pc5_ui.c:10177 title/pc5_ui_reports.h:1342
 msgid "Not now"
 msgstr ""
 
@@ -7540,216 +7540,216 @@ msgstr ""
 msgid "Unpack"
 msgstr ""
 
-#: title/pc5_ui_reports.h:710
+#: title/pc5_ui_reports.h:673
 #, c-format
 msgid "Unlink @%s from PC5?"
 msgstr ""
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:711
+#: title/pc5_ui_reports.h:674
 msgid ""
 "You can't report a problem, and updates about your reports stop, until you "
 "link an account again. Reports you already made stay on GitHub."
 msgstr ""
 
-#: title/pc5_ui_reports.h:713
+#: title/pc5_ui_reports.h:676
 msgid "Unlink"
 msgstr ""
 
-#: title/pc5_ui_reports.h:723
+#: title/pc5_ui_reports.h:686
 msgid ""
 "Scan the code with your phone, or open github.com/login/device on a PC, "
 "sign in and enter:"
 msgstr ""
 
-#: title/pc5_ui_reports.h:726
+#: title/pc5_ui_reports.h:689
 msgid ""
 "The account's key stays on this console. PC5's server is told it's linked, "
 "never its name. Keep this window open until it says linked."
 msgstr ""
 
-#: title/pc5_ui_reports.h:729
+#: title/pc5_ui_reports.h:692
 #, fuzzy
 msgid "Asking GitHub..."
 msgstr "Consultando GitHub"
 
-#: title/pc5_ui_reports.h:730
+#: title/pc5_ui_reports.h:693
 msgid "Unlinked. Reporting a problem needs a linked account again."
 msgstr ""
 
-#: title/pc5_ui_reports.h:731
+#: title/pc5_ui_reports.h:694
 msgid "That didn't work: check the console's network and try again."
 msgstr ""
 
-#: title/pc5_ui_reports.h:733
+#: title/pc5_ui_reports.h:696
 #, c-format
 msgid ""
 "Linked as @%s. You can report a problem after playing a game, and you get "
 "updates about your reports right here in PC5."
 msgstr ""
 
-#: title/pc5_ui_reports.h:902
+#: title/pc5_ui_reports.h:865
 msgid "Play it first"
 msgstr ""
 
-#: title/pc5_ui_reports.h:903
+#: title/pc5_ui_reports.h:866
 msgid ""
 "Report sends the log of the game you just played. Play it until the "
 "problem happens, then come back to PC5 and report it."
 msgstr ""
 
-#: title/pc5_ui_reports.h:915
+#: title/pc5_ui_reports.h:878
 #, c-format
 msgid "%s has anti-cheat"
 msgstr ""
 
-#: title/pc5_ui_reports.h:916
+#: title/pc5_ui_reports.h:879
 msgid ""
 "Its anti-cheat doesn't run under Wine, on the console or on Linux, so no "
 "copy of it can run in PC5. Nothing was sent."
 msgstr ""
 
-#: title/pc5_ui_reports.h:921
+#: title/pc5_ui_reports.h:884
 #, c-format
 msgid "PC5 can't run %s without its store's app"
 msgstr ""
 
-#: title/pc5_ui_reports.h:922
+#: title/pc5_ui_reports.h:885
 msgid ""
 "This copy needs its store's app running beside it, which can't run on the "
 "console. A copy from a store that doesn't need its app may run. Nothing "
 "was sent."
 msgstr ""
 
-#: title/pc5_ui_reports.h:927
+#: title/pc5_ui_reports.h:890
 #, c-format
 msgid "%s was reported today"
 msgstr ""
 
-#: title/pc5_ui_reports.h:928
+#: title/pc5_ui_reports.h:891
 msgid ""
 "One report a game a day: you'll hear about it in My reports. Try again "
 "tomorrow if it's something else."
 msgstr ""
 
-#: title/pc5_ui_reports.h:966
+#: title/pc5_ui_reports.h:929
 #, c-format
 msgid "%s is fixed in a newer PC5"
 msgstr ""
 
-#: title/pc5_ui_reports.h:968
+#: title/pc5_ui_reports.h:931
 #, c-format
 msgid ""
 "The same copy plays on PC5 %s. Update PC5 in Settings › System, then play "
 "it again. Nothing was sent."
 msgstr ""
 
-#: title/pc5_ui_reports.h:971
+#: title/pc5_ui_reports.h:934
 #, c-format
 msgid ""
 "A fix for it is in PC5 %s. Update PC5 in Settings › System, then play it "
 "again. Nothing was sent."
 msgstr ""
 
-#: title/pc5_ui_reports.h:1002
+#: title/pc5_ui_reports.h:965
 #, c-format
 msgid "Added to issue #%d"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1002
+#: title/pc5_ui_reports.h:965
 #, c-format
 msgid "Reported as issue #%d"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1003
+#: title/pc5_ui_reports.h:966
 #, c-format
 msgid ""
 "It's at github.com/%s/issues/%d. PC5 tells you here when someone answers "
 "or it's fixed; Settings › Network › My reports has them all."
 msgstr ""
 
-#: title/pc5_ui_reports.h:1008
+#: title/pc5_ui_reports.h:971
 msgid "Kept until the console is online"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1009
+#: title/pc5_ui_reports.h:972
 msgid ""
 "GitHub couldn't be reached. PC5 sends it the next time it can, after you "
 "play a game."
 msgstr ""
 
-#: title/pc5_ui_reports.h:1013
+#: title/pc5_ui_reports.h:976
 msgid "Link your GitHub account again"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1014
+#: title/pc5_ui_reports.h:977
 msgid ""
 "GitHub didn't take the account's key any more. Link it again in Settings › "
 "Network › GitHub account, then report it."
 msgstr ""
 
-#: title/pc5_ui_reports.h:1018
+#: title/pc5_ui_reports.h:981
 msgid "GitHub didn't take the report"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1018
+#: title/pc5_ui_reports.h:981
 msgid "Try again later."
 msgstr ""
 
-#: title/pc5_ui_reports.h:1025
+#: title/pc5_ui_reports.h:988
 msgid "It crashes or closes"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1025
+#: title/pc5_ui_reports.h:988
 msgid "Sound"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1025
+#: title/pc5_ui_reports.h:988
 msgid "Picture"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1026
+#: title/pc5_ui_reports.h:989
 msgid "Controls"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1026
+#: title/pc5_ui_reports.h:989
 msgid "It runs too slowly"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1026
+#: title/pc5_ui_reports.h:989
 msgid "Something else"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1028
+#: title/pc5_ui_reports.h:991
 msgid "It stops, closes, or the console ends it"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1028
+#: title/pc5_ui_reports.h:991
 msgid "No sound, crackling, or sound that cuts out"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1029
+#: title/pc5_ui_reports.h:992
 msgid "Black screen, wrong colours, flicker, or missing pictures"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1029
+#: title/pc5_ui_reports.h:992
 msgid "Buttons that don't work or do the wrong thing"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1030
+#: title/pc5_ui_reports.h:993
 msgid "Low frame rate, stutter, or long loading"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1030
+#: title/pc5_ui_reports.h:993
 msgid "Anything else that goes wrong"
 msgstr ""
 
 #. The title of the console's on-screen keyboard.
-#: title/pc5_ui_reports.h:1074
+#: title/pc5_ui_reports.h:1037
 msgid "What happened? (500 letters at most)"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1108
+#: title/pc5_ui_reports.h:1071
 msgid ""
 "Link yours in Settings › Network › GitHub account: the report is opened as "
 "you, and you get updates about it right here in PC5. Without one, PC5 "
@@ -7757,32 +7757,32 @@ msgid ""
 "report a problem."
 msgstr ""
 
-#: title/pc5_ui_reports.h:1111
+#: title/pc5_ui_reports.h:1074
 msgid "Link now"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1114
+#: title/pc5_ui_reports.h:1077
 msgid "Checking"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1114
+#: title/pc5_ui_reports.h:1077
 msgid "Whether it's known, fixed, or plays elsewhere"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1117
+#: title/pc5_ui_reports.h:1080
 msgid "Sending to GitHub"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1117
+#: title/pc5_ui_reports.h:1080
 msgid "As your account"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1120
+#: title/pc5_ui_reports.h:1083
 #, c-format
 msgid "%s has an open issue"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1121
+#: title/pc5_ui_reports.h:1084
 #, c-format
 msgid ""
 "Issue #%d is about it already. Your log and what you say are added to it, "
@@ -7790,16 +7790,16 @@ msgid ""
 msgstr ""
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1123
+#: title/pc5_ui_reports.h:1086
 msgid "Add mine"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1126
+#: title/pc5_ui_reports.h:1089
 #, c-format
 msgid "%s plays on other consoles"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1127
+#: title/pc5_ui_reports.h:1090
 #, c-format
 msgid ""
 "The same copy played on %d other consoles with PC5. Check the game's "
@@ -7808,90 +7808,90 @@ msgid ""
 msgstr ""
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1129
+#: title/pc5_ui_reports.h:1092
 msgid "Report anyway"
 msgstr "Informar igualmente"
 
-#: title/pc5_ui_reports.h:1134
+#: title/pc5_ui_reports.h:1097
 #, c-format
 msgid "What goes wrong in %s?"
 msgstr ""
 
 #. · separates parts of a line; keep it.
-#: title/pc5_ui_reports.h:1158
+#: title/pc5_ui_reports.h:1121
 #, c-format, fuzzy
 msgid "#%d · %s · %s%s"
 msgstr "%d bits · %s · %s%s"
 
-#: title/pc5_ui_reports.h:1158
+#: title/pc5_ui_reports.h:1121
 msgid "opened by you"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1158
+#: title/pc5_ui_reports.h:1121
 msgid "joined"
 msgstr ""
 
 #. Keep the space at the start or end: the text is joined to another.
 #. · separates parts of a line; keep it.
-#: title/pc5_ui_reports.h:1159
+#: title/pc5_ui_reports.h:1122
 msgid " · new"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1200
+#: title/pc5_ui_reports.h:1163
 msgid "Said it works now"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1200
+#: title/pc5_ui_reports.h:1163
 msgid "Said it still fails"
 msgstr ""
 
 #. A button hint along the bottom of the screen, beside a button's picture: keep it short (one or two words).
-#: title/pc5_ui_reports.h:1228
+#: title/pc5_ui_reports.h:1191
 msgid "Answer"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1230
+#: title/pc5_ui_reports.h:1193
 msgid "No reports yet"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1231
+#: title/pc5_ui_reports.h:1194
 msgid ""
 "The problems you report, and those PC5 opens or joins for you, show here "
 "with what happened to them."
 msgstr ""
 
-#: title/pc5_ui_reports.h:1236
+#: title/pc5_ui_reports.h:1199
 #, c-format
 msgid "How is it now? (#%d)"
 msgstr ""
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1237
+#: title/pc5_ui_reports.h:1200
 msgid "Play it again first. Your answer goes on the issue as you."
 msgstr ""
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1237
+#: title/pc5_ui_reports.h:1200
 msgid "Still fails"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1238
+#: title/pc5_ui_reports.h:1201
 msgid "Works now"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1299
+#: title/pc5_ui_reports.h:1262
 msgid ""
 "Reporting a problem now needs a GitHub account. Link yours in Settings › "
 "Network › GitHub account. You'll get updates about your reports right here "
 "in PC5."
 msgstr ""
 
-#: title/pc5_ui_reports.h:1374
+#: title/pc5_ui_reports.h:1337
 #, c-format
 msgid "Run %s once more with detailed logging?"
 msgstr ""
 
-#: title/pc5_ui_reports.h:1376
+#: title/pc5_ui_reports.h:1339
 #, c-format
 msgid ""
 "Its issue (#%d) needs a fuller log to find the cause. Play it until it "
@@ -7901,7 +7901,7 @@ msgid ""
 msgstr ""
 
 #. In a question window: the title, its text, or a button's label (keep buttons short).
-#: title/pc5_ui_reports.h:1379
+#: title/pc5_ui_reports.h:1342
 msgid "Run now"
 msgstr ""
 
