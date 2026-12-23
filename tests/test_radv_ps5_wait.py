@@ -25,6 +25,7 @@ def main():
     queue = (directory / "radv_ps5_winsys.c").read_text()
     sync = (directory / "radv_ps5_sync.c").read_text()
     cs = (directory / "radv_ps5_cs.c").read_text()
+    platform = (directory / "radv_ps5_platform.c").read_text()
     submit = cs[cs.index("static VkResult\nradv_ps5_cs_submit("):]
     assert submit.index("radv_ps5_queue_claim(") < submit.index("radv_ps5_stamp_prepare(") < submit.index("radv_ps5_stamp_start_words(")
     init = section(queue, "      memset(queue->stamps.cpu,", "   } else {")
@@ -51,6 +52,7 @@ def main():
         out = Path(work)
         (out / "record.inc").write_text(section(header, "#define RADV_PS5_MAX_IN_FLIGHT", "/* The GPU queue,"))
         (out / "stamp_init.inc").write_text(init)
+        (out / "sleep.inc").write_text(section(platform, "void\nradv_ps5_sleep_us(", "\n}") + "\n}\n")
         (out / "queue.inc").write_text("\n".join(code))
         binary = out / "wait"
         flags = shlex.split(os.getenv("CFLAGS", "-O2"))

@@ -612,6 +612,7 @@ radv_cache_revision() {
                 e26ca258c81a40463458838fdd61bab98dfe3a2a4cd7339d93a4a988599a201f) ;; # 0120, host command allocation
                 1ae3100d341d800f5feddf4e5a835a8848065ededf2f9aa0688fb0afe4ae3fd9) ;; # 0121, physical window budget
                 11f4ec3b66be90487a736b7af65dea80609b24a6adc0decb4fd3e60a4848fb60) ;; # 0122, native window placement
+                d84823243db31bab24a45a49411b17d299903eaa097cd094786df354e54f3f75) ;; # 0123, CPU sleep for short polls
                 *) continue ;;
             esac
         fi

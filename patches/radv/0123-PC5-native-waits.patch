@@ -1,0 +1,29 @@
+Subject: [PATCH] radv/ps5: issue short queue poll sleeps through libkernel
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -164,6 +164,21 @@
+ void
+ radv_ps5_sleep_us(unsigned microseconds)
+ {
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_SLEEP)
++   /* Short queue polls only. A wake, including an interruption, must
++    * resample completion and the absolute deadline before another nap.
++    * On a hard failure let the NEXT poll take the POSIX path. Never
++    * issue a second full sleep with a stale remaining time. */
++   extern int sceKernelUsleep(uint32_t);
++   static unsigned unavailable;
++   if (microseconds && microseconds <= 1000 &&
++       !__atomic_load_n(&unavailable, __ATOMIC_RELAXED)) {
++      const int rc = sceKernelUsleep(microseconds);
++      if (rc && (uint32_t)rc != (UINT32_C(0x80020000) | EINTR))
++         __atomic_store_n(&unavailable, 1, __ATOMIC_RELAXED);
++      return;
++   }
++#endif
+    const struct timespec delay = {
+       .tv_sec = microseconds / 1000000u,
+       .tv_nsec = (long)(microseconds % 1000000u) * 1000l,

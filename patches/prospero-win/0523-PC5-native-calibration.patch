@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 02:42:00 +0700
+Subject: [PATCH] PC5: validate native TSC frequency without a startup busy loop
+
+Keep fast_clock opt-in. Compare both raw hardware and libkernel
+timestamps to the two existing monotonic windows. Cross-check process
+counter frequency separately for diagnostics. Fail closed on interrupted
+sleeps and stalled, reversed, out-of-range or inconsistent clocks.
+---
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -517,9 +517,76 @@
+     return (uint64_t)value.tv_sec * 1000000000u + (uint64_t)value.tv_nsec;
+ }
+ 
+-/* [runtime] fast_clock: the readers pw_tsc_measure takes. */
+-static uint64_t calibration_clock(void *context) { (void)context; return now_ns(); }
+-static uint64_t calibration_tsc(void *context) { (void)context; return __builtin_ia32_rdtsc(); }
++/* PC5_NATIVE_CALIBRATION_BEGIN */
++extern int sceKernelUsleep(uint32_t);
++extern uint64_t sceKernelGetTscFrequency(void);
++extern uint64_t sceKernelReadTsc(void);
++extern uint64_t sceKernelGetProcessTimeCounter(void);
++extern uint64_t sceKernelGetProcessTimeCounterFrequency(void);
++
++struct pc5_calibration {
++    uint64_t tsc_hz, process_hz;
++    unsigned process_ok;
++    int sleep_rc;
++};
++
++/* Compare rates, never absolute epochs. Widen both sides before
++ * multiplication. No division or assumption about the process epoch. */
++static int calibration_rate(uint64_t first, uint64_t last, uint64_t ns, uint64_t hz)
++{
++    if (!first || last <= first || !ns || !hz || hz > PW_TSC_MAX_HZ) return 0;
++    const unsigned __int128 expected = (unsigned __int128)hz * ns;
++    const unsigned __int128 actual = (unsigned __int128)(last - first) * UINT64_C(1000000000);
++    const unsigned __int128 diff = actual > expected ? actual - expected : expected - actual;
++    return diff * 1000000u <= expected * PW_TSC_AGREE_PPM;
++}
++
++/* Opt-in only. Keep the two independent raw-TSC measurements used
++ * by Wine's PE reader. Sleep once per window instead of polling the
++ * clock. A stuck clock, an interrupted sleep or an implausible bracket
++ * can neither spin nor publish an unverified frequency to the guest. */
++static PwTscStatus calibration_measure(struct pc5_calibration *sample, uint64_t *hz)
++{
++    PwTscPoint points[4];
++    uint64_t native[4], process[4], measured;
++    *hz = 0;
++    *sample = (struct pc5_calibration){0};
++    sample->tsc_hz = sceKernelGetTscFrequency();
++    if (sample->tsc_hz < PW_TSC_MIN_HZ || sample->tsc_hz > PW_TSC_MAX_HZ) return PW_TSC_RANGE;
++    sample->process_hz = sceKernelGetProcessTimeCounterFrequency();
++    unsigned process_ok = 1;
++    for (unsigned i = 0; i < 4; ++i) {
++        if (i & 1u) {
++            sample->sleep_rc = sceKernelUsleep((PW_TSC_WINDOW_NS + PW_TSC_MAX_BRACKET_NS) / 1000u);
++            if (sample->sleep_rc) return PW_TSC_SHORT;
++        }
++        PwTscPoint *p = points + i;
++        p->before_ns = now_ns();
++        native[i] = sceKernelReadTsc();
++        p->tsc = __builtin_ia32_rdtsc();
++        process[i] = sceKernelGetProcessTimeCounter();
++        p->after_ns = now_ns();
++        if (!p->before_ns || p->after_ns < p->before_ns ||
++            (i && (p->before_ns < points[i-1].after_ns || p->tsc < points[i-1].tsc ||
++                   native[i] < native[i-1]))) return PW_TSC_BACKWARD;
++        if (p->after_ns - p->before_ns > PW_TSC_MAX_BRACKET_NS) return PW_TSC_BRACKET;
++        if (!(i & 1u)) continue;
++        const PwTscPoint *q = p - 1;
++        uint64_t ns = p->before_ns + (p->after_ns - p->before_ns) / 2 -
++                      (q->before_ns + (q->after_ns - q->before_ns) / 2);
++        if (ns < PW_TSC_WINDOW_NS) return PW_TSC_SHORT;
++        if (!calibration_rate(q->tsc, p->tsc, ns, sample->tsc_hz) ||
++            !calibration_rate(native[i-1], native[i], ns, sample->tsc_hz)) return PW_TSC_DISAGREE;
++        /* A separate diagnostic only. QPC consumes raw TSC, never
++         * process counter values or their frequency. */
++        process_ok &= calibration_rate(process[i-1], process[i], ns, sample->process_hz);
++    }
++    sample->process_ok = process_ok;
++    PwTscStatus status = pw_tsc_calibrate(points, &measured);
++    if (status == PW_TSC_OK) *hz = sample->tsc_hz;
++    return status;
++}
++/* PC5_NATIVE_CALIBRATION_END */
+ 
+ /* ---- Wine stderr -> ps5log, one line per text line -------------------- */
+ 
+@@ -2285,16 +2352,19 @@
+         if (game->runtime.fast_clock) {
+             static char tsc_hz_text[24];
+             uint64_t hz = 0;
+-            PwTscStatus clock_status = pw_tsc_measure(calibration_clock, calibration_tsc, NULL, &hz);
++            struct pc5_calibration sample;
++            PwTscStatus clock_status = calibration_measure(&sample, &hz);
+ 
+             if (clock_status == PW_TSC_OK) {
+                 snprintf(tsc_hz_text, sizeof(tsc_hz_text), "%llu", (unsigned long long)hz);
+                 extra[config.extra_env_count++] = (PwWineStartEnv){ "PW_QPC_TSC_VALIDATED", "1" };
+                 extra[config.extra_env_count++] = (PwWineStartEnv){ "PW_QPC_TSC_HZ", tsc_hz_text };
+             }
+-            PS5LOG_LOG("PW_WINE64 fast_clock=%s tsc_hz=%llu calibration=%s",
++            PS5LOG_LOG("PW_WINE64 fast_clock=%s tsc_hz=%llu calibration=%s native_hz=%llu "
++                       "counter_hz=%llu counter_ok=%u sleep_rc=%d",
+                        clock_status == PW_TSC_OK ? "on" : "off", (unsigned long long)hz,
+-                       pw_tsc_status_name(clock_status));
++                       pw_tsc_status_name(clock_status), (unsigned long long)sample.tsc_hz,
++                       (unsigned long long)sample.process_hz, sample.process_ok, sample.sleep_rc);
+         }
+         /* [runtime] cpu: a 32-bit game runs on the native WoW64 CPU unless it
+          * asks for the translator. The native CPU always brings the Vulkan

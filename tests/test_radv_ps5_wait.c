@@ -3,6 +3,7 @@
  * The extracted driver code decides which sequence has really completed. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -147,9 +148,14 @@ static void test_native_clock(void)
     assert(native_calls == 4 && fallback_calls == 1);
     now = 0;
 }
-static void radv_ps5_sleep_us(unsigned us)
+static unsigned native_sleeps, posix_sleeps;
+static uint64_t posix_us;
+static int sleep_rc;
+int sceKernelUsleep(uint32_t us)
 {
     assert(us && us <= 1000);
+    ++native_sleeps;
+    if (sleep_rc) return sleep_rc;
     if (!naps++) first_nap = us;
     if (us > longest_nap) longest_nap = us;
     now += us * UINT64_C(1000);
@@ -159,6 +165,39 @@ static void radv_ps5_sleep_us(unsigned us)
         polls_at_completion = polls;
         p_atomic_set(&q.completed_seq, q.submitted_seq);
     }
+    return 0;
+}
+static int mock_posix_sleep(const struct timespec *delay, struct timespec *rest)
+{
+    assert(!rest && delay->tv_sec >= 0 && delay->tv_nsec >= 0 && delay->tv_nsec < 1000000000);
+    posix_us = (uint64_t)delay->tv_sec * 1000000u + delay->tv_nsec / 1000u;
+    ++posix_sleeps;
+    return 0;
+}
+#define PC5_TEST_NATIVE_SLEEP 1
+#define nanosleep mock_posix_sleep
+#include "sleep.inc"
+#undef nanosleep
+#undef PC5_TEST_NATIVE_SLEEP
+
+static void test_native_sleep_errors(void)
+{
+    const unsigned calls = native_sleeps;
+    assert(calls && !posix_sleeps);
+    radv_ps5_sleep_us(0);
+    assert(posix_sleeps == 1 && posix_us == 0);
+    radv_ps5_sleep_us(1234567);
+    assert(native_sleeps == calls && posix_sleeps == 2 && posix_us == 1234567);
+    sleep_rc = (int)(UINT32_C(0x80020000) | EINTR);
+    radv_ps5_sleep_us(1000);
+    assert(native_sleeps == calls + 1 && posix_sleeps == 2);
+    sleep_rc = -9;
+    radv_ps5_sleep_us(1);
+    assert(native_sleeps == calls + 2 && posix_sleeps == 2);
+    sleep_rc = 0;
+    radv_ps5_sleep_us(64);
+    assert(native_sleeps == calls + 2 && posix_sleeps == 3 && posix_us == 64);
+    puts("Native short waits, interrupt, hard error and no duplicate sleep passed");
 }
 static int u_cnd_monotonic_timedwait(int *cond, int *lock, const struct timespec *until)
 {
@@ -709,5 +748,6 @@ int main(void)
         assert(wait_for(1, 0, UINT64_MAX) == VK_ERROR_DEVICE_LOST && now == lost_at);
         assert(radv_ps5_sync_wait_many(NULL, 1, waits, VK_SYNC_WAIT_PENDING, UINT64_MAX) == VK_ERROR_DEVICE_LOST);
     }
+    test_native_sleep_errors();
     puts("RADV PS5 wait model passed marker races, rollover, deadlines, mixed waits, loss and retirement");
 }
