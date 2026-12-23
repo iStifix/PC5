@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 01:15:00 +0700
+Subject: [PATCH] PC5: compact raw spill spans before publishing a write bank
+
+Hold the existing worst-case reservations through classification. Move
+only raw suffix pages into gaps left by zero or packed pages. Publish
+one contiguous mask so a mixed batch remains eligible for asynchronous
+writeback. Do not copy dense spans or move an earlier bank prefix.
+---
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -719,6 +719,43 @@
+     pc5_disk_put(&pc5_store.disk, id);
+ }
+ 
++/* Complete the metadata-only or packed representation of one BUSY
++ * record. A span retains every disk reservation until its raw layout
++ * is known. Isolated captures immediately return their original slot. */
++static inline int pc5_store_inline_capture(struct pc5_page_record *r, const unsigned char *captured, int group)
++{
++    if (pc5_store_is_zero(captured)) {
++        /* Empty length and no chain identify a metadata-only page.
++         * CRC32C of 16 KiB of zeros, verified again on readback. */
++        if (!group) pc5_disk_unclaim(r->first);
++        r->first = 0;
++        r->crc = UINT32_C(0x94640b85);
++        r->length = 0;
++        return 1;
++    }
++    size_t cap = (PC5_STORE_CELLS - pc5_store.ram.used) * PC5_STORE_CELL;
++    if (cap > PC5_CODEC_BYTES - PC5_STORE_CELL) cap = PC5_CODEC_BYTES - PC5_STORE_CELL;
++    size_t len = cap ? pc5_pack_page(captured, pc5_store.encoded, cap) : 0;
++    if (len) {
++        /* cap guaranteed space for the complete chain before the
++         * first cell was acquired. No fragmentation or compaction. */
++        if (!group) pc5_disk_unclaim(r->first);
++        uint32_t *link = &r->first;
++        for (size_t pos = 0; pos < len; pos += PC5_STORE_CELL) {
++            uint32_t id = pc5_store_take(&pc5_store.ram, pc5_store.ram_next, PC5_STORE_CELLS);
++            size_t bytes = len - pos < PC5_STORE_CELL ? len - pos : PC5_STORE_CELL;
++            pc5_store_copy(pc5_store.cells[id - 1], pc5_store.encoded + pos, bytes);
++            *link = id;
++            link = &pc5_store.ram_next[id - 1];
++        }
++        *link = 0;
++        r->crc = pc5_store_tag(pc5_store.encoded);
++        r->length = (uint32_t)len;
++        return 1;
++    }
++    return 0;
++}
++
+ /* A BUSY capture may be in an unpublished staging slot. A HELD record
+  * always owns the permanent capture buffer, including on a failed retry. */
+ static void pc5_store_finish(uintptr_t addr, const unsigned char *captured)
+@@ -727,34 +764,7 @@
+     struct pc5_page_record *r = pc5_record(pc5_store.pending);
+     if (r->addr != addr) return;
+     if (r->length == PC5_STORE_BUSY) {
+-        if (pc5_store_is_zero(captured)) {
+-            /* Empty length and no chain identify a metadata-only page.
+-             * CRC32C of 16 KiB of zeros, verified again on readback. */
+-            pc5_disk_unclaim(r->first);
+-            r->first = 0;
+-            r->crc = UINT32_C(0x94640b85);
+-            r->length = 0;
+-            pc5_store.pending = 0;
+-            return;
+-        }
+-        size_t cap = (PC5_STORE_CELLS - pc5_store.ram.used) * PC5_STORE_CELL;
+-        if (cap > PC5_CODEC_BYTES - PC5_STORE_CELL) cap = PC5_CODEC_BYTES - PC5_STORE_CELL;
+-        size_t len = cap ? pc5_pack_page(captured, pc5_store.encoded, cap) : 0;
+-        if (len) {
+-            /* cap guaranteed space for the complete chain before the
+-             * first cell was acquired. No fragmentation or compaction. */
+-            pc5_disk_unclaim(r->first);
+-            uint32_t *link = &r->first;
+-            for (size_t pos = 0; pos < len; pos += PC5_STORE_CELL) {
+-                uint32_t id = pc5_store_take(&pc5_store.ram, pc5_store.ram_next, PC5_STORE_CELLS);
+-                size_t bytes = len - pos < PC5_STORE_CELL ? len - pos : PC5_STORE_CELL;
+-                pc5_store_copy(pc5_store.cells[id - 1], pc5_store.encoded + pos, bytes);
+-                *link = id;
+-                link = &pc5_store.ram_next[id - 1];
+-            }
+-            *link = 0;
+-            r->crc = pc5_store_tag(pc5_store.encoded);
+-            r->length = (uint32_t)len;
++        if (pc5_store_inline_capture(r, captured, 0)) {
+             pc5_store.pending = 0;
+             return;
+         }
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -789,17 +789,39 @@
+     pc5_batch.mask = mask;
+     if (__wine_ps5_spill_span(addr, pc5_batch.pages[offset], pages)) goto cancel;
+ 
+-    /* The original mapping is gone. All record IDs and positions are
+-     * exclusive. A zero/packed page returns only its own slot. A raw
+-     * page is already at its final offset, so publication cannot fail
+-     * or call the file system. Keep per-page checksums and lifetimes. */
++    /* The mapping is gone. Every slot and staging byte still belongs
++     * to this transaction. Invalidate both read windows and outstanding
++     * range reads even for slots which will be given back. A raw page
++     * can move only into a slot whose payload is already safe in RAM. */
++    const unsigned start = pc5_batch.base + offset;
++    unsigned raw = 0;
+     for (unsigned i = 0; i < pages; ++i) {
+         struct pc5_page_record *r = pc5_record(ids[i]);
+-        pc5_invalidate_read(r->first - 1);
+-        pc5_store.pending = ids[i];
+-        pc5_store_finish(r->addr, pc5_batch.pages[offset + i]);
+-        if (!r->length) ++pc5_live_zeros;
+-    }
++        const unsigned char *data = pc5_batch.pages[offset + i];
++        pc5_invalidate_read(start + i);
++        if (pc5_store_inline_capture(r, data, 1)) {
++            if (!r->length) ++pc5_live_zeros;
++        } else {
++            r->crc = pc5_page_checksum(data);
++            r->length = PC5_CODEC_BYTES;
++            raw |= 1u << i;
++        }
++    }
++    /* The old prefix stays in place. Fill only holes below the new
++     * boundary with raw pages from its suffix, in source order. The
++     * two sets are disjoint and have the same cardinality. Up to eight
++     * moves per 16 pages, zero for a dense prefix or an all-RAM span. */
++    const unsigned count = __builtin_popcount(raw);
++    const unsigned prefix = (1u << count) - 1;
++    unsigned holes = prefix & ~raw;
++    for (unsigned tail = raw & ~prefix; tail; tail &= tail - 1) {
++        unsigned from = __builtin_ctz(tail), to = __builtin_ctz(holes);
++        memcpy(pc5_batch.pages[offset + to], pc5_batch.pages[offset + from], PC5_CODEC_BYTES);
++        pc5_record(ids[from])->first = start + to + 1;
++        holes &= holes - 1;
++    }
++    pc5_batch.mask = mask | ((uint64_t)prefix << offset);
++    for (unsigned i = pages; i > count; --i) pc5_disk_put(&pc5_store.disk, start + i);
+     PRIVATE_TICK(pc5_span_count);
+     __atomic_store_n(&pc5_span_pages, __atomic_load_n(&pc5_span_pages, __ATOMIC_RELAXED) + pages, __ATOMIC_RELAXED);
+     __atomic_store_n(&private_saves, __atomic_load_n(&private_saves, __ATOMIC_RELAXED) + pages, __ATOMIC_RELAXED);

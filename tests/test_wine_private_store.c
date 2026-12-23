@@ -178,7 +178,8 @@ static void *track_copy(void *dst, const void *src, size_t bytes);
 _Static_assert((int)PC5_STORE_DISK == DISK_SLOTS, "32 GiB logical swap limit");
 
 static unsigned staged, duplicate_copies;
-static unsigned span_transactions;
+static unsigned span_transactions, span_moves;
+static uint64_t expected_from, expected_to;
 int __wine_ps5_spill_span(void *addr, void *contents, unsigned pages)
 {
     assert(pages >= 2 && pages <= 16 && !pc5_store.pending && pc5_batch.active && !pc5_batch.writing);
@@ -200,7 +201,19 @@ int __wine_ps5_spill_span(void *addr, void *contents, unsigned pages)
 }
 static void *track_copy(void *dst, const void *src, size_t bytes)
 {
-    if ((uintptr_t)dst - (uintptr_t)pc5_batch.pages < sizeof(pc5_batch.pages)) ++duplicate_copies;
+    uintptr_t target = (uintptr_t)dst - (uintptr_t)pc5_batch.pages;
+    if (target < sizeof(pc5_batch.pages)) {
+        uintptr_t origin = (uintptr_t)src - (uintptr_t)pc5_batch.pages;
+        if (origin < sizeof(pc5_batch.pages) && expected_from && expected_to) {
+            assert(bytes == LEN && origin > target && !(origin % LEN) && !(target % LEN));
+            uint64_t from = UINT64_C(1) << (origin / LEN), to = UINT64_C(1) << (target / LEN);
+            assert((from & expected_from) && (to & expected_to));
+            assert(!((from | to) & pc5_batch.mask));
+            expected_from ^= from;
+            expected_to ^= to;
+            ++span_moves;
+        } else ++duplicate_copies;
+    }
     return memcpy(dst, src, bytes);
 }
 static void check_destination(void *contents)
@@ -443,9 +456,14 @@ static void grouped_staging(void)
     fresh_batch();
     memset(source[11], 0, LEN);
     memset(source[13], 0x32, LEN);
+    expected_from = 3u << 14;
+    expected_to = (1u << 3) | (1u << 5);
     assert(!__wine_ps5_save_span((void *)address[8], 16));
     assert(!pc5_store.pending && pc5_live_zeros && pc5_store.ram.used);
+    assert(!expected_from && !expected_to && span_moves == 2);
+    assert(pc5_batch.mask == 0x3fff && pc5_store.disk.used == 14);
     assert(!__wine_ps5_batch_end());
+    assert(write_calls == 1 && last_write == 14 * LEN);
     for (unsigned i = 0; i < 16; ++i) load_rw(8 + (i * 7 % 16));
     for (unsigned i = 8; i < 24; ++i)
         for (unsigned j = 0; j < LEN; ++j) source[i][j] = (unsigned char)(j * 29 + i);
@@ -460,6 +478,70 @@ static void grouped_staging(void)
     assert(!pc5_batch.mask && !pc5_store.pending);
     puts("Grouped staging: 2..16 pages, rollback at every slot, full, packed, zero and short writes passed");
 }
+/* Verify one dense suffix at arbitrary bank positions, including bit
+ * 63. Each donor is copied once and the staged prefix never moves. */
+static void compact_staging(void)
+{
+    static const unsigned raw_masks[] = {0, 0xffff, 0x00ff, 0xff00, 0xaaaa, 0x8119, 0x8001, 0x900f};
+    unsigned before = span_moves, groups = 0, calls = 0;
+    for (unsigned trial = 0; trial < 2; ++trial)
+    for (unsigned m = 0; m < sizeof(raw_masks) / sizeof(raw_masks[0]); ++m) {
+        unsigned raw = raw_masks[m], live = __builtin_popcount(raw), prefix = (1u << live) - 1;
+        unsigned offset = trial ? 48 : 0;
+        fresh_batch();
+        for (unsigned i = 0; i < offset; ++i) save_rw(8 + i);
+        for (unsigned i = 0; i < 16; ++i)
+            if (!(raw & (1u << i))) memset(source[64 + i], i & 2 ? 0x4c : 0, LEN);
+        expected_from = (uint64_t)(raw & ~prefix) << offset;
+        expected_to = (uint64_t)(prefix & ~raw) << offset;
+        unsigned moves = span_moves;
+        assert(!__wine_ps5_save_span((void *)address[64], 16));
+        assert(span_moves - moves == (unsigned)__builtin_popcount(raw & ~prefix));
+        assert(!expected_from && !expected_to && !pc5_store.pending && !write_calls);
+        assert(pc5_store.disk.used == offset + live);
+        uint64_t dense = ((UINT64_C(1) << offset) - 1) | ((uint64_t)prefix << offset);
+        assert(pc5_batch.mask == dense);
+        for (unsigned i = 0; i < offset; ++i)
+            assert(!memcmp(pc5_batch.pages[i], source[8 + i], LEN));
+        unsigned seen = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            const struct pc5_page_record *r = pc5_record(*pc5_store_find(address[64 + i]));
+            if (raw & (1u << i)) {
+                unsigned pos = r->first - 1 - pc5_batch.base - offset;
+                assert(pos < live && !(seen & (1u << pos)));
+                assert(i >= live || pos == i);
+                assert(r->length == LEN && !memcmp(pc5_batch.pages[offset + pos], source[64 + i], LEN));
+                seen |= 1u << pos;
+            } else if (i & 2) assert(r->first && r->length && r->length < LEN);
+            else assert(!r->first && !r->length);
+            assert(pc5_disk_is_free(&pc5_store.disk, pc5_batch.base + offset + i) == (i >= live));
+        }
+        assert(seen == prefix);
+        /* A second capture can immediately reuse the returned suffix. */
+        if (live < 16) {
+            save_rw(90);
+            dense |= UINT64_C(1) << (offset + live);
+            assert(pc5_batch.mask == dense && pc5_store.disk.used == offset + live + 1);
+        }
+        short_write = trial;
+        assert(!!__wine_ps5_batch_end() == !!short_write);
+        short_write = 0;
+        assert(write_calls == 1 && last_write == (size_t)__builtin_popcountll(dense) * LEN);
+        assert(pc5_batch.mask == (trial ? dense : 0));
+        if (live < 16) load_rw(90);
+        for (unsigned i = 0; i < 16; ++i) load_rw(64 + (i * 11 % 16));
+        for (unsigned i = offset; i; --i) load_rw(7 + i);
+        assert(!pc5_batch.mask && !pc5_batch.failed && !pc5_live_zeros && !pc5_store.ram.used);
+        empty();
+        for (unsigned i = 64; i < 80; ++i)
+            for (unsigned j = 0; j < LEN; ++j) source[i][j] = (unsigned char)(j * 29 + i);
+        ++groups;
+        calls += write_calls;
+    }
+    printf("Mixed spans: %u layouts, %u donor moves, %u writes including short transfers\n",
+           groups, span_moves - before, calls);
+}
+
 static void direct_staging(void)
 {
     fresh_batch();
@@ -1358,8 +1440,9 @@ int main(void)
     assert(private_write_time.ns == ns + 200 && private_write_time.max_ns >= 200 && !(private_io_seq & 1));
     batch_cost();
     grouped_staging();
+    compact_staging();
     assert(staged > 256 && !duplicate_copies);
-    printf("Private staging: %u direct captures, no secondary page copy\n", staged);
+    printf("Private staging: %u direct captures, no redundant page copy\n", staged);
     assert(!rmdir(directory));
     puts("Wine private store: real unlinked I/O, CRC, short reads/writes, range retry and reuse passed");
     return 0;
