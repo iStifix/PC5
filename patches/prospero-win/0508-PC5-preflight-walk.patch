@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 22:54:00 +0700
+Subject: [PATCH] PC5: continue a fragmented GPU preflight under the same VM owner
+
+Use the remaining disjoint spans after the 512th query only when
+the requested bytes still do not fit the observed lower bound. Keep
+a fresh recount for invalid prefixes and for every native refusal.
+Never carry a stack of ranges, a count or a result across VM handoffs.
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -91,6 +91,7 @@
+ struct pc5_pool_walk {
+     unsigned truncated, queries;
+     uint64_t started, budget;
++    size_t preflight; /* original request, excluding the optional margin */
+ };
+ 
+ /* Count only disjoint, page-aligned intervals. The pager already knows
+@@ -111,8 +112,17 @@
+         if (now.high - now.low >= (int64_t)alignment) {
+             int rc = 0;
+             if (questions >= limit) {
+-                if (walk) walk->truncated |= PC5_POOL_QUERY_LIMIT;
+-                break;
++                /* Only a positive, clean, short prefix can keep walking.
++                 * The pending stack partitions exactly the unvisited VA-
++                 * independent physical spans. A fit needs no second pass
++                 * for speculative headroom. Neither pulse nor recovery
++                 * can enter this branch with a preflight request. */
++                if (walk && limit == 512 && free_bytes < walk->preflight && !walk->truncated)
++                    limit = 8192;
++                else {
++                    if (walk) walk->truncated |= PC5_POOL_QUERY_LIMIT;
++                    break;
++                }
+             }
+             if (walk && walk->budget && questions && !(questions & 63)) {
+                 uint64_t stamp = native_split_clock();
+@@ -1642,6 +1652,7 @@
+         return 0;
+     }
+     *capacity = pool;
++    if (walk && walk->preflight >= pool) return 0;
+     if (extent) {
+         *extent = largest;
+         /* Foreground samples include a recovery margin. The retry
+@@ -1650,7 +1661,7 @@
+     }
+     if (largest >= threshold) return largest;
+     unsigned questions = recount ? 8192 : 512;
+-    if (walk && threshold > (64u << 20)) {
++    if (recount && walk && walk->budget && threshold > (64u << 20)) {
+         /* A successful range splits the tree into at most two children.
+          * N disjoint extents therefore need at most 2*N+1 calls, including
+          * empty subranges. Stop at the PS5 split allocator's 32768 blocks.
+@@ -1666,6 +1677,41 @@
+ size_t __wine_ps5_pool_available(size_t threshold, size_t *capacity, size_t *extent)
+ {
+     return pc5_pool_sample(threshold, capacity, extent, 0, NULL);
++}
++
++/* Called only by the GPU preflight under virtual_mutex. A malformed
++ * reply, transient error or lost stack entry in the cheap pass prevents
++ * continuation. In that case retain the independent recount, with the
++ * same total bound of 512 + 8192 calls. Never sum separate snapshots.
++ * Errors after extension already belong to the wide walk and, as in a
++ * normal recount, only its confirmed, disjoint extents count. An actual
++ * allocation refusal always starts its own independent recovery walk. */
++size_t __wine_ps5_pool_preflight(size_t bytes, size_t *capacity, size_t *extent,
++                                 unsigned *flags, unsigned *queries);
++size_t __wine_ps5_pool_preflight(size_t bytes, size_t *capacity, size_t *extent,
++                                 unsigned *flags, unsigned *queries)
++{
++    struct pc5_pool_walk walk = {.preflight = bytes};
++    int saved = errno;
++    size_t available = pc5_pool_sample(bytes, capacity, extent, 0, &walk);
++    if ((walk.truncated & PC5_POOL_INCOMPLETE) && walk.queries <= 512 &&
++        available < bytes && *extent && bytes < *capacity) {
++        size_t pool, largest;
++        struct pc5_pool_walk fresh = {0};
++        size_t needed = bytes > *capacity - *capacity / 192 ? *capacity : bytes + *capacity / 192;
++        /* Keep this retry at 8192 even for a threshold above 64 MiB. */
++        size_t actual = pc5_pool_sample(needed, &pool, &largest, 1, &fresh);
++        walk.queries += fresh.queries;
++        walk.truncated |= fresh.truncated;
++        if (pool == *capacity && actual > available) {
++            available = actual;
++            *extent = largest;
++        }
++    }
++    *flags = walk.truncated;
++    *queries = walk.queries;
++    errno = saved;
++    return available;
+ }
+ 
+ /* A 32 MiB request may need 2048 isolated pages and an equal number
+diff --git a/wine/patches/1279-pc5-preflight-walk.patch b/wine/patches/1279-pc5-preflight-walk.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1279-pc5-preflight-walk.patch
+@@ -0,0 +1,81 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Wed, 23 Dec 2026 22:54:00 +0700
++Subject: [PATCH] PC5: continue a fragmented GPU preflight under the same VM owner
++
++Use the remaining disjoint spans after the 512th query only when
++the requested bytes still do not fit the observed lower bound. Keep
++a fresh recount for invalid prefixes and for every native refusal.
++Never carry a stack of ranges, a count or a result across VM handoffs.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -4735,7 +4735,8 @@
++     ps5_gpu_seen = now;
++     return delta >= window && ps5_idle_available < (256u << 20);
++ }
++-extern SIZE_T __wine_ps5_pool_recount( SIZE_T threshold, SIZE_T *pool, SIZE_T *extent );
+++extern SIZE_T __wine_ps5_pool_preflight( SIZE_T bytes, SIZE_T *pool, SIZE_T *extent,
+++                                         unsigned int *flags, unsigned int *queries );
++ extern SIZE_T __wine_ps5_pool_recount_ex( SIZE_T threshold, SIZE_T *pool, SIZE_T *extent,
++                                           unsigned int *truncated, unsigned int *queries );
++ 
++@@ -5208,12 +5209,13 @@
++ {
++     struct timespec begin, now;
++     sigset_t sigset;
++-    SIZE_T pool, free_bytes, target = 0, goal, reclaimed = 0, scanned = 0, attempts = 0;
+++    SIZE_T pool, free_bytes = 0, target = 0, goal, reclaimed = 0, scanned = 0, attempts = 0;
++     ULONG64 restored, errors, hot_before = 0, sampled = 0;
++     SIZE_T extent = 0, deficit = 0, clean = 0, initial = 0;
++     ULONG64 budget_ns, filled, consumed = 0;
++     BOOL urgent, tight, report = FALSE;
++     static unsigned int probes;
+++    unsigned int walk_flags = 0, queries = 0;
++     unsigned int stalled = 0, n, count, keep = 4096, fast = 0;
++     ULONG64 prior_elapsed = 0;
++     BOOL adaptive = FALSE;
++@@ -5226,20 +5228,16 @@
++     if (bytes > ((ULONG64)1 << 36)) return;
++     if (clock_gettime( CLOCK_MONOTONIC, &begin )) return;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++-    free_bytes = __wine_ps5_pool_available( bytes, &pool, &extent );
++-    if (!pool || bytes >= pool || ps5_walking || ps5_wait_count ||
++-        __atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ) ||
+++    /* A pending native retry owns the next attempt. Do not scan a
+++     * physical pool we cannot act on. Preserve the peak and deadline
+++     * updates of an overlapping foreground owner without a wide walk. */
+++    if (ps5_walking || ps5_wait_count || __atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ) ||
++         __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) goto done;
+++    if (ps5_foreground) free_bytes = __wine_ps5_pool_available( bytes, &pool, &extent );
+++    else free_bytes = __wine_ps5_pool_preflight( bytes, &pool, &extent, &walk_flags, &queries );
+++    if (!pool || bytes >= pool || __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) goto done;
++     ps5_gpu_seen = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec;
++     if (bytes >= ps5_peak_gpu) ps5_peak_until = ps5_gpu_seen + 120000000000ULL;
++-    /* Fragmented pools truncate the cheap 512-query lower bound.
++-     * Refine it only on apparent shortfalls, before any SSD writes. */
++-    if (free_bytes < bytes && extent && extent < bytes && !ps5_foreground)
++-    {
++-        SIZE_T cap, largest;
++-        SIZE_T actual = __wine_ps5_pool_recount( bytes + pool / 192, &cap, &largest );
++-        if (cap == pool && actual > free_bytes) { free_bytes = actual; extent = largest; }
++-    }
++     target = ps5_working_target( pool, bytes );
++     ps5_check_ns = 0;
++     ps5_idle_debt = 0;
++@@ -5400,12 +5398,12 @@
++     if (report)
++     {
++         ULONG64 t0 = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec, t1 = ps5_uma_now();
++-        fprintf( stderr, "wine-ps5: UMA probe bytes=%zu available=%zu largest=%zu query_us=%llu total_us=%llu saved_kib=%zu hot_out=%llu clean_kib=%zu cpu_kib=%llu\n",
+++        fprintf( stderr, "wine-ps5: UMA probe bytes=%zu available=%zu largest=%zu query_us=%llu total_us=%llu saved_kib=%zu hot_out=%llu clean_kib=%zu cpu_kib=%llu queries=%u walk_flags=%u\n",
++                  (size_t)bytes, (size_t)initial, (size_t)extent,
++                  (unsigned long long)(sampled >= t0 ? (sampled - t0) / 1000 : 0),
++                  (unsigned long long)(t1 >= t0 ? (t1 - t0) / 1000 : 0),
++                  (size_t)(reclaimed >> 10), (unsigned long long)hot_before,
++-                 (size_t)(clean >> 10), (unsigned long long)(consumed >> 10) );
+++                 (size_t)(clean >> 10), (unsigned long long)(consumed >> 10), queries, walk_flags );
++     }
++     if (reclaimed || (scanned && free_bytes < bytes))
++         fprintf( stderr, "wine-ps5: UMA request_kib=%zu available_kib=%zu target_kib=%zu scanned=%zu saved_kib=%zu hot_out=%llu\n",

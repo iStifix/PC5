@@ -33,6 +33,8 @@ enum { FRAGMENT_COUNT = 12000 };
 static struct { unsigned page, count; } holes[FRAGMENT_COUNT];
 static unsigned hole_count, found, reverse_order;
 static unsigned char seen[FRAGMENT_COUNT];
+static unsigned fault_query, restarted, first_queries;
+static int malformed_query;
 
 /* ASan keeps the adapter's operations table alive. Sampling may never
  * allocate, alter mappings or release a single page through this table. */
@@ -66,9 +68,21 @@ int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t align, int
     assert(!dmem.lock && align == PAGE && lo >= 0 && hi > lo && (size_t)hi <= pool);
     assert(!(lo % PAGE) && !(hi % PAGE));
     /* No second root query. A competing allocation could change the result. */
-    assert((!lo && (size_t)hi == pool) == !polls);
+    if (fault_query && !lo && (size_t)hi == pool && polls) {
+        assert(!restarted && polls <= 512 && polls >= fault_query);
+        restarted = 1;
+        first_queries = polls;
+        memset(seen, 0, sizeof(seen));
+        found = 0;
+    } else assert((!lo && (size_t)hi == pool) == !polls);
     ++polls;
     sampled_ns += query_cost;
+    if (polls == fault_query) {
+        *at = lo + 1;
+        *bytes = PAGE;
+        errno = EAGAIN;
+        return malformed_query ? 0 : TRY_AGAIN;
+    }
     if (layout == FRAGMENTS) {
         unsigned left = 0, right = hole_count;
         while (left < right) {
@@ -236,6 +250,80 @@ static void test_fragmented_recovery(void)
     puts("Wine extended recount: 12000 disjoint runs, later progress, both limits and invalid replies passed");
 }
 
+static size_t preflight(size_t request, size_t expected_capacity,
+                        unsigned expect_flags, unsigned expected_queries)
+{
+    size_t capacity = SIZE_MAX, extent = SIZE_MAX;
+    unsigned flags = UINT32_MAX, queries = UINT32_MAX;
+    polls = size_calls = found = restarted = first_queries = 0;
+    memset(seen, 0, sizeof(seen));
+    errno = EDOM;
+    size_t total = __wine_ps5_pool_preflight(request, &capacity, &extent, &flags, &queries);
+    assert(errno == EDOM && capacity == expected_capacity && flags == expect_flags);
+    assert(queries == polls && polls == expected_queries && polls <= 512 + 8192);
+    assert(size_calls == 1 + restarted);
+    assert(!extent || (extent <= total && !(extent & (PAGE - 1))));
+    return total;
+}
+
+static void test_preflight(void)
+{
+    const size_t mib = (size_t)1 << 20;
+    pool = DIRECT_BYTES;
+    layout = SINGLE;
+    first = 0;
+    status = 0;
+    length = 96 * mib;
+    assert(preflight(32 * mib, pool, 0, 1) == length);
+    length = mib;
+    assert(preflight(32 * mib, pool, 0, 2) == length);
+    status = NO_MEMORY;
+    assert(!preflight(32 * mib, pool, 0, 1));
+    status = TRY_AGAIN;
+    assert(!preflight(32 * mib, 0, PC5_POOL_INCOMPLETE, 1));
+    status = 0;
+    length = 1;
+    assert(!preflight(32 * mib, 0, PC5_POOL_INCOMPLETE, 1));
+
+    layout = ISOLATED;
+    /* Exactly enough at the cheap boundary: no extension for margin. */
+    assert(preflight(257 * PAGE, pool, PC5_POOL_QUERY_LIMIT, 512) == 257 * PAGE);
+    /* 16 MiB needs 1024 single pages. The old 512-call pass was
+     * followed by a full 8192-call recount of the same prefix. */
+    assert(preflight(16 * mib, pool, PC5_POOL_QUERY_LIMIT, 8192) == 4097 * (size_t)PAGE);
+    assert(preflight(128 * mib, pool, PC5_POOL_QUERY_LIMIT, 8192) == 4097 * (size_t)PAGE);
+    assert(!preflight(pool, pool, 0, 1));
+
+    for (unsigned reverse = 0; reverse < 2; ++reverse) {
+        /* A complete fragmented tree smaller than the request needs
+         * no second root walk, in either order. */
+        size_t total = build_fragments(193, reverse);
+        assert(preflight(64 * mib, pool, 0, 386) == total && found == 193);
+        total = build_fragments(650, reverse);
+        assert(preflight(128 * mib, pool, 0, 1300) == total && found == 650);
+    }
+    size_t total = build_fragments(650, 0);
+    /* A transient or invalid subrange in the cheap pass forces a new
+     * independent root. A second pass must not add either prefix twice. */
+    for (malformed_query = 0; malformed_query <= 1; ++malformed_query) {
+        fault_query = 2;
+        assert(preflight(128 * mib, pool, PC5_POOL_INCOMPLETE, 1302) == total);
+        assert(restarted && first_queries == 2 && found == 650);
+        /* An error in the extended walk counts only valid extents. */
+        fault_query = 514;
+        size_t partial = preflight(128 * mib, pool, PC5_POOL_INCOMPLETE, 514);
+        assert(!restarted && found == 257 && partial == (1536 + 256 * 9) * (size_t)PAGE);
+    }
+    fault_query = 0;
+    layout = ISOLATED;
+    /* Fresh turns cannot reuse the last truncated result. */
+    pool = 4096u * PAGE;
+    assert(preflight(32 * mib, pool, 0, 4096) == 2048 * (size_t)PAGE);
+    assert(preflight(32 * mib, pool, 0, 4096) == 2048 * (size_t)PAGE);
+    pool = DIRECT_BYTES;
+    puts("Wine GPU preflight: disjoint 512/8192 walk, fresh retry, truncation and ownership passed");
+}
+
 int main(void)
 {
     /* Error outputs are unspecified. Never count them, even on ENOMEM. */
@@ -303,6 +391,7 @@ int main(void)
     pool = DIRECT_BYTES;
     check(RECOUNT, pool, 4097u * PAGE, pool, PAGE, 1, 8192);
     test_fragmented_recovery();
+    test_preflight();
     puts("Wine direct pool recovery passed ENOMEM, transient and malformed replies, guards and bounded recount");
     return 0;
 }

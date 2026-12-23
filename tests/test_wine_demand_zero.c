@@ -115,6 +115,27 @@ SIZE_T __wine_ps5_pool_available(SIZE_T n, SIZE_T *pool, SIZE_T *extent)
     if (extent) *extent = largest_extent < free_pool ? largest_extent : free_pool;
     return free_pool;
 }
+static unsigned preflights;
+SIZE_T __wine_ps5_pool_preflight(SIZE_T n, SIZE_T *pool, SIZE_T *extent,
+                                 unsigned int *flags, unsigned int *queries)
+{
+    /* This fixture models the two possible results. test_wine_empty_pool
+     * runs the actual bounded walker on synthetic physical extents. */
+    ++preflights;
+    SIZE_T available = __wine_ps5_pool_available(n, pool, extent);
+    *queries = 1;
+    *flags = 0;
+    if (*extent && available < n && n < *pool) {
+        SIZE_T largest;
+        SIZE_T more = __wine_ps5_pool_recount(n + *pool / 192, pool, &largest);
+        *queries = 513;
+        if (more > available) {
+            *extent = largest;
+            available = more;
+        }
+    }
+    return available;
+}
 int __wine_ps5_private_pressure(size_t n) { assert(n); return pressure; }
 int __wine_ps5_can_defer(void *p, size_t n) { assert(p && n); return can_defer; }
 struct file_view { unsigned protect; BOOL private; void *base; SIZE_T size; };
@@ -915,6 +936,10 @@ static void test_concurrent_leader(void)
      * still own native offsets or be returning an error at this point. */
     model_clock += 250000000;
     assert(!ps5_transfer_active() && ps5_retry_owner == (unsigned)ticket);
+    unsigned sampled = preflights;
+    errno = EDOM;
+    __wine_ps5_gpu_budget(16 * mib);
+    assert(preflights == sampled && errno == EDOM && ps5_retry_owner == (unsigned)ticket);
     finish_after = release_every = sleeps = 0;
     unsigned old = recount_calls;
     assert(!__wine_ps5_gpu_recover(8 * mib) && sleeps == 192);
@@ -923,6 +948,13 @@ static void test_concurrent_leader(void)
     assert(ps5_retry_owner == (unsigned)ticket);
     __wine_ps5_gpu_retry_done(ticket);
     assert(!ps5_retry_owner);
+    /* The former owner's reservation may no longer exist. The next
+     * allocation must sample its own pool after the turn changes. */
+    SIZE_T prior_free = free_pool;
+    free_pool = 10ull << 30;
+    __wine_ps5_gpu_budget(16 * mib);
+    assert(preflights == sampled + 1 && errno == EDOM);
+    free_pool = prior_free;
     ps5_owner = model_clock;
     ps5_foreground = 1;
     ps5_recovery_epoch(model_clock);
