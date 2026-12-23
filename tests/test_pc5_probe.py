@@ -612,6 +612,24 @@ class Probe(unittest.TestCase):
         self.assertIn("swap_aio", report["deltas"])
         self.assertNotIn("swap_io", report["deltas"])
 
+    def test_paired_writes_and_positioned_scratch_verification(self):
+        prefix = "wine-ps5: pager_io mode=native direct_read=1 direct_write=1 readback=1 verified_bytes=32768 aio_rc=0"
+        self.assertNotIn("positioned_bytes", summarize(prefix)["last"]["pager_io"])
+        self.assertEqual(summarize(prefix + " positioned_bytes=0")["last"]["pager_io"]["positioned_bytes"], 0)
+        entry = "wine-ps5: aio_pairs enabled={} rc={} polls={} deletes={} fallbacks={} held={}"
+        scalar = summarize(entry.format(0, -7, 0, 0, 0, 1))
+        self.assertEqual(scalar["last"]["aio_pairs"]["held"], 1)
+        r = summarize(prefix + " positioned_bytes=16384", prefix + " positioned_bytes=42",
+                      entry.format(1, 0, 5, 2, 0, 0), entry.format(0, -3, 9, 3, 0, 1),
+                      entry.format(1, 0, 10, 3, 0, 1), entry.format(1, 0, 9, 10, 0, 0),
+                      entry.format(0, -1, 10, 4, 0, 3), entry.format(1, 0, 11, 3, -1, 0),
+                      "wine-ps5: aio_pairs enabled=1 rc=0 polls=22")
+        self.assertEqual(r["last"]["pager_io"]["positioned_bytes"], 16384)
+        self.assertEqual(r["last"]["aio_pairs"]["rc"], -3)
+        self.assertEqual(r["deltas"]["aio_pairs"]["held"], 1)
+        self.assertEqual(r["deltas"]["aio_pairs"]["polls"], 4)
+        self.assertEqual(r["deltas"]["aio_pairs"]["deletes"], 1)
+
     def test_mixed_reserve(self):
         report = summarize(
             "radv/ps5: host_heap mapped_kib=524288 upload_retired_kib=1024 gs_retired_kib=65536 "

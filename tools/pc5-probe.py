@@ -56,6 +56,7 @@ COUNTERS = {
     "spill_spans": ("spans", "span_pages", "span_declined"),
     "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
     "swap_aio": ("submitted", "completed", "bytes", "fallbacks", "errors", "from_bank", "retired"),
+    "aio_pairs": ("polls", "deletes", "fallbacks", "held"),
     "heap_relief": ("peer", "exact", "split", "parts", "aborted", "lost"),
     "fault_read": ("issued", "joined", "busy", "stale", "invalid", "concurrent", "read_us", "relock_us",
                    "during_write", "slow", "prefetched"),
@@ -124,9 +125,10 @@ GAUGES = {
     "cache": ("resident_kib", "worst_us"),
     "swap_aio": ("enabled", "pending", "rc", "submitted", "completed", "bytes", "fallbacks",
                  "errors", "from_bank", "retired", "max_observed_us"),
+    "aio_pairs": ("enabled", "rc") + COUNTERS["aio_pairs"],
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|batch_tail|batch_probe|direct_unmap|direct unmap uncertain|split refused|bo_failure|upload growth=|budget |host_heap|heap_relief|cs_failure)"
-                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|file_frames|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|file_frames|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|aio_pairs|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (vk_live|vk_sizes|pso_cache|file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -678,6 +680,13 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                         any(v < 0 for k, v in row.items() if k != "rc")):
                     continue
                 report["aio_sample"] = dict(seq=n, t=round(tick / NS, 6))
+            if tag == "aio_pairs":
+                if (len(row) != len(GAUGES[tag]) or row["enabled"] not in (0, 1)
+                        or any(row[k] < 0 for k in COUNTERS[tag])
+                        or row["deletes"] + row["fallbacks"] > row["polls"]
+                        or row["held"] > 2
+                        or (row["enabled"] and (row["rc"] or row["held"] or row["fallbacks"]))):
+                    continue
             if tag == "UMA skip" and row.get("bytes", 0) > 0 and row.get("reason", 0) > 0:
                 reason = str(row["reason"])
                 skip_counts[reason] = skip_counts.get(reason, 0) + 1
@@ -705,9 +714,12 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 if b"pager_io mode=native " in line:
                     ok = data.get("readback")
                     if (ok in (0, 1) and data.get("verified_bytes") == ok * 32768 and
-                            data.get("direct_read") == data.get("direct_write") == 1 and "aio_rc" in data):
+                            data.get("direct_read") == data.get("direct_write") == 1 and "aio_rc" in data
+                            and data.get("positioned_bytes", 0) in (0, 16384)):
                         last[tag] = dict(mode="native", direct_read=1, direct_write=1, readback=ok,
                                          verified_bytes=data["verified_bytes"], aio_rc=data["aio_rc"])
+                        if "positioned_bytes" in data:
+                            last[tag]["positioned_bytes"] = data["positioned_bytes"]
                     continue
                 if (len(row) == len(GAUGES[tag]) and min(row.values()) >= 0 and row["tested"] <= 1
                         and max(row["direct_read"], row["direct_write"]) <= row["tested"]):
