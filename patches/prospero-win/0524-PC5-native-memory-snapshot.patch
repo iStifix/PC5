@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 03:10:00 +0700
+Subject: [PATCH] PC5: publish a bounded monotonic direct-memory snapshot
+
+Answer repeated performance queries from a coherent sample. One caller
+walks physical extents while competing readers can query one extent.
+Neither reporting nor clock failure can queue threads behind a walk.
+Keep the allocator independent of cached performance information.
+---
+diff --git a/wine/patches/1289-pc5-native-memory-snapshot.patch b/wine/patches/1289-pc5-native-memory-snapshot.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1289-pc5-native-memory-snapshot.patch
+@@ -0,0 +1,105 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 03:10:00 +0700
++Subject: [PATCH] PC5: publish a bounded monotonic direct-memory snapshot
++
++Answer repeated performance queries from a coherent sample. One caller
++walks physical extents while competing readers can query one extent.
++Neither reporting nor clock failure can queue threads behind a walk.
++Keep the allocator independent of cached performance information.
++---
++diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
++--- a/dlls/ntdll/unix/system.c
+++++ b/dlls/ntdll/unix/system.c
++@@ -2636,8 +2636,7 @@
++-
+++
++ #ifdef __PROSPERO__
++ extern size_t sceKernelGetDirectMemorySize(void);
++-extern int sceKernelAvailableDirectMemorySize( long long start, long long end, size_t alignment,
++-                                               long long *start_out, size_t *size_out );
+++extern size_t __wine_ps5_memory_snapshot( size_t pool );
++-
+++
++ /* Installed memory is used by applications to check machine
++  * requirements before startup. The inaccessible system reservation
++@@ -2650,65 +2649,24 @@
++ static size_t ps5_direct_capacity(void)
++ {
++     size_t pool = sceKernelGetDirectMemorySize();
++-    return pool <= ps5_total_memory() ? pool : 0;
++-}
++-
++-/* The free part of the console's direct memory, which every allocation of
++- * the process and of the GPU comes from (from MihawkOS's patch 0912,
++- * LGPL-2.1-or-later). The kernel can only be asked where the first free run
++- * in a range is, so each answer splits the range into the part before it and
++- * the part after, and both are asked in turn. The figure is a lower bound: a
++- * run that cannot be asked about (the questions and the ranges waiting are
++- * capped) is not counted. It is kept for a quarter of a second, since
++- * programs ask for it every frame. */
+++    return pool <= ps5_total_memory() && !(pool & 0x3fff) ? pool : 0;
+++}
+++
+++/* Performance information only. The system reservation counts as
+++ * occupied even on a machine with an empty direct memory pool. */
++ static ULONGLONG ps5_free_direct_memory(void)
++ {
++-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++-    static ULONGLONG cached, cached_at;
++-    static int reported;
++-    struct range { long long low, high; } waiting[64], now;
++-    const size_t alignment = 0x4000;
++-    unsigned int count = 0, questions = 0;
++-    ULONGLONG free_bytes = 0, when;
++-    LARGE_INTEGER time;
++-
++-    NtQuerySystemTime( &time );
++-    when = time.QuadPart;
++-    pthread_mutex_lock( &lock );
++-    if (cached_at && when - cached_at < 2500000)
++-    {
++-        free_bytes = cached;
++-        pthread_mutex_unlock( &lock );
++-        return free_bytes;
++-    }
++-    now.low = 0;
++-    now.high = (long long)ps5_direct_capacity();
++-    for (;;)
++-    {
++-        long long start = 0;
++-        size_t size = 0;
++-
++-        if (now.high - now.low >= (long long)alignment && questions++ < 512 &&
++-            !sceKernelAvailableDirectMemorySize( now.low, now.high, alignment, &start, &size ) &&
++-            size && start >= now.low && start < now.high && size <= (unsigned long long)(now.high - start))
++-        {
++-            struct range after = { start + (long long)size, now.high };
++-
++-            free_bytes += size;
++-            if (after.high - after.low >= (long long)alignment && count < ARRAY_SIZE(waiting)) waiting[count++] = after;
++-            now.high = start;
++-            continue;
++-        }
++-        if (!count) break;
++-        now = waiting[--count];
++-    }
++-    if (!reported++)
+++    static unsigned int reported;
+++    int saved = errno;
+++    size_t pool = ps5_direct_capacity();
+++    size_t free_bytes = __wine_ps5_memory_snapshot( pool );
+++
+++    if (pool && !__atomic_load_n( &reported, __ATOMIC_RELAXED ) &&
+++        !__atomic_exchange_n( &reported, 1, __ATOMIC_RELAXED ))
++         fprintf( stderr, "wine-ps5: memory for programs: %llu MiB of %llu MiB direct memory free, reported as %llu MiB\n",
++-                 (unsigned long long)(free_bytes >> 20), (unsigned long long)(sceKernelGetDirectMemorySize() >> 20),
+++                 (unsigned long long)(free_bytes >> 20), (unsigned long long)(pool >> 20),
++                  (unsigned long long)(ps5_total_memory() >> 20) );
++-    cached = free_bytes;
++-    cached_at = when;
++-    pthread_mutex_unlock( &lock );
+++    errno = saved;
++     return free_bytes;
++ }
++ #endif
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -172,6 +172,47 @@
+ {
+     if (!pool || pool > INT64_MAX || (pool & (PAGE - 1))) return 0;
+     return pc5_sum_extents(pool, threshold, limit, 0, 0, NULL);
++}
++
++/* NtQuerySystemInformation is advisory. Never use this cache to grant
++ * allocations. The odd epoch reserves one bounded walk, not a lock for
++ * readers. Atomic payload fields prevent races even if a later writer
++ * replaces the sample between the two epoch loads. */
++size_t __wine_ps5_memory_snapshot(size_t pool)
++{
++    static uint64_t epoch, stamp;
++    static size_t capacity, available;
++    const uint64_t lifetime = UINT64_C(250000000);
++    uint64_t seq = __atomic_load_n(&epoch, __ATOMIC_ACQUIRE);
++    uint64_t now = pool ? native_split_clock() : 0;
++    size_t bytes = 0;
++
++    if (!(seq & 1) && now) {
++        uint64_t at = __atomic_load_n(&stamp, __ATOMIC_ACQUIRE);
++        size_t last_pool = __atomic_load_n(&capacity, __ATOMIC_ACQUIRE);
++        bytes = __atomic_load_n(&available, __ATOMIC_ACQUIRE);
++        if (at && now >= at && now - at < lifetime && last_pool == pool &&
++            seq == __atomic_load_n(&epoch, __ATOMIC_ACQUIRE)) return bytes;
++    }
++    if ((seq & 1) || !__atomic_compare_exchange_n(&epoch, &seq, seq + 1, 0, __ATOMIC_ACQ_REL,
++                                                   __ATOMIC_RELAXED))
++        return pc5_free_bytes_bounded(pool, pool, 1);
++
++    /* Bound clock failures to a single query. Never pin a zero or an
++     * invalid response in the cache while another thread frees memory.
++     * Deadline and query-limit prefixes still contain disjoint spans. */
++    struct pc5_pool_walk walk = { .started = now, .budget = 500000 };
++    bytes = pool ? pc5_sum_extents(pool, pool, now ? 512 : 1, 0, 0, &walk) : 0;
++    if (bytes && sceKernelGetDirectMemorySize() != pool) bytes = 0;
++    if (bytes && now && !(walk.truncated & PC5_POOL_INCOMPLETE)) {
++        uint64_t end = native_split_clock();
++        if (end < now || end - now >= lifetime) now = 0;
++    } else now = 0;
++    __atomic_store_n(&available, bytes, __ATOMIC_RELEASE);
++    __atomic_store_n(&capacity, pool, __ATOMIC_RELEASE);
++    __atomic_store_n(&stamp, now, __ATOMIC_RELEASE);
++    __atomic_store_n(&epoch, seq + 2, __ATOMIC_RELEASE);
++    return bytes;
+ }
+ 
+ static size_t free_bytes_until(size_t pool, size_t threshold)
+@@ -550,14 +591,22 @@
+             heap_spill_cap >> 20);
+ }
+ 
++/* One time base for the pool scan, its cache and split deadlines. */
++static uint64_t native_split_clock(void)
++{
++    struct timespec ts;
++#ifdef __PROSPERO__
++    extern int sceKernelClockGettime(clockid_t, struct timespec *);
++    if (sceKernelClockGettime(CLOCK_MONOTONIC, &ts))
++#endif
++        if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
++    if ((uint64_t)ts.tv_nsec >= 1000000000 ||
++        (uint64_t)ts.tv_sec > (UINT64_MAX - 999999999) / 1000000000) return 0;
++    return (uint64_t)ts.tv_sec * 1000000000 + (uint64_t)ts.tv_nsec;
++}
++
+ /* Flexible memory can supply an anonymous commitment, but cannot replace
+  * unrelated live pages or serve as recovery for an invalid protection. */
+-static uint64_t native_split_clock(void)
+-{
+-    struct timespec ts;
+-    return clock_gettime(CLOCK_MONOTONIC, &ts) ? 0 : (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+-}
+-
+ static uint64_t flexible_gaps, flexible_bytes, failed_gaps;
+ static int map_flexible_gap(uintptr_t address, size_t bytes, unsigned protection)
+ {

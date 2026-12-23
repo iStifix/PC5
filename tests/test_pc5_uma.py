@@ -18,6 +18,21 @@ def function(source, begin):
     return section(source, begin, "\n}") + "\n}\n"
 
 
+def run_snapshot(folder, system, dmem):
+    report = section(system, "ULONGLONG ps5_total_memory(void)", "\n#endif")
+    assert "pthread_mutex" not in report and "NtQuerySystemTime" not in report
+    assert "__wine_ps5_memory_snapshot( pool )" in report
+    (folder / "snapshot.inc").write_text(
+        section(dmem, "static inline int pc5_valid_extent", "static size_t free_bytes_until(") +
+        function(dmem, "static uint64_t native_split_clock(void)\n{") + report + "\n")
+    exe = folder / "snapshot"
+    subprocess.run([os.getenv("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                    *shlex.split(os.getenv("CFLAGS", "-O2")), "-UNDEBUG", "-pthread", "-I", folder,
+                    Path(__file__).with_name("test_native_memory_snapshot.c"), "-o", exe],
+                   check=True, timeout=30)
+    subprocess.run([exe], check=True, timeout=10)
+
+
 def main(cache):
     system = (cache / "prospero-win/.deps/wine-ps5/source/dlls/ntdll/unix/system.c").read_text()
     radv = cache / "PS5_Vulkan/.deps/work/radv-src/src/amd/vulkan"
@@ -31,7 +46,7 @@ def main(cache):
 
     with tempfile.TemporaryDirectory(prefix="pc5-uma-") as tmp:
         folder = Path(tmp)
-        assert "now.high = (long long)ps5_direct_capacity();" in system
+        run_snapshot(folder, system, (cache / "prospero-win/wine/ps5/pw_wine_dmem_ps5.c").read_text())
         (folder / "budget.inc").write_text(
             function(system, "ULONGLONG ps5_total_memory(void)") +
             function(system, "static size_t ps5_direct_capacity(void)") +
