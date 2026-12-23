@@ -369,6 +369,102 @@ static void replace_neighbor(void)
     assert(!pthread_mutex_unlock(&vm));
 }
 
+/* Two streams with opposite scheduling can each be sequential without
+ * producing a single adjacent pair in the global history. Neither
+ * stream is allowed to fetch the other's current or already used data. */
+static void alternating(int reverse, int stale)
+{
+    uint64_t groups = pc5_reads.interleaved, hits = pc5_reads.second_hits;
+    uint64_t borrowed = private_read_hits;
+    start_stream(NORMAL);
+    for (unsigned i = 8; i < 16; ++i)
+        assert(!__wine_ps5_save_rw(va(i)) && slot_of(i) == i);
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned page = reverse ? 7 - i : i;
+        assert(!restore(page));
+        assert(!restore(page + 8));
+        if (i == 3 && stale) {
+            /* Evict one page from the second bank and replace its bytes.
+             * Its previous loan must not survive the slot reuse. */
+            unsigned n = reverse ? 3 : 4;
+            assert(pc5_read_bit(n, pc5_second.base, pc5_second.valid));
+            assert(!__wine_ps5_drop_rw(va(n)));
+            assert(!pc5_read_bit(n, pc5_second.base, pc5_second.valid));
+            data[n][19] ^= 0x10;
+            assert(!__wine_ps5_save_rw(va(n)));
+        }
+    }
+    assert(commits == 16 && !pc5_window.valid && !pc5_second.valid);
+    assert(pc5_reads.interleaved >= groups + 4 && pc5_reads.second_hits > hits);
+    if (!stale) {
+        assert(io.calls == 6 && io.requested == 16 * LEN);
+        assert(private_read_hits == borrowed + 10);
+    }
+    assert(!pthread_mutex_unlock(&vm));
+}
+
+/* Physically adjacent pages can still be demanded in a random order.
+ * One unrelated near match must not trigger long speculative reads. */
+static void shuffled_restore(void)
+{
+    static const unsigned order[] = {1, 14, 5, 11, 2, 6, 12, 8, 3, 15, 9, 0, 4, 10, 7, 13};
+    start_stream(NORMAL);
+    for (unsigned i = 8; i < 16; ++i)
+        assert(!__wine_ps5_save_rw(va(i)) && slot_of(i) == i);
+    for (unsigned i = 0; i < 16; ++i) assert(!restore(order[i]));
+    assert(commits == 16 && io.calls <= 16 && io.requested == 16 * LEN);
+    assert(!pthread_mutex_unlock(&vm));
+}
+
+enum sibling_mode { JOIN_OK, JOIN_SHORT, JOIN_REUSE, JOIN_CRC, JOIN_DROP_OWNER };
+
+static void adjacent_fault(enum sibling_mode mode)
+{
+    pthread_t jobs[2];
+    struct fault fault[2] = {{2, -1}, {3, -1}};
+    uint64_t joined = pc5_reads.sibling, retried = pc5_reads.sibling_retry;
+    start_stream(NORMAL);
+    assert(!restore(0) && !restore(1));
+    if (mode == JOIN_SHORT) {
+        io.mode = SHORT_RANGE;
+        io.hold = 3;
+    } else io.mode = HOLD_RANGE;
+    assert(!pthread_mutex_unlock(&vm));
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!pthread_create(jobs + i, NULL, worker, fault + i));
+        wait_for_reads(i + 1, 3);
+    }
+    assert(!pthread_mutex_lock(&vm));
+    assert(pc5_lane[0].refs == 2 && io.calls == 3 && pc5_lane_active == 1);
+    if (mode == JOIN_REUSE) {
+        unsigned old = *pc5_store_find((uintptr_t)va(3));
+        assert(!__wine_ps5_drop_rw(va(3)));
+        assert(!__wine_ps5_save_rw(va(3)));
+        /* Force the ABA case: same VA, disk slot, record ID and CRC. */
+        assert(slot_of(3) == 3 && *pc5_store_find((uintptr_t)va(3)) == old);
+    } else if (mode == JOIN_DROP_OWNER) {
+        assert(!__wine_ps5_drop_rw(va(2)));
+    } else if (mode == JOIN_CRC) {
+        assert(!pthread_mutex_lock(&gate));
+        pc5_fill_pages[1][9] ^= 0x80;
+        assert(!pthread_mutex_unlock(&gate));
+    }
+    assert(!pthread_mutex_unlock(&vm));
+    release_reads();
+    for (unsigned i = 0; i < 2; ++i) assert(!pthread_join(jobs[i], NULL));
+    assert(!pthread_mutex_lock(&vm));
+    int retry = mode == JOIN_SHORT || mode == JOIN_REUSE || mode == JOIN_CRC;
+    assert(fault[0].rc == (mode == JOIN_DROP_OWNER ? -EAGAIN : 0));
+    assert(fault[1].rc == (retry ? -EAGAIN : 0));
+    assert(io.calls == (mode == JOIN_SHORT ? 4u : 3u));
+    assert(pc5_reads.sibling == joined + !retry && pc5_reads.sibling_retry == retried + retry);
+    assert(!pc5_lane_active && !pc5_read_retired && !pc5_handoff);
+    if (retry) assert(!restore(3));
+    for (unsigned i = 4; i < 8; ++i) assert(!restore(i));
+    assert(commits == (mode == JOIN_DROP_OWNER ? 7u : 8u) && !pc5_store_active());
+    assert(!pthread_mutex_unlock(&vm));
+}
+
 static uint64_t now_ns(void)
 {
     struct timespec ts;
@@ -427,6 +523,13 @@ int main(void)
     sequential_reads(1, NORMAL);
     sequential_reads(1, SHORT_RANGE);
     replace_neighbor();
+    alternating(0, 0);
+    alternating(1, 0);
+    alternating(0, 1);
+    alternating(1, 1);
+    shuffled_restore();
+    for (int i = JOIN_OK; i <= JOIN_DROP_OWNER; ++i) adjacent_fault(i);
+    puts("Interleaved restore: 16 pages in 6 preads, 10 hits, adjacent joins, ABA, short range and CRC passed");
     uint64_t serial = benchmark(0), parallel = benchmark(1);
     shutdown_reader();
     reset_io(NORMAL, 0);
