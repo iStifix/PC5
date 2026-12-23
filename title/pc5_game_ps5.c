@@ -45,6 +45,7 @@ int sceVideoOutCursorSetPosition(int32_t handle, int32_t index, uint32_t x, uint
 int sceVideoOutCursorSet2xMagnify(int32_t handle, int32_t index, uint32_t enable);
 size_t sceKernelGetDirectMemorySize(void);
 int sceKernelAllocateDirectMemory(int64_t start, int64_t end, size_t bytes, size_t alignment, int type, int64_t *offset);
+int sceKernelReleaseDirectMemory(int64_t offset, size_t bytes);
 int sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int flags, int64_t offset, size_t alignment);
 int sceKernelGetCpuTemperature(int *celsius);
 int sceKernelGetSocSensorTemperature(int sensor, int *celsius);
@@ -117,8 +118,12 @@ static int cursor(int videoout, const uint32_t *image, uint32_t x, uint32_t y)
         int64_t offset;
         void *address = NULL;
         if (cursor_failed) return -1;
-        if (sceKernelAllocateDirectMemory(0, (int64_t)sceKernelGetDirectMemorySize(), MEMORY, MEMORY, 3, &offset) < 0 ||
-            sceKernelMapDirectMemory(&address, MEMORY, 0x33, 0, offset, MEMORY) < 0) {
+        if (sceKernelAllocateDirectMemory(0, (int64_t)sceKernelGetDirectMemorySize(), MEMORY, MEMORY, 3, &offset)) {
+            cursor_failed = 1;
+            return -1;
+        }
+        if (sceKernelMapDirectMemory(&address, MEMORY, 0x33, 0, offset, MEMORY)) {
+            (void)sceKernelReleaseDirectMemory(offset, MEMORY);
             cursor_failed = 1;
             return -1;
         }

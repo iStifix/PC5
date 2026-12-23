@@ -15,6 +15,13 @@ def main():
     game = (title / "pc5_game.c").read_text()
     with tempfile.TemporaryDirectory(prefix="pc5-hud-cpu-") as tmp:
         folder = Path(tmp)
+        (folder / "cursor.inc").write_text(
+            ps5[ps5.index("static uint32_t *cursor_images;"):ps5.index("static int cursor_magnify(")])
+        cursor = folder / "cursor"
+        subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                        "-UNDEBUG", "-I", folder, Path(__file__).with_name("test_pc5_cursor.c"),
+                        "-o", cursor], check=True, timeout=30)
+        subprocess.run([cursor], check=True, timeout=10)
         (folder / "hud_cpu.inc").write_text(
             ps5[ps5.index("static unsigned cpu_ticks("):ps5.index("/* The console's kernel message buffer")] +
             ps5[ps5.index("static unsigned thread_times("):ps5.index("static int temperature(")] +
