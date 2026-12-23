@@ -1,0 +1,432 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 00:42:00 +0700
+Subject: [PATCH] vkd3d: distinguish terminal command, event, library and swap chain OOM
+
+Track final HRESULTs even where no VkDeviceMemory allocation occurs.
+Keep the VkResult that a failed mandatory command buffer allocation
+maps to E_OUTOFMEMORY, without changing that mapping. Leave optional
+split, suspend, resume and fixup attempts out of the terminal counters.
+---
+diff --git a/libs/vkd3d/pc5_api.h b/libs/vkd3d/pc5_api.h
+--- a/libs/vkd3d/pc5_api.h
++++ b/libs/vkd3d/pc5_api.h
+@@ -23,4 +23,14 @@
+     return pc5_hr; \
+ } while (0)
+ 
++/* Independent of speculative Vulkan conversions and resource creation.
++ * Publish no object addresses, names, event values or cache contents. */
++bool vkd3d_pc5_terminal_oom(void);
++#define PC5_OOM_RETURN(value, stage, ...) do { \
++    HRESULT pc5_hr = (value); \
++    if (pc5_hr == E_OUTOFMEMORY && vkd3d_pc5_terminal_oom()) \
++        vkd3d_pc5_api_failure(__func__, #stage, pc5_hr, &(const struct pc5_api_args){__VA_ARGS__}); \
++    return pc5_hr; \
++} while (0)
++
+ #endif
+diff --git a/libs/vkd3d/utils.c b/libs/vkd3d/utils.c
+--- a/libs/vkd3d/utils.c
++++ b/libs/vkd3d/utils.c
+@@ -1465,6 +1465,12 @@
+             vkd3d_atomic_uint32_increment(reports, vkd3d_memory_order_relaxed) <= 8;
+ }
+ 
++bool vkd3d_pc5_terminal_oom(void)
++{
++    static uint32_t reports;
++    return pc5_api_reserve(&reports);
++}
++
+ bool vkd3d_pc5_api_allow(HRESULT hr)
+ {
+     static uint32_t oom, lost, other;
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -1669,7 +1669,7 @@
+ 
+     TRACE("iface %p, value %#"PRIx64", event %p.\n", iface, value, event);
+ 
+-    return d3d12_fence_set_event_on_completion(fence, value, event);
++    PC5_OOM_RETURN(d3d12_fence_set_event_on_completion(fence, value, event), event, 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_fence_Signal(d3d12_fence_iface *iface, UINT64 value)
+@@ -2126,8 +2126,8 @@
+ 
+     vkd3d_native_sync_handle handle = vkd3d_native_sync_handle_wrap(os_event,
+             VKD3D_NATIVE_SYNC_HANDLE_TYPE_EVENT);
+-    return d3d12_shared_fence_set_native_sync_handle_on_completion_explicit(
+-            shared_fence, VKD3D_WAITING_EVENT_SINGLE, value, handle, NULL);
++    PC5_OOM_RETURN(d3d12_shared_fence_set_native_sync_handle_on_completion_explicit(
++            shared_fence, VKD3D_WAITING_EVENT_SINGLE, value, handle, NULL), event, 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_shared_fence_Signal(d3d12_fence_iface *iface, UINT64 value)
+@@ -2371,11 +2371,12 @@
+ 
+ static VkCommandBuffer d3d12_command_allocator_allocate_vk_command_buffer(
+         struct d3d12_command_allocator_command_pool *pool,
+-        struct d3d12_device *device)
++        struct d3d12_device *device, VkResult *refusal)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     VkCommandBufferAllocateInfo alloc_info;
+     VkCommandBuffer cmd;
++    VkResult vr;
+ 
+     assert(pool->vk_command_pool);
+ 
+@@ -2394,8 +2395,12 @@
+     alloc_info.commandPool = pool->vk_command_pool;
+     alloc_info.commandBufferCount = 1;
+     alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+-    if (VK_CALL(vkAllocateCommandBuffers(device->vk_device, &alloc_info, &cmd)) != VK_SUCCESS)
++    if ((vr = VK_CALL(vkAllocateCommandBuffers(device->vk_device, &alloc_info, &cmd))) != VK_SUCCESS)
++    {
++        if (refusal)
++            *refusal = vr;
+         return VK_NULL_HANDLE;
++    }
+ 
+     pool->command_buffers[pool->count++] = cmd;
+     ++pool->issued;
+@@ -2416,7 +2421,7 @@
+ }
+ 
+ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_command_allocator *allocator,
+-        struct d3d12_command_list *list)
++        struct d3d12_command_list *list, VkResult *refusal)
+ {
+     struct d3d12_device *device = allocator->device;
+     HRESULT hr;
+@@ -2435,7 +2440,7 @@
+     list->cmd.indirect_meta = &list->cmd.iterations[0].indirect_meta;
+ 
+     if (!(list->cmd.iterations[0].vk_command_buffer =
+-        d3d12_command_allocator_allocate_vk_command_buffer(&allocator->primary_pool, device)))
++        d3d12_command_allocator_allocate_vk_command_buffer(&allocator->primary_pool, device, refusal)))
+     {
+         WARN("Failed to allocate Vulkan command buffer.\n");
+         return E_OUTOFMEMORY;
+@@ -2490,7 +2495,7 @@
+ 
+     iteration->vk_command_buffer = d3d12_command_allocator_allocate_vk_command_buffer(
+             fallback ? &list->allocator->fallback_pool : &list->allocator->primary_pool,
+-            list->device);
++            list->device, NULL);
+ 
+     if (!iteration->vk_command_buffer)
+     {
+@@ -2599,7 +2604,7 @@
+         return S_OK;
+ 
+     *vk_cmd_buffer = d3d12_command_allocator_allocate_vk_command_buffer(
+-            &allocator->primary_pool, device);
++            &allocator->primary_pool, device, NULL);
+ 
+     if (!*vk_cmd_buffer)
+     {
+@@ -2647,7 +2652,7 @@
+     assert(!iteration->vk_post_indirect_barrier_commands);
+ 
+     iteration->vk_post_indirect_barrier_commands = d3d12_command_allocator_allocate_vk_command_buffer(
+-            &allocator->primary_pool, device);
++            &allocator->primary_pool, device, NULL);
+ 
+     if (!iteration->vk_post_indirect_barrier_commands)
+     {
+@@ -3103,9 +3108,9 @@
+             allocator->primary_pool.issued);
+ 
+     if (FAILED(hr = d3d12_command_allocator_reset_command_pool(device, &allocator->primary_pool)))
+-        return hr;
++        PC5_OOM_RETURN(hr, primary, .count = allocator->primary_pool.issued);
+     if (FAILED(hr = d3d12_command_allocator_reset_command_pool(device, &allocator->fallback_pool)))
+-        return hr;
++        PC5_OOM_RETURN(hr, fallback, .count = allocator->fallback_pool.issued);
+ 
+     /* Return scratch buffers to the device */
+     for (i = 0; i < VKD3D_SCRATCH_POOL_KIND_COUNT; i++)
+@@ -6019,7 +6024,7 @@
+ 
+         assert(!suspend->vk_fixup_cmd_buffer);
+         suspend->vk_fixup_cmd_buffer = d3d12_command_allocator_allocate_vk_command_buffer(
+-                &list->allocator->primary_pool, list->device);
++                &list->allocator->primary_pool, list->device, NULL);
+         if (!suspend->vk_fixup_cmd_buffer)
+             goto inline_suspend;
+ 
+@@ -7212,6 +7217,7 @@
+ {
+     struct d3d12_command_allocator *allocator_impl = d3d12_command_allocator_from_iface(allocator);
+     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    VkResult refusal = VK_SUCCESS;
+     HRESULT hr;
+ 
+     TRACE("iface %p, allocator %p, initial_pipeline_state %p.\n",
+@@ -7229,13 +7235,15 @@
+         return E_FAIL;
+     }
+ 
+-    if (SUCCEEDED(hr = d3d12_command_allocator_allocate_command_buffer(allocator_impl, list)))
++    if (SUCCEEDED(hr = d3d12_command_allocator_allocate_command_buffer(allocator_impl, list, &refusal)))
+     {
+         list->allocator = allocator_impl;
+         d3d12_command_list_reset_state(list, initial_pipeline_state);
+     }
+ 
+-    return hr;
++    /* A missing host array also returns E_OUTOFMEMORY. Only a
++     * failed Vulkan allocation supplies a raw VkResult here. */
++    PC5_OOM_RETURN(hr, reset, .type = list->type, .vr = refusal);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d12_command_list_ClearState(d3d12_command_list_iface *iface,
+@@ -8561,7 +8569,7 @@
+         assert(!resume->vk_fixup_cmd_buffer);
+ 
+         resume->vk_fixup_cmd_buffer = d3d12_command_allocator_allocate_vk_command_buffer(
+-                &list->allocator->primary_pool, list->device);
++                &list->allocator->primary_pool, list->device, NULL);
+         if (!resume->vk_fixup_cmd_buffer)
+             goto inline_resume;
+ 
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -4809,10 +4809,10 @@
+             iface, desc, debugstr_guid(riid), command_queue);
+ 
+     if (FAILED(hr = d3d12_command_queue_create(device, desc, VK_QUEUE_FAMILY_IGNORED, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12CommandQueue_iface, &IID_ID3D12CommandQueue,
+-            riid, command_queue);
++        PC5_OOM_RETURN(hr, create, 0);
++
++    PC5_OOM_RETURN(return_interface(&object->ID3D12CommandQueue_iface, &IID_ID3D12CommandQueue,
++            riid, command_queue), query, 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateCommandAllocator(d3d12_device_iface *iface,
+@@ -4913,6 +4913,9 @@
+     if (FAILED(hr = ID3D12GraphicsCommandList_Reset(object, command_allocator, initial_pipeline_state)))
+     {
+         ID3D12GraphicsCommandList_Release(object);
++        /* The non-bundle Reset already reported its terminal OOM. */
++        if (hr == E_OUTOFMEMORY && type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
++            return hr;
+         PC5_API_RETURN(hr, reset, .type = type);
+     }
+ 
+@@ -7621,10 +7624,10 @@
+             iface, desc, root_signature, debugstr_guid(iid), command_signature);
+ 
+     if (FAILED(hr = d3d12_command_signature_create(device, root_signature, desc, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12CommandSignature_iface,
+-            &IID_ID3D12CommandSignature, iid, command_signature);
++        PC5_OOM_RETURN(hr, create, 0);
++
++    PC5_OOM_RETURN(return_interface(&object->ID3D12CommandSignature_iface,
++            &IID_ID3D12CommandSignature, iid, command_signature), query, 0);
+ }
+ 
+ static void STDMETHODCALLTYPE d3d12_device_GetResourceTiling(d3d12_device_iface *iface,
+@@ -7703,10 +7706,10 @@
+ 
+     if (FAILED(hr = d3d12_pipeline_library_create(device, blob, blob_size,
+             flags, &pipeline_library)))
+-        return hr;
+-
+-    return return_interface(&pipeline_library->ID3D12PipelineLibrary_iface,
+-            &IID_ID3D12PipelineLibrary, iid, lib);
++        PC5_OOM_RETURN(hr, create, 0);
++
++    PC5_OOM_RETURN(return_interface(&pipeline_library->ID3D12PipelineLibrary_iface,
++            &IID_ID3D12PipelineLibrary, iid, lib), query, 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_SetEventOnMultipleFenceCompletion(d3d12_device_iface *iface,
+@@ -7947,10 +7950,10 @@
+     if (FAILED(hr = d3d12_heap_create(device, &heap_desc, address, &object)))
+     {
+         *heap = NULL;
+-        return hr;
+-    }
+-
+-    return return_interface(&object->ID3D12Heap_iface, &IID_ID3D12Heap, riid, heap);
++        PC5_OOM_RETURN(hr, create, 0);
++    }
++
++    PC5_OOM_RETURN(return_interface(&object->ID3D12Heap_iface, &IID_ID3D12Heap, riid, heap), query, 0);
+ #else
+     FIXME("OpenExistingHeapFromAddress can only be implemented in native Win32.\n");
+     return E_NOTIMPL;
+@@ -8404,9 +8407,9 @@
+ 
+     parent = rt_impl_from_ID3D12StateObject(parent_state);
+     if (FAILED(hr = d3d12_rt_state_object_add(device, addition, parent, &state)))
+-        return hr;
+-
+-    return return_interface(&state->ID3D12StateObject_iface, &IID_ID3D12StateObject, riid, new_state_object);
++        PC5_OOM_RETURN(hr, create, 0);
++
++    PC5_OOM_RETURN(return_interface(&state->ID3D12StateObject_iface, &IID_ID3D12StateObject, riid, new_state_object), query, 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateProtectedResourceSession1(d3d12_device_iface *iface,
+diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
+--- a/libs/vkd3d/cache.c
++++ b/libs/vkd3d/cache.c
+@@ -20,6 +20,7 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+ 
+ #include "vkd3d_private.h"
++#include "pc5_api.h"
+ #include "vkd3d_shader.h"
+ 
+ struct vkd3d_cached_pipeline_key
+@@ -1620,7 +1621,7 @@
+     if (!(new_name = vkd3d_malloc(entry.key.name_length)))
+     {
+         rwlock_unlock_read(&pipeline_library->mutex);
+-        return E_OUTOFMEMORY;
++        PC5_OOM_RETURN(E_OUTOFMEMORY, key, 0);
+     }
+ 
+     memcpy(new_name, name, entry.key.name_length);
+@@ -1630,14 +1631,14 @@
+     {
+         vkd3d_free(new_name);
+         rwlock_unlock_read(&pipeline_library->mutex);
+-        return hresult_from_vk_result(vr);
++        PC5_OOM_RETURN(hresult_from_vk_result(vr), serialize, .vr = vr);
+     }
+ 
+     if (!(new_blob = vkd3d_malloc(entry.data.blob_length)))
+     {
+         vkd3d_free(new_name);
+         rwlock_unlock_read(&pipeline_library->mutex);
+-        return E_OUTOFMEMORY;
++        PC5_OOM_RETURN(E_OUTOFMEMORY, blob, .size = entry.data.blob_length);
+     }
+ 
+     if (FAILED(vr = vkd3d_serialize_pipeline_state(pipeline_library, pipeline_state, &entry.data.blob_length, new_blob)))
+@@ -1645,7 +1646,7 @@
+         vkd3d_free(new_name);
+         vkd3d_free(new_blob);
+         rwlock_unlock_read(&pipeline_library->mutex);
+-        return hresult_from_vk_result(vr);
++        PC5_OOM_RETURN(hresult_from_vk_result(vr), serialize, .vr = vr);
+     }
+ 
+     rwlock_unlock_read(&pipeline_library->mutex);
+@@ -1690,7 +1691,7 @@
+         vkd3d_free(new_blob);
+     }
+ 
+-    return hr;
++    PC5_OOM_RETURN(hr, insert, 0);
+ }
+ 
+ static HRESULT d3d12_pipeline_library_load_pipeline(struct d3d12_pipeline_library *pipeline_library, LPCWSTR name,
+@@ -1815,14 +1816,14 @@
+         INFO("Attempting LoadGraphicsPipeline.\n");
+ 
+     if (FAILED(hr = vkd3d_pipeline_state_desc_from_d3d12_graphics_desc(&pipeline_desc, desc)))
+-        return hr;
++        PC5_OOM_RETURN(hr, parse, 0);
+ 
+     if (FAILED(hr = d3d12_pipeline_library_load_pipeline(pipeline_library,
+             name, VK_PIPELINE_BIND_POINT_GRAPHICS, &pipeline_desc, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12PipelineState_iface,
+-            &IID_ID3D12PipelineState, iid, pipeline_state);
++        PC5_OOM_RETURN(hr, load, 0);
++
++    PC5_OOM_RETURN(return_interface(&object->ID3D12PipelineState_iface,
++            &IID_ID3D12PipelineState, iid, pipeline_state), query, 0);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_pipeline_library_LoadComputePipeline(d3d12_pipeline_library_iface *iface,
+@@ -1840,14 +1841,14 @@
+         INFO("Attempting LoadComputePipeline.\n");
+ 
+     if (FAILED(hr = vkd3d_pipeline_state_desc_from_d3d12_compute_desc(&pipeline_desc, desc)))
+-        return hr;
++        PC5_OOM_RETURN(hr, parse, 0);
+ 
+     if (FAILED(hr = d3d12_pipeline_library_load_pipeline(pipeline_library,
+             name, VK_PIPELINE_BIND_POINT_COMPUTE, &pipeline_desc, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12PipelineState_iface,
+-            &IID_ID3D12PipelineState, iid, pipeline_state);
++        PC5_OOM_RETURN(hr, load, 0);
++
++    PC5_OOM_RETURN(return_interface(&object->ID3D12PipelineState_iface,
++            &IID_ID3D12PipelineState, iid, pipeline_state), query, 0);
+ }
+ 
+ static size_t d3d12_pipeline_library_get_aligned_name_table_size(struct d3d12_pipeline_library *pipeline_library)
+@@ -2122,14 +2123,14 @@
+         INFO("Attempting LoadPipeline.\n");
+ 
+     if (FAILED(hr = vkd3d_pipeline_state_desc_from_d3d12_stream_desc(&pipeline_desc, desc, &pipeline_type)))
+-        return hr;
++        PC5_OOM_RETURN(hr, parse, 0);
+ 
+     if (FAILED(hr = d3d12_pipeline_library_load_pipeline(pipeline_library,
+             name, pipeline_type, &pipeline_desc, &object)))
+-        return hr;
+-
+-    return return_interface(&object->ID3D12PipelineState_iface,
+-            &IID_ID3D12PipelineState, iid, pipeline_state);
++        PC5_OOM_RETURN(hr, load, 0);
++
++    PC5_OOM_RETURN(return_interface(&object->ID3D12PipelineState_iface,
++            &IID_ID3D12PipelineState, iid, pipeline_state), query, 0);
+ }
+ 
+ static CONST_VTBL struct ID3D12PipelineLibrary1Vtbl d3d12_pipeline_library_vtbl =
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -22,6 +22,7 @@
+ #include "vkd3d_win32.h"
+ #endif
+ #include "vkd3d_private.h"
++#include "pc5_api.h"
+ #include "vkd3d_timestamp_profiler.h"
+ 
+ static inline bool vkd3d_swapchain_present_mode_parse(const char *string, VkPresentModeKHR *present_mode)
+@@ -889,7 +890,7 @@
+     if (FAILED(hr = dxgi_vk_swap_chain_reallocate_user_buffers(chain)))
+     {
+         chain->desc = old_desc;
+-        return hr;
++        PC5_OOM_RETURN(hr, resize, 0);
+     }
+ 
+     if (chain->user.index >= chain->desc.BufferCount)
+@@ -4000,12 +4001,12 @@
+ 
+     chain = vkd3d_calloc(1, sizeof(*chain));
+     if (!chain)
+-        return E_OUTOFMEMORY;
++        PC5_OOM_RETURN(E_OUTOFMEMORY, object, .size = sizeof(*chain));
+ 
+     if (FAILED(hr = dxgi_vk_swap_chain_init(chain, pFactory, pDesc, factory->queue)))
+     {
+         vkd3d_free(chain);
+-        return hr;
++        PC5_OOM_RETURN(hr, init, 0);
+     }
+ 
+     if (chain->queue->device->vk_info.NV_low_latency2)

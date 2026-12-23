@@ -11,6 +11,9 @@
 
 typedef unsigned int DWORD, UINT;
 typedef int BOOL;
+typedef uintptr_t HWND;
+typedef uintptr_t ULONG_PTR;
+enum { GA_PARENT = 1, GCW_ATOM = -32, WC_DIALOG = 0x8002 };
 typedef __WCHAR_TYPE__ WCHAR;
 _Static_assert(sizeof(WCHAR) == 2, "UTF-16");
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -20,8 +23,21 @@ enum { FALSE, TRUE, IDOK = 1, IDNO = 7, IDTRYAGAIN = 10, IDCONTINUE = 11,
 static _Thread_local DWORD last_error;
 static DWORD GetLastError(void) { return last_error; }
 static void SetLastError(DWORD e) { last_error = e; }
-static unsigned records;
-static char lines[32][96];
+static unsigned parents, records;
+static HWND NtUserGetAncestor(HWND hwnd, UINT type)
+{
+    ++parents;
+    SetLastError(90);
+    assert(type == GA_PARENT);
+    return hwnd == 1 ? 0 : hwnd + 1;
+}
+static DWORD NtUserGetClassLongW(HWND hwnd, int code)
+{
+    SetLastError(91);
+    assert(code == GCW_ATOM);
+    return hwnd == 3 ? 42 : WC_DIALOG;
+}
+static char lines[37][96];
 
 static int __wine_dbg_write(const char *s, unsigned len)
 {
@@ -93,6 +109,32 @@ int main(void)
     for (unsigned i = 6; i < records; ++i)
         assert(!strcmp(lines[i], "wine-ps5: notice phase=open kind=unknown buttons=9\n") ||
                !strcmp(lines[i], "wine-ps5: notice phase=return button=0\n"));
-    puts("Native MessageBox: UTF-16, resources, bounds, LastError, privacy, button codes and concurrent caps passed");
+    SetLastError(256);
+    pc5_notice_attach();
+    assert(records == 33 && GetLastError() == 256);
+    assert(!strcmp(lines[32], sizeof(void *) == 8 ? "wine-ps5: notice phase=attach bits=64\n" :
+                                                     "wine-ps5: notice phase=attach bits=32\n"));
+    pc5_notice_static(3, NULL, 18);
+    pc5_notice_static(3, (const WCHAR *)(uintptr_t)10, 18);
+    pc5_notice_static(3, L"private", 7);
+    assert(!parents);
+    pc5_notice_static(1, L"Out of video memory", 19);
+    pc5_notice_static(2, L"Out of video memory", 19);
+    assert(parents == 2 && records == 33 && GetLastError() == 256);
+    /* Bound the classifier by the painter's returned length. A suffix
+     * outside that length cannot turn an unknown label into an error. */
+    pc5_notice_static(3, L"PrivateMarker Out of video memory", 13);
+    assert(records == 34 && !strcmp(lines[33], "wine-ps5: notice phase=static kind=unknown\n"));
+    pc5_notice_static(3, L"Out of video memory PrivateMarker", 19);
+    pc5_notice_static(3, L"Out of video memory PrivateMarker", 19);
+    assert(records == 35 && !strcmp(lines[34], "wine-ps5: notice phase=static kind=memory\n"));
+    pc5_notice_static(3, L"Fatal Error", 11);
+    pc5_notice_static(3, L"Device Lost", 11);
+    assert(records == 37 && GetLastError() == 256);
+    assert(!strcmp(lines[35], "wine-ps5: notice phase=static kind=fatal\n"));
+    assert(!strcmp(lines[36], "wine-ps5: notice phase=static kind=device\n"));
+    pc5_notice_static(3, L"PrivateMarker", 13);
+    assert(parents == 7 && records == 37 && GetLastError() == 256);
+    puts("Native user32: attach, dialog STATIC, UTF-16, privacy, LastError and concurrent message caps passed");
     return 0;
 }

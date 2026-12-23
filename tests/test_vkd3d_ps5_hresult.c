@@ -98,6 +98,20 @@ static VkResult end_result;
 #define d3d12_command_list_build_init_commands(...) create_status
 #define d3d12_command_allocator_free_command_buffer(...) ((void)0)
 #define vkd3d_queue_timeline_trace_close_command_list(...) ((void)0)
+struct d3d12_command_allocator { int type; };
+struct d3d12_command_queue { int ID3D12CommandQueue_iface; };
+typedef struct d3d12_command_allocator ID3D12CommandAllocator;
+typedef struct d3d12_fence d3d12_fence_iface;
+typedef void *HANDLE;
+typedef int ID3D12PipelineState, D3D12_COMMAND_QUEUE_DESC;
+static unsigned resets, allocations, events;
+static VkResult refusal_status;
+#define d3d12_command_allocator_from_iface(a) (a)
+#define d3d12_command_allocator_allocate_command_buffer(a,l,out) (++allocations, *(out) = refusal_status, create_status)
+#define d3d12_command_list_reset_state(l,s) (++resets)
+#define impl_from_ID3D12Fence1(f) (f)
+#define d3d12_fence_set_event_on_completion(f,v,e) ((void)(f), ++events, create_status)
+#define d3d12_command_queue_create(...) MOCK_CREATE(d3d12_command_queue)
 #include "pc5_api.h"
 #include "api.inc"
 
@@ -185,6 +199,35 @@ int main(void)
     for (unsigned int i = 0; i < 8; ++i) assert(!pthread_create(&threads[i], NULL, race, NULL));
     for (unsigned int i = 0; i < 8; ++i) assert(!pthread_join(threads[i], NULL));
     assert(winners == 8);
+    /* Independent terminal OOM quota still works when speculative
+     * HRESULT and conversion reports have both been exhausted. */
+    ID3D12CommandAllocator allocator = {.type = 3};
+    d3d12_fence_iface fence = {0};
+    create_status = E_OUTOFMEMORY;
+    assert(d3d12_command_list_Reset(&list, NULL, NULL) == E_INVALIDARG && !allocations);
+    for (refusal_status = -1; refusal_status >= -4; refusal_status *= 2) {
+        assert(d3d12_command_list_Reset(&list, &allocator, NULL) == E_OUTOFMEMORY);
+        assert(!resets && !list.allocator && strstr(last, "d3d12_command_list_Reset stage=reset hr=0x8007000e"));
+        assert(strstr(last, refusal_status == -1 ? "vr=-1" : refusal_status == -2 ? "vr=-2" : "vr=-4"));
+    }
+    refusal_status = 0;
+    assert(d3d12_command_list_Reset(&list, &allocator, NULL) == E_OUTOFMEMORY && strstr(last, "vr=0"));
+    assert(allocations == 4 && api_reports == 28);
+    assert(d3d12_command_list_Reset(&list, &allocator, NULL) == E_OUTOFMEMORY);
+    assert(d3d12_fence_SetEventOnCompletion(&fence, 123, NULL) == E_OUTOFMEMORY);
+    assert(events == 1 && api_reports == 30 && strstr(last, "stage=event"));
+    assert(d3d12_device_CreateCommandQueue(&device, NULL, 0, &out) == E_OUTOFMEMORY);
+    assert(api_reports == 31 && queries == 3003 && strstr(last, "stage=create"));
+    create_status = S_OK;
+    query_status = E_OUTOFMEMORY;
+    assert(d3d12_device_CreateCommandQueue(&device, NULL, 0, &out) == E_OUTOFMEMORY);
+    assert(api_reports == 32 && queries == 3004 && strstr(last, "stage=query"));
+    assert(d3d12_command_list_Reset(&list, &allocator, NULL) == S_OK && resets == 1 && list.allocator == &allocator);
+    create_status = E_OUTOFMEMORY;
+    for (unsigned int i = 0; i < 100; ++i)
+        assert(d3d12_fence_SetEventOnCompletion(&fence, 123, NULL) == E_OUTOFMEMORY);
+    assert(api_reports == 32 && events == 101 && vk_reports == 24);
     puts("VKD3D API failures: create/query/close, fallback, HRESULT, VkResult and concurrent caps OK");
+    puts("VKD3D terminal OOM: command reset, fence event, queue, raw failures and independent cap passed");
     return 0;
 }

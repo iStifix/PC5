@@ -37,6 +37,22 @@ def main():
         if name in ("CommittedResource2", "Heap1", "DescriptorHeap", "PipelineState", "Fence"):
             code += method
     code += function(command, "d3d12_command_list_Close")
+    code += function(command, "d3d12_command_list_Reset")
+    code += function(command, "d3d12_fence_SetEventOnCompletion")
+    code += function(device, "d3d12_device_CreateCommandQueue")
+    cache = (source / "cache.c").read_text()
+    swap = (source / "swapchain.c").read_text()
+    for text, methods in (
+            (device, ("d3d12_device_CreateCommandSignature", "d3d12_device_CreatePipelineLibrary",
+                      "d3d12_device_AddToStateObject", "d3d12_device_OpenExistingHeapFromAddress")),
+            (command, ("d3d12_shared_fence_SetEventOnCompletion", "d3d12_command_allocator_Reset")),
+            (cache, ("d3d12_pipeline_library_LoadComputePipeline", "d3d12_pipeline_library_LoadGraphicsPipeline",
+                     "d3d12_pipeline_library_LoadPipeline", "d3d12_pipeline_library_StorePipeline")),
+            (swap, ("dxgi_vk_swap_chain_ChangeProperties", "dxgi_vk_swap_chain_factory_CreateSwapChain"))):
+        for method in methods:
+            assert "PC5_OOM_RETURN" in function(text, method)
+    assert "type != D3D12_COMMAND_LIST_TYPE_BUNDLE" in function(device, "d3d12_device_CreateCommandList")
+    assert "PC5_OOM_RETURN" not in function(device, "d3d12_device_CreateCommandQueue1")
     with tempfile.TemporaryDirectory(prefix="pc5-vkd3d-api-") as directory:
         work = Path(directory)
         (work / "api.inc").write_text(code)

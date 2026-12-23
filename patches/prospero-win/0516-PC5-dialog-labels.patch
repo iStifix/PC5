@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 00:50:00 +0700
+Subject: [PATCH] PC5: identify the loaded user32 and classify painted dialog labels
+
+Use only the local copy owned by the standard STATIC text painter.
+Keep diagnostic messages independent of the source string and emit
+only fixed categories and PE architecture on the PS5 build.
+---
+diff --git a/wine/patches/1285-pc5-dialog-labels.patch b/wine/patches/1285-pc5-dialog-labels.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1285-pc5-dialog-labels.patch
+@@ -0,0 +1,121 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 00:50:00 +0700
++Subject: [PATCH] PC5: identify the loaded user32 and classify painted dialog labels
++
++Use only the local copy owned by the standard STATIC text painter.
++Keep diagnostic messages independent of the source string and emit
++only fixed categories and PE architecture on the PS5 build.
++---
++diff --git a/dlls/user32/msgbox.c b/dlls/user32/msgbox.c
++--- a/dlls/user32/msgbox.c
+++++ b/dlls/user32/msgbox.c
++@@ -149,6 +149,60 @@
++     __wine_dbg_write( line, pos );
++     SetLastError( error );
++ }
+++/* The corresponding entry points are internal to the console PE.
+++ * Neither call is a new user32 export. */
+++void pc5_notice_attach(void);
+++void pc5_notice_static( HWND hwnd, const WCHAR *text, unsigned int length );
+++
+++void pc5_notice_attach(void)
+++{
+++    static const char x64[] = "wine-ps5: notice phase=attach bits=64\n";
+++    static const char x86[] = "wine-ps5: notice phase=attach bits=32\n";
+++    DWORD error = GetLastError();
+++    __wine_dbg_write( sizeof(void *) == 8 ? x64 : x86, sizeof(x64) - 1 );
+++    SetLastError( error );
+++}
+++
+++/* Only the text painter calls here, using the UTF-16 buffer already
+++ * fetched by Wine. No extra WM_GETTEXT, guest pointer or allocation.
+++ * A dialog can repaint many times or use several STATICs. Bound the
+++ * work and report each category at most once, independently of the
+++ * MessageBox counters. Never retain a string, handle or text hash. */
+++void pc5_notice_static( HWND hwnd, const WCHAR *text, unsigned int length )
+++{
+++    static unsigned int seen, scans;
+++    static const char lines[][48] = {
+++        "wine-ps5: notice phase=static kind=unknown\n",
+++        "wine-ps5: notice phase=static kind=fatal\n",
+++        "wine-ps5: notice phase=static kind=device\n",
+++        "wine-ps5: notice phase=static kind=memory\n"
+++    };
+++    enum pc5_notice_kind kind;
+++    unsigned int mask, old;
+++    DWORD error;
+++    HWND parent;
+++    if (length < 8 || !text || IS_INTRESOURCE(text) ||
+++        __atomic_load_n( &seen, __ATOMIC_RELAXED ) == 15 ||
+++        __atomic_load_n( &scans, __ATOMIC_RELAXED ) >= 256) return;
+++    error = GetLastError();
+++    parent = NtUserGetAncestor( hwnd, GA_PARENT );
+++    if (parent && NtUserGetClassLongW( parent, GCW_ATOM ) == (ULONG_PTR)WC_DIALOG)
+++    {
+++        old = __atomic_load_n( &scans, __ATOMIC_RELAXED );
+++        while (old < 256)
+++        {
+++            if (!__atomic_compare_exchange_n( &scans, &old, old + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+++                continue;
+++            kind = pc5_notice_classify( text, length < PC5_NOTICE_TEXT ? length : PC5_NOTICE_TEXT );
+++            mask = 1u << kind;
+++            if (!(__atomic_load_n( &seen, __ATOMIC_RELAXED ) & mask) &&
+++                !(__atomic_fetch_or( &seen, mask, __ATOMIC_RELAXED ) & mask))
+++                __wine_dbg_write( lines[kind], strlen( lines[kind] ) );
+++            break;
+++        }
+++    }
+++    SetLastError( error );
+++}
++ /* PC5_NOTICE_END */
++ #else
++ WINE_DECLARE_DEBUG_CHANNEL(msgbox);
++diff --git a/dlls/user32/static.c b/dlls/user32/static.c
++--- a/dlls/user32/static.c
+++++ b/dlls/user32/static.c
++@@ -38,6 +38,10 @@
++ #include "wine/debug.h"
++ 
++ WINE_DEFAULT_DEBUG_CHANNEL(static);
+++
+++#ifdef PC5_NATIVE_NOTICE
+++extern void pc5_notice_static( HWND hwnd, const WCHAR *text, unsigned int length );
+++#endif
++ 
++ static void STATIC_PaintOwnerDrawfn( HWND hwnd, HDC hdc, HBRUSH hbrush, DWORD style );
++ static void STATIC_PaintTextfn( HWND hwnd, HDC hdc, HBRUSH hbrush, DWORD style );
++@@ -677,6 +681,10 @@
++     }
++ 
++     if (!len) goto no_TextOut;
+++#ifdef PC5_NATIVE_NOTICE
+++    if ((style & WS_CHILD) && len >= 8 && len < buf_size)
+++        pc5_notice_static( hwnd, text, len );
+++#endif
++ 
++     if (((style & SS_TYPEMASK) == SS_SIMPLE) && (style & SS_NOPREFIX))
++     {
++diff --git a/dlls/user32/user_main.c b/dlls/user32/user_main.c
++--- a/dlls/user32/user_main.c
+++++ b/dlls/user32/user_main.c
++@@ -32,6 +32,9 @@
++ HMODULE user32_module = 0;
++ 
++ extern void WDML_NotifyThreadDetach(void);
+++#ifdef PC5_NATIVE_NOTICE
+++extern void pc5_notice_attach(void);
+++#endif
++ 
++ 
++ static NTSTATUS WINAPI User32CopyImage( void *args, ULONG size )
++@@ -242,6 +245,9 @@
++     case DLL_PROCESS_ATTACH:
++         user32_module = inst;
++         ret = process_attach();
+++#ifdef PC5_NATIVE_NOTICE
+++        if (ret) pc5_notice_attach();
+++#endif
++         if(ret)
++             imm32_module = LoadLibraryW(L"imm32.dll");
++         break;
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -300,7 +300,8 @@
+ 
+ # MessageBox is a Windows PE entry point. Only the console PE build
+ # reports categories, and it never sends dialog text down the sink.
+-sed -i '1i#define PC5_NATIVE_NOTICE 1' "$prepared/dlls/user32/msgbox.c" ||
++sed -i '1i#define PC5_NATIVE_NOTICE 1' "$prepared/dlls/user32/msgbox.c" \
++    "$prepared/dlls/user32/user_main.c" "$prepared/dlls/user32/static.c" ||
+     fail "cannot stage PS5 message box notices"
+ 
+ # Stage the pointer-free shared-clock ABI used by PE32 and the provider.

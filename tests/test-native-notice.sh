@@ -2,7 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Exercise the exact console implementation without opening a dialog.
 set -eu
-src=$1/dlls/user32/msgbox.c
+user=$1/dlls/user32
+src=$user/msgbox.c
+for part in static user_main; do
+    grep -q '^#define PC5_NATIVE_NOTICE 1$' "$user/$part.c"
+done
+grep -Fq 'if (ret) pc5_notice_attach();' "$user/user_main.c"
+grep -Fq 'if ((style & WS_CHILD) && len >= 8 && len < buf_size)' "$user/static.c"
+grep -Fq 'pc5_notice_static( hwnd, text, len );' "$user/static.c"
 work=$(mktemp -d)
 trap 'rm -f "$work/notice.inc" "$work/test" && rmdir "$work"' EXIT
 grep -q '^#define PC5_NATIVE_NOTICE 1$' "$src"

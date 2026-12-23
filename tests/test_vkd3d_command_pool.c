@@ -40,6 +40,17 @@ typedef int LONG;
 #define vkd3d_queue_timeline_trace_register_instantaneous(...) ((void)0)
 #define FAILED(hr) ((hr) < 0)
 #define E_FAIL (-4)
+#define E_OUTOFMEMORY ((HRESULT)0x8007000e)
+typedef int D3D12_RESOURCE_DESC1;
+#include "pc5_api.h"
+static unsigned failures;
+bool vkd3d_pc5_terminal_oom(void) { return true; }
+void vkd3d_pc5_api_failure(const char *method, const char *stage, HRESULT hr, const struct pc5_api_args *args)
+{
+    assert(!strcmp(method, "d3d12_command_allocator_Reset") && hr == E_OUTOFMEMORY);
+    assert(!strcmp(stage, failures ? "fallback" : "primary") && args->count == 1);
+    ++failures;
+}
 #define ERR(...) ((void)0)
 struct vkd3d_vk_device_procs { int unused; };
 struct d3d12_device {
@@ -60,7 +71,7 @@ static int vkAllocateCommandBuffers(unsigned dev, VkCommandBufferAllocateInfo *a
 {
     assert(dev == 42 && a->sType == VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO && !a->pNext);
     assert(a->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && a->commandBufferCount == 1 && a->commandPool);
-    if (fail_allocate) { *cmd = 0; return -1; }
+    if (fail_allocate) { *cmd = 0; return fail_allocate; }
     assert(allocated + 1 < 50000);
     owner[++allocated] = a->commandPool;
     *cmd = allocated;
@@ -70,7 +81,8 @@ static int vkResetCommandPool(unsigned dev, VkCommandPool pool, unsigned flags)
 {
     assert(dev == 42 && pool && !flags);
     ++resets;
-    if (fail_reset || failed_pool == pool) return -3;
+    if (failed_pool == pool && fail_reset == 2) return E_OUTOFMEMORY;
+    if (fail_reset == 1 || failed_pool == pool) return -3;
     for (unsigned i = 1; i <= allocated; ++i) if (owner[i] == pool) issued[i] = 0;
     return 0;
 }
@@ -103,7 +115,7 @@ static void recycle(struct d3d12_device *device, struct d3d12_command_allocator 
 }
 static VkCommandBuffer take(Pool *p)
 {
-    VkCommandBuffer cmd = d3d12_command_allocator_allocate_vk_command_buffer(p, &device);
+    VkCommandBuffer cmd = d3d12_command_allocator_allocate_vk_command_buffer(p, &device, NULL);
     assert(cmd && owner[cmd] == p->vk_command_pool && !issued[cmd]);
     issued[cmd] = 1;
     return cmd;
@@ -124,16 +136,20 @@ static void test_errors(void)
     assert(!reset(p) && !resets);
     p->vk_command_pool = 1;
     fail_reserve = 1;
-    assert(!d3d12_command_allocator_allocate_vk_command_buffer(p, &device));
-    assert(!p->count && !p->issued && !allocated && !p->command_buffers);
+    VkResult refusal = VK_SUCCESS;
+    assert(!d3d12_command_allocator_allocate_vk_command_buffer(p, &device, &refusal));
+    assert(refusal == VK_SUCCESS && !p->count && !p->issued && !allocated && !p->command_buffers);
     fail_reserve = 0;
-    fail_allocate = 1;
-    assert(!d3d12_command_allocator_allocate_vk_command_buffer(p, &device));
-    assert(!p->count && !p->issued && !allocated);
+    for (fail_allocate = -1; fail_allocate >= -4; fail_allocate *= 2) {
+        assert(!d3d12_command_allocator_allocate_vk_command_buffer(p, &device, &refusal));
+        assert(refusal == fail_allocate && !p->count && !p->issued && !allocated);
+        assert(!d3d12_command_allocator_allocate_vk_command_buffer(p, &device, NULL));
+        assert(!failures);
+    }
     fail_allocate = 0;
     for (unsigned i = 0; i < 4; ++i) take(p);
     fail_reserve = 1;
-    assert(!d3d12_command_allocator_allocate_vk_command_buffer(p, &device));
+    assert(!d3d12_command_allocator_allocate_vk_command_buffer(p, &device, NULL));
     assert(p->count == 4 && p->issued == 4 && allocated == 4);
     a.current_command_list = &list;
     unsigned before = reserves;
@@ -145,21 +161,21 @@ static void test_errors(void)
     assert(reset(p) == -3 && !memcmp(&prior, p, sizeof(*p)) && !freed);
     fail_reset = 0;
     assert(!reset(p));
-    VkCommandBuffer cmd = d3d12_command_allocator_allocate_vk_command_buffer(p, &device);
+    VkCommandBuffer cmd = d3d12_command_allocator_allocate_vk_command_buffer(p, &device, NULL);
     assert(cmd == 1);
     vkd3d_pc5_abort_begin(p, &device, &cmd);
     assert(!cmd && !p->issued && p->count == 3 && freed == 1);
     assert(take(p) == 4);
     take(p);
     take(p);
-    cmd = d3d12_command_allocator_allocate_vk_command_buffer(p, &device);
+    cmd = d3d12_command_allocator_allocate_vk_command_buffer(p, &device, NULL);
     vkd3d_pc5_abort_begin(p, &device, &cmd);
     assert(!cmd && p->issued == 3 && p->count == 3 && freed == 2);
     fail_reserve = 0;
     d3d12_command_allocator_free_command_pool(p, &device);
     assert(freed == allocated);
     Pool full = {.vk_command_pool = 2, .count = UINT32_MAX, .issued = UINT32_MAX};
-    assert(!d3d12_command_allocator_allocate_vk_command_buffer(&full, &device));
+    assert(!d3d12_command_allocator_allocate_vk_command_buffer(&full, &device, NULL));
 }
 static void test_peak(void)
 {
@@ -209,6 +225,14 @@ static void test_reset_guards(void)
     failed_pool = 0;
     assert(!d3d12_command_allocator_Reset(&a) && !issued[second]);
     assert(take(&a.primary_pool) == first && take(&a.fallback_pool) == second);
+    assert(!failures);
+    fail_reset = 2;
+    failed_pool = 4;
+    assert(d3d12_command_allocator_Reset(&a) == E_OUTOFMEMORY && failures == 1);
+    failed_pool = 5;
+    assert(d3d12_command_allocator_Reset(&a) == E_OUTOFMEMORY && failures == 2);
+    failed_pool = fail_reset = 0;
+    assert(!d3d12_command_allocator_Reset(&a) && failures == 2);
     d3d12_command_allocator_free_command_pool(&a.primary_pool, &device);
     d3d12_command_allocator_free_command_pool(&a.fallback_pool, &device);
     assert(freed == allocated);

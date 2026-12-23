@@ -49,7 +49,7 @@ def main():
         flags = shlex.split(os.getenv("CFLAGS", "-O2 -fsanitize=address,undefined -fno-sanitize-recover=all"))
         exe = folder / "test"
         subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        *flags, "-UNDEBUG", "-I", folder, Path(__file__).with_suffix(".c"),
+                        *flags, "-UNDEBUG", "-I", folder, "-I", root / "vkd3d", Path(__file__).with_suffix(".c"),
                         "-o", exe], check=True, timeout=30)
         subprocess.run([exe], check=True, timeout=15)
 
