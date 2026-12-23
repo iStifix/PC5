@@ -6,66 +6,104 @@
 #include "test_wine_parallel_restore.c"
 #undef main
 
-enum { VALID, SHORT_IN, INTERRUPT, SHORT_OUT, CORRUPT, BUDGET, STOPPED };
-static unsigned scenario, stamp, fast_mask;
-static unsigned native_in, native_out;
-static uint64_t ticks;
+enum {
+    VALID, SHORT_IN, INTERRUPT, SHORT_OUT, CORRUPT, READ_BUDGET, WRITE_BUDGET, STOPPED,
+    BAD_WRITE, STALE_READ, STALE_WRITE, BACKWARDS, SLOW_DISK, LATE_ERROR, ONE_LOSS
+};
+static unsigned scenario, stamp, fast_mask, native_in, native_out, seen_offsets;
+static uint64_t ticks, cost;
 
 ssize_t __real_pread(int fd, void *dst, size_t bytes, off_t offset)
 {
     ++native_in;
+    if (!native_out && (offset == LEN || offset == LEN * 2)) seen_offsets |= 1u << (offset == LEN * 2);
+    cost = fast_mask & 1 ? 30 : 100;
+    if (scenario == READ_BUDGET) cost = 500000;
     if (scenario == INTERRUPT) { errno = EINTR; return -1; }
+    if (scenario == STALE_READ) return (ssize_t)bytes;
     ssize_t n = controlled_read(fd, dst, bytes, offset);
     if (scenario == CORRUPT) ((unsigned char *)dst)[LEN / 2] ^= 0x40;
     return n - (scenario == SHORT_IN);
 }
+
 ssize_t __real_pwrite(int fd, const void *src, size_t bytes, off_t offset)
 {
     ++native_out;
-    return pwrite(fd, src, bytes - (scenario == SHORT_OUT), offset);
+    cost = fast_mask & 2 ? 40 : 100;
+    if (scenario == WRITE_BUDGET) cost = 10000000;
+    if (scenario == SLOW_DISK) cost = 490000;
+    if (scenario == ONE_LOSS && native_out == 2) cost = 110;
+    if (scenario == STALE_WRITE) return (ssize_t)bytes;
+    if (scenario == LATE_ERROR && native_out == 5) { errno = EIO; return -1; }
+    ssize_t n = pwrite(fd, src, bytes - (scenario == SHORT_OUT), offset);
+    if (scenario == BAD_WRITE) {
+        unsigned char wrong = ((const unsigned char *)src)[LEN / 2] ^ 0xa1;
+        assert(pwrite(fd, &wrong, 1, offset + LEN / 2) == 1);
+    }
+    return n;
 }
 
-/* The collection order is AB, BA, AB, BA, AB. Each pair is made of
- * two (out, in) transactions, using opposite bindings to cross-check. */
+/* Each call with no measured operation costs 100 ns by default. For the
+ * disk latency case, only the paired legacy writes take 570 microseconds.
+ * This models a series that the old shared 2-ms timer could not finish. */
 static uint64_t calibration_clock(void)
 {
     if (scenario == STOPPED) return 0;
-    if (!stamp++) return ticks = 1;
-    unsigned step = stamp - 2;
-    unsigned direct = ((step / 6) ^ (step / 3)) & 1;
-    if (step % 3 == 0) return ++ticks;
-    if (scenario == BUDGET) return ticks += 2000000;
-    if (step % 3 == 1) return ticks += direct && (fast_mask & 2) ? 40 : 100;
-    return ticks += !direct && (fast_mask & 1) ? 30 : 100;
+    ++stamp;
+    if (scenario == BACKWARDS && stamp == 8) return ticks - 1;
+    if (scenario == SLOW_DISK && stamp > 34 && (stamp - 35) % 3 == 1 && !cost)
+        cost = 570000;
+    ticks += cost ? cost : 100;
+    cost = 0;
+    return ticks;
 }
 
-static void qualify(unsigned mode, unsigned select)
+static void qualify(unsigned mode, unsigned select, unsigned rstop, unsigned wstop)
 {
-    unsigned char src[LEN], dst[LEN];
-    struct pc5_io_sample samples[2] = {{0}};
+    unsigned char src[2 * LEN], dst[2 * LEN];
+    struct pc5_io_sample samples[2];
     int fd = __real_open("", O_EXCL);
     assert(fd >= 0 && !__real_unlink(""));
     scenario = mode;
-    stamp = native_in = native_out = 0;
+    stamp = native_in = native_out = seen_offsets = 0;
+    ticks = cost = 0;
     fast_mask = select;
     pc5_pager_reader = controlled_read;
     pc5_pager_writer = pwrite;
-    memset(src, 0x57, sizeof(src));
-    memset(dst, 0xd8, sizeof(dst));
+    for (size_t i = 0; i < sizeof(src); ++i)
+        src[i] = (unsigned char)((i * 29u) ^ (i >> 7) ^ 0xa7u);
+    assert(memcmp(src, src + LEN, LEN));
+    /* The real probe borrows exactly these two pre-verified SCE AIO pages. */
+    assert(pwrite(fd, src, sizeof(src), LEN) == (ssize_t)sizeof(src));
+    assert(pread(fd, dst, sizeof(dst), LEN) == (ssize_t)sizeof(dst) && !memcmp(src, dst, sizeof(src)));
     unsigned rc = pc5_pager_probe(fd, src, dst, calibration_clock, samples);
-    if (mode == VALID) {
-        assert(rc == (4 | select));
-        assert(native_in == 5 && native_out == 5);
-        assert(samples[0].routed == 500 && samples[1].routed == 500);
-        assert(samples[0].direct == (select & 1 ? 150 : 500));
-        assert(samples[1].direct == (select & 2 ? 200 : 500));
+    assert(samples[0].stop == rstop && samples[1].stop == wstop);
+    assert(pc5_io_tested(samples) == (rstop == PC5_CAL_DONE));
+    assert(pc5_io_tested(samples + 1) == (wstop == PC5_CAL_DONE || wstop == PC5_CAL_SLOW));
+    if (!rstop) {
+        assert(samples[0].pairs == 8 && native_in == 8 && seen_offsets == 3);
+        assert(samples[0].routed == 800 && samples[0].direct == (select & 1 ? 240 : 800));
+        assert(samples[0].wins == (select & 1 ? 8 : 0));
+    } else select &= ~1u;
+    if (!wstop) {
+        assert(samples[1].pairs == 5 && native_out == 5);
+        if (mode == SLOW_DISK) {
+            assert(samples[1].routed == 2850000 && samples[1].direct == 2450000);
+            assert(ticks > 5000000 && ticks < 10000000);
+        } else {
+            assert(samples[1].routed == 500 && samples[1].direct == (mode == ONE_LOSS ? 270 : 200));
+            assert(samples[1].wins == (mode == ONE_LOSS ? 4 : 5));
+        }
     } else {
-        assert(!rc);
-        select = 0;
+        if (wstop == PC5_CAL_SLOW) assert(samples[1].pairs == 2 && native_out == 2);
+        if (mode == LATE_ERROR) assert(samples[1].pairs == 4 && samples[1].wins == 4);
+        select &= ~2u;
     }
+    assert(rc == select);
     assert(pc5_pager_reader == (select & 1 ? __real_pread : controlled_read));
     assert(pc5_pager_writer == (select & 2 ? __real_pwrite : pwrite));
-    if (select == 3) {
+    assert(pread(fd, dst + LEN, LEN, 2 * LEN) == LEN && !memcmp(dst + LEN, src + LEN, LEN));
+    if (mode == VALID && select == 3) {
         off_t tail = ((off_t)32 << 30) - LEN;
         assert(pc5_pager_pwrite(fd, src, LEN, tail) == LEN);
         assert(pc5_pager_pread(fd, dst, LEN, tail) == LEN);
@@ -148,10 +186,24 @@ static void joined_range(void)
 int main(void)
 {
     alarm(20);
-    for (unsigned i = SHORT_IN; i <= STOPPED; ++i) qualify(i, 3);
-    for (unsigned i = 0; i < 4; ++i) qualify(VALID, i);
-    assert(!pc5_io_faster(&(struct pc5_io_sample){1000, 948, 3}));
-    assert(!pc5_io_faster(&(struct pc5_io_sample){1000, 950, 5}));
+    qualify(SHORT_IN, 3, PC5_CAL_SHORT, 0);
+    qualify(INTERRUPT, 3, PC5_CAL_SHORT, 0);
+    qualify(SHORT_OUT, 3, 0, PC5_CAL_SHORT);
+    qualify(CORRUPT, 3, PC5_CAL_CONTENT, 0);
+    qualify(READ_BUDGET, 3, PC5_CAL_BUDGET, 0);
+    qualify(WRITE_BUDGET, 3, 0, PC5_CAL_BUDGET);
+    qualify(STOPPED, 3, PC5_CAL_CLOCK, PC5_CAL_CLOCK);
+    qualify(BAD_WRITE, 3, 0, PC5_CAL_CONTENT);
+    qualify(STALE_READ, 3, PC5_CAL_CONTENT, 0);
+    qualify(STALE_WRITE, 3, 0, PC5_CAL_CONTENT);
+    qualify(BACKWARDS, 3, PC5_CAL_CLOCK, 0);
+    qualify(SLOW_DISK, 3, 0, 0);
+    qualify(LATE_ERROR, 3, 0, PC5_CAL_SHORT);
+    qualify(ONE_LOSS, 3, 0, 0);
+    for (unsigned i = 0; i < 4; ++i) qualify(VALID, i, 0, i & 2 ? 0 : PC5_CAL_SLOW);
+    assert(!pc5_io_faster(&(struct pc5_io_sample){1000, 948, 3, 5, 0}));
+    assert(!pc5_io_faster(&(struct pc5_io_sample){1000, 950, 5, 5, 0}));
+    assert(!pc5_io_faster(&(struct pc5_io_sample){1000, 940, 6, 8, 0}));
     assert(!pthread_mutex_init(&vm, NULL));
     for (unsigned i = 0; i < PAGES; ++i)
         for (unsigned j = 0; j < LEN; ++j) data[i][j] = (unsigned char)(i + j * 17 + j / 101);

@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 11:25:00 +0700
+Subject: [PATCH] PC5: qualify pager reads independently of scratch write latency
+
+Measure the two pre-validated AIO pages before modifying the first one.
+Give each binding its own admission decision, compare all bytes after
+each transfer and stop writing once selection is no longer possible.
+Keep both probes outside the Wine virtual memory lock.
+---
+diff --git a/wine/ps5/pw_wine_pager_io.h b/wine/ps5/pw_wine_pager_io.h
+--- a/wine/ps5/pw_wine_pager_io.h
++++ b/wine/ps5/pw_wine_pager_io.h
+@@ -24,55 +24,97 @@
+ 
+ struct pc5_io_sample {
+     uint64_t routed, direct;
+-    unsigned wins;
++    unsigned wins, pairs, stop;
+ };
++enum {
++    PC5_CAL_DONE, PC5_CAL_BUDGET, PC5_CAL_CLOCK, PC5_CAL_SHORT, PC5_CAL_CONTENT, PC5_CAL_SLOW,
++    PC5_READ_PAIRS = 8, PC5_WRITE_PAIRS = 5
++};
++
++static inline int pc5_io_tested(const struct pc5_io_sample *s)
++{
++    return s->stop == PC5_CAL_SLOW || (s->stop == PC5_CAL_DONE && s->pairs);
++}
++
++/* At most one loss per series. A tied pair counts as a loss. */
+ static inline int pc5_io_faster(const struct pc5_io_sample *s)
+ {
+-    return s->wins >= 4 && s->direct < s->routed - s->routed / 20;
++    return s->stop == PC5_CAL_DONE && s->pairs && s->wins + 1 >= s->pairs &&
++           s->direct < s->routed - s->routed / 20;
+ }
+ 
+-/* Only after the SCE AIO job has completed and been deleted. The probe
+- * still owns its unlinked file and spare pages. Write a different marker
+- * for every transfer, then verify the ENTIRE page through the other
+- * binding. Alternate AB / BA and cap new work at two milliseconds.
+- * The current call cannot be preempted by this budget. */
++/* Run once under the title pulse gate, BEFORE taking virtual_mutex. The
++ * caller has retired and deleted the probe's AIO request and verified
++ * both pages in its unlinked file. Never use a live store or guest FD.
++ * Reads use both known offsets before writes can change the first page.
++ * A slow write cannot disqualify reads. Time bounds stop starting new
++ * operations, they cannot interrupt a call already running in libkernel. */
++static unsigned pc5_pager_series(int fd, unsigned char *src, unsigned char *dst,
++                                 uint64_t (*clock_ns)(void), struct pc5_io_sample *s,
++                                 unsigned writing)
++{
++    const unsigned pairs = writing ? PC5_WRITE_PAIRS : PC5_READ_PAIRS;
++    const uint64_t budget = writing ? UINT64_C(10000000) : UINT64_C(500000);
++    const size_t bytes = PC5_CODEC_BYTES;
++    uint64_t begin = clock_ns(), last = begin;
++    if (!begin) return PC5_CAL_CLOCK;
++    for (unsigned i = 0; i < pairs; ++i) {
++        uint64_t dt[2];
++        /* Alternate the faster candidate's position, independently of
++         * the page number. Each reader sees both pages in both orders. */
++        unsigned page = writing ? 0 : ((i >> 1) & 1);
++        unsigned char *expected = src + page * bytes;
++        off_t offset = (off_t)(1 + page) * bytes;
++        for (unsigned j = 0; j < 2; ++j) {
++            unsigned direct = (i ^ j) & 1;
++            pc5_pread_fn in = direct ? __real_pread : pread;
++            pc5_pwrite_fn out = direct ? __real_pwrite : pwrite;
++            /* Change every byte for each write. Poison every destination
++             * byte to catch a stale buffer even if the length was exact. */
++            for (size_t k = 0; k < bytes; ++k) {
++                if (writing) ++expected[k];
++                dst[k] = (unsigned char)~expected[k];
++            }
++            uint64_t start = clock_ns();
++            if (start < last) return PC5_CAL_CLOCK;
++            if (start - begin >= budget) return PC5_CAL_BUDGET;
++            ssize_t n = writing ? out(fd, expected, bytes, offset) : in(fd, dst, bytes, offset);
++            uint64_t end = clock_ns();
++            if (n != (ssize_t)bytes) return PC5_CAL_SHORT;
++            if (end <= start) return PC5_CAL_CLOCK;
++            if (end - begin >= budget) return PC5_CAL_BUDGET;
++            dt[direct] = end - start;
++            last = end;
++            if (writing) {
++                /* Always verify through the original AIO readback path,
++                 * independently of the read binding being selected. */
++                if (pread(fd, dst, bytes, offset) != (ssize_t)bytes) return PC5_CAL_SHORT;
++                last = clock_ns();
++                if (last <= end) return PC5_CAL_CLOCK;
++                if (last - begin >= budget) return PC5_CAL_BUDGET;
++            }
++            if (memcmp(dst, expected, bytes)) return PC5_CAL_CONTENT;
++        }
++        ++s->pairs;
++        s->routed += dt[0];
++        s->direct += dt[1];
++        s->wins += dt[1] < dt[0];
++        if (writing && s->pairs - s->wins > 1) return PC5_CAL_SLOW;
++    }
++    return PC5_CAL_DONE;
++}
++
+ static unsigned pc5_pager_probe(int fd, unsigned char *src, unsigned char *dst,
+                                 uint64_t (*clock_ns)(void), struct pc5_io_sample samples[2])
+ {
+-    const size_t bytes = PC5_CODEC_BYTES;
+-    const off_t offset = PC5_CODEC_BYTES;
+-    uint64_t begin = clock_ns();
+-    if (!begin) return 0;
+-    for (unsigned i = 0; i < 5; ++i) {
+-        uint64_t dt[2][2];
+-        for (unsigned j = 0; j < 2; ++j) {
+-            unsigned direct = (i ^ j) & 1;
+-            pc5_pwrite_fn out = direct ? __real_pwrite : pwrite;
+-            pc5_pread_fn in = direct ? pread : __real_pread;
+-            src[0] = (unsigned char)(0x3c + 2 * i + j);
+-            src[bytes - 1] = (unsigned char)~src[0];
+-            dst[0] = src[bytes - 1];
+-            uint64_t start = clock_ns();
+-            if (start < begin || start - begin >= 2000000 ||
+-                out(fd, src, bytes, offset) != (ssize_t)bytes) return 0;
+-            uint64_t middle = clock_ns();
+-            if (middle <= start || middle - begin >= 2000000 ||
+-                in(fd, dst, bytes, offset) != (ssize_t)bytes) return 0;
+-            uint64_t end = clock_ns();
+-            if (end <= middle || end - begin >= 2000000 || memcmp(dst, src, bytes)) return 0;
+-            dt[1][direct] = middle - start;
+-            dt[0][!direct] = end - middle;
+-        }
+-        for (unsigned k = 0; k < 2; ++k) {
+-            samples[k].routed += dt[k][0];
+-            samples[k].direct += dt[k][1];
+-            samples[k].wins += dt[k][1] < dt[k][0];
+-        }
+-    }
+-    unsigned read_fast = pc5_io_faster(samples), write_fast = pc5_io_faster(samples + 1);
++    samples[0] = samples[1] = (struct pc5_io_sample){0};
++    samples[0].stop = pc5_pager_series(fd, src, dst, clock_ns, samples, 0);
++    unsigned read_fast = pc5_io_faster(samples);
+     if (read_fast) __atomic_store_n(&pc5_pager_reader, __real_pread, __ATOMIC_RELAXED);
++    samples[1].stop = pc5_pager_series(fd, src, dst, clock_ns, samples + 1, 1);
++    unsigned write_fast = pc5_io_faster(samples + 1);
+     if (write_fast) __atomic_store_n(&pc5_pager_writer, __real_pwrite, __ATOMIC_RELAXED);
+-    return 4 | read_fast | (write_fast << 1);
++    return read_fast | (write_fast << 1);
+ }
+ #else
+ #define pc5_pager_pread(...) pread(__VA_ARGS__)
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -179,11 +179,15 @@
+ #ifdef __PROSPERO__
+             struct pc5_io_sample s[2] = {{0}};
+             unsigned mask = pc5_pager_probe(job->request.fd, src, dst, pc5_io_stamp, s);
++            unsigned reads = pc5_io_tested(s), writes = pc5_io_tested(s + 1);
+             fprintf(stderr, "wine-ps5: pager_io tested=%u direct_read=%u direct_write=%u"
+-                    " read_ns=%llu native_read_ns=%llu write_ns=%llu native_write_ns=%llu\n",
+-                    mask >> 2, mask & 1, (mask >> 1) & 1,
++                    " read_ns=%llu native_read_ns=%llu write_ns=%llu native_write_ns=%llu"
++                    " read_tested=%u write_tested=%u read_pairs=%u write_pairs=%u"
++                    " read_wins=%u write_wins=%u read_stop=%u write_stop=%u\n",
++                    reads || writes, mask & 1, (mask >> 1) & 1,
+                     (unsigned long long)s[0].routed, (unsigned long long)s[0].direct,
+-                    (unsigned long long)s[1].routed, (unsigned long long)s[1].direct);
++                    (unsigned long long)s[1].routed, (unsigned long long)s[1].direct,
++                    reads, writes, s[0].pairs, s[1].pairs, s[0].wins, s[1].wins, s[0].stop, s[1].stop);
+ #endif
+             a->enabled = 1;
+         } else pc5_aio_fail(-6);
