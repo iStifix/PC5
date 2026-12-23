@@ -39,6 +39,8 @@ APPSWAP = re.compile(rb"\b(?:sceappswap(?:io|comp\d{1,3})?|appswap(?:_swap|_flus
 IDENTITY = re.compile(rb"PW_REPORT/1 build=\S+ profile=.+ cycle=(\d+) pid=(\d+) time=(\d+)")
 NAME = re.compile(r"session-([0-7])(?:\.(?:start|previous))?\.log")
 ARCHIVE = re.compile(r"(?:log|issue)-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}_[a-zA-Z0-9_-]{1,160}\.zip")
+AIO_IDS = ("polled_ids", "deleted_ids")
+AIO_WIDE = ("depth", "verified", "peak") + AIO_IDS
 COUNTERS = {
     "alive": ("cpu_ms", "blocks_in", "blocks_out"),
     "hwq": ("submitted", "completed", "busy_ticks", "gap_ticks", "stamps", "bad", "gap1", "gap5"),
@@ -57,6 +59,7 @@ COUNTERS = {
     "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
     "swap_aio": ("submitted", "completed", "bytes", "fallbacks", "errors", "from_bank", "retired"),
     "aio_pairs": ("polls", "deletes", "fallbacks", "held"),
+    "aio_queue": ("sealed", "posted", "discarded", "waits", "resumed", "timeout", "wait_us", "sync_full"),
     "heap_relief": ("peer", "exact", "split", "parts", "aborted", "lost"),
     "fault_read": ("issued", "joined", "busy", "stale", "invalid", "concurrent", "read_us", "relock_us",
                    "during_write", "slow", "prefetched"),
@@ -126,9 +129,10 @@ GAUGES = {
     "swap_aio": ("enabled", "pending", "rc", "submitted", "completed", "bytes", "fallbacks",
                  "errors", "from_bank", "retired", "max_observed_us"),
     "aio_pairs": ("enabled", "rc") + COUNTERS["aio_pairs"],
+    "aio_queue": ("queued", "high", "worst_us", "wait_rc") + COUNTERS["aio_queue"],
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|batch_tail|batch_probe|direct_unmap|direct unmap uncertain|split refused|bo_failure|upload growth=|budget |host_heap|heap_relief|cs_failure)"
-                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|file_frames|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|aio_pairs|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|file_frames|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|aio_pairs|aio_queue|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (vk_live|vk_sizes|pso_cache|file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -410,10 +414,49 @@ def snapshot(args, kernel_archive=None):
     raise ValueError("Поколение изменилось во время опроса или нет активного журнала")
 
 
+def aio_fields(tag, row, data, line):
+    """Reject incomplete snapshots before updating either gauges or counters."""
+    status = "wait_rc" if tag == "aio_queue" else "rc"
+    if (len(row) != len(GAUGES[tag]) or not -(1 << 31) <= row[status] < 1 << 31 or
+            any(not 0 <= value < 1 << 64 for key, value in row.items() if key != status)):
+        return False
+    if tag == "aio_queue":
+        # A timed-out wait may observe completion during its final poll.
+        return (row["queued"] <= row["high"] <= 2 and
+                row["posted"] + row["discarded"] <= row["sealed"] and
+                max(row["resumed"], row["timeout"]) <= row["waits"])
+    depth = data.get("depth", 2)
+    if (row["enabled"] not in (0, 1) or not 2 <= depth <= 16 or
+            ("depth" not in data and b" depth=" in line)):
+        return False
+    row["depth"] = depth
+    if tag == "swap_aio":
+        return row["pending"] <= depth and row["completed"] <= row["submitted"]
+    if (row["deletes"] + row["fallbacks"] > row["polls"] or row["held"] > depth or
+            (row["enabled"] and (row["rc"] or row["held"] or row["fallbacks"]))):
+        return False
+    if not any(k in data for k in AIO_WIDE):
+        return True
+    if not all(0 <= data.get(k, -1) < 1 << 64 for k in AIO_WIDE):
+        return False
+    row.update({k: data[k] for k in AIO_WIDE})
+    # A verified vector path can be disabled later. Each vector operation
+    # covers at least two live IDs. Single completions use scalar calls.
+    return (row["verified"] in (0, depth) and (not row["enabled"] or row["verified"] == depth)
+            and row["peak"] <= max(1, row["verified"])
+            and 2 * row["polls"] <= row["polled_ids"] <= depth * row["polls"]
+            and 2 * row["deletes"] <= row["deleted_ids"] <= depth * row["deletes"]
+            and row["deleted_ids"] <= row["polled_ids"])
+
+
 def delta(name, rows):
     if len(rows) < 2:
         return {}
     keys = COUNTERS[name]
+    # Earlier PC5 versions logged vector calls without ID counts. Never
+    # invent a zero baseline for the first extended sample in a mixed log.
+    if name == "aio_pairs" and all("polled_ids" in row for _, row in rows):
+        keys += AIO_IDS
     prev_time, first = rows[0]
     for tick, curr in rows[1:]:
         if tick <= prev_time or any(curr[k] < first[k] for k in keys):
@@ -431,6 +474,8 @@ def delta(name, rows):
     elif name == "agc_sample" and result["batches"]:
         for stage in ("flush", "submit", "suspend"):
             result[stage + "_us_per_batch"] = round(result[stage + "_ns"] / (1000 * result["batches"]), 3)
+    elif name == "aio_queue" and result["waits"]:
+        result["mean_wait_us"] = round(result["wait_us"] / result["waits"], 2)
     elif name == "swap_io":
         for op in ("pread", "pwrite"):
             calls = result[op + "_calls"]
@@ -674,19 +719,11 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 for x in NUMBER.finditer(line, m.start())}
         if tag in GAUGES:
             row = {k: data[k] for k in GAUGES[tag] if k in data}
+            if tag in ("swap_aio", "aio_pairs", "aio_queue"):
+                if not aio_fields(tag, row, data, line):
+                    continue
             if tag == "swap_aio":
-                if (len(row) != len(GAUGES[tag]) or row["enabled"] not in (0, 1) or
-                        not 0 <= row["pending"] <= 2 or row["completed"] > row["submitted"] or
-                        any(v < 0 for k, v in row.items() if k != "rc")):
-                    continue
                 report["aio_sample"] = dict(seq=n, t=round(tick / NS, 6))
-            if tag == "aio_pairs":
-                if (len(row) != len(GAUGES[tag]) or row["enabled"] not in (0, 1)
-                        or any(row[k] < 0 for k in COUNTERS[tag])
-                        or row["deletes"] + row["fallbacks"] > row["polls"]
-                        or row["held"] > 2
-                        or (row["enabled"] and (row["rc"] or row["held"] or row["fallbacks"]))):
-                    continue
             if tag == "UMA skip" and row.get("bytes", 0) > 0 and row.get("reason", 0) > 0:
                 reason = str(row["reason"])
                 skip_counts[reason] = skip_counts.get(reason, 0) + 1

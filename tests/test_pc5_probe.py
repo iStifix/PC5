@@ -630,6 +630,62 @@ class Probe(unittest.TestCase):
         self.assertEqual(r["deltas"]["aio_pairs"]["polls"], 4)
         self.assertEqual(r["deltas"]["aio_pairs"]["deletes"], 1)
 
+    def test_wide_aio_snapshots(self):
+        swap = ("wine-ps5: swap_aio enabled=1 pending={} rc=0 submitted=20 completed=12 bytes=65536 "
+                "fallbacks=0 errors=0 from_bank=8 retired=1 max_observed_us=19000")
+        pairs = "wine-ps5: aio_pairs enabled=1 rc=0 polls=5 deletes=2 fallbacks=0 held=0"
+        old = summarize(swap.format(2), pairs, swap.format(3))
+        self.assertEqual(old["last"]["aio_pairs"]["depth"], 2)
+        self.assertEqual(old["last"]["swap_aio"]["depth"], 2)
+        self.assertEqual(old["aio_sample"]["seq"], 1)
+        wide = pairs + " depth=8 verified=8 peak=5 polled_ids=18 deleted_ids=7"
+        held = ("wine-ps5: aio_pairs enabled=0 rc=-9 polls=8 deletes=4 fallbacks=0 held=5 "
+                "depth=8 verified=8 peak=8 polled_ids=37 deleted_ids=18")
+        r = summarize(swap.format(8) + " depth=8", wide, held, swap.format(9) + " depth=8",
+                      swap.format(2) + " depth=bad", swap.format(1) + " depth=17")
+        self.assertEqual(r["aio_sample"]["seq"], 1)
+        self.assertEqual(r["last"]["swap_aio"]["pending"], 8)
+        self.assertEqual(r["last"]["aio_pairs"]["held"], 5)
+        self.assertEqual(r["last"]["aio_pairs"]["verified"], 8)
+        self.assertEqual(r["last"]["aio_pairs"]["peak"], 8)
+        self.assertEqual(r["deltas"]["aio_pairs"]["polled_ids"], 19)
+        self.assertEqual(r["deltas"]["aio_pairs"]["deleted_ids"], 11)
+        self.assertNotIn("peak", r["deltas"]["aio_pairs"])
+        self.assertNotIn("polled_ids", summarize(pairs, wide)["deltas"]["aio_pairs"])
+        scalar = ("wine-ps5: aio_pairs enabled=0 rc=-7 polls=0 deletes=0 fallbacks=0 held=0 "
+                  "depth=8 verified=0 peak=1 polled_ids=0 deleted_ids=0")
+        self.assertEqual(summarize(scalar)["last"]["aio_pairs"]["verified"], 0)
+        for invalid in (wide.rsplit(" ", 1)[0], wide.replace("depth=8 ", ""), wide.replace("peak=5", "peak=9"),
+                        wide.replace("verified=8", "verified=0"), wide.replace("verified=8", "verified=7"),
+                        wide.replace("polled_ids=18", "polled_ids=9"), wide.replace("polled_ids=18", "polled_ids=41"),
+                        wide.replace("deleted_ids=7", "deleted_ids=3"), held.replace("held=5", "held=9"),
+                        held.replace("deleted_ids=18", "deleted_ids=33")):
+            with self.subTest(invalid=invalid):
+                self.assertNotIn("aio_pairs", summarize(invalid)["last"])
+
+    def test_aio_queue_cumulative_and_partial(self):
+        first = ("wine-ps5: aio_queue queued=1 high=1 sealed=5 posted=4 discarded=0 waits=3 resumed=3 "
+                 "timeout=1 wait_us=150 worst_us=90 sync_full=1 wait_rc=0")
+        final = ("wine-ps5: aio_queue queued=0 high=2 sealed=9 posted=8 discarded=1 waits=5 resumed=5 "
+                 "timeout=3 wait_us=401 worst_us=200 sync_full=3 wait_rc=-9")
+        ident, records = PROBE["merge"]([ID + rec(1, first) + rec(2, final)])
+        _, baseline = PROBE["summarize"](6, ident, records, until=2 * PROBE["NS"])
+        r, _ = PROBE["summarize"](6, ident, records, after=1, baseline=baseline)
+        self.assertEqual(r["last"]["aio_queue"]["wait_rc"], -9)
+        self.assertEqual(r["last"]["aio_queue"]["worst_us"], 200)
+        self.assertEqual(r["deltas"]["aio_queue"], dict(sealed=4, posted=4, discarded=1, waits=2,
+                         resumed=2, timeout=2, wait_us=251, sync_full=2, elapsed_s=1.0, mean_wait_us=125.5))
+        self.assertEqual(summarize(final, first)["deltas"]["aio_queue"], {"reset": True})
+        self.assertNotIn("mean_wait_us", summarize(first, first)["deltas"]["aio_queue"])
+        for bad in (final.rsplit(" ", 1)[0], final.replace("queued=0", "queued=3"), final.replace("high=2", "high=3"),
+                    final.replace("discarded=1", "discarded=2"), final.replace("resumed=5", "resumed=6"),
+                    final.replace("timeout=3", "timeout=6"), final.replace("sync_full=3", "sync_full=-1"),
+                    final.replace("wait_us=401", "wait_us=18446744073709551616")):
+            with self.subTest(bad=bad):
+                r = summarize(first, bad)
+                self.assertEqual(r["last"]["aio_queue"]["queued"], 1)
+                self.assertNotIn("aio_queue", r["deltas"])
+
     def test_mixed_reserve(self):
         report = summarize(
             "radv/ps5: host_heap mapped_kib=524288 upload_retired_kib=1024 gs_retired_kib=65536 "
