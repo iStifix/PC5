@@ -1,121 +1,148 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Same unlinked files, data model, fault protocol and concurrent readers
- * as the ordinary restore test. Only the calibration clock is synthetic. */
-#define PC5_TEST_NATIVE_IO 1
+/* Use the actual PS5 binding header. The rest of the VM fixture stays
+ * on the host. No production switch or run-time binding is required. */
+#define _GNU_SOURCE
+#define __PROSPERO__ 1
+#include "pw_wine_pager_io.h"
+#undef __PROSPERO__
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+#ifdef PC5_TEST_LINK_WRAP
+/* Also build with -DPC5_TEST_LINK_WRAP -Wl,--wrap=pread,--wrap=pwrite.
+ * The control calls prove that both link wrappers are really active. */
+/* The C compiler cannot see the linker's redirection of POSIX calls. */
+static volatile unsigned wrapped;
+ssize_t __wrap_pread(int fd, void *dst, size_t n, off_t pos)
+{
+    ++wrapped;
+    return __real_pread(fd, dst, n, pos);
+}
+ssize_t __wrap_pwrite(int fd, const void *src, size_t n, off_t pos)
+{
+    ++wrapped;
+    return __real_pwrite(fd, src, n, pos);
+}
+int main(void)
+{
+    char path[] = "/tmp/pc5-link-test-XXXXXX", byte = 0;
+    int fd = mkstemp(path);
+    assert(fd >= 0 && !unlink(path));
+    /* Keep the reference read on pread even when Linux fortification
+     * would choose the separate __pread_chk symbol for a local byte. */
+    ssize_t (*volatile reference_read)(int, void *, size_t, off_t) = pread;
+    assert(pwrite(fd, "a", 1, 0) == 1 && reference_read(fd, &byte, 1, 0) == 1 && byte == 'a');
+    assert(wrapped == 2);
+    off_t last = ((off_t)32 << 30) - 1;
+    assert(pc5_pager_pwrite(fd, "z", 1, last) == 1);
+    assert(pc5_pager_pread(fd, &byte, 1, last) == 1 && byte == 'z');
+    assert(pc5_pager_pread(fd, &byte, 1, last + 1) == 0);
+    assert(!lseek(fd, 0, SEEK_CUR) && !close(fd));
+    assert(pc5_pager_pread(-1, &byte, 1, 0) < 0 && errno == EBADF);
+    assert(pc5_pager_pwrite(-1, &byte, 1, 0) < 0 && errno == EBADF);
+    assert(wrapped == 2);
+    puts("Native pager I/O: real --wrap bindings, offset, EOF and errno passed");
+    return 0;
+}
+#else
+
+#define PC5_TEST_SWAP_AIO 1
 #define main pc5_parallel_reference
 #include "test_wine_parallel_restore.c"
 #undef main
 
-enum {
-    VALID, SHORT_IN, INTERRUPT, SHORT_OUT, CORRUPT, READ_BUDGET, WRITE_BUDGET, STOPPED,
-    BAD_WRITE, STALE_READ, STALE_WRITE, BACKWARDS, SLOW_DISK, LATE_ERROR, ONE_LOSS
-};
-static unsigned scenario, stamp, fast_mask, native_in, native_out, seen_offsets;
-static uint64_t ticks, cost;
+enum { VALID, SHORT_IN, INTERRUPT, SHORT_OUT, CORRUPT, WRITE_ERROR };
+static unsigned scenario, native_in, native_out, posted, deleted;
+static struct pc5_aio_request *pending;
 
 ssize_t __real_pread(int fd, void *dst, size_t bytes, off_t offset)
 {
-    ++native_in;
-    if (!native_out && (offset == LEN || offset == LEN * 2)) seen_offsets |= 1u << (offset == LEN * 2);
-    cost = fast_mask & 1 ? 30 : 100;
-    if (scenario == READ_BUDGET) cost = 500000;
+    __atomic_fetch_add(&native_in, 1, __ATOMIC_RELAXED);
+    assert(!pending);
     if (scenario == INTERRUPT) { errno = EINTR; return -1; }
-    if (scenario == STALE_READ) return (ssize_t)bytes;
     ssize_t n = controlled_read(fd, dst, bytes, offset);
-    if (scenario == CORRUPT) ((unsigned char *)dst)[LEN / 2] ^= 0x40;
+    if (scenario == CORRUPT) ((unsigned char *)dst)[bytes - 1] ^= 0x40;
     return n - (scenario == SHORT_IN);
 }
 
 ssize_t __real_pwrite(int fd, const void *src, size_t bytes, off_t offset)
 {
     ++native_out;
-    cost = fast_mask & 2 ? 40 : 100;
-    if (scenario == WRITE_BUDGET) cost = 10000000;
-    if (scenario == SLOW_DISK) cost = 490000;
-    if (scenario == ONE_LOSS && native_out == 2) cost = 110;
-    if (scenario == STALE_WRITE) return (ssize_t)bytes;
-    if (scenario == LATE_ERROR && native_out == 5) { errno = EIO; return -1; }
-    ssize_t n = pwrite(fd, src, bytes - (scenario == SHORT_OUT), offset);
-    if (scenario == BAD_WRITE) {
-        unsigned char wrong = ((const unsigned char *)src)[LEN / 2] ^ 0xa1;
-        assert(pwrite(fd, &wrong, 1, offset + LEN / 2) == 1);
-    }
-    return n;
+    if (scenario == WRITE_ERROR) { errno = ENOSPC; return -1; }
+    return pwrite(fd, src, bytes - (scenario == SHORT_OUT), offset);
 }
 
-/* Each call with no measured operation costs 100 ns by default. For the
- * disk latency case, only the paired legacy writes take 570 microseconds.
- * This models a series that the old shared 2-ms timer could not finish. */
-static uint64_t calibration_clock(void)
+int sceKernelAioSubmitWriteCommands(struct pc5_aio_request *r, int n, int priority, int *id)
 {
-    if (scenario == STOPPED) return 0;
-    ++stamp;
-    if (scenario == BACKWARDS && stamp == 8) return ticks - 1;
-    if (scenario == SLOW_DISK && stamp > 34 && (stamp - 35) % 3 == 1 && !cost)
-        cost = 570000;
-    ticks += cost ? cost : 100;
-    cost = 0;
-    return ticks;
+    assert(!pending && n == 1 && priority == 2 && *id == -1);
+    assert(r->fd != pc5_swap_fd && r->offset == LEN && r->nbyte == 2 * LEN);
+    pending = r;
+    *id = 13;
+    ++posted;
+    return 0;
 }
 
-static void qualify(unsigned mode, unsigned select, unsigned rstop, unsigned wstop)
+int sceKernelAioPollRequest(int id, int *state)
 {
-    unsigned char src[2 * LEN], dst[2 * LEN];
-    struct pc5_io_sample samples[2];
+    assert(pending && id == 13);
+    pending->result->value = pwrite(pending->fd, pending->buf, pending->nbyte, pending->offset);
+    assert(pending->result->value == 2 * LEN);
+    pending->result->state = *state = PC5_AIO_COMPLETE;
+    return 0;
+}
+
+int sceKernelAioDeleteRequest(int id, int *status)
+{
+    assert(pending && id == 13 && pending->result->state == PC5_AIO_COMPLETE);
+    pending = NULL;
+    *status = 0;
+    ++deleted;
+    return 0;
+}
+
+/* Every AIO result, including corrupt or truncated readback, must
+ * issue one original scratch write and exactly one native read. */
+static void check_probe(unsigned mode)
+{
+    unsigned posts = posted, reads = native_in, writes = native_out;
+    scenario = mode;
+    assert(!pending && !pc5_aio.pending);
+    memset(&pc5_aio, 0, sizeof(pc5_aio));
+    pc5_aio_probe();
+    assert(pc5_aio.probing && pending && !pc5_aio.enabled);
+    pc5_aio_probe();
+    pc5_aio_probe();
+    assert(!pending && !pc5_aio.probing && !pc5_aio.pending);
+    assert(posted == posts + 1 && deleted == posted);
+    assert(native_in == reads + 1 && native_out == writes);
+    assert(pc5_aio.enabled == (mode == VALID) && pc5_aio.disabled == (mode != VALID));
+    assert(pc5_aio.rc == (mode == VALID ? 0 : -6));
+    scenario = VALID;
+}
+
+static void native_transfers(void)
+{
+    unsigned char src[LEN], dst[LEN];
     int fd = __real_open("", O_EXCL);
     assert(fd >= 0 && !__real_unlink(""));
-    scenario = mode;
-    stamp = native_in = native_out = seen_offsets = 0;
-    ticks = cost = 0;
-    fast_mask = select;
-    pc5_pager_reader = controlled_read;
-    pc5_pager_writer = pwrite;
-    for (size_t i = 0; i < sizeof(src); ++i)
-        src[i] = (unsigned char)((i * 29u) ^ (i >> 7) ^ 0xa7u);
-    assert(memcmp(src, src + LEN, LEN));
-    /* The real probe borrows exactly these two pre-verified SCE AIO pages. */
-    assert(pwrite(fd, src, sizeof(src), LEN) == (ssize_t)sizeof(src));
-    assert(pread(fd, dst, sizeof(dst), LEN) == (ssize_t)sizeof(dst) && !memcmp(src, dst, sizeof(src)));
-    unsigned rc = pc5_pager_probe(fd, src, dst, calibration_clock, samples);
-    assert(samples[0].stop == rstop && samples[1].stop == wstop);
-    assert(pc5_io_tested(samples) == (rstop == PC5_CAL_DONE));
-    assert(pc5_io_tested(samples + 1) == (wstop == PC5_CAL_DONE || wstop == PC5_CAL_SLOW));
-    if (!rstop) {
-        assert(samples[0].pairs == 8 && native_in == 8 && seen_offsets == 3);
-        assert(samples[0].routed == 800 && samples[0].direct == (select & 1 ? 240 : 800));
-        assert(samples[0].wins == (select & 1 ? 8 : 0));
-    } else select &= ~1u;
-    if (!wstop) {
-        assert(samples[1].pairs == 5 && native_out == 5);
-        if (mode == SLOW_DISK) {
-            assert(samples[1].routed == 2850000 && samples[1].direct == 2450000);
-            assert(ticks > 5000000 && ticks < 10000000);
-        } else {
-            assert(samples[1].routed == 500 && samples[1].direct == (mode == ONE_LOSS ? 270 : 200));
-            assert(samples[1].wins == (mode == ONE_LOSS ? 4 : 5));
-        }
-    } else {
-        if (wstop == PC5_CAL_SLOW) assert(samples[1].pairs == 2 && native_out == 2);
-        if (mode == LATE_ERROR) assert(samples[1].pairs == 4 && samples[1].wins == 4);
-        select &= ~2u;
-    }
-    assert(rc == select);
-    assert(pc5_pager_reader == (select & 1 ? __real_pread : controlled_read));
-    assert(pc5_pager_writer == (select & 2 ? __real_pwrite : pwrite));
-    assert(pread(fd, dst + LEN, LEN, 2 * LEN) == LEN && !memcmp(dst + LEN, src + LEN, LEN));
-    if (mode == VALID && select == 3) {
-        off_t tail = ((off_t)32 << 30) - LEN;
-        assert(pc5_pager_pwrite(fd, src, LEN, tail) == LEN);
-        assert(pc5_pager_pread(fd, dst, LEN, tail) == LEN);
-        assert(!memcmp(src, dst, LEN) && !lseek(fd, 0, SEEK_CUR));
-        unsigned in = native_in, out = native_out;
-        scenario = INTERRUPT;
-        assert(pc5_pager_pread(fd, dst, LEN, tail) == -1 && errno == EINTR);
-        scenario = SHORT_OUT;
-        assert(pc5_pager_pwrite(fd, src, LEN, tail) == LEN - 1);
-        assert(native_in == in + 1 && native_out == out + 1);
-        scenario = VALID;
-    }
+    for (size_t i = 0; i < sizeof(src); ++i) src[i] = (unsigned char)(i ^ (i >> 7));
+    off_t tail = ((off_t)32 << 30) - LEN;
+    unsigned reads = native_in, writes = native_out;
+    assert(pc5_pager_pwrite(fd, src, LEN, tail) == LEN);
+    assert(pc5_pager_pread(fd, dst, LEN, tail) == LEN);
+    assert(!memcmp(src, dst, LEN) && !lseek(fd, 0, SEEK_CUR));
+    scenario = INTERRUPT;
+    assert(pc5_pager_pread(fd, dst, LEN, tail) == -1 && errno == EINTR);
+    scenario = SHORT_OUT;
+    assert(pc5_pager_pwrite(fd, src, LEN, tail) == LEN - 1);
+    scenario = WRITE_ERROR;
+    assert(pc5_pager_pwrite(fd, src, LEN, tail) == -1 && errno == ENOSPC);
+    assert(native_in == reads + 2 && native_out == writes + 3);
+    scenario = VALID;
     assert(!__real_close(fd));
 }
 
@@ -186,24 +213,14 @@ static void joined_range(void)
 int main(void)
 {
     alarm(20);
-    qualify(SHORT_IN, 3, PC5_CAL_SHORT, 0);
-    qualify(INTERRUPT, 3, PC5_CAL_SHORT, 0);
-    qualify(SHORT_OUT, 3, 0, PC5_CAL_SHORT);
-    qualify(CORRUPT, 3, PC5_CAL_CONTENT, 0);
-    qualify(READ_BUDGET, 3, PC5_CAL_BUDGET, 0);
-    qualify(WRITE_BUDGET, 3, 0, PC5_CAL_BUDGET);
-    qualify(STOPPED, 3, PC5_CAL_CLOCK, PC5_CAL_CLOCK);
-    qualify(BAD_WRITE, 3, 0, PC5_CAL_CONTENT);
-    qualify(STALE_READ, 3, PC5_CAL_CONTENT, 0);
-    qualify(STALE_WRITE, 3, 0, PC5_CAL_CONTENT);
-    qualify(BACKWARDS, 3, PC5_CAL_CLOCK, 0);
-    qualify(SLOW_DISK, 3, 0, 0);
-    qualify(LATE_ERROR, 3, 0, PC5_CAL_SHORT);
-    qualify(ONE_LOSS, 3, 0, 0);
-    for (unsigned i = 0; i < 4; ++i) qualify(VALID, i, 0, i & 2 ? 0 : PC5_CAL_SLOW);
-    assert(!pc5_io_faster(&(struct pc5_io_sample){1000, 948, 3, 5, 0}));
-    assert(!pc5_io_faster(&(struct pc5_io_sample){1000, 950, 5, 5, 0}));
-    assert(!pc5_io_faster(&(struct pc5_io_sample){1000, 940, 6, 8, 0}));
+    native_transfers();
+    check_probe(VALID);
+    check_probe(SHORT_IN);
+    check_probe(CORRUPT);
+    check_probe(INTERRUPT);
+    /* A failed AIO check leaves both synchronous imports unchanged. */
+    native_transfers();
+    unsigned reads = native_in, writes = native_out;
     assert(!pthread_mutex_init(&vm, NULL));
     for (unsigned i = 0; i < PAGES; ++i)
         for (unsigned j = 0; j < LEN; ++j) data[i][j] = (unsigned char)(i + j * 17 + j / 101);
@@ -214,6 +231,8 @@ int main(void)
     joined_range();
     assert(!pthread_mutex_destroy(&vm));
     alarm(0);
-    puts("Native pager I/O: calibration, error paths, 32 GiB offsets, bank exchange, join and retry passed");
+    assert(native_in > reads && native_out > writes);
+    puts("Native pager I/O: fixed imports, AIO readback, errors, 32 GiB offsets, exchange, join and retry passed");
     return 0;
 }
+#endif
