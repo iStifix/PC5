@@ -46,6 +46,7 @@ COUNTERS = {
     "swap_io": ("pread_calls", "pread_bytes", "pread_us", "pread_bad", "pwrite_calls", "pwrite_bytes",
                 "pwrite_us", "pwrite_bad", "window_hits", "clock_bad"),
     "fault_banks": ("exchanged", "borrowed"),
+    "file_frames": ("fills", "recycled", "failed", "denied", "maps", "missed"),
     "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
     "swap_aio": ("submitted", "completed", "bytes", "fallbacks", "errors", "from_bank", "retired"),
     "heap_relief": ("peer", "exact", "split", "parts", "aborted", "lost"),
@@ -95,6 +96,7 @@ GAUGES = {
     "fault_read": COUNTERS["fault_read"] + COUNTERS["fault_banks"] + ("peak", "max_us"),
     "direct_unmap": ("blocks", "runs", "calls", "total_us", "clean"),
     "direct unmap uncertain": ("bytes", "retained"),
+    "file_frames": COUNTERS["file_frames"] + ("count", "held"),
     "pager_io": ("tested", "direct_read", "direct_write", "read_ns", "native_read_ns",
                  "write_ns", "native_write_ns"),
     "refault_guard": COUNTERS["refault_guard"] + ("sample_in", "sample_out", "active", "ceiling_kib"),
@@ -116,7 +118,7 @@ GAUGES = {
                  "errors", "from_bank", "retired", "max_observed_us"),
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|batch_tail|batch_probe|direct_unmap|direct unmap uncertain|split refused|bo_failure|upload growth=|budget |host_heap|heap_relief|cs_failure)"
-                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|file_frames|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (vk_live|vk_sizes|pso_cache|file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -576,6 +578,19 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             elif tag == "pager_io":
                 if (len(row) == len(GAUGES[tag]) and min(row.values()) >= 0 and row["tested"] <= 1
                         and max(row["direct_read"], row["direct_write"]) <= row["tested"]):
+                    # R114 had a single budget. In R115 each operation
+                    # can finish and be selected independently.
+                    details = ("read_tested", "write_tested", "read_pairs", "write_pairs",
+                               "read_wins", "write_wins", "read_stop", "write_stop")
+                    if any(k in data for k in details):
+                        if not all(data.get(k, -1) >= 0 for k in details):
+                            continue
+                        if (max(data["read_tested"], data["write_tested"]) != row["tested"]
+                                or data["read_pairs"] > 8 or data["write_pairs"] > 5
+                                or any(data[k + "_wins"] > data[k + "_pairs"] or data[k + "_stop"] > 5
+                                       or row["direct_" + k] > data[k + "_tested"] for k in ("read", "write"))):
+                            continue
+                        row.update({k: data[k] for k in details})
                     last[tag] = row
             elif tag == "direct_unmap":
                 if (len(row) == len(GAUGES[tag]) and min(row.values()) >= 0 and row["clean"] <= 1

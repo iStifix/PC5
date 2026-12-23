@@ -607,6 +607,24 @@ class Probe(unittest.TestCase):
         self.assertEqual(r["last"]["uncertain_unmap"]["retained"], 16)
         self.assertEqual(r["unmap_quarantines"], 1)
 
+    def test_separate_io_budgets_and_emergency_file_pages(self):
+        prefix = ("wine-ps5: pager_io tested=1 direct_read=1 direct_write=0 read_ns=50000 native_read_ns=35000 "
+                  "write_ns=1500000 native_write_ns=1800000 ")
+        r = summarize(
+            prefix + "read_tested=1 write_tested=0 read_pairs=8 write_pairs=3 "
+                     "read_wins=8 write_wins=1 read_stop=0 write_stop=1",
+            prefix + "read_tested=0 write_tested=1 read_pairs=0 write_pairs=4 "
+                     "read_wins=0 write_wins=2 read_stop=3 write_stop=5",
+            prefix + "read_pairs=8",
+            "wine-ps5: file_frames count=32 held=0 fills=9 recycled=0 failed=0 denied=0 maps=0 missed=0",
+            "wine-ps5: file_frames count=32 held=0 fills=81 recycled=49 failed=1 denied=0 maps=1 missed=0")
+        self.assertEqual(r["last"]["pager_io"]["read_pairs"], 8)
+        self.assertEqual(r["last"]["pager_io"]["write_stop"], 1)
+        self.assertEqual(r["last"]["file_frames"]["count"], 32)
+        self.assertEqual(r["deltas"]["file_frames"]["fills"], 72)
+        self.assertEqual(r["deltas"]["file_frames"]["recycled"], 49)
+        self.assertEqual(r["deltas"]["file_frames"]["maps"], 1)
+
     def test_deferred_write_and_batch_map(self):
         report = summarize(
             "wine-ps5: batch_map ok=1 count=2 size=65536 scalar_ns=3150 batch_ns=2320 processed=2 stage=0 rc=0 held_kib=0 cleanup=0",
