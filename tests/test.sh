@@ -294,6 +294,9 @@ sed -n '/^static char sink_line\[/,/^static volatile unsigned long sink_calls;/p
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I"$out" -pthread tests/test_wine_output_sink.c -o "$out/test_wine_output_sink"
 "$out/test_wine_output_sink"
+cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$PW/wine/ps5" tests/test-native-io.c -o "$out/test-native-io"
+"$out/test-native-io"
 for case_name in test_wine_file_cache test_wine_large_views test_wine_growing_file test_wine_dmem_compact test_wine_dmem_gap test_pc5_pacing; do
     cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         -pthread -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"

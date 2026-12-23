@@ -1,0 +1,392 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Wed, 23 Dec 2026 07:12:00 +0700
+Subject: [PATCH] PC5: transfer prefetch banks and qualify native pager I/O
+
+Avoid copying a sequential read into a second array under virtual_mutex.
+Reuse the two existing aligned extents. Retain a stable lane while any
+other thread is waiting on it and keep the checksum and retry contract.
+Compare libkernel positioned transfers with the existing route on owned
+scratch data. The loader, guest descriptors and SCE AIO are unchanged.
+---
+diff --git a/wine/ps5/pw_wine_pager_io.h b/wine/ps5/pw_wine_pager_io.h
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_wine_pager_io.h
+@@ -0,0 +1,81 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef PW_WINE_PAGER_IO_H
++#define PW_WINE_PAGER_IO_H
++#include <stdint.h>
++#include <string.h>
++#include <unistd.h>
++
++/* Both entries have the libkernel POSIX ABI, including -1/errno, EINTR,
++ * off_t and short transfers. The PRX linker's --wrap=pread,pwrite gives
++ * us both bindings without symbol lookup inside a signal handler. */
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_IO)
++typedef ssize_t (*pc5_pread_fn)(int, void *, size_t, off_t);
++typedef ssize_t (*pc5_pwrite_fn)(int, const void *, size_t, off_t);
++extern ssize_t __real_pread(int, void *, size_t, off_t);
++extern ssize_t __real_pwrite(int, const void *, size_t, off_t);
++_Static_assert(sizeof(off_t) == 8, "64-bit pager offsets");
++static pc5_pread_fn pc5_pager_reader = pread;
++static pc5_pwrite_fn pc5_pager_writer = pwrite;
++
++/* Single atomic load. Both targets are valid for the process lifetime.
++ * Never retry on a different binding, even for a partial write. */
++#define pc5_pager_pread(...) __atomic_load_n(&pc5_pager_reader, __ATOMIC_RELAXED)(__VA_ARGS__)
++#define pc5_pager_pwrite(...) __atomic_load_n(&pc5_pager_writer, __ATOMIC_RELAXED)(__VA_ARGS__)
++
++struct pc5_io_sample {
++    uint64_t routed, direct;
++    unsigned wins;
++};
++static inline int pc5_io_faster(const struct pc5_io_sample *s)
++{
++    return s->wins >= 4 && s->direct < s->routed - s->routed / 20;
++}
++
++/* Only after the SCE AIO job has completed and been deleted. The probe
++ * still owns its unlinked file and spare pages. Write a different marker
++ * for every transfer, then verify the ENTIRE page through the other
++ * binding. Alternate AB / BA and cap new work at two milliseconds.
++ * The current call cannot be preempted by this budget. */
++static unsigned pc5_pager_probe(int fd, unsigned char *src, unsigned char *dst,
++                                uint64_t (*clock_ns)(void), struct pc5_io_sample samples[2])
++{
++    const size_t bytes = PC5_CODEC_BYTES;
++    const off_t offset = PC5_CODEC_BYTES;
++    uint64_t begin = clock_ns();
++    if (!begin) return 0;
++    for (unsigned i = 0; i < 5; ++i) {
++        uint64_t dt[2][2];
++        for (unsigned j = 0; j < 2; ++j) {
++            unsigned direct = (i ^ j) & 1;
++            pc5_pwrite_fn out = direct ? __real_pwrite : pwrite;
++            pc5_pread_fn in = direct ? pread : __real_pread;
++            src[0] = (unsigned char)(0x3c + 2 * i + j);
++            src[bytes - 1] = (unsigned char)~src[0];
++            dst[0] = src[bytes - 1];
++            uint64_t start = clock_ns();
++            if (start < begin || start - begin >= 2000000 ||
++                out(fd, src, bytes, offset) != (ssize_t)bytes) return 0;
++            uint64_t middle = clock_ns();
++            if (middle <= start || middle - begin >= 2000000 ||
++                in(fd, dst, bytes, offset) != (ssize_t)bytes) return 0;
++            uint64_t end = clock_ns();
++            if (end <= middle || end - begin >= 2000000 || memcmp(dst, src, bytes)) return 0;
++            dt[1][direct] = middle - start;
++            dt[0][!direct] = end - middle;
++        }
++        for (unsigned k = 0; k < 2; ++k) {
++            samples[k].routed += dt[k][0];
++            samples[k].direct += dt[k][1];
++            samples[k].wins += dt[k][1] < dt[k][0];
++        }
++    }
++    unsigned read_fast = pc5_io_faster(samples), write_fast = pc5_io_faster(samples + 1);
++    if (read_fast) __atomic_store_n(&pc5_pager_reader, __real_pread, __ATOMIC_RELAXED);
++    if (write_fast) __atomic_store_n(&pc5_pager_writer, __real_pwrite, __ATOMIC_RELAXED);
++    return 4 | read_fast | (write_fast << 1);
++}
++#else
++#define pc5_pager_pread(...) pread(__VA_ARGS__)
++#define pc5_pager_pwrite(...) pwrite(__VA_ARGS__)
++#endif
++#endif
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -27,6 +27,7 @@
+ #define PRIVATE_TICK(counter) __atomic_store_n(&(counter), __atomic_load_n(&(counter), __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED)
+ 
+ #include "pw_page_codec.h"
++#include "pw_wine_pager_io.h"
+ 
+ enum { PC5_BATCH_PAGES = 64 };
+ _Static_assert(PC5_BATCH_PAGES == sizeof(uint64_t) * 8, "one bit per staging slot");
+@@ -136,11 +137,15 @@
+ static struct pc5_read_lane pc5_lane[PC5_READ_LANES];
+ static unsigned char pc5_read_buffer[PC5_READ_LANES + PC5_READ_PAGES - 1][PC5_CODEC_BYTES]
+     __attribute__((aligned(16384)));
++/* Only the VM owner exchanges these two banks. The seven scalar
++ * lanes always have independent storage after the first eight pages. */
++static unsigned char (*pc5_fill_pages)[PC5_CODEC_BYTES] = pc5_read_buffer;
++static unsigned char (*pc5_front_pages)[PC5_CODEC_BYTES] = pc5_read_pages;
+ static unsigned pc5_lane_count, pc5_lane_stop, pc5_lane_active, pc5_read_retired;
+ static const unsigned char *pc5_handoff;
+ static struct {
+     uint64_t issued, joined, busy, stale, invalid, peak, concurrent, elapsed_ns, reacquire_ns;
+-    uint64_t overlap_write, slow, max_ns, prefetched;
++    uint64_t overlap_write, slow, max_ns, prefetched, exchanged, borrowed;
+ } pc5_reads;
+ 
+ /* Run once from the ordinary native callback. No mutex allocation in a
+@@ -164,6 +169,8 @@
+     unsigned bit = slot - r->base;
+     if (bit < PC5_READ_PAGES) r->valid &= ~(1u << bit);
+ }
++#else
++#define pc5_front_pages pc5_read_pages
+ #endif
+ 
+ static void pc5_invalidate_read(unsigned slot)
+@@ -233,7 +240,7 @@
+     if (pc5_window.valid)
+         for (unsigned i = 0; i < count; ++i) pc5_invalidate_read(slot + i);
+     uint64_t started = pc5_io_stamp();
+-    ssize_t written = pwrite(pc5_swap_fd, page, bytes, (off_t)slot * PC5_CODEC_BYTES);
++    ssize_t written = pc5_pager_pwrite(pc5_swap_fd, page, bytes, (off_t)slot * PC5_CODEC_BYTES);
+     pc5_io_complete(&private_write_time, started, pc5_io_stamp(), written, bytes);
+     if (written != (ssize_t)bytes) return -1;
+     if (slot + count > pc5_window.high) pc5_window.high = slot + count;
+@@ -364,14 +371,15 @@
+             if (PC5_GET(pc5_reads.issued))
+                 fprintf(stderr, "wine-ps5: fault_read issued=%llu joined=%llu busy=%llu stale=%llu invalid=%llu"
+                         " peak=%llu concurrent=%llu read_us=%llu relock_us=%llu during_write=%llu"
+-                        " slow=%llu max_us=%llu prefetched=%llu\n",
++                        " slow=%llu max_us=%llu prefetched=%llu exchanged=%llu borrowed=%llu\n",
+                         PC5_U64(PC5_GET(pc5_reads.issued)), PC5_U64(PC5_GET(pc5_reads.joined)),
+                         PC5_U64(PC5_GET(pc5_reads.busy)), PC5_U64(PC5_GET(pc5_reads.stale)),
+                         PC5_U64(PC5_GET(pc5_reads.invalid)), PC5_U64(PC5_GET(pc5_reads.peak)),
+                         PC5_U64(PC5_GET(pc5_reads.concurrent)), PC5_U64(PC5_GET(pc5_reads.elapsed_ns) / 1000),
+                         PC5_U64(PC5_GET(pc5_reads.reacquire_ns) / 1000), PC5_U64(PC5_GET(pc5_reads.overlap_write)),
+                         PC5_U64(PC5_GET(pc5_reads.slow)), PC5_U64(PC5_GET(pc5_reads.max_ns) / 1000),
+-                        PC5_U64(PC5_GET(pc5_reads.prefetched)));
++                        PC5_U64(PC5_GET(pc5_reads.prefetched)), PC5_U64(PC5_GET(pc5_reads.exchanged)),
++                        PC5_U64(PC5_GET(pc5_reads.borrowed)));
+ #endif
+ #ifdef PC5_DEFERRED_WRITE
+ #define PC5_DEFER_STAT(field) PC5_U64(PC5_GET(pc5_defer_stats.field))
+@@ -471,9 +479,20 @@
+ {
+     size_t bytes = (size_t)count * PC5_CODEC_BYTES;
+     uint64_t started = pc5_io_stamp();
+-    ssize_t got = pread(pc5_swap_fd, dst, bytes, (off_t)first * PC5_CODEC_BYTES);
++    ssize_t got = pc5_pager_pread(pc5_swap_fd, dst, bytes, (off_t)first * PC5_CODEC_BYTES);
+     pc5_io_complete(&private_read_time, started, pc5_io_stamp(), got, bytes);
+     return got == (ssize_t)bytes ? 0 : -1;
++}
++
++static inline int pc5_train_window(unsigned slot)
++{
++    int step = slot == pc5_window.last + 1 ? 1 : slot + 1 == pc5_window.last ? -1 : 0;
++    if (!pc5_window.streak || !step) pc5_window.streak = 1;
++    else if (step != pc5_window.direction) pc5_window.streak = 2;
++    else if (pc5_window.streak < 3) ++pc5_window.streak;
++    pc5_window.direction = step;
++    pc5_window.last = slot;
++    return step;
+ }
+ 
+ static int pc5_disk_read(unsigned slot, void *page)
+@@ -492,17 +511,12 @@
+         return 0;
+     }
+     if (pc5_swap_fd < 0) return -1;
+-    int step = slot == pc5_window.last + 1 ? 1 : slot + 1 == pc5_window.last ? -1 : 0;
+-    if (!pc5_window.streak || !step) pc5_window.streak = 1;
+-    else if (step != pc5_window.direction) pc5_window.streak = 2;
+-    else if (pc5_window.streak < 3) ++pc5_window.streak;
+-    pc5_window.direction = step;
+-    pc5_window.last = slot;
++    int step = pc5_train_window(slot);
+ 
+     i = slot - pc5_window.base;
+     if (i < PC5_READ_PAGES && (pc5_window.valid & (1u << i))) {
+         pc5_invalidate_read(slot);
+-        memcpy(page, pc5_read_pages[i], PC5_CODEC_BYTES);
++        memcpy(page, pc5_front_pages[i], PC5_CODEC_BYTES);
+         PRIVATE_TICK(private_read_hits);
+     } else {
+         unsigned count = 1;
+@@ -513,10 +527,10 @@
+         if (count > 1) {
+             pc5_window.valid = 0;
+             pc5_window.base = step < 0 ? slot + 1 - count : slot;
+-            if (!pc5_read_run(pc5_window.base, pc5_read_pages, count)) {
++            if (!pc5_read_run(pc5_window.base, pc5_front_pages, count)) {
+                 i = slot - pc5_window.base;
+                 pc5_window.valid = ((1u << count) - 1) & ~(1u << i);
+-                memcpy(page, pc5_read_pages[i], PC5_CODEC_BYTES);
++                memcpy(page, pc5_front_pages[i], PC5_CODEC_BYTES);
+             } else {
+                 /* A failed speculative read must not prevent a demand read. */
+                 pc5_window.streak = 0;
+@@ -858,12 +872,7 @@
+ 
+ static unsigned pc5_read_span(unsigned slot)
+ {
+-    int step = slot == pc5_window.last + 1 ? 1 : slot + 1 == pc5_window.last ? -1 : 0;
+-    if (!pc5_window.streak || !step) pc5_window.streak = 1;
+-    else if (step != pc5_window.direction) pc5_window.streak = 2;
+-    else if (pc5_window.streak < 3) ++pc5_window.streak;
+-    pc5_window.direction = step;
+-    pc5_window.last = slot;
++    int step = pc5_train_window(slot);
+     unsigned count = 1;
+     if (pc5_window.streak >= 3 && slot < pc5_window.high && !pc5_lane[0].refs) {
+         unsigned end = step < 0 ? slot + 1 : pc5_window.high - slot;
+@@ -874,6 +883,21 @@
+         }
+     }
+     return count;
++}
++
++/* VM lock spans this loan through restore_commit. A failed physical
++ * allocation materializes the normal retry copy before another VM user
++ * can change the window. Discard, remap and teardown revoke the ticket. */
++static inline void pc5_lend_page(const struct pc5_page_record *rec, uint32_t id,
++                                 const unsigned char *page)
++{
++    pc5_handoff = page;
++    pc5_fault_payload.addr = rec->addr;
++    pc5_fault_payload.id = id;
++    pc5_fault_payload.first = rec->first;
++    pc5_fault_payload.crc = rec->crc;
++    pc5_fault_payload.length = PC5_CODEC_BYTES;
++    PRIVATE_TICK(private_reads);
+ }
+ 
+ /* Only virtual_handle_fault on a live, ordinary saved RW page may start
+@@ -891,7 +915,21 @@
+         !rec->first || rec->first > PC5_STORE_DISK) return 0;
+     const unsigned slot = rec->first - 1;
+     unsigned bit = slot - pc5_window.base;
+-    if ((bit < PC5_READ_PAGES && (pc5_window.valid & (1u << bit))) || pc5_slot_busy(slot)) return 0;
++    if (pc5_slot_busy(slot)) return 0;
++    if (bit < PC5_READ_PAGES && (pc5_window.valid & (1u << bit))) {
++        const unsigned char *page = pc5_front_pages[bit];
++        pc5_invalidate_read(slot);
++        pc5_train_window(slot);
++        if (pc5_page_checksum(page) != rec->crc) {
++            PRIVATE_TICK(pc5_reads.invalid);
++            PRIVATE_TICK(private_errors);
++            return -EIO;
++        }
++        pc5_lend_page(rec, *link, page);
++        PRIVATE_TICK(private_read_hits);
++        PRIVATE_TICK(pc5_reads.borrowed);
++        return 0;
++    }
+ 
+     unsigned index = lanes, spare = lanes;
+     for (unsigned n = 0; n < lanes; ++n) {
+@@ -930,7 +968,8 @@
+     }
+     struct pc5_read_lane *r = pc5_lane + index;
+     ++r->refs;
+-    unsigned char *const buf = pc5_read_buffer[index ? index + PC5_READ_PAGES - 1 : 0];
++    unsigned char *const buf = index ? pc5_read_buffer[index + PC5_READ_PAGES - 1] :
++                                       pc5_fill_pages[0];
+     unsigned pos = slot - r->base;
+     unsigned char *const demanded = buf + pos * PC5_CODEC_BYTES;
+     const size_t bytes = r->count * PC5_CODEC_BYTES;
+@@ -940,11 +979,11 @@
+     pthread_mutex_unlock(vm);
+     if (owner) {
+         start = pc5_io_stamp();
+-        got = pread(fd, buf, bytes, (off_t)r->base * PC5_CODEC_BYTES);
++        got = pc5_pager_pread(fd, buf, bytes, (off_t)r->base * PC5_CODEC_BYTES);
+         end = pc5_io_stamp();
+         int ok = got == (ssize_t)bytes;
+         if (!ok && r->count > 1) {
+-            retry = pread(fd, demanded, PC5_CODEC_BYTES, (off_t)slot * PC5_CODEC_BYTES);
++            retry = pc5_pager_pread(fd, demanded, PC5_CODEC_BYTES, (off_t)slot * PC5_CODEC_BYTES);
+             retry_end = pc5_io_stamp();
+             ok = retry == PC5_CODEC_BYTES;
+         }
+@@ -981,9 +1020,19 @@
+             pc5_window.valid = valid;
+             pc5_window.base = r->base;
+             PC5_PLUS(pc5_reads.prefetched, __builtin_popcount(valid));
+-            for (; valid; valid &= valid - 1) {
+-                unsigned n = __builtin_ctz(valid);
+-                pc5_store_copy(pc5_read_pages[n], buf + n * PC5_CODEC_BYTES, PC5_CODEC_BYTES);
++            /* Only lane zero reads ranges. Its entire buffer is now
++             * immutable. A joined waiter can still hold its address after
++             * dropping the gate, so keep the original bank in that case. */
++            if (valid && !index && r->refs == 1) {
++                unsigned char (*old)[PC5_CODEC_BYTES] = pc5_front_pages;
++                pc5_front_pages = pc5_fill_pages;
++                pc5_fill_pages = old;
++                PC5_PLUS(pc5_reads.exchanged, __builtin_popcount(valid));
++            } else {
++                for (; valid; valid &= valid - 1) {
++                    unsigned n = __builtin_ctz(valid);
++                    pc5_store_copy(pc5_front_pages[n], buf + n * PC5_CODEC_BYTES, PC5_CODEC_BYTES);
++                }
+             }
+         }
+ #undef PC5_PLUS
+@@ -1001,13 +1050,7 @@
+             /* Already validated outside vm, now revalidated by record.
+              * Only a new VM owner could reuse this lane, and no new
+              * external read is admitted inside a fault scope. */
+-            pc5_handoff = demanded;
+-            pc5_fault_payload.addr = r->addr;
+-            pc5_fault_payload.id = r->id;
+-            pc5_fault_payload.first = r->first;
+-            pc5_fault_payload.crc = r->crc;
+-            pc5_fault_payload.length = PC5_CODEC_BYTES;
+-            PRIVATE_TICK(private_reads);
++            pc5_lend_page(rec, r->id, demanded);
+         }
+     } else PRIVATE_TICK(pc5_reads.stale);
+     if (!--r->refs) {
+@@ -1140,7 +1183,7 @@
+ #endif
+     unlock();
+     uint64_t start = pc5_io_stamp();
+-    ssize_t written = pwrite(fd, pc5_batch.pages[0], bytes, (off_t)base * PC5_CODEC_BYTES);
++    ssize_t written = pc5_pager_pwrite(fd, pc5_batch.pages[0], bytes, (off_t)base * PC5_CODEC_BYTES);
+     uint64_t end = pc5_io_stamp();
+     lock();
+ 
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -10,6 +10,7 @@
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <time.h>
++#include "pw_wine_pager_io.h"
+ 
+ /* Cap metadata at 256 KiB. Stay within both the 16-bit resident
+  * index and the range pw_wine_dmem_replace re-reserves on unmap.
+@@ -790,8 +791,8 @@
+ #endif
+     size_t done = 0;
+     while (done < load->wanted) {
+-        ssize_t n = pread(load->fd, (char *)load->alias + done, load->wanted - done,
+-                          load->offset + (off_t)done);
++        ssize_t n = pc5_pager_pread(load->fd, (char *)load->alias + done, load->wanted - done,
++                                    load->offset + (off_t)done);
+         if (n < 0 && errno == EINTR) continue;
+ #if PC5_TRACE
+         CACHE_ADD(pager_calls, 1);
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -175,8 +175,18 @@
+     if (!done) return;
+     if (done > 0 && !a->disabled) {
+         if (pread(job->request.fd, dst, bytes, PC5_CODEC_BYTES) == bytes &&
+-            !memcmp(src, dst, bytes)) a->enabled = 1;
+-        else pc5_aio_fail(-6);
++            !memcmp(src, dst, bytes)) {
++#ifdef __PROSPERO__
++            struct pc5_io_sample s[2] = {{0}};
++            unsigned mask = pc5_pager_probe(job->request.fd, src, dst, pc5_io_stamp, s);
++            fprintf(stderr, "wine-ps5: pager_io tested=%u direct_read=%u direct_write=%u"
++                    " read_ns=%llu native_read_ns=%llu write_ns=%llu native_write_ns=%llu\n",
++                    mask >> 2, mask & 1, (mask >> 1) & 1,
++                    (unsigned long long)s[0].routed, (unsigned long long)s[0].direct,
++                    (unsigned long long)s[1].routed, (unsigned long long)s[1].direct);
++#endif
++            a->enabled = 1;
++        } else pc5_aio_fail(-6);
+     }
+     __real_close(job->request.fd);
+     a->probing = 0;
