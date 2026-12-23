@@ -584,6 +584,29 @@ class Probe(unittest.TestCase):
         self.assertEqual(report["deltas"]["fault_read"]["relock_us"], 210)
         self.assertNotIn("swap_io", report["deltas"])
 
+    def test_native_paths_are_optional_and_unmap_samples_are_not_lifetime_totals(self):
+        r = summarize(
+            "wine-ps5: pager_io tested=1 direct_read=1 direct_write=0 read_ns=65 native_read_ns=42 "
+            "write_ns=88 native_write_ns=94",
+            "wine-ps5: pager_io tested=0 direct_read=1 direct_write=0 read_ns=1 native_read_ns=2 "
+            "write_ns=3 native_write_ns=4",
+            "wine-ps5: fault_read exchanged=25 borrowed=19",
+            "radv/ps5: direct_unmap blocks=512 runs=30 calls=62 total_us=998 clean=1",
+            "radv/ps5: direct_unmap blocks=512 runs=33 calls=64 total_us=789 clean=1",
+            "radv/ps5: direct unmap uncertain bytes=262144 retained=16",
+            "radv/ps5: direct_unmap blocks=1024 runs=40 calls=201 total_us=3010 clean=0",
+            "wine-ps5: fault_read exchanged=47 borrowed=34")
+        self.assertEqual(r["last"]["pager_io"]["native_read_ns"], 42)
+        self.assertEqual(r["last"]["fault_read"]["exchanged"], 47)
+        self.assertEqual(r["deltas"]["fault_banks"]["borrowed"], 15)
+        self.assertEqual(r["deltas"]["fault_banks"]["exchanged"], 22)
+        self.assertEqual((r["unmap_samples"], r["sampled_unmap_runs"], r["sampled_unmap_calls"]), (2, 70, 263))
+        self.assertEqual(r["sampled_unmap_blocks"], 1536)
+        self.assertEqual(r["sampled_unmap_total_us"], 4008)
+        self.assertEqual(r["last"]["direct_unmap"]["clean"], 0)
+        self.assertEqual(r["last"]["uncertain_unmap"]["retained"], 16)
+        self.assertEqual(r["unmap_quarantines"], 1)
+
     def test_deferred_write_and_batch_map(self):
         report = summarize(
             "wine-ps5: batch_map ok=1 count=2 size=65536 scalar_ns=3150 batch_ns=2320 processed=2 stage=0 rc=0 held_kib=0 cleanup=0",

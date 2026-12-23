@@ -45,6 +45,7 @@ COUNTERS = {
     "pace": ("commit_kib", "closed_kib", "service_us", "skipped"),
     "swap_io": ("pread_calls", "pread_bytes", "pread_us", "pread_bad", "pwrite_calls", "pwrite_bytes",
                 "pwrite_us", "pwrite_bad", "window_hits", "clock_bad"),
+    "fault_banks": ("exchanged", "borrowed"),
     "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
     "swap_aio": ("submitted", "completed", "bytes", "fallbacks", "errors", "from_bank", "retired"),
     "heap_relief": ("peer", "exact", "split", "parts", "aborted", "lost"),
@@ -91,7 +92,11 @@ GAUGES = {
     "heap_relief": COUNTERS["heap_relief"] + ("batch_calls", "batch_ok", "batch_parts", "batch_refused", "batch_quarantine"),
     "batch_probe": ("unit", "count", "processed", "rc", "stage", "held", "enabled"),
     "batch_tail": ("bytes", "calls", "mapped", "fallback", "misplaced", "held", "ns", "blocks"),
-    "fault_read": COUNTERS["fault_read"] + ("peak", "max_us"),
+    "fault_read": COUNTERS["fault_read"] + COUNTERS["fault_banks"] + ("peak", "max_us"),
+    "direct_unmap": ("blocks", "runs", "calls", "total_us", "clean"),
+    "direct unmap uncertain": ("bytes", "retained"),
+    "pager_io": ("tested", "direct_read", "direct_write", "read_ns", "native_read_ns",
+                 "write_ns", "native_write_ns"),
     "refault_guard": COUNTERS["refault_guard"] + ("sample_in", "sample_out", "active", "ceiling_kib"),
     "pressure_burst": COUNTERS["pressure_burst"] + ("cpu_pages", "gpu_kib", "low_kib", "high_kib"),
     "deferred_write": COUNTERS["deferred_write"] + ("worst_us",),
@@ -110,8 +115,8 @@ GAUGES = {
     "swap_aio": ("enabled", "pending", "rc", "submitted", "completed", "bytes", "fallbacks",
                  "errors", "from_bank", "retired", "max_observed_us"),
 }
-MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|batch_tail|batch_probe|split refused|bo_failure|upload growth=|budget |host_heap|heap_relief|cs_failure)"
-                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|batch_tail|batch_probe|direct_unmap|direct unmap uncertain|split refused|bo_failure|upload growth=|budget |host_heap|heap_relief|cs_failure)"
+                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (vk_live|vk_sizes|pso_cache|file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -568,6 +573,22 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             if tag == "batch_probe":
                 if row.get("unit") in (16384, 32768, 65536) and len(row) == len(GAUGES[tag]):
                     last["batch_probe_" + str(row["unit"])] = row
+            elif tag == "pager_io":
+                if (len(row) == len(GAUGES[tag]) and min(row.values()) >= 0 and row["tested"] <= 1
+                        and max(row["direct_read"], row["direct_write"]) <= row["tested"]):
+                    last[tag] = row
+            elif tag == "direct_unmap":
+                if (len(row) == len(GAUGES[tag]) and min(row.values()) >= 0 and row["clean"] <= 1
+                        and 0 < row["runs"] <= row["calls"] and 16 * row["runs"] <= row["blocks"]):
+                    last[tag] = row
+                    report["unmap_samples"] = report.get("unmap_samples", 0) + 1
+                    for key in ("blocks", "runs", "calls", "total_us"):
+                        field = "sampled_unmap_" + key
+                        report[field] = report.get(field, 0) + row[key]
+            elif tag == "direct unmap uncertain":
+                if row.get("retained") == 16 and row.get("bytes") in (262144, 524288, 1048576):
+                    last["uncertain_unmap"] = row
+                    report["unmap_quarantines"] = report.get("unmap_quarantines", 0) + 1
             elif tag == "batch_tail":
                 if (len(row) == len(GAUGES[tag]) and min(row.values()) >= 0 and row["mapped"] <= row["blocks"]
                         and row["mapped"] <= 16 * row["calls"]):
@@ -581,6 +602,9 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                     last["vk_sizes_" + str(row["sparse"])] = row
             elif row:
                 last["memory_kib" if tag == "memory" else tag] = row
+        # Keep older fault_read lines valid even if the new bank fields are absent.
+        if tag == "fault_read" and all(data.get(k, -1) >= 0 for k in COUNTERS["fault_banks"]):
+            counters["fault_banks"].append((tick, data))
         if tag == "swap_io" and all(data.get(k, -1) >= 0 for k in COUNTERS["swap_batches"]):
             counters["swap_batches"].append((tick, data))
         if tag in COUNTERS and all(data.get(k, -1) >= 0 for k in COUNTERS[tag]):
