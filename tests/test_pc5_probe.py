@@ -612,6 +612,55 @@ class Probe(unittest.TestCase):
         self.assertIn("swap_aio", report["deltas"])
         self.assertNotIn("swap_io", report["deltas"])
 
+    def test_aio_health_draining_ramp_and_failure(self):
+        swap = ("wine-ps5: swap_aio enabled=1 pending=7 rc=0 submitted=10 completed=3 bytes=65536 "
+                "fallbacks=0 errors=0 from_bank=0 retired=0 max_observed_us=9000 depth=8")
+        old = summarize(swap, swap)
+        self.assertNotIn("aio_health", old["last"])
+        self.assertNotIn("aio_health", old["deltas"])
+        entry = "wine-ps5: aio_health limit={} ramp={} draining={} stalls={} resumes={} late={} faults={}"
+        drain = entry.format(1, 0, 1, 4, 3, 10, 0)
+        r = summarize(swap, drain)
+        self.assertEqual(r["last"]["swap_aio"]["pending"], 7)
+        self.assertEqual(r["aio_sample"]["seq"], 1)
+        self.assertEqual(r["last"]["aio_health"]["draining"], 1)
+        self.assertNotIn("aio_health", r["deltas"])
+        ramp = [entry.format(n, n, 0, 4, 4, 11, 0) for n in (1, 2, 4)]
+        for n, event in zip((1, 2, 4), ramp):
+            self.assertEqual(summarize(event)["last"]["aio_health"]["ramp"], n)
+        normal = entry.format(8, 0, 0, 4, 4, 11, 0)
+        failed = entry.format(1, 0, 0, 5, 4, 14, 1)
+        r = summarize(drain, *ramp, normal, failed)
+        self.assertEqual(r["last"]["aio_health"], dict(limit=1, ramp=0, draining=0, stalls=5,
+                                                       resumes=4, late=14, faults=1))
+        self.assertEqual(r["deltas"]["aio_health"], dict(stalls=1, resumes=1, late=4, faults=1, elapsed_s=5))
+        self.assertEqual(summarize(failed, normal)["deltas"]["aio_health"], {"reset": True})
+        self.assertNotIn("swap_aio", r["last"])
+        later = entry.format(1, 0, 1, 6, 4, 15, 1)
+        self.assertEqual(summarize(failed, later)["last"]["aio_health"]["draining"], 1)
+        ramp = summarize(failed, later, entry.format(2, 2, 0, 6, 5, 15, 1))
+        self.assertEqual(ramp["last"]["aio_health"]["ramp"], 2)
+        self.assertEqual(ramp["deltas"]["aio_health"], dict(stalls=1, resumes=1, late=1, faults=0, elapsed_s=2))
+
+    def test_aio_health_invalid_snapshot_does_not_replace_baseline(self):
+        entry = "wine-ps5: aio_health limit={} ramp={} draining={} stalls={} resumes={} late={} faults={}"
+        good = entry.format(8, 0, 0, 1, 1, 3, 0)
+        bad = [entry.format(n, 0, 0, 1, 1, 3, 0) for n in (0, 3, 16)]
+        bad.extend((entry.format(8, 8, 0, 1, 1, 3, 0), entry.format(4, 2, 0, 1, 1, 3, 0),
+                    entry.format(1, 0, 2, 2, 1, 4, 0), entry.format(8, 0, 0, 1, 2, 3, 0),
+                    entry.format(8, 0, 0, 1, 1, -1, 0), entry.format(8, 0, 0, 1, 1, 1 << 64, 0),
+                    good.rsplit(" ", 1)[0], good.replace("aio_health", "aio_health_extra")))
+        for line in bad:
+            with self.subTest(line=line):
+                self.assertNotIn("aio_health", summarize(line)["last"])
+        end = entry.format(2, 2, 0, 2, 2, 6, 0)
+        ident, records = PROBE["merge"]([ID + rec(1, good) + rec(2, bad[0]) + rec(3, end)])
+        _, state = PROBE["summarize"](6, ident, records, until=2 * PROBE["NS"])
+        partial, state = PROBE["summarize"](6, ident, records, after=1, baseline=state, until=3 * PROBE["NS"])
+        self.assertNotIn("aio_health", partial["deltas"])
+        r, _ = PROBE["summarize"](6, ident, records, after=2, baseline=state)
+        self.assertEqual(r["deltas"]["aio_health"], dict(stalls=1, resumes=1, late=3, faults=0, elapsed_s=2))
+
     def test_paired_writes_and_positioned_scratch_verification(self):
         prefix = "wine-ps5: pager_io mode=native direct_read=1 direct_write=1 readback=1 verified_bytes=32768 aio_rc=0"
         self.assertNotIn("positioned_bytes", summarize(prefix)["last"]["pager_io"])

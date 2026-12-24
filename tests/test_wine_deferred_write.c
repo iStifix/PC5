@@ -139,10 +139,17 @@ static void failed_completion(int abort_request)
     discard(10);
     aborted = abort_request;
     partial = !abort_request;
-    assert(!__wine_ps5_swap_poll() && pc5_aio.disabled && !pc5_aio.completed);
+    assert(!__wine_ps5_swap_poll() && !pc5_aio.completed);
+    check_fault_isolated();
     assert(flight(0)->failed && !flight(0)->writing && pc5_aio.retired == 1);
     check_counts(63, 0);
     partial = aborted = 0;
+    struct pc5_stage_bank *old = flight(0);
+    unsigned before = write_calls;
+    exchange_pages(68, 8, 2);
+    assert(pump() && pc5_aio.pending == 1 && requests[0]->nbyte == 8 * LEN);
+    assert(flight(0) != old && old->failed && old->mask && !old->writing);
+    assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 1 && write_calls == before);
     /* Even the successfully written prefix still belongs to this bank. */
     deny_read = 1;
     for (unsigned i = 4; i < 68; ++i) if (closed[i]) load_rw(i);
@@ -207,9 +214,14 @@ static void failed_submit(void)
     refused = 1;
     assert(!pump());
     refused = 0;
-    assert(pc5_aio.disabled && !pc5_aio.pending && !pc5_aio.submitted && write_calls == before);
+    check_fault_isolated();
+    assert(!pc5_aio.pending && !pc5_aio.submitted && write_calls == before);
     assert(pc5_banks[3].failed && !pc5_banks[3].writing);
     check_counts(7, 0);
+    exchange_pages(12, 8, 2);
+    assert(pump() && pc5_aio.pending == 1 && flight(0) == &pc5_banks[4]);
+    assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 1 && write_calls == before);
+    assert(pc5_banks[3].failed && pc5_banks[3].mask && !pc5_banks[3].writing);
     deny_read = 1;
     for (unsigned i = 4; i < 12; ++i) if (closed[i]) load_rw(i);
     deny_read = 0;
@@ -242,7 +254,10 @@ static void retire_empty_bank(int fail)
         assert(__wine_ps5_swap_poll() == 1 && pc5_swap_fd >= 0 && pc5_store.disk.used == 8);
         failed_poll = 0;
         assert(!__wine_ps5_swap_poll() && pc5_aio.retired == 8 && pc5_aio.completed == 1);
-    } else assert(pc5_aio.disabled && !pc5_aio.pending);
+    } else {
+        check_fault_isolated();
+        assert(!pc5_aio.pending && !pc5_banks[3].failed && !pc5_banks[3].writing);
+    }
     finish_test();
 }
 
@@ -450,20 +465,29 @@ static void capture_during_post(void)
     assert(pc5_store.disk.reserved);
 }
 
-static void disable_with_lease(int shutdown)
+static void fault_with_lease(int shutdown)
 {
     begin_test();
     exchange_pages(4, 8, 2);
-    if (shutdown) assert(!__wine_ps5_swap_stop());
-    else {
+    if (shutdown) {
+        assert(!__wine_ps5_swap_stop());
+        assert(!pc5_defer_ready && pc5_aio.disabled && !pc5_store.disk.reserved);
+    } else {
         refused = 1;
         assert(!__wine_ps5_deferred_pump(capture_during_post, deferred_lock));
         refused = 0;
+        check_fault_isolated();
+        assert(pc5_banks[3].failed && pc5_banks[3].mask == 255);
+        assert(pc5_banks[4].active && pc5_banks[4].mask == 1 && pc5_store.disk.reserved);
+        unsigned before = write_calls;
+        exchange_pages(13, 7, 1);
+        assert(pump() && pc5_aio.pending == 1 && flight(0) == &pc5_banks[4]);
+        assert(requests[0]->nbyte == 8 * LEN && !pc5_store.disk.reserved);
+        assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 1 && write_calls == before);
     }
-    assert(!pc5_defer_ready && pc5_aio.disabled && !pc5_store.disk.reserved);
     assert(!pc5_banks[3].reserve_end && !pc5_banks[4].reserve_end);
     deny_read = 1;
-    for (unsigned i = 4; i <= 12; ++i) if (closed[i]) load_rw(i);
+    for (unsigned i = 4; i < 12; ++i) load_rw(i);
     deny_read = 0;
     finish_test();
 }
@@ -804,7 +828,8 @@ static void check_restore_pump(void)
     assert(pc5_aio.pending == 1 && pc5_aio.completed == 1 && post_handoffs == 2);
     assert(pc5_defer_stats.fault_posts == posted + 2 && !pulse_io && write_calls == before);
     partial = 1;
-    assert(!__wine_ps5_swap_poll() && pc5_aio.disabled);
+    assert(!__wine_ps5_swap_poll());
+    check_fault_isolated();
     partial = 0;
     finish_test();
     begin_test();
@@ -812,7 +837,12 @@ static void check_restore_pump(void)
     refused = 1;
     offer_restore();
     refused = 0;
-    assert(!pc5_aio.pending && pc5_aio.disabled && !pulse_io && post_handoffs == 3);
+    check_fault_isolated();
+    assert(!pc5_aio.pending && !pulse_io && post_handoffs == 3);
+    exchange_pages(68, 64, 2);
+    offer_restore();
+    assert(pc5_aio.pending == 1 && post_handoffs == 4 && !pulse_io && flight(0) == &pc5_banks[4]);
+    assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 1 && pc5_aio.bytes == 64 * LEN);
     finish_test();
     puts("Restore pump: 128 pages, 2 submissions, no sync flush, saturated device and failed submissions passed");
 }
@@ -910,8 +940,8 @@ int main(void)
     cross_pump_banks(8, 56, 0);
     cross_pump_banks(8, 56, 1);
     cross_pump_banks(64, 24, 0);
-    disable_with_lease(0);
-    disable_with_lease(1);
+    fault_with_lease(0);
+    fault_with_lease(1);
     alarm(0);
     assert(submits == deletes && !duplicate_copies);
     assert(!rmdir(directory));

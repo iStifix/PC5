@@ -26,6 +26,14 @@ static struct pc5_stage_bank *flight(unsigned i)
     return &pc5_banks[pc5_aio.jobs[i].bank];
 }
 
+static void check_fault_isolated(void)
+{
+    assert(pc5_aio.enabled && !pc5_aio.disabled && pc5_aio.errors && pc5_aio.faults);
+#ifdef PC5_DEFERRED_WRITE
+    assert(pc5_defer_ready);
+#endif
+}
+
 static void check_counts(unsigned live, unsigned retired)
 {
     unsigned staged_pages, pinned;
@@ -284,9 +292,18 @@ static void failure(unsigned mode)
         assert(!__wine_ps5_swap_poll() && flight(0)->failed && !flight(0)->writing);
         deny_read = 1;
     }
-    assert(pc5_aio.disabled && !pc5_aio.enabled && pc5_aio.errors == 1 && !pc5_aio.completed);
+    check_fault_isolated();
+    assert(pc5_aio.errors == 1 && !pc5_aio.completed);
+    struct pc5_stage_bank *old = flight(0);
+    unsigned before = write_calls;
+    partial = aborted = failed_result = refused = 0;
+    submit_run(12, 3);
+    assert(pc5_aio.pending == 1 && requests[0] && write_calls == before);
+    if (mode != 4) assert(flight(0) != old && old->failed && old->mask);
+    assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 1 && pc5_aio.bytes == 3 * LEN);
     for (unsigned i = 4; i < 12; ++i) if (closed[i]) load_rw(i);
-    deny_read = partial = aborted = failed_result = refused = 0;
+    deny_read = 0;
+    for (unsigned i = 12; i < 15; ++i) load_rw(i);
     load_rw(3);
     empty();
 }
@@ -305,8 +322,9 @@ static void reuse_after_drop(void)
     assert(!flight(0)->mask && flight(0)->writing == 15);
     paused = 1;
     for (unsigned i = 0; i < 260; ++i) assert(__wine_ps5_swap_poll());
-    assert(pc5_aio.pending == 1 && !__wine_ps5_swap_room());
-    assert(pc5_aio.disabled && pc5_aio.jobs[0].timeout && __wine_ps5_swap_stop());
+    assert(pc5_aio.pending == 1 && __wine_ps5_swap_room());
+    assert(pc5_aio.enabled && !pc5_aio.disabled && pc5_aio.jobs[0].timeout);
+    assert(__wine_ps5_swap_stop() && pc5_aio.disabled && !pc5_aio.enabled);
     assert(pc5_swap_fd >= 0 && pc5_store.disk.used == 4);
     paused = 0;
     assert(!__wine_ps5_swap_stop() && !pc5_store.disk.used && pc5_aio.retired == 4);
@@ -397,7 +415,8 @@ static void independent_failure(void)
     submit_run(4, 8);
     submit_run(12, 8);
     partial = 1;
-    assert(__wine_ps5_swap_poll() == 1 && pc5_aio.disabled && pc5_aio.errors == 1);
+    assert(__wine_ps5_swap_poll() == 1 && pc5_aio.errors == 1);
+    check_fault_isolated();
     assert(flight(1)->failed && !flight(1)->writing && flight(0)->writing);
     check_counts(16, 0);
     paused = partial = 0;
@@ -448,17 +467,61 @@ static void exchange_during_saturation(void)
     empty();
 }
 
+/* Saturation forces a real synchronous GPU write. On a short transfer
+ * or an error its immutable bank must stay readable across the next
+ * batch, even after a late restore and reuse of a guest address. */
+static void failed_gpu_bank(int hard_error)
+{
+    initialize(1);
+    submit_run(3, 1);
+    paused = 3;
+    submit_run(4, 8);
+    submit_run(12, 8);
+    unsigned before = write_calls;
+    __wine_ps5_batch_begin();
+    for (unsigned i = 20; i < 28; ++i) save_rw(i);
+    struct pc5_stage_bank *old = &pc5_batch;
+    fail_write = hard_error;
+    short_write = !hard_error;
+    errno = EDOM;
+    assert(__wine_ps5_batch_gpu(leave_vm, enter_vm) == -1 && !unlocked && errno == EDOM);
+    fail_write = short_write = 0;
+    assert(write_calls == before + 1 && old->mask == 255 && old->failed && !old->writing);
+    assert(pc5_aio.enabled && !pc5_aio.disabled && pc5_aio.pending == 2);
+    unsigned base = old->base;
+    paused = 0;
+    assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 2);
+    deny_read = 1;
+    load_rw(20);
+    source[20][100] ^= 0x27;
+    assert(old->mask == 254 && old->failed);
+    __wine_ps5_batch_begin();
+    assert(pc5_batch.active && &pc5_batch != old && !pc5_batch.failed && !pc5_batch.mask);
+    save_rw(20);
+    for (unsigned i = 28; i < 35; ++i) save_rw(i);
+    assert(!__wine_ps5_batch_gpu(leave_vm, enter_vm) && !unlocked);
+    assert(pc5_aio.pending == 1 && flight(0) != old && old->failed && old->mask == 254);
+    assert(!pc5_disk_is_free(&pc5_store.disk, base + 7));
+    assert(!__wine_ps5_swap_poll() && pc5_aio.completed == 3 && !old->writing);
+    for (unsigned i = 21; i < 28; ++i) load_rw(i);
+    assert(!old->failed && !old->mask && pc5_disk_is_free(&pc5_store.disk, base + 7));
+    deny_read = 0;
+    for (unsigned i = 3; i < 35; ++i) if (closed[i]) load_rw(i);
+    empty();
+}
+
 static void duplicate_id(void)
 {
     /* Model two uncertain leases using only fake descriptors. Neither
      * request may be polled, deleted or retried synchronously. */
+    initialize(1);
     unsigned before = polls;
-    memset(&pc5_aio, 0, sizeof(pc5_aio));
     pc5_aio.jobs[0].id = 7;
     pc5_aio.pending = pc5_aio.jobs[0].pending = 1;
     refused = bad_id = 1;
     assert(pc5_aio_post(&pc5_aio.jobs[1], 1, -1, 0, 2 * LEN));
-    assert(pc5_aio.disabled && pc5_aio.pending == 2 && !__wine_ps5_swap_stop());
+    check_fault_isolated();
+    assert(pc5_aio.pending == 2 && !__wine_ps5_swap_stop());
     assert(pc5_aio.jobs[0].id < 0 && pc5_aio.jobs[1].id < 0 && polls == before);
     refused = bad_id = 0;
     memset(&pc5_aio, 0, sizeof(pc5_aio));
@@ -591,7 +654,8 @@ static void uncertain_delete(int single_error, int array_error, int one_ready)
     pair_delete_error = array_error;
     unsigned held = array_error && array_error != 2 ? 2 : 1;
     assert(__wine_ps5_swap_poll() == (int)held + one_ready);
-    assert(pc5_aio.disabled && !pc5_aio.enabled && pc5_pairs.held == held);
+    check_fault_isolated();
+    assert(pc5_pairs.held == held);
     assert(!pc5_pairs.enabled && pc5_pairs.rc && pc5_aio.rc);
     failed_delete = pair_delete_error = paused = 0;
     unsigned slot = array_error == 2;
@@ -633,6 +697,8 @@ int main(void)
     replace_completed(1);
     independent_failure();
     exchange_during_saturation();
+    failed_gpu_bank(0);
+    failed_gpu_bank(1);
     duplicate_id();
     for (unsigned i = 1; i <= 5; ++i) bad_probe(i);
     for (int i = 0; i <= 3; ++i) uncertain_probe(i);
@@ -655,7 +721,8 @@ int main(void)
     refused = bad_id = 1;
     submit_run(4, 2);
     unsigned prior = polls;
-    assert(pc5_aio.pending == 2 && pc5_aio.disabled && pc5_aio.jobs[1].id < 0);
+    check_fault_isolated();
+    assert(pc5_aio.pending == 2 && pc5_aio.jobs[1].id < 0);
     assert(__wine_ps5_swap_stop() && polls == prior + 1 && pc5_aio.pending == 2);
     load_rw(4); load_rw(5); load_rw(3); load_rw(6); load_rw(7);
     check_counts(0, 4);

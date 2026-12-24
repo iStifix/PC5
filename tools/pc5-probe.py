@@ -58,6 +58,7 @@ COUNTERS = {
     "spill_spans": ("spans", "span_pages", "span_declined"),
     "swap_batches": ("batch_count", "batch_us", "batch_pwrite_us"),
     "swap_aio": ("submitted", "completed", "bytes", "fallbacks", "errors", "from_bank", "retired"),
+    "aio_health": ("stalls", "resumes", "late", "faults"),
     "aio_pairs": ("polls", "deletes", "fallbacks", "held"),
     "aio_multi": ("calls", "errors"),
     "aio_queue": ("sealed", "posted", "discarded", "waits", "resumed", "timeout", "wait_us", "sync_full"),
@@ -129,12 +130,13 @@ GAUGES = {
     "cache": ("resident_kib", "worst_us"),
     "swap_aio": ("enabled", "pending", "rc", "submitted", "completed", "bytes", "fallbacks",
                  "errors", "from_bank", "retired", "max_observed_us"),
+    "aio_health": ("limit", "ramp", "draining") + COUNTERS["aio_health"],
     "aio_pairs": ("enabled", "rc") + COUNTERS["aio_pairs"],
     "aio_multi": ("enabled", "rc", "live") + COUNTERS["aio_multi"],
     "aio_queue": ("queued", "high", "worst_us", "wait_rc") + COUNTERS["aio_queue"],
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|batch_tail|batch_probe|direct_unmap|direct unmap uncertain|split refused|bo_failure|upload growth=|budget |host_heap|heap_relief|cs_failure)"
-                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|file_frames|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|aio_pairs|aio_queue|aio_multi|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|file_frames|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|aio_health\b|aio_pairs|aio_queue|aio_multi|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (vk_live|vk_sizes|pso_cache|file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -418,6 +420,13 @@ def snapshot(args, kernel_archive=None):
 
 def aio_fields(tag, row, data, line):
     """Reject incomplete snapshots before updating either gauges or counters."""
+    if tag == "aio_health":
+        # The limit may fall while requests from the old window still
+        # own slots. Cumulative faults can precede a later recovery.
+        return (len(row) == len(GAUGES[tag]) and all(0 <= v < 1 << 64 for v in row.values())
+                and row["limit"] in (1, 2, 4, 8)
+                and (not row["ramp"] or row["ramp"] == row["limit"] < 8)
+                and row["draining"] in (0, 1) and row["resumes"] <= row["stalls"])
     status = "wait_rc" if tag == "aio_queue" else "rc"
     if (len(row) != len(GAUGES[tag]) or not -(1 << 31) <= row[status] < 1 << 31 or
             any(not 0 <= value < 1 << 64 for key, value in row.items() if key != status)):
@@ -737,7 +746,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 for x in NUMBER.finditer(line, m.start())}
         if tag in GAUGES:
             row = {k: data[k] for k in GAUGES[tag] if k in data}
-            if tag in ("swap_aio", "aio_pairs", "aio_queue", "aio_multi"):
+            if tag in ("swap_aio", "aio_health", "aio_pairs", "aio_queue", "aio_multi"):
                 if not aio_fields(tag, row, data, line):
                     continue
             if tag == "swap_aio":

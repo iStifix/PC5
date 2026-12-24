@@ -34,6 +34,7 @@ static unsigned refuse_scratch, corrupt_scratch;
 
 #ifdef PC5_TEST_AIO_MULTI
 static unsigned many_calls, one_calls, scratch_calls, during_submit;
+static int scalar_poll_error;
 static int multi_fault;
 enum { MULTI_OK, MULTI_EMPTY, MULTI_PARTIAL, MULTI_DUPLICATE, MULTI_BUSY, MULTI_MISSING };
 static struct pc5_aio_request *borrowed;
@@ -227,6 +228,9 @@ static int consume(unsigned i)
 int sceKernelAioPollRequest(int id, int *state)
 {
     ++single_polls;
+#ifdef PC5_TEST_AIO_MULTI
+    if (scalar_poll_error) return -123;
+#endif
     *state = observe(lookup_id(id));
     return 0;
 }
@@ -578,13 +582,21 @@ static void failed_poll(int mode)
     finish_queue();
 }
 
+static void check_live_fault(void)
+{
+    assert(pc5_aio.enabled && !pc5_aio.disabled && pc5_defer_ready);
+    assert(pc5_aio.errors && pc5_aio.faults && !pc5_aio.draining && !pc5_aio.ramp);
+    assert(pc5_aio_limit() == WIDTH);
+}
+
 static void failed_writes(void)
 {
     fill_queue();
     abort_mask = 1u << 6;
     short_mask = 1u << 3;
     reap(ALL);
-    assert(pc5_aio.disabled && pc5_aio.errors == 2 && pc5_aio.completed == WIDTH - 2);
+    check_live_fault();
+    assert(pc5_aio.errors == 2 && pc5_aio.completed == WIDTH - 2);
     assert(pc5_aio.bytes == 18 * LEN && !pc5_pairs.held);
     deny_read = 1;
     for (unsigned i = 0; i < 3; ++i) {
@@ -599,7 +611,8 @@ static void failed_writes(void)
     unsigned prior = write_calls;
     post_gpu(22, 3);
     assert(write_calls == prior + 1 && pc5_aio.fallbacks == 1);
-    assert(pc5_aio.disabled && pc5_aio.pending == 6);
+    check_live_fault();
+    assert(pc5_aio.pending == 6);
     reap(ALL);
     assert(pc5_aio.completed == 6);
     finish_queue();
@@ -623,7 +636,8 @@ static void failed_delete(int mode)
     delete_error = mode;
     unsigned held = mode == 1 || mode == 2 ? 0xa8 : 0x20;
     assert(__wine_ps5_swap_poll() == 1 + __builtin_popcount(held));
-    assert(delete_mask == 0xa8 && live == 2 && pc5_aio.disabled && !pc5_pairs.enabled);
+    check_live_fault();
+    assert(delete_mask == 0xa8 && live == 2 && !pc5_pairs.enabled);
     assert(pc5_pairs.held == (unsigned)__builtin_popcount(held));
     for (unsigned i = 0; i < WIDTH; ++i) {
         struct pc5_aio_job *job = &pc5_aio.jobs[i];
@@ -812,7 +826,8 @@ static void multi_ambiguous(int mode, int probe)
             unsigned before = vector_polls + single_polls + vector_deletes + single_deletes;
             post_gpu(3, 1);
             post_gpu(4, 3);
-            assert(pc5_aio.disabled && pc5_aio.pending == 1 && pc5_aio.jobs[0].id < 0);
+            check_live_fault();
+            assert(pc5_aio.pending == 1 && pc5_aio.jobs[0].id < 0);
             assert(pc5_pairs.multi_rc == -14 && pc5_pairs.fd >= 0);
             assert(before == vector_polls + single_polls + vector_deletes + single_deletes);
         }
@@ -825,8 +840,9 @@ static void multi_ambiguous(int mode, int probe)
     pc5_pairs.multi_enabled = 1;
     ready = 0x92;
     post_gpu(38, 3);
-    assert(!pc5_aio.enabled && pc5_aio.disabled && !pc5_pairs.multi_enabled);
-    assert(many_calls == 1 && pc5_pairs.multi_errors == 1 && one_calls == singles);
+    check_live_fault();
+    assert(!pc5_pairs.multi_enabled && many_calls == 1 && pc5_pairs.multi_errors == 1);
+    assert(one_calls == singles + 1 && in_flight[7] && pc5_aio.jobs[7].pending);
     assert(!pc5_pairs.queued && b.first->writing == 7 && b.second->writing == 7);
     assert(pc5_aio.jobs[1].pending && pc5_aio.jobs[1].id < 0);
     assert(pc5_aio.jobs[4].pending && pc5_aio.jobs[4].id < 0);
@@ -836,7 +852,7 @@ static void multi_ambiguous(int mode, int probe)
         live &= ~1u;
         in_flight[0] = NULL; /* No second use of the conflicting number. */
     }
-    assert(write_calls == b.writes + 1); /* only the unrelated new capture */
+    assert(write_calls == b.writes); /* The unrelated new capture still uses AIO. */
     deny_read = 1;
     for (unsigned i = 32; i < 38; ++i) load_rw(i);
     deny_read = 0;
@@ -844,7 +860,7 @@ static void multi_ambiguous(int mode, int probe)
     assert(!__wine_ps5_swap_stop() && !live && !terminal && pc5_aio.pending == count);
     assert(!__wine_ps5_swap_stop() && !__wine_ps5_deferred_pump(leave_vm, enter_vm));
     assert(b.first->writing == 7 && b.second->writing == 7 && pc5_swap_fd >= 0);
-    assert(many_calls == 1 && one_calls == singles && write_calls == b.writes + 1);
+    assert(many_calls == 1 && one_calls == singles + 1 && write_calls == b.writes);
     _exit(0);
 }
 
@@ -864,7 +880,8 @@ static void multi_retirement_error(void)
     assert(many_calls == 1 && pc5_pairs.multi_mask);
     ready = 0x12;
     uncertain = 0x10;
-    assert(__wine_ps5_swap_poll() == WIDTH - 1 && pc5_aio.disabled);
+    assert(__wine_ps5_swap_poll() == WIDTH - 1);
+    check_live_fault();
     assert(!b.first->writing && !b.first->mask && b.second->writing == 7);
     assert(pc5_aio.jobs[4].pending && pc5_aio.jobs[4].id < 0);
     assert(pc5_pairs.multi_mask && pc5_pairs.held == 1);
@@ -905,7 +922,8 @@ static void multi_probe_conflict(int after_error)
     post_gpu(3, 1);
     unsigned writes = write_calls;
     post_gpu(4, 3);
-    assert(pc5_aio.disabled && pc5_aio.pending == 1 && pc5_aio.jobs[0].id < 0);
+    check_live_fault();
+    assert(pc5_aio.pending == 1 && pc5_aio.jobs[0].id < 0);
     assert(pc5_pairs.scratch[1].id < 0 && pc5_pairs.multi_rc);
     pc5_multi_probe(0);
     assert(pc5_pairs.multi_done && !pc5_pairs.multi_enabled && !pc5_pairs.multi_checking);
@@ -1073,7 +1091,8 @@ static void ambiguous_backlog(void)
     reap(0x08);
     refuse = 2;
     __wine_ps5_deferred_pump(leave_vm, enter_vm);
-    assert(!unlocked && pc5_aio.disabled && !pc5_aio.enabled && !wait_calls);
+    check_live_fault();
+    assert(!unlocked && !wait_calls && pc5_pairs.queued == 1);
     assert(pc5_aio.pending == WIDTH && pc5_aio.jobs[3].id < 0 && pc5_aio.jobs[3].pending);
     assert(b.first->writing == 7 && b.first->mask == 7 && write_calls == b.writes);
     deny_read = 1;
@@ -1299,7 +1318,8 @@ static void cpu_loan_refusal(void)
     refuse = 1;
     assert(!__wine_ps5_deferred_pump(leave_vm, enter_vm) && !unlocked);
     refuse = 0;
-    assert(pc5_aio.disabled && !pc5_defer_ready && !pc5_store.disk.reserved);
+    check_live_fault();
+    assert(pc5_store.disk.reserved == 56);
     assert(failed->failed && failed->mask == UINT64_MAX && !failed->writing);
     assert(failed->role == PC5_BANK_FREE && pc5_spare_bank() != (unsigned)(failed - pc5_banks));
     assert(!pc5_banks[pc5_stage].failed && write_calls == before);
@@ -1386,6 +1406,223 @@ static void cpu_loan_shutdown(void)
 }
 #endif
 
+#ifdef PC5_TEST_AIO_MULTI
+/* Hold the device busy at a deterministic clock value. A synthetic
+ * long I/O must not depend on wall-clock scheduling or sleeping. */
+static int busy_at(uint64_t usec)
+{
+    assert(!tick_count && !ready && live);
+    tick_count = sizeof(ticks) / sizeof(ticks[0]);
+    for (unsigned i = 0; i < tick_count; ++i) ticks[i] = usec;
+    tick = 0;
+    errno = EDOM;
+    int pending = __wine_ps5_swap_poll();
+    assert(errno == EDOM && tick);
+    tick = tick_count = 0;
+    return pending;
+}
+
+static void check_resume(unsigned depth)
+{
+    assert(pc5_aio.enabled && !pc5_aio.disabled && !pc5_aio.rc);
+    assert(!pc5_aio.draining && !pc5_aio.errors && !pc5_aio.faults);
+    assert(pc5_aio.resumes == 1 && pc5_aio_limit() == depth);
+    assert(pc5_aio.ramp == (depth == WIDTH ? 0 : depth));
+}
+
+static void stall_live(unsigned elapsed)
+{
+    begin_queue();
+    post_gpu(4, 3);
+    if (elapsed) post_gpu(7, 3);
+    unsigned count = 1 + elapsed;
+    uint64_t now = pc5_io_stamp() / 1000;
+    assert(now > 250000 && !pc5_aio.stalls && !pc5_aio.resumes && !pc5_aio.ramp);
+    struct pc5_aio_job *job = &pc5_aio.jobs[0];
+    job->start = (now - (elapsed ? 250000 : 1000)) * 1000;
+    if (elapsed) {
+        pc5_aio.jobs[1].start = (now - 1000) * 1000;
+        assert(busy_at(now - 1) == 2);
+    } else {
+        /* The first 255 successful polls report a genuine busy state. */
+        assert(!job->missed);
+        for (unsigned i = 0; i < 255; ++i) assert(busy_at(now) == 1);
+        assert(job->missed == 255);
+    }
+    assert(pc5_aio.enabled && !pc5_aio.disabled && !pc5_aio.stalls);
+    assert(busy_at(now) == (int)count);
+    assert(pc5_aio.enabled && !pc5_aio.disabled && pc5_aio.rc == -3);
+    assert(pc5_aio.stalls == 1 && !pc5_aio.resumes && !pc5_aio.completed);
+    assert(pc5_aio.late && pc5_aio.draining && !pc5_aio.ramp && pc5_aio_limit() == WIDTH);
+    assert(!pc5_aio.errors && !pc5_aio.faults);
+    assert(pc5_aio.submitted == count && job->pending && job->id == ids[0]);
+    assert(__wine_ps5_swap_room() && pc5_defer_ready);
+    assert(!__wine_ps5_deferred_pump(leave_vm, enter_vm) && !unlocked);
+    assert(busy_at(now + 1) == (int)count && pc5_aio.stalls == 1);
+}
+
+static void recover_window(unsigned elapsed)
+{
+    stall_live(elapsed);
+    struct pc5_stage_bank *b = pc5_banks + pc5_aio.jobs[0].bank;
+    unsigned slot = b->base;
+    deny_read = 1;
+    load_rw(4);
+    deny_read = 0;
+    assert(b->writing == 7 && b->mask == 6 && !pc5_disk_is_free(&pc5_store.disk, slot));
+    unsigned before = write_calls;
+    post_gpu(10, 2);
+    assert(pc5_aio.pending == 2 + elapsed && in_flight[1 + elapsed] && write_calls == before);
+    /* Successfully writing all fresh requests must not clear the
+     * outstanding timeout. Only retiring the late ID can do that. */
+    reap(ALL ^ 1);
+    assert(pc5_aio.completed == 1 + elapsed && live == 1 && pc5_aio.pending == 1);
+    assert(pc5_aio.enabled && !pc5_aio.disabled && pc5_aio.rc == -3 && !pc5_aio.resumes);
+    assert(pc5_aio.draining && !pc5_aio.ramp && pc5_aio_limit() == WIDTH);
+    reap(ALL);
+    assert(pc5_disk_is_free(&pc5_store.disk, slot) && pc5_aio.retired == 1);
+    assert(pc5_aio.completed == elapsed + 2 && !pc5_pairs.held && pc5_defer_ready);
+    check_resume(1);
+    /* Empty polls and successful retirement of the old flight do not
+     * contribute to the new window's graduation. */
+    reap(0);
+    check_resume(1);
+    unsigned start = 12;
+    const unsigned widths[] = {1, 1, 2, 4, 8};
+    const unsigned next[] = {1, 2, 4, 8, 8};
+    for (unsigned pass = 0; pass < sizeof(widths) / sizeof(widths[0]); ++pass) {
+        unsigned width = widths[pass];
+        unsigned done = pc5_aio.completed, groups = vector_deletes;
+        ready = 0;
+        for (unsigned i = 0; i < width; ++i) {
+            post_gpu(start, 2);
+            start += 2;
+            assert(pc5_aio.pending == i + 1 && !pc5_pairs.queued);
+            assert(__wine_ps5_swap_room() == (i + 1 < width));
+            check_resume(width);
+        }
+        if (elapsed && width == 4) {
+            reap(5);
+            assert(pc5_aio.completed == done + 2);
+            check_resume(4);
+        }
+        reap(ALL);
+        assert(pc5_aio.completed == done + width);
+        if (width > 1) assert(vector_deletes > groups);
+        check_resume(next[pass]);
+    }
+    assert(pc5_aio.stalls == 1 && !pc5_aio.fallbacks && !wait_calls);
+    finish_queue();
+}
+
+static void delayed_fifo(int damaged)
+{
+    struct backlog b = queue_two();
+    uint64_t now = pc5_io_stamp() / 1000;
+    assert(now > 250000);
+    for (unsigned i = 0; i < WIDTH; ++i)
+        pc5_aio.jobs[i].start = (now - (i == 3 || i == 6 ? 250000 : 1000)) * 1000;
+    assert(busy_at(now) == WIDTH && pc5_aio.draining && pc5_aio.late);
+    assert(pc5_aio.enabled && !pc5_aio.disabled && pc5_pairs.queued == 2 && !pc5_pairs.discarded);
+    assert(!__wine_ps5_deferred_pump(leave_vm, enter_vm) && !wait_calls);
+    deny_read = 1;
+    load_rw(33);
+    deny_read = 0;
+    assert(b.first->writing == 7 && b.first->mask == 5 && b.second->writing == 7);
+    /* Keep the second late ID live. The queue still services a previously
+     * sealed prefix as soon as there is an independently available ID. */
+    if (damaged) short_mask = 1u << 3;
+    reap(1u << 3);
+    if (damaged) check_live_fault();
+    else assert(pc5_aio.draining && !pc5_aio.resumes && pc5_aio_limit() == WIDTH);
+    assert(pc5_pairs.queued == 2 && !pc5_pairs.discarded);
+    short_mask = 0;
+    pump_one(b.first, 1);
+    assert(live == ALL && pc5_aio.pending == WIDTH);
+    reap(ALL);
+    if (damaged) check_live_fault();
+    else check_resume(1);
+    pump_one(b.second, 0);
+    reap(ALL);
+    if (damaged) check_live_fault();
+    else check_resume(1);
+    assert(pc5_aio.retired == 1 && pc5_pairs.posted == 2 && !pc5_pairs.discarded);
+    assert(pc5_aio.completed == 10u - (unsigned)damaged && write_calls == b.writes);
+    finish_queue();
+}
+
+enum stall_error {
+    STALL_SHORT, STALL_ABORT, STALL_STOP, STALL_DELETE, STALL_POLL,
+    STALL_CLOCK_MISSING, STALL_CLOCK_REVERSE, STALL_POLL_LIMIT
+};
+
+static void isolated_failure(enum stall_error mode)
+{
+    /* A failed delete intentionally pins the last buffer until exit.
+     * Also isolate shutdown so it cannot disable subsequent fixtures. */
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child) {
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        return;
+    }
+    if (mode >= STALL_CLOCK_MISSING) {
+        begin_queue();
+        post_gpu(4, 3);
+        uint64_t now = pc5_io_stamp() / 1000;
+        pc5_aio.jobs[0].start = now * 1000;
+        if (mode == STALL_POLL_LIMIT) {
+            pc5_aio.jobs[0].missed = 255;
+            scalar_poll_error = 1;
+        }
+        assert(busy_at(mode == STALL_CLOCK_MISSING ? 0 :
+                       mode == STALL_CLOCK_REVERSE ? now - 1 : now) == 1);
+        scalar_poll_error = 0;
+    } else {
+        stall_live(0);
+        short_mask = mode == STALL_SHORT;
+        abort_mask = mode == STALL_ABORT;
+        uncertain = mode == STALL_DELETE;
+        if (mode == STALL_STOP) assert(__wine_ps5_swap_stop());
+        if (mode == STALL_POLL) {
+            scalar_poll_error = 1;
+            assert(__wine_ps5_swap_poll() == 1);
+            scalar_poll_error = 0;
+        }
+    }
+    ready = ALL;
+    assert(__wine_ps5_swap_poll() == (mode == STALL_DELETE));
+    assert(!live && !terminal && !pc5_aio.resumes);
+    if (mode == STALL_STOP) {
+        assert(!pc5_aio.enabled && pc5_aio.disabled && !pc5_defer_ready);
+        assert(!__wine_ps5_swap_room() && !__wine_ps5_swap_stop());
+        finish_queue();
+        _exit(0);
+    }
+    check_live_fault();
+    if (mode == STALL_DELETE) {
+        assert(pc5_pairs.held == 1 && pc5_aio.jobs[0].id < 0 && pc5_aio.pending == 1);
+        assert(pc5_swap_fd >= 0);
+    }
+    if (mode == STALL_SHORT || mode == STALL_ABORT || mode == STALL_DELETE) {
+        deny_read = 1;
+        for (unsigned i = 4; i < 7; ++i) load_rw(i);
+        deny_read = 0;
+    }
+    short_mask = abort_mask = uncertain = ready = 0;
+    unsigned writes = write_calls, completed = pc5_aio.completed;
+    post_gpu(8, 3);
+    assert(live == (mode == STALL_DELETE ? 2u : 1u) && write_calls == writes);
+    ready = ALL;
+    assert(__wine_ps5_swap_poll() == (mode == STALL_DELETE));
+    assert(pc5_aio.completed == completed + 1 && !pc5_aio.resumes);
+    assert(!__wine_ps5_swap_stop() && !pc5_aio.enabled && pc5_aio.disabled && !live);
+    if (mode != STALL_DELETE) finish_queue();
+    _exit(0);
+}
+#endif
+
 static void drain_queue(void)
 {
     fill_queue();
@@ -1437,6 +1674,12 @@ int main(void)
     commit_queue();
     ambiguous_backlog();
 #ifdef PC5_TEST_AIO_MULTI
+    recover_window(0);
+    recover_window(1);
+    delayed_fifo(0);
+    delayed_fifo(1);
+    for (int mode = STALL_SHORT; mode <= STALL_POLL_LIMIT; ++mode) isolated_failure(mode);
+    puts("AIO recovery: 256 busy polls, 250 ms, live submissions, 1/2/4/8 ramp and isolated faults passed");
     for (int i = 0; i < 5; ++i) multi_probe_suite(i);
     multi_split(1);
     multi_split(4);

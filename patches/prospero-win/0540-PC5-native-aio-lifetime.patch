@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 13:00:00 +0700
+Subject: [PATCH] Pager: keep native AIO online across late writes and isolate bad leases
+
+A busy ID is still owned by libkernel. Continue to serve unrelated
+banks, including sealed FIFO work. Never delete an uncertain ID again
+and never turn a late completion into a process lifetime switch.
+Validate each completion before retiring its independent storage.
+---
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -41,6 +41,7 @@
+     struct pc5_aio_result result;
+     int id, terminal;
+     unsigned bank, pending, timeout, missed;
++    unsigned excluded; /* Held ID plus one, including ID zero. */
+     uint64_t start;
+ };
+ struct pc5_aio_state {
+@@ -49,6 +50,9 @@
+     unsigned checked, enabled, disabled, pending, probing;
+     uint64_t submitted, completed, bytes, fallbacks, errors, retired;
+     uint64_t max_observed_ns, last_report;
++    /* Only the pulse gate owner changes queue health. */
++    unsigned draining, ramp, progress;
++    uint64_t stalls, resumes, late, faults;
+ };
+ static struct pc5_aio_state pc5_aio;
+ 
+@@ -118,6 +122,7 @@
+ static inline unsigned pc5_aio_limit(void)
+ {
+ #if defined(__PROSPERO__) || defined(PC5_TEST_WIDE_AIO)
++    if (pc5_aio.ramp) return pc5_aio.ramp;
+     /* Do not lend more descriptors than have passed the full
+      * write/poll/delete/readback test, even during startup. */
+     return pc5_pairs.verified ? pc5_pairs.verified : 1;
+@@ -144,21 +149,52 @@
+     return PC5_STAGE_BANKS;
+ }
+ 
++/* A rejection before the first round trip cannot certify the ABI.
++ * There is no live transition from enabled to disabled on errors. */
+ static void pc5_aio_fail(int rc)
+ {
+-    pc5_aio.enabled = 0;
+-    pc5_aio.disabled = 1;
+-    pc5_aio.rc = rc;
+-    ++pc5_aio.errors;
+-}
+-
+-/* Called outside the VM under the pulse gate. An ambiguous
+- * submission must never race a retry. Keep its immutable bank alive,
+- * without polling or deleting an untrusted ID. */
++    struct pc5_aio_state *a = &pc5_aio;
++    if (!a->enabled) a->disabled = 1;
++    a->draining = a->ramp = a->progress = 0;
++    a->rc = rc;
++    ++a->errors;
++    ++a->faults;
++}
++
++static inline int pc5_aio_owns(const struct pc5_aio_job *job, int id)
++{
++    return job->pending && (job->id == id || job->excluded == (unsigned)id + 1u);
++}
++
++/* Neither a failed delete nor a partial submit tells us who owns
++ * that integer now. Remember it even if another call returns it.
++ * Do not relocate the request, the result, or the original prefix. */
++static inline void pc5_aio_exclude(struct pc5_aio_job *job)
++{
++    if (job->id >= 0) job->excluded = (unsigned)job->id + 1u;
++    job->id = -1;
++}
++
++static void pc5_aio_hold(struct pc5_aio_job *job, int rc)
++{
++    pc5_aio_exclude(job);
++#ifdef PC5_AIO_PAIRS
++    if (!pc5_aio.probing) {
++        ++pc5_pairs.held;
++        pc5_pairs.enabled = 0;
++        pc5_pairs.rc = rc;
++    }
++#endif
++    pc5_aio_fail(rc);
++}
++
++/* Called under the pulse gate outside the VM. A job with no trusted
++ * ID stays pinned. Other jobs retain their own native submission path. */
+ static int pc5_aio_post(struct pc5_aio_job *job, unsigned bank, int fd, int64_t off, size_t len)
+ {
+     job->bank = bank;
+     job->id = -1;
++    job->excluded = 0;
+     job->terminal = job->missed = job->timeout = 0;
+     job->result = (struct pc5_aio_result){0};
+     job->request = (struct pc5_aio_request){off, len, pc5_banks[bank].pages[0], &job->result, fd};
+@@ -169,38 +205,29 @@
+         return 0;
+     }
+ #ifdef PC5_AIO_PAIRS
+-    /* Any held scratch lease can outlive its probe after a partial
+-     * submit or timeout. The anonymous fd stays open in that case. */
+     if (job->id >= 0 && pc5_pairs.started && pc5_pairs.fd >= 0) {
+         for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+             struct pc5_aio_job *probe = pc5_pairs.scratch + i;
+-            if (probe->pending && probe->id == job->id) {
+-                probe->id = job->id = -1;
++            if (!pc5_aio_owns(probe, job->id)) continue;
++            pc5_aio_exclude(probe);
++            rc = -14;
+ #ifdef PC5_AIO_MULTI
+-                if (pc5_pairs.multi_checking || pc5_pairs.multi_done) pc5_pairs.multi_rc = -14;
+-                else
+-#endif
+-                    pc5_pairs.rc = -14;
+-                break;
+-            }
+-        }
+-    }
+-#endif
+-    /* A reused live ID makes both leases ambiguous, even when submit
+-     * returned an error. Neither buffer may be retried or retired. */
++            if (pc5_pairs.multi_checking || pc5_pairs.multi_done) pc5_pairs.multi_rc = rc;
++            else
++#endif
++                pc5_pairs.rc = rc;
++        }
++    }
++#endif
+     if (job->id >= 0) {
+         for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+             struct pc5_aio_job *other = &pc5_aio.jobs[i];
+-            if (other->pending && other->id == job->id) {
+-                other->id = job->id = -1;
+-                break;
+-            }
+-        }
+-    }
+-    if (rc || job->id < 0) {
+-        pc5_aio_fail(rc ? rc : -1);
+-        job->id = -1;
+-    }
++            if (!pc5_aio_owns(other, job->id)) continue;
++            rc = -41;
++            if (other->id >= 0) pc5_aio_hold(other, rc);
++        }
++    }
++    if (rc || job->id < 0) pc5_aio_hold(job, rc ? rc : -1);
+     job->pending = 1;
+     ++pc5_aio.pending;
+ #ifdef PC5_AIO_PAIRS
+@@ -228,36 +255,36 @@
+     return 1;
+ }
+ 
++/* A valid busy reply is not a write failure. Count a late request
++ * once, leave its native ID pollable, and keep accepting independent
++ * work. No timeout path can release a bank or replay a write. */
+ static int pc5_aio_miss(struct pc5_aio_job *a, uint64_t now, int rc)
+ {
+-    if (!a->timeout && (++a->missed >= 256 || !a->start || now < a->start ||
+-                        now - a->start >= UINT64_C(250000000))) {
++    if (a->timeout == 2) return 0;
++    if (!a->start || now < a->start || rc) {
++        if (!a->start || now < a->start || a->timeout || ++a->missed >= 256 ||
++            now - a->start >= UINT64_C(250000000)) {
++            a->timeout = 2;
++            pc5_aio_fail(rc ? rc : -42);
++        }
++        return 0;
++    }
++    if (!a->timeout && (++a->missed >= 256 || now - a->start >= UINT64_C(250000000))) {
+         a->timeout = 1;
+-        pc5_aio_fail(rc ? rc : -3);
++        if (!pc5_aio.enabled || pc5_aio.probing) {
++            pc5_aio_fail(-3);
++            return 0;
++        }
++        ++pc5_aio.late;
++        if (!pc5_aio.draining) ++pc5_aio.stalls;
++        pc5_aio.draining = 1;
++        pc5_aio.ramp = pc5_aio.progress = 0;
++        pc5_aio.rc = -3;
+     }
+     return 0;
+ }
+ 
+-/* A delete can consume the identifier before reporting an error. No
+- * second delete is safe, even if poll previously returned terminal.
+- * Preserve the bank, descriptor and slots until process teardown. */
+-static void pc5_aio_hold(struct pc5_aio_job *job, int rc)
+-{
+-    job->id = -1;
+-#ifdef PC5_AIO_PAIRS
+-    if (!pc5_aio.probing) {
+-        ++pc5_pairs.held;
+-        pc5_pairs.enabled = 0;
+-        pc5_pairs.rc = rc;
+-    }
+-#endif
+-    pc5_aio_fail(rc);
+-}
+-
+-/* Never block on a completion while holding virtual_mutex. A timeout
+- * suppresses new submits but preserves the request and all of its pins.
+- * Only terminal status AND successful deletion release the kernel's lease.
+- * Deletion reports its own per-ID result, independently of the poll state. */
++/* Only terminal status AND successful deletion release a native lease. */
+ static int pc5_aio_done(struct pc5_aio_job *a)
+ {
+     if (!a->pending || a->id < 0) return 0;
+@@ -268,6 +295,7 @@
+         state &= ~PC5_AIO_NOTIFIED;
+         if (!rc && (state == PC5_AIO_COMPLETE || state == PC5_AIO_ABORT))
+             a->terminal = state;
++        else if (!rc && state != 1 && state != 2) rc = -10;
+     }
+     if (a->terminal) {
+         int deleted = -1;
+@@ -384,7 +412,8 @@
+             int rc = sceKernelAioSubmitWriteCommands(&j->request, 1, 2, &j->id);
+             for (unsigned k = 0; k < i; ++k) {
+                 if (j->id < 0 || j->id != p->scratch[k].id) continue;
+-                p->scratch[k].id = j->id = -1;
++                pc5_aio_exclude(p->scratch + k);
++                pc5_aio_exclude(j);
+                 j->pending = 1;
+                 p->rc = -14;
+                 return;
+@@ -392,7 +421,7 @@
+             if (rc || j->id < 0) {
+                 p->rc = rc ? rc : -15;
+                 if (!rc || j->id >= 0) {
+-                    j->id = -1;
++                    pc5_aio_exclude(j);
+                     j->pending = 1;
+                 }
+                 if (!i) pc5_pair_finish(p->rc);
+@@ -447,7 +476,7 @@
+         status &= ~PC5_AIO_NOTIFIED;
+         if (status < PC5_AIO_COMPLETE || status > PC5_AIO_ABORT) return;
+         if (!sceKernelAioDeleteRequest(j->id, &result) && !result) j->pending = 0;
+-        j->id = -1;
++        pc5_aio_exclude(j);
+     }
+     pc5_pair_finish(p->rc);
+ }
+@@ -559,6 +588,13 @@
+ #endif
+     if (done > 0) {
+         ++a->completed;
++        /* After a late wave, graduate on real full writes, never
++         * on idle polls or on the old wave's own completions. */
++        if (a->ramp && ++a->progress >= (a->ramp == 1 ? 2 : a->ramp)) {
++            a->progress = 0;
++            unsigned next = a->ramp * 2;
++            a->ramp = next < PC5_AIO_DEPTH ? next : 0;
++        }
+         a->bytes += job->request.nbyte;
+         if (base + count > pc5_window.high) pc5_window.high = base + count;
+         __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
+@@ -680,6 +716,9 @@
+                 PC5_IO_U64(a->bytes), PC5_IO_U64(a->fallbacks), PC5_IO_U64(a->errors),
+                 PC5_IO_U64(__atomic_load_n(&pc5_from_bank, __ATOMIC_RELAXED)), PC5_IO_U64(a->retired),
+                 PC5_IO_U64(a->max_observed_ns / 1000), PC5_AIO_DEPTH);
++        fprintf(stderr, "wine-ps5: aio_health limit=%u ramp=%u draining=%u stalls=%llu resumes=%llu late=%llu faults=%llu\n",
++                pc5_aio_limit(), a->ramp, a->draining, PC5_IO_U64(a->stalls), PC5_IO_U64(a->resumes),
++                PC5_IO_U64(a->late), PC5_IO_U64(a->faults));
+ #undef PC5_IO_U64
+     }
+ #if defined(PC5_AIO_PAIRS) && defined(__PROSPERO__)
+@@ -786,6 +825,16 @@
+ {
+     int saved = errno;
+     pc5_aio_reap();
++    /* No old completion can be credited to the fresh window. Never
++     * wait for an unrelated queued prefix to disappear here. */
++    if (pc5_aio.draining && !pc5_aio.pending && pc5_aio.enabled) {
++        pc5_aio.draining = 0;
++        pc5_aio.rc = 0;
++        ++pc5_aio.resumes;
++#if defined(__PROSPERO__) || defined(PC5_TEST_WIDE_AIO)
++        if (pc5_pairs.verified == PC5_AIO_DEPTH) pc5_aio.ramp = 1;
++#endif
++    }
+ #ifdef PC5_DEFERRED_WRITE
+     pc5_defer_refresh();
+ #endif
+@@ -885,9 +934,10 @@
+     if (!rc && (ids[0] < 0 || ids[1] < 0 || ids[0] == ids[1])) rc = -40;
+     for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+         struct pc5_aio_job *other = pc5_aio.jobs + i;
+-        if (other->pending && other->id >= 0 && (other->id == ids[0] || other->id == ids[1])) {
++        if ((ids[0] >= 0 && pc5_aio_owns(other, ids[0])) ||
++            (ids[1] >= 0 && pc5_aio_owns(other, ids[1]))) {
+             rc = -41;
+-            pc5_aio_hold(other, rc);
++            if (other->id >= 0) pc5_aio_hold(other, rc);
+         }
+     }
+     pc5_aio.pending += 2;
+@@ -903,8 +953,8 @@
+         struct pc5_aio_job *j = pc5_aio.jobs + slots[i];
+         j->pending = 1;
+         j->start = start;
++        j->id = ids[i];
+         if (rc) pc5_aio_hold(j, rc);
+-        else j->id = ids[i];
+     }
+     pc5_defer_refresh();
+     errno = saved;
+@@ -963,6 +1013,7 @@
+     int saved = errno;
+     pc5_aio.enabled = 0;
+     pc5_aio.disabled = 1;
++    pc5_aio.draining = pc5_aio.ramp = pc5_aio.progress = 0;
+ #ifdef PC5_AIO_PAIRS
+     if (pc5_pairs.checking) pc5_pair_probe(1);
+ #ifdef PC5_AIO_MULTI
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -263,7 +263,8 @@
+ #ifdef __PROSPERO__
+     extern int sceKernelClockGettime(clockid_t, struct timespec *);
+     _Static_assert(sizeof(struct timespec) == 16 && CLOCK_MONOTONIC == 4, "native clock ABI");
+-    if (sceKernelClockGettime(CLOCK_MONOTONIC, &ts) && clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
++    if (sceKernelClockGettime(CLOCK_MONOTONIC, &ts) || (uint64_t)ts.tv_nsec >= 1000000000u ||
++        (uint64_t)ts.tv_sec > (UINT64_MAX - 999999999) / 1000000000) return 0;
+ #else
+     if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+ #endif
+@@ -484,8 +485,20 @@
+     __atomic_clear(&sampling, __ATOMIC_RELEASE);
+ }
+ 
++#ifdef PC5_SWAP_ASYNC
++static unsigned pc5_spare_bank(void);
++#endif
+ void __wine_ps5_batch_begin(void)
+ {
++#ifdef PC5_SWAP_ASYNC
++    /* A failed synchronous prefix still owns its live pages. Move
++     * capture to a free bank so pc5_find_flight can serve that prefix
++     * without reusing any of its slots. VM metadata only. */
++    if (pc5_batch.failed && !pc5_batch.active && !pc5_batch.writing) {
++        unsigned spare = pc5_spare_bank();
++        if (spare < PC5_STAGE_BANKS) pc5_stage = spare;
++    }
++#endif
+ #ifdef PC5_DEFERRED_WRITE
+     /* Latch only an exchange that starts in recycling mode. An ordinary
+      * GPU spill can lend offsets in the middle of its own batch. */
+@@ -1083,7 +1096,13 @@
+      * Leave the remaining requests available for independent GPU work. */
+     for (unsigned n = PC5_NORMAL_BANKS; n < PC5_STAGE_BANKS; ++n) {
+         struct pc5_stage_bank *other = &pc5_banks[n];
+-        if (other != b && (other->failed || (other->writing && !other->active))) {
++        if (other != b && other->writing && !other->active) {
++            /* An uncertain lease has static storage until exit. It is
++             * not a writer that can return the other CPU bank to us. */
++            unsigned j = 0;
++            while (j < PC5_AIO_DEPTH && !(pc5_aio.jobs[j].pending &&
++                   pc5_aio.jobs[j].bank == n && pc5_aio.jobs[j].id < 0)) ++j;
++            if (j < PC5_AIO_DEPTH) continue;
+ #ifdef PC5_CPU_LOANS
+             /* Never hand off both dedicated CPU banks. An independent
+              * loan may still be posted while one of them is busy. */
