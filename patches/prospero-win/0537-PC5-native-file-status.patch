@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 05:15:00 +0700
+Subject: [PATCH] PC5: query file identity and growth through libkernel
+
+Bind native descriptors and already resolved paths directly to the
+SCE stat calls. Check the target ABI at build time and translate only
+errors. Keep cache validation, sharing checks and growth rules intact.
+---
+diff --git a/wine/ps5/pw_wine_file_status.h b/wine/ps5/pw_wine_file_status.h
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_wine_file_status.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef PW_WINE_FILE_STATUS_H
++#define PW_WINE_FILE_STATUS_H
++#include <stddef.h>
++#include <sys/stat.h>
++#include "pw_wine_pager_io.h"
++
++#if (defined(__PROSPERO__) && defined(__SCE__)) || defined(PC5_TEST_FILE_STATUS)
++/* FreeBSD amd64 stat and the native SceKernelStat use the same layout
++ * on this target. Pass the caller's object directly. A different SDK
++ * layout must be reviewed before it can supply file identities. */
++#ifndef PC5_TEST_FILE_STATUS
++_Static_assert(sizeof(struct stat) == 120 && _Alignof(struct stat) == 8 &&
++               offsetof(struct stat, st_dev) == 0 && sizeof(dev_t) == 4 &&
++               offsetof(struct stat, st_ino) == 4 && sizeof(ino_t) == 4 &&
++               offsetof(struct stat, st_mode) == 8 && sizeof(mode_t) == 2 &&
++               offsetof(struct stat, st_mtim) == 40 && offsetof(struct stat, st_ctim) == 56 &&
++               offsetof(struct stat, st_size) == 72 && sizeof(off_t) == 8,
++               "native file status ABI");
++#endif
++extern int sceKernelFstat(int, struct stat *);
++extern int sceKernelStat(const char *, struct stat *);
++
++/* The path call is exclusively for an absolute path already resolved
++ * by wineserver. Every refill still revalidates its real open descriptor.
++ * Leave retry policy and timestamp comparisons to the original caller. */
++static inline __attribute__((always_inline)) int pc5_file_fstat(int fd, struct stat *st)
++{
++    int rc = sceKernelFstat(fd, st);
++    return rc ? (int)pc5_io_error(rc) : 0;
++}
++
++static inline __attribute__((always_inline)) int pc5_file_stat(const char *path, struct stat *st)
++{
++    int rc = sceKernelStat(path, st);
++    return rc ? (int)pc5_io_error(rc) : 0;
++}
++#else
++#define pc5_file_fstat fstat
++#ifdef __PROSPERO__
++extern int __real_stat(const char *, struct stat *);
++#define pc5_file_stat __real_stat
++#else
++#define pc5_file_stat stat
++#endif
++#endif
++#endif
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -10,7 +10,7 @@
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <time.h>
+-#include "pw_wine_pager_io.h"
++#include "pw_wine_file_status.h"
+ 
+ /* Cap metadata at 256 KiB. Stay within both the 16-bit resident
+  * index and the range pw_wine_dmem_replace re-reserves on unmap.
+@@ -159,9 +159,6 @@
+  * current directory wrappers (they lock, allocate and track open files). */
+ extern int __real_open(const char *, int, ...);
+ extern int __real_close(int);
+-#ifdef __PROSPERO__
+-extern int __real_stat(const char *, struct stat *);
+-#endif
+ 
+ static int file_same_stat(const struct stat *st, const struct file_cache_view *v, int check_change)
+ {
+@@ -178,12 +175,8 @@
+     /* A negative fd probes the already resolved absolute path at map time.
+      * A refill always validates the actual open descriptor before pread. */
+     do {
+-        if (fd >= 0) ret = fstat(fd, &st);
+-#ifdef __PROSPERO__
+-        else ret = __real_stat(v->path, &st);
+-#else
+-        else ret = stat(v->path, &st);
+-#endif
++        if (fd >= 0) ret = pc5_file_fstat(fd, &st);
++        else ret = pc5_file_stat(v->path, &st);
+     } while (ret && errno == EINTR);
+     return !ret && file_same_stat(&st, v, check_change);
+ }
+@@ -655,7 +648,7 @@
+                     --checks;
+                     checked = v;
+                     struct stat st;
+-                    valid = !fstat(v->fd, &st) && file_same_stat(&st, v, 1);
++                    valid = !pc5_file_fstat(v->fd, &st) && file_same_stat(&st, v, 1);
+                 }
+                 if (!valid) continue;
+                 int64_t phys = -1;
+@@ -1139,7 +1132,7 @@
+     if (span < bytes || span > UINTPTR_MAX - (uintptr_t)address ||
+         !pw_wine_dmem_owns(&dmem, (uintptr_t)address, span)) return NULL;
+     size_t n = strlen(path);
+-    if (n >= 1024 || fstat(fd, &st) || !S_ISREG(st.st_mode) || offset >= st.st_size ||
++    if (n >= 1024 || pc5_file_fstat(fd, &st) || !S_ISREG(st.st_mode) || offset >= st.st_size ||
+         bytes > (uint64_t)(st.st_size - offset) + PAGE - 1) return NULL;
+     size_t blocks = 1 + (span - 1) / FILE_BLOCK;
+     if (blocks > FILE_MAX_BLOCKS ||
+diff --git a/wine/ps5/pw_wine_growing_file.h b/wine/ps5/pw_wine_growing_file.h
+--- a/wine/ps5/pw_wine_growing_file.h
++++ b/wine/ps5/pw_wine_growing_file.h
+@@ -9,7 +9,7 @@
+ 
+ #include <fcntl.h>
+ #include <stdint.h>
+-#include "pw_wine_pager_io.h"
++#include "pw_wine_file_status.h"
+ 
+ enum {
+     GROW_WAYS = 8,
+@@ -84,7 +84,7 @@
+         if (cur->owner == view && cur->base == view->base + start) return 0;
+         if (!slot && !cur->owner) slot = cur;
+     }
+-    if (fstat(view->fd, &st) || view->offset + (off_t)start >= st.st_size) return -1;
++    if (pc5_file_fstat(view->fd, &st) || view->offset + (off_t)start >= st.st_size) return -1;
+     if (!slot) {
+         for (unsigned i = 0; i < GROW_WAYS; i++) {
+             struct growing_slot *cur = &ways[grow_hand[set]++ % GROW_WAYS];
+@@ -117,7 +117,7 @@
+ 
+     if (pos >= view->bytes || !bytes || bytes > view->bytes - pos) return EINVAL;
+     end = view->offset + (off_t)(pos + bytes);
+-    if (fstat(view->fd, &st)) return errno;
++    if (pc5_file_fstat(view->fd, &st)) return errno;
+     if (st.st_size < end) {
+         /* Extend in place without changing the shared file position or
+          * truncating concurrent appends. Never write past the commit. */
+@@ -157,7 +157,7 @@
+         errno = EINVAL;
+         return NULL;
+     }
+-    if (fstat(fd, &st) || (flags = fcntl(fd, F_GETFL)) == -1) return NULL;
++    if (pc5_file_fstat(fd, &st) || (flags = fcntl(fd, F_GETFL)) == -1) return NULL;
+     if (!S_ISREG(st.st_mode) || offset >= st.st_size ||
+         (flags & O_ACCMODE) != O_RDWR || (flags & O_APPEND)) {
+         errno = EACCES;
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -12,7 +12,7 @@
+  * regions stay ordinary reservations and every call passes through. */
+ #include "pw_wine_dmem.h"
+ #include "pw_wine_heap.h"
+-#include "pw_wine_pager_io.h"
++#include "pw_wine_file_status.h"
+ #include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -662,7 +662,7 @@
+ {
+     struct stat st;
+ 
+-    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size != (off_t)sizeof(*hdr))
++    if (fd < 0 || pc5_file_fstat(fd, &st) != 0 || st.st_size != (off_t)sizeof(*hdr))
+         return 0;
+     if (pc5_pager_pread(fd, hdr, sizeof(*hdr), 0) != (ssize_t)sizeof(*hdr))
+         return 0;
