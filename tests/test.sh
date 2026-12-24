@@ -437,7 +437,7 @@ fi
 check_pc5_graphics() {
     local check amd_work
 if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
-    for check in chunk chunk_fit lifetime scratch descriptor_init descriptor_ranges submission sparse transient command_pool memory_stats pso_queue ps5_hresult; do
+    for check in chunk chunk_fit lifetime scratch descriptor_init descriptor_ranges submission submit_storage sparse transient command_pool memory_stats pso_queue ps5_hresult; do
         python3 "tests/test_vkd3d_$check.py" "$B/vkd3d-proton-source"
     done
 fi

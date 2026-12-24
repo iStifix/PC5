@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 00:10:00 +0700
+Subject: [PATCH] vkd3d: group execute storage by worker and fence lifetime
+
+Pack command costs and optional breadcrumbs after the submit entries.
+Store allocator and resource references together until the GPU fence.
+Check sizes and queue admission before publishing. Unwind both owners
+and restore single-list transitions when publication fails.
+---
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -661,21 +661,27 @@
+     size_t num_retained_resources;
+ };
+
++/* The two pointer arrays occupy one allocation. The command data have a
++ * shorter lifetime and are released separately by the submission worker. */
++static void vkd3d_pc5_release_execute_refs(struct d3d12_command_allocator **allocators, size_t allocator_count,
++        struct d3d12_resource **resources, size_t resource_count)
++{
++    size_t i;
++
++    for (i = 0; i < allocator_count; i++)
++        d3d12_command_allocator_dec_ref(allocators[i]);
++    for (i = 0; i < resource_count; i++)
++        d3d12_resource_decref_retained(resources[i]);
++    vkd3d_free(allocators);
++}
++
+ static void vkd3d_waiting_fence_release_submission(struct vkd3d_fence_worker *worker,
+         void *userdata, bool complete)
+ {
+     struct vkd3d_waiting_fence_submission_info *info = userdata;
+-    size_t i;
+-
+-    for (i = 0; i < info->num_command_allocators; i++)
+-        d3d12_command_allocator_dec_ref(info->command_allocators[i]);
+-
+-    vkd3d_free(info->command_allocators);
+-
+-    for (i = 0; i < info->num_retained_resources; i++)
+-        d3d12_resource_decref_retained(info->retained_resources[i]);
+-
+-    vkd3d_free(info->retained_resources);
++
++    vkd3d_pc5_release_execute_refs(info->command_allocators, info->num_command_allocators,
++            info->retained_resources, info->num_retained_resources);
+ }
+
+ struct vkd3d_waiting_fence_sparse_bind_info
+@@ -21869,6 +21875,9 @@
+     for (i = 0; i < command_list_count; i++)
+     {
+         struct d3d12_command_list *list = d3d12_command_list_from_iface(command_lists[i]);
++        /* Unavailable scratch must preserve per-list query resets. */
++        if (!list || list->query_ranges.count > UINT32_MAX - ranges.count)
++            return true;
+         if (list->query_ranges.count)
+             active_command_buffers++;
+         ranges.count += list->query_ranges.count;
+@@ -21878,7 +21887,8 @@
+     if (active_command_buffers <= 1)
+         return false;
+
+-    vkd3d_array_reserve((void **)&ranges.ranges, &ranges.size, ranges.count, sizeof(*ranges.ranges));
++    if (!vkd3d_array_reserve((void **)&ranges.ranges, &ranges.size, ranges.count, sizeof(*ranges.ranges)))
++        return true;
+     ranges.count = 0;
+
+     /* No need to do awkward merges for the first command list since we know it will work. */
+@@ -21932,13 +21942,68 @@
+     return ret;
+ }
+
++static bool vkd3d_pc5_publish_execute(struct d3d12_command_queue *queue,
++        const struct d3d12_command_queue_submission *sub);
++
++/* ExecuteCommandLists owns two independent lifetimes. Pack immutable costs
++ * and optional breadcrumb indices after the zeroed Vulkan submit records.
++ * References survive command submission and point into a second allocation.
++ * Single-list transitions keep their existing zero-copy ownership transfer.
++ * The other producer (vkd3d_enqueue_initial_transition) owns transitions only. */
++static bool vkd3d_pc5_allocate_execute(struct d3d12_command_queue_submission_execute *exec,
++        uint64_t commands, size_t lists, size_t retained, size_t transitions)
++{
++    const size_t stride = sizeof(*exec->cmd) + sizeof(*exec->cmd_cost);
++    size_t ref_bytes, crumb_bytes = 0;
++
++    if (!lists || !commands || commands > UINT32_MAX || retained > UINT32_MAX ||
++            lists > SIZE_MAX / sizeof(*exec->command_allocators) ||
++            transitions > SIZE_MAX / sizeof(*exec->transitions))
++        return false;
++    ref_bytes = lists * sizeof(*exec->command_allocators);
++    if (retained > (SIZE_MAX - ref_bytes) / sizeof(*exec->retained_resources))
++        return false;
++    ref_bytes += retained * sizeof(*exec->retained_resources);
++
++#ifdef VKD3D_ENABLE_BREADCRUMBS
++    if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_BREADCRUMBS_TRACE)
++        crumb_bytes = lists * sizeof(*exec->breadcrumb_indices);
++#endif
++    if (commands > (SIZE_MAX - crumb_bytes) / stride)
++        return false;
++    if (!(exec->cmd = vkd3d_calloc(1, (size_t)commands * stride + crumb_bytes)))
++        return false;
++    exec->cmd_cost = (uint32_t *)(exec->cmd + (size_t)commands);
++#ifdef VKD3D_ENABLE_BREADCRUMBS
++    if (crumb_bytes)
++    {
++        exec->breadcrumb_indices = (unsigned int *)(exec->cmd_cost + (size_t)commands);
++        exec->breadcrumb_indices_count = lists;
++    }
++#endif
++    if (!(exec->command_allocators = vkd3d_malloc(ref_bytes)))
++        goto fail;
++    if (retained)
++        exec->retained_resources = (struct d3d12_resource **)(exec->command_allocators + lists);
++    if (lists > 1 && transitions &&
++            !(exec->transitions = vkd3d_malloc(transitions * sizeof(*exec->transitions))))
++        goto fail;
++    return true;
++
++fail:
++    vkd3d_free(exec->command_allocators);
++    vkd3d_free(exec->cmd);
++    return false;
++}
++
+ static void STDMETHODCALLTYPE d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQueue *iface,
+         UINT command_list_count, ID3D12CommandList * const *command_lists)
+ {
+     struct d3d12_command_queue *command_queue = impl_from_ID3D12CommandQueue(iface);
+     struct vkd3d_queue_timeline_trace_cookie timeline_cookie;
+     struct vkd3d_initial_transition *transitions;
+-    size_t num_transitions, num_command_buffers;
++    size_t num_transitions = 0, stolen_capacity = 0;
++    uint64_t num_command_buffers;
+     VkCommandBufferSubmitInfo *buffers, *buffer;
+     struct d3d12_command_allocator **allocators;
+     struct d3d12_resource **retained_resources;
+@@ -22001,6 +22066,21 @@
+             return;
+         }
+
++        if (cmd_list->is_recording || !cmd_list->submit_allocator)
++        {
++            if (cmd_list->is_recording)
++            {
++                d3d12_device_mark_as_removed(command_queue->device, DXGI_ERROR_INVALID_CALL,
++                        "Command list %p is in recording state.\n", command_lists[i]);
++            }
++            else
++            {
++                d3d12_device_mark_as_removed(command_queue->device, DXGI_ERROR_INVALID_CALL,
++                        "Command list %p is not associated with an allocator.\n", command_lists[i]);
++            }
++            return;
++        }
++
+ #ifdef VKD3D_ENABLE_PROFILING
+         vkd3d_timestamp_profiler_submit_command_list(command_queue->device->timestamp_profiler, cmd_list);
+ #endif
+@@ -22030,6 +22110,10 @@
+                         i >= indirect_barrier_hoist_index)))
+             num_command_buffers++;
+
++        if (cmd_list->retained_resources_count > UINT32_MAX - num_retained_resources ||
++                cmd_list->init_transitions_count > SIZE_MAX / sizeof(*transitions) - num_transitions)
++            goto out_of_memory;
++        num_transitions += cmd_list->init_transitions_count;
+         num_retained_resources += cmd_list->retained_resources_count;
+         for (iter = 0; iter < cmd_list->retained_resources_count; iter++)
+         {
+@@ -22044,43 +22128,22 @@
+         }
+     }
+
+-    if (!(buffers = vkd3d_calloc(num_command_buffers, sizeof(*buffers))))
+-    {
+-        ERR("Failed to allocate command buffer array.\n");
+-        return;
+-    }
+-
+-    if (!(allocators = vkd3d_calloc(command_list_count, sizeof(*allocators))))
+-    {
+-        ERR("Failed to allocate outstanding submissions count.\n");
+-        vkd3d_free(buffers);
+-        return;
+-    }
+-
+-    if (!(cmd_cost = vkd3d_calloc(num_command_buffers, sizeof(*cmd_cost))))
+-    {
+-        ERR("Failed to allocate command buffer cost array.\n");
+-        return;
+-    }
+-
++    if (!vkd3d_pc5_allocate_execute(&sub.execute, num_command_buffers,
++            command_list_count, num_retained_resources, num_transitions))
++        goto out_of_memory;
++    buffers = sub.execute.cmd;
++    cmd_cost = sub.execute.cmd_cost;
++    allocators = sub.execute.command_allocators;
++    retained_resources = sub.execute.retained_resources;
+ #ifdef VKD3D_ENABLE_BREADCRUMBS
+-    if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_BREADCRUMBS_TRACE)
+-        breadcrumb_indices = vkd3d_malloc(sizeof(unsigned int) * command_list_count);
+-    else
+-        breadcrumb_indices = NULL;
++    breadcrumb_indices = sub.execute.breadcrumb_indices;
+ #endif
+-
+-    if (num_retained_resources)
+-        retained_resources = vkd3d_malloc(sizeof(*retained_resources) * num_retained_resources);
+-    else
+-        retained_resources = NULL;
+     num_retained_resources = 0;
+
+     timeline_cookie = vkd3d_queue_timeline_trace_register_execute(
+             &command_queue->device->queue_timeline_trace,
+             command_lists, command_list_count);
+
+-    num_transitions = 0;
+     cmd_submit_count = 0;
+
+     /* If all query resets use different query pool ranges, it's safe to hoist all of it. */
+@@ -22129,33 +22192,6 @@
+         }
+
+         cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[i]);
+-
+-        if (cmd_list->is_recording || !cmd_list->submit_allocator)
+-        {
+-            if (cmd_list->is_recording)
+-            {
+-                d3d12_device_mark_as_removed(command_queue->device, DXGI_ERROR_INVALID_CALL,
+-                        "Command list %p is in recording state.\n", command_lists[i]);
+-            }
+-            else
+-            {
+-                d3d12_device_mark_as_removed(command_queue->device, DXGI_ERROR_INVALID_CALL,
+-                        "Command list %p is not associated with an allocator.\n", command_lists[i]);
+-            }
+-
+-            vkd3d_free(allocators);
+-            vkd3d_free(buffers);
+-            vkd3d_free(cmd_cost);
+-            vkd3d_free(retained_resources);
+-#ifdef VKD3D_ENABLE_BREADCRUMBS
+-            vkd3d_free(breadcrumb_indices);
+-#endif
+-            vkd3d_queue_timeline_trace_complete_execute(&command_queue->device->queue_timeline_trace,
+-                    NULL, timeline_cookie);
+-            return;
+-        }
+-
+-        num_transitions += cmd_list->init_transitions_count;
+
+         allocators[i] = cmd_list->submit_allocator;
+
+@@ -22320,6 +22356,7 @@
+     {
+         /* Pilfer directly. */
+         cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[0]);
++        stolen_capacity = cmd_list->init_transitions_size;
+         sub.execute.transitions = cmd_list->init_transitions;
+         sub.execute.transition_count = cmd_list->init_transitions_count;
+         cmd_list->init_transitions = NULL;
+@@ -22328,7 +22365,6 @@
+     }
+     else if (num_transitions != 0)
+     {
+-        sub.execute.transitions = vkd3d_malloc(num_transitions * sizeof(*sub.execute.transitions));
+         sub.execute.transition_count = num_transitions;
+         transitions = sub.execute.transitions;
+         for (i = 0; i < command_list_count; ++i)
+@@ -22349,24 +22385,36 @@
+     assert(cmd_submit_count == num_command_buffers);
+
+     sub.type = VKD3D_SUBMISSION_EXECUTE;
+-    sub.execute.cmd = buffers;
+-    sub.execute.cmd_cost = cmd_cost;
+     sub.execute.cmd_count = cmd_submit_count;
+-    sub.execute.command_allocators = allocators;
+     sub.execute.num_command_allocators = command_list_count;
+-    sub.execute.retained_resources = retained_resources;
+     sub.execute.num_retained_resources = num_retained_resources;
+     for (i = 0; i < command_list_count; i++)
+         d3d12_command_allocator_inc_ref(allocators[i]);
+     for (i = 0; i < num_retained_resources; i++)
+         d3d12_resource_incref(retained_resources[i]);
+     sub.execute.low_latency_frame_id = command_queue->device->frame_markers.render;
+-#ifdef VKD3D_ENABLE_BREADCRUMBS
+-    sub.execute.breadcrumb_indices = breadcrumb_indices;
+-    sub.execute.breadcrumb_indices_count = breadcrumb_indices ? command_list_count : 0;
+-#endif
+     sub.execute.timeline_cookie = timeline_cookie;
+-    d3d12_command_queue_add_submission(command_queue, &sub);
++    if (vkd3d_pc5_publish_execute(command_queue, &sub))
++        return;
++
++    /* No worker can see a rejected submit. Restore the list before dropping
++     * the submission references and leave an already queued prefix alone. */
++    if (command_list_count == 1 && num_transitions)
++    {
++        cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[0]);
++        cmd_list->init_transitions = sub.execute.transitions;
++        cmd_list->init_transitions_count = num_transitions;
++        cmd_list->init_transitions_size = stolen_capacity;
++    }
++    else
++        vkd3d_free(sub.execute.transitions);
++    vkd3d_free(buffers);
++    vkd3d_pc5_release_execute_refs(allocators, command_list_count, retained_resources, num_retained_resources);
++    vkd3d_queue_timeline_trace_complete_execute(&command_queue->device->queue_timeline_trace, NULL, timeline_cookie);
++
++out_of_memory:
++    d3d12_device_mark_as_removed(command_queue->device, E_OUTOFMEMORY,
++            "Failed to prepare command list submission.\n");
+ }
+
+ static void STDMETHODCALLTYPE d3d12_command_queue_SetMarker(ID3D12CommandQueue *iface,
+@@ -23549,12 +23597,8 @@
+     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
+     {
+         ERR("Failed to acquire queue %p.\n", vkd3d_queue);
+-        for (i = 0; i < exec->num_command_allocators; i++)
+-            d3d12_command_allocator_dec_ref(exec->command_allocators[i]);
+-        for (i = 0; i < exec->num_retained_resources; i++)
+-            d3d12_resource_decref_retained(exec->retained_resources[i]);
+-        vkd3d_free(exec->command_allocators);
+-        vkd3d_free(exec->retained_resources);
++        vkd3d_pc5_release_execute_refs(exec->command_allocators, exec->num_command_allocators,
++                exec->retained_resources, exec->num_retained_resources);
+         vkd3d_queue_timeline_trace_complete_execute(&command_queue->device->queue_timeline_trace,
+                 NULL, exec->timeline_cookie);
+         return;
+@@ -24385,6 +24429,29 @@
+     pthread_mutex_unlock(&queue->queue_lock);
+ }
+
++/* Reserve under the publication lock, before the worker can take ownership.
++ * The common enqueue helper cannot report a failed reserve to its caller. */
++static bool vkd3d_pc5_publish_execute(struct d3d12_command_queue *queue,
++        const struct d3d12_command_queue_submission *sub)
++{
++    if (d3d12_device_use_embedded_mutable_descriptors(queue->device))
++        vkd3d_memcpy_non_temporal_barrier();
++
++    if (pthread_mutex_lock(&queue->queue_lock))
++        return false;
++    if (queue->submissions_count == queue->submissions_size &&
++            (queue->submissions_count == SIZE_MAX ||
++            !vkd3d_array_reserve((void **)&queue->submissions, &queue->submissions_size,
++                    queue->submissions_count + 1, sizeof(*queue->submissions))))
++    {
++        pthread_mutex_unlock(&queue->queue_lock);
++        return false;
++    }
++    d3d12_command_queue_add_submission_locked(queue, sub);
++    pthread_mutex_unlock(&queue->queue_lock);
++    return true;
++}
++
+ void d3d12_command_queue_signal_inline(struct d3d12_command_queue *queue, d3d12_fence_iface *fence, uint64_t value)
+ {
+     if (is_shared_ID3D12Fence1(fence))
+@@ -24508,8 +24575,6 @@
+              * outstanding_submission_counters and queue_timeline_indices allocations.
+              * The atomic counters are decremented when the submission is observed to be freed.
+              * On error, the counters are freed early, so there is no risk of leak. */
+-            vkd3d_free(submission.execute.cmd);
+-            vkd3d_free(submission.execute.cmd_cost);
+             vkd3d_free(submission.execute.transitions);
+ #ifdef VKD3D_ENABLE_BREADCRUMBS
+             for (i = 0; i < submission.execute.breadcrumb_indices_count; i++)
+@@ -24521,8 +24586,9 @@
+                         submission.execute.breadcrumb_indices[i]);
+                 INFO("============================\n");
+             }
+-            vkd3d_free(submission.execute.breadcrumb_indices);
+ #endif
++            /* Includes costs and any breadcrumb indices read above. */
++            vkd3d_free(submission.execute.cmd);
+             VKD3D_REGION_END(queue_execute);
+             break;
+
+@@ -24797,11 +24863,18 @@
+     sub.type = VKD3D_SUBMISSION_EXECUTE;
+     sub.execute.low_latency_frame_id = d3d12_queue->device->frame_markers.render;
+     sub.execute.transition_count = 1;
+-    sub.execute.transitions = vkd3d_malloc(sizeof(*sub.execute.transitions));
++    if (!(sub.execute.transitions = vkd3d_malloc(sizeof(*sub.execute.transitions))))
++        goto out_of_memory;
+     sub.execute.transitions[0].type = VKD3D_INITIAL_TRANSITION_TYPE_RESOURCE;
+     sub.execute.transitions[0].resource.resource = d3d12_resource;
+     sub.execute.transitions[0].resource.perform_initial_transition = true;
+-    d3d12_command_queue_add_submission(d3d12_queue, &sub);
++    if (vkd3d_pc5_publish_execute(d3d12_queue, &sub))
++        return;
++    vkd3d_free(sub.execute.transitions);
++
++out_of_memory:
++    d3d12_device_mark_as_removed(d3d12_queue->device, E_OUTOFMEMORY,
++            "Failed to enqueue initial transition.\n");
+ }
+
+ /* ID3D12CommandSignature */
