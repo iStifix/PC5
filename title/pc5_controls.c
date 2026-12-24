@@ -161,7 +161,7 @@ const char *pc5_video_memory_key(const Pc5Controls *controls)
 void pc5_controls_default(Pc5Controls *controls)
 {
     memset(controls, 0, sizeof(*controls));
-    controls->mode = PC5_PAD_XBOX;
+    controls->mode = PC5_PAD_DUALSENSE;
     controls->stick[0] = PC5_STICK_KEYS;
     controls->stick[1] = PC5_STICK_POINTER;
     controls->speed = 4;
@@ -292,6 +292,8 @@ static void controls_parse(char *data, Pc5Controls *controls)
         if (next) *next++ = 0;
         if (line[0] == '#' || sscanf(line, " %31[a-z0-9_] = %31[a-z0-9_]", name, value) != 2) continue;
         if (!strcmp(name, "mode")) {
+            /* Keep an explicit Xbox choice in hand-written profiles, too. */
+            if (!strcmp(value, "xbox")) controls->mode = PC5_PAD_XBOX;
             for (int i = 0; i < PC5_PAD_MODES; i++)
                 if (!strcmp(value, mode_keys[i])) controls->mode = (Pc5PadMode)i;
         } else if (!strcmp(name, "left_stick") || !strcmp(name, "right_stick")) {

@@ -60,7 +60,7 @@ typedef struct Pc5Settings {
     Pc5Triggers triggers;
     int trigger_rumble;       /* the triggers' rumble: 25, 50, 75, 100 % */
     int trigger_resistance;   /* how firmly they push back: 25, 50, 75, 100 % */
-    int check_updates;        /* when PC5 opens */
+    int check_updates;        /* opt in to checks when PC5 opens */
     /* 1: test versions too (GitHub's pre-releases: fixes to try before everyone gets them), when
      * PC5 asks for a newer one (pc5_update_track); 0, the default: only releases. */
     int test_versions;

@@ -31,7 +31,7 @@ void pc5_settings_default(Pc5Settings *settings)
     settings->triggers = PC5_TRIGGERS_OFF;
     settings->trigger_rumble = 100;
     settings->trigger_resistance = 50;
-    settings->check_updates = 1;
+    settings->check_updates = 0;
     settings->keep_logs = 0;
     settings->compatibility_tab = 1;
     settings->github_notices = 0;

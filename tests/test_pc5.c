@@ -1732,6 +1732,7 @@ static void test_install(void)
     profile = pw_wine_library_find(pw, "orbital-nine");
     CHECK(profile && strstr(profile->app.executable, "OrbitalNine-Win64-Shipping.exe"), "orbital: %s",
           profile ? profile->app.executable : "-");
+    CHECK(profile && profile->input.mode == PW_GAME_INPUT_DUALSENSE, "fresh game profile uses DualSense");
     CHECK(profile && !profile->winedebug[0], "the title's Wine log channels");
     /* Unreal's starter chosen as the program (<Name>.exe beside Engine): its game's -Shipping program
      * is started in its place, the starter's check for Visual C++ and its installer skipped. */
@@ -1921,7 +1922,7 @@ static void test_install(void)
         CHECK(!pc5_controls_mapping_save(root, &mine) && pc5_controls_mapping_exists(root), "saved as the player's mapping");
         CHECK(pc5_controls_load(root, "never-set-up", &fresh) && fresh.stick[0] == PC5_STICK_POINTER && fresh.speed == 7 &&
               fresh.slow_button == 2 && fresh.slow_percent == 30 && fresh.key[0] == pc5_key_count - 1 &&
-              fresh.mode == PC5_PAD_XBOX, "a new game starts with it (its mode its own)");
+              fresh.mode == PC5_PAD_DUALSENSE, "custom key mapping preserves the new game's DualSense mode");
         pc5_controls_default(&other);
         other.cpu_sharing = 1;
         CHECK(!pc5_controls_mapping_load(root, &other) && other.speed == 7 && other.cpu_sharing == 1 &&
@@ -3214,16 +3215,27 @@ static void test_controls(void)
     PwGameInput input;
 
     path(dir, sizeof(dir), "%s/controls-root", work);
-    CHECK(pc5_controls_load(dir, "game", &k) == -1 && k.mode == PC5_PAD_XBOX && k.stick[0] == PC5_STICK_KEYS &&
+    CHECK(pc5_controls_load(dir, "game", &k) == -1 && k.mode == PC5_PAD_DUALSENSE && k.stick[0] == PC5_STICK_KEYS &&
               k.stick[1] == PC5_STICK_POINTER && k.speed == 4 && pc5_controls_pixels(&k) == 1200,
-          "the default: the Xbox controller, W A S D and the pointer for keyboard and mouse");
+          "DualSense by default, W A S D and the pointer for keyboard and mouse");
     CHECK(!strcmp(pc5_keys[k.key[0]].name, "space") && !strcmp(pc5_keys[k.key[7]].name, "mouse_left") &&
               !strcmp(pc5_keys[k.key[17]].name, "w") && !strcmp(pc5_keys[k.key[20]].name, "d") &&
               !strcmp(pc5_keys[pc5_key_count - 1].name, "none"),
           "default keys");
-    CHECK(!pc5_controls_input(&k, text, sizeof(text)) && !strcmp(text, "[input]\nmode = xinput\n"), "xbox: %s", text);
-    k.mode = PC5_PAD_DUALSENSE;
     CHECK(!pc5_controls_input(&k, text, sizeof(text)) && !strcmp(text, "[input]\nmode = dualsense\n"), "dualsense: %s", text);
+    pw_game_input_init(&input);
+    CHECK(!pw_game_input_parse((const uint8_t *)text, strlen(text), &input) && input.mode == PW_GAME_INPUT_DUALSENSE,
+          "prospero-win reads the default DualSense input");
+    k.mode = PC5_PAD_XBOX;
+    CHECK(!pc5_controls_input(&k, text, sizeof(text)) && !strcmp(text, "[input]\nmode = xinput\n"), "xbox: %s", text);
+    CHECK(!pc5_controls_save(dir, "xbox", &k) && !pc5_controls_load(dir, "xbox", &back) && back.mode == PC5_PAD_XBOX,
+          "saved XInput mode survives reload");
+    path(file, sizeof(file), "%s/prefixes/xbox/pc5/controls.txt", dir);
+    write_text(file, "mode = xbox\n");
+    CHECK(!pc5_controls_load(dir, "xbox", &back) && back.mode == PC5_PAD_XBOX, "explicit Xbox alias");
+    write_text(file, "pointer_speed = 7\n");
+    CHECK(!pc5_controls_load(dir, "xbox", &back) && back.mode == PC5_PAD_DUALSENSE && back.speed == 7,
+          "a profile without a mode uses DualSense and preserves pointer speed");
     /* Xbox + DualSense (#739): both at once, which prospero-win reads as its own mode, and kept by name. */
     k.mode = PC5_PAD_XBOX_DUALSENSE;
     CHECK(!pc5_controls_input(&k, text, sizeof(text)) && !strcmp(text, "[input]\nmode = xinput_dualsense\n"),
@@ -3548,7 +3560,7 @@ static void test_settings(void)
     pc5_mkdirs(dir);
     CHECK(pc5_settings_load(dir, &set) == -1 && !set.fps && !set.frame_time && !set.cpu_usage && !set.cpu_temperature &&
           !set.soc_temperature && !set.memory && !pc5_game_overlay_lines(&set) && set.vibration == 100 &&
-          set.check_updates && !set.keep_logs && !strcmp(set.startup_sound, "cheap chinese speaker") &&
+          !set.check_updates && !set.keep_logs && !strcmp(set.startup_sound, "cheap chinese speaker") &&
           set.startup_volume == 100 &&
           set.fps_corner == PC5_CORNER_TOP_RIGHT && set.light_bar == PC5_LIGHT_GAME && set.triggers == PC5_TRIGGERS_OFF &&
           set.trigger_rumble == 100 && set.trigger_resistance == 50,
@@ -3562,7 +3574,7 @@ static void test_settings(void)
     set.triggers = PC5_TRIGGERS_BOTH;
     set.trigger_rumble = 25;
     set.trigger_resistance = 75;
-    set.check_updates = 0;
+    set.check_updates = 1;
     set.keep_logs = 1;
     pc5_copy(set.startup_sound, sizeof(set.startup_sound), "Chime Two");
     set.startup_volume = 40;
@@ -3575,9 +3587,17 @@ static void test_settings(void)
     CHECK(!pc5_settings_save(dir, &set), "saved");
     CHECK(!pc5_settings_load(dir, &back) && !memcmp(&set, &back, sizeof(set)), "read back the same");
     path(file, sizeof(file), "%s/pc5/settings.txt", dir);
+    CHECK(file_holds_text(file, "check_updates = on\n"), "explicit startup checks survive save");
+    write_text(file, "check_updates = off\ntest_versions = on\n");
+    CHECK(!pc5_settings_load(dir, &back) && !back.check_updates && back.test_versions &&
+          !pc5_settings_save(dir, &back) && file_holds_text(file, "check_updates = off\n"),
+          "test releases remain selectable with automatic checks off");
+    write_text(file, "check_updates = invalid\n");
+    CHECK(!pc5_settings_load(dir, &back) && !back.check_updates, "unrecognised update setting stays off");
     write_text(file, "fps = maybe\nfps_corner = middle\nnonsense line\nvibration = off\nlight_bar = console\n"
                      "trigger_rumble = 30\ntrigger_resistance = 0\ntriggers = both\n");
-    CHECK(!pc5_settings_load(dir, &back) && !back.fps && back.fps_corner == PC5_CORNER_TOP_RIGHT && !back.vibration &&
+    CHECK(!pc5_settings_load(dir, &back) && !back.check_updates && !back.fps &&
+          back.fps_corner == PC5_CORNER_TOP_RIGHT && !back.vibration &&
           back.light_bar == PC5_LIGHT_CONSOLE && back.trigger_rumble == 100 && back.trigger_resistance == 50 &&
           back.triggers == PC5_TRIGGERS_BOTH, "what it doesn't know gives the default");
     /* Wikipedia, a source until 1.9.2, is a line PC5 doesn't know now. */
@@ -8462,6 +8482,8 @@ static void test_controller_screens(Pc5Ui *ui, Pc5Canvas *canvas)
     press(ui, PC5_KEY_TRIANGLE, canvas);
     CHECK(!strcmp(pc5_ui_screen(ui), "game-menu"), "its menu again: %s", pc5_ui_screen(ui));
     press(ui, PC5_KEY_DOWN, canvas);
+    press(ui, PC5_KEY_LEFT, canvas);
+    CHECK(controls_has("orbital-nine", "mode = xinput\n"), "Xbox remains selectable from DualSense");
     press(ui, PC5_KEY_RIGHT, canvas);
     CHECK(controls_has("orbital-nine", "mode = dualsense\n"), "Controller: DualSense");
     press(ui, PC5_KEY_ACCEPT, canvas);
@@ -8784,18 +8806,13 @@ static void test_screens(const char *fonts)
     until_screen(ui, "library", &canvas);
     CHECK(!strcmp(pc5_ui_screen(ui), "library"), "library after start: %s", pc5_ui_screen(ui));
     {
-        /* GitHub is asked on a thread of its own: the library shows without waiting for it, and
-         * its answer comes in while the library shows. */
+        /* Fresh preferences never start an update check. The explicit
+         * opt-in case exercises the asynchronous offer in test_upgrade_screens. */
         Pc5UpdateMemory memory;
-        for (int i = 0; i < 2000; i++) {
-            pc5_update_load(root, &memory);
-            if (memory.checked) break;
-            frames(ui, 0, 0, 1, &canvas);
-            usleep(1000);
-        }
-        CHECK(memory.checked == 1792700000 && memory.last.state == PC5_UPDATE_NONE, "asked GitHub at start: %d",
-              (int)memory.last.state);
-        CHECK(!strcmp(pc5_ui_screen(ui), "library"), "still the library after GitHub's answer: %s", pc5_ui_screen(ui));
+        frames(ui, 0, 0, 8, &canvas);
+        pc5_update_load(root, &memory);
+        CHECK(!memory.checked, "no background update check with default settings");
+        CHECK(!strcmp(pc5_ui_screen(ui), "library"), "no automatic update offer");
     }
     /* The covers the start fetched: Starfall had one; Orbital Nine looked online. */
     press(ui, PC5_KEY_OPTIONS, &canvas);

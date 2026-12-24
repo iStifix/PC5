@@ -168,7 +168,7 @@ typedef struct Pc5Key {
 extern const Pc5Key pc5_keys[];
 extern const int pc5_key_count;
 
-/* The default layout: the Xbox controller, and for keyboard and mouse W A S D on
+/* The default layout uses DualSense, and for keyboard and mouse W A S D on
  * the left stick, the pointer on the right, the triggers as the mouse buttons. */
 void pc5_controls_default(Pc5Controls *controls);
 /* Always fills controls (the default where the file says nothing). 0 when the
