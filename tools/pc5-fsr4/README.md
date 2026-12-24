@@ -101,3 +101,13 @@ The implementation uses Prism5's INT8 weight expansion and packed
 FP16 arithmetic. It has no frame-generation pass. Host validation
 checks the graph and output. It does not establish visual equivalence
 with AMD's signed libraries or performance on a console.
+
+The PC5 pre-pass records current scene depth in the unused alpha
+channel of the internal reprojection surface. The post-pass carries
+it unblended into private history. At the next frame the central
+bilinear sample returns both colour and depth. A depth discontinuity
+with a colour mismatch reduces the contributions of both reprojected
+colour and recurrent features. This adds no texture or dispatch and
+leaves the application's output alpha unchanged. The orbit test covers
+both depth conventions, valid and conflicting motion at the silhouette,
+stationary texture contrast and residual error on the revealed wall.

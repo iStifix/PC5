@@ -24,7 +24,7 @@ struct Context {
     Pc5Fsr4 *engine;
     uint32_t flags, max_width, max_height;
     unsigned busy, original_only, first, used, recorded, attempted;
-    unsigned reported_models;
+    unsigned reported_models, current_model, transitions;
     uint64_t accounted;
     struct FrameEnd frames[MAX_FRAMES];
     PFN_vkCreateEvent create_event;
@@ -565,18 +565,24 @@ static int try_record(struct Context *c, const Pc5Dispatch *d)
         c->recorded = 1;
         return 0;
     }
-    /* One sample per model, after a completed recording. Avoid formatting
-     * floats or writing to the log in the normal frame loop. */
+    /* Report transitions, including returning to a previous preset.
+     * Bound oscillating DRS and keep steady frames free of formatting. */
     const unsigned model = pc5_fsr4_recorded_model(c->engine);
-    if (model < PC5_FSR4_PRESETS && !(c->reported_models & (1u << model))) {
+    if (model < PC5_FSR4_PRESETS && (!(c->reported_models & (1u << model)) ||
+        (c->current_model != model && c->transitions < 16))) {
         static const char *const names[PC5_FSR4_PRESETS] = {
             "quality", "balanced", "performance", "native", "drs", "ultra_performance"
         };
-        char msg[180];
+        char msg[304];
         c->reported_models |= 1u << model;
-        snprintf(msg,sizeof(msg),"PC5 FFX FSR4 model=%s render=%ux%u output=%ux%u mv=%ux%u flags=%u\n",
+        c->current_model = model;
+        ++c->transitions;
+        snprintf(msg,sizeof(msg),"PC5 FFX FSR4 model=%s render=%ux%u output=%ux%u mv=%ux%u flags=%u "
+                 "fmt=%u,%u,%u,%u mv_scale=%.3f,%.3f jitter=%.4f,%.4f z_history=1\n",
                  names[model],frame.render_width,frame.render_height,c->create.width,c->create.height,
-                 frame.motion.width,frame.motion.height,c->flags);
+                 frame.motion.width,frame.motion.height,c->flags,(unsigned)frame.color.format,
+                 (unsigned)frame.depth.format,(unsigned)frame.motion.format,(unsigned)frame.output.format,
+                 frame.mv_scale_x,frame.mv_scale_y,frame.jitter_x,frame.jitter_y);
         note(msg);
     }
     uint64_t bytes = pc5_fsr4_allocated_bytes(c->engine);

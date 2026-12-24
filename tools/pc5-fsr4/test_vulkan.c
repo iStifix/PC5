@@ -244,6 +244,206 @@ static void check_motion(Pc5Fsr4 *ctx, Pc5Fsr4Frame f)
     destroy_target(output);
 }
 
+/* A camera orbit projects the near character and distant wall with
+ * different parallax. Hold still for eight jitter phases, orbit in both
+ * directions, then stop. Coordinates are output pixels, velocities are
+ * current-to-previous UVs without jitter. */
+enum { ORBIT_WARM=8, ORBIT_MOVE=16, ORBIT_STOP=4, ORBIT_N=ORBIT_WARM+ORBIT_MOVE+ORBIT_STOP };
+static void orbit_position(unsigned frame, float *x, float *y)
+{
+    static const int path[][2]={
+        {-16,0}, {-12,-2}, {-8,-3}, {-4,-4}, {0,-4}, {4,-4}, {8,-3}, {12,-2}, {16,0},
+        {12,2}, {8,3}, {4,4}, {0,4}, {-4,4}, {-8,3}, {-12,2}, {-16,0}
+    };
+    unsigned i=frame<ORBIT_WARM ? 0 : frame-ORBIT_WARM+1;
+    if (i>ORBIT_MOVE) i=ORBIT_MOVE;
+    *x=(float)path[i][0];
+    *y=(float)path[i][1];
+}
+
+static int silhouette(float x, float y, float margin)
+{
+    x=fabsf(x);
+    return (x*x+(y+11)*(y+11)<(5+margin)*(5+margin)) ||
+           (x<9+margin && y>=-7-margin && y<7+margin) ||
+           (x>1-margin && x<6+margin && y>=7-margin && y<17+margin);
+}
+
+/* Fixed detail away from both occlusion and texture boundaries. A
+ * uniform replacement image would erase the contrast of this signal. */
+static float static_pattern(float x)
+{
+    float phase=x-(int)(x/8)*8;
+    return 0.18f+0.16f*fabsf(phase-4);
+}
+
+typedef struct OrbitStats {
+    unsigned revealed, dark, stable, lingering;
+    double loss, rise, mae, tail, variation, detail, expected, wall_dark, wall_light;
+} OrbitStats;
+
+static void orbit_upload(Pc5Fsr4Frame *f, unsigned frame, int conflict)
+{
+    const unsigned w=f->render_width, h=f->render_height, n=w*h;
+    float color[LOW_W*LOW_H][4], depth[LOW_W*LOW_H], mv[LOW_W*LOW_H][2];
+    float cx,cy,px,py;
+    orbit_position(frame,&cx,&cy);
+    orbit_position(frame ? frame-1 : 0,&px,&py);
+    assert(n<=LOW_W*LOW_H && 7*n+1<=RESULTS);
+    for (unsigned i=0;i<n;++i) {
+        float x=((float)(i%w)+0.5f-f->jitter_x)*WIDTH/w;
+        float y=((float)(i/w)+0.5f-f->jitter_y)*HEIGHT/h;
+        float u=x-WIDTH*0.5f-cx,v=y-HEIGHT*0.5f-cy;
+        int near=silhouette(u,v,0);
+        float value=near ? 0.028f : y<11 ? static_pattern(x) : 0.84f;
+        color[i][0]=color[i][1]=color[i][2]=value;
+        color[i][3]=1;
+        depth[i]=near ? 0.85f : 0.1f;
+        if (!f->inverted_depth) depth[i]=1.0f-depth[i];
+        float velocity=y<11 ? 0.0f : near ? 1.0f : 0.25f;
+        /* A three-output-pixel band with opposite object velocities and
+         * missing background motion. Colour/depth and all other pixels
+         * remain byte-identical between the clean and corrupted runs. */
+        if (conflict && silhouette(u,v,3) && !silhouette(u,v,-3))
+            velocity=near ? -1.0f : 0.0f;
+        mv[i][0]=(px-cx)*velocity/WIDTH;
+        mv[i][1]=(py-cy)*velocity/HEIGHT;
+    }
+    const void *src[]={color,depth,mv};
+    VkImage images[]={f->color.image,f->depth.image,f->motion.image};
+    const unsigned words[]={4,1,2};
+    VkBufferImageCopy copies[3];
+    VkDeviceSize offset=0;
+    for (unsigned i=0;i<3;++i) {
+        VkDeviceSize bytes=(VkDeviceSize)n*words[i]*sizeof(float);
+        if (i==2) offset=(offset+7)&~UINT64_C(7);
+        assert(bytes<=65536);
+        vkCmdUpdateBuffer(cmd,readback,offset,bytes,src[i]);
+        copies[i]=(VkBufferImageCopy){.bufferOffset=offset,.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+                                      .imageExtent={w,h,1}};
+        offset+=bytes;
+    }
+    VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&barrier,0,NULL,0,NULL);
+    for (unsigned i=0;i<3;++i)
+        vkCmdCopyBufferToImage(cmd,readback,images[i],VK_IMAGE_LAYOUT_GENERAL,1,&copies[i]);
+}
+
+static void orbit_measure(OrbitStats *s, unsigned frame, const float *pixels, const float *reset, float *previous)
+{
+    float cx,cy,px,py,tx,ty;
+    orbit_position(frame,&cx,&cy);
+    orbit_position(frame ? frame-1 : 0,&px,&py);
+    orbit_position(frame>=2 ? frame-2 : 0,&tx,&ty);
+    for (unsigned i=0;i<WIDTH*HEIGHT;++i) {
+        float x=(float)(i%WIDTH)+0.5f, y=(float)(i/WIDTH)+0.5f;
+        float value=pixels[4*i+1];
+        assert(isfinite(value) && value>=0 && value<4 && pixels[4*i+3]==1);
+        if (frame>=ORBIT_WARM && x>=6 && x<WIDTH-6 && y>=3 && y<8) {
+            float ideal=static_pattern(x);
+            s->mae+=fabs(value-ideal);
+            s->variation+=fabs(value-previous[i]);
+            s->detail+=(value-0.5)*(ideal-0.5);
+            s->expected+=(ideal-0.5)*(ideal-0.5);
+            ++s->stable;
+        }
+        previous[i]=value;
+        if (frame<ORBIT_WARM || y<11) continue;
+        float u=x-WIDTH*0.5f-cx,v=y-HEIGHT*0.5f-cy;
+        if (silhouette(u,v,1)) continue;
+        /* Reproject the visible wall, not the moving foreground.
+         * Compare against the SAME rendered frame with cleared history,
+         * isolating the temporal trail from normal spatial edge blur. */
+        double diff=reset[i]-value;
+        if (silhouette(u+0.75f*(cx-px),v+0.75f*(cy-py),0)) {
+            // A spatial reset can itself blur the silhouette. Track
+            // absolute error against the unobstructed wall as well.
+            s->wall_dark+=value<0.84 ? 0.84-value : 0;
+            s->wall_light+=value>0.84 ? value-0.84 : 0;
+            s->loss+=diff>0 ? diff : 0;
+            s->rise+=diff<0 ? -diff : 0;
+            s->dark+=diff>0.10;
+            ++s->revealed;
+        } else if (silhouette(u+0.75f*(cx-tx),v+0.75f*(cy-ty),0)) {
+            s->tail+=diff>0 ? diff : 0;
+            ++s->lingering;
+        }
+    }
+}
+
+static void check_orbit(Pc5Fsr4Create cfg, unsigned preset, int inverted)
+{
+    static const float phase[][2]={
+        {0,-0.166667f},{-0.25f,0.166667f},{0.25f,-0.388889f},{-0.375f,-0.055556f},
+        {0.125f,0.277778f},{-0.125f,-0.277778f},{0.375f,0.055556f},{-0.4375f,0.388889f}
+    };
+    unsigned w=preset==PC5_FSR4_QUALITY ? LOW_W : 49, h=preset==PC5_FSR4_QUALITY ? LOW_H : 39;
+    cfg.preset=preset;
+    Pc5Fsr4 *ctx=NULL;
+    CHECK(pc5_fsr4_create(&cfg,&ctx));
+    begin();
+    Target color=target(w,h,VK_FORMAT_R32G32B32A32_SFLOAT,0,0,0);
+    Target depth=target(w,h,VK_FORMAT_R32_SFLOAT,0,0,0);
+    Target mv=target(w,h,VK_FORMAT_R32G32_SFLOAT,0,0,0);
+    Target output=target(WIDTH,HEIGHT,VK_FORMAT_R32G32B32A32_SFLOAT,0,0,0);
+    submit();
+    Pc5Fsr4Frame f={.cmd=cmd,.color=color.ext,.depth=depth.ext,.motion=mv.ext,.output=output.ext,
+        .render_width=w,.render_height=h,.pre_exposure=1,.mv_scale_x=w,.mv_scale_y=h,.inverted_depth=inverted};
+    void *mapped;
+    CHECK(vkMapMemory(device,dst,0,RESULTS*sizeof(float),0,&mapped));
+    const float *pixels=mapped;
+    float (*reset)[WIDTH*HEIGHT]=calloc(ORBIT_N,sizeof(*reset));
+    assert(reset);
+    for (unsigned run=0;run<3;++run) {
+        OrbitStats stats={0};
+        float previous[WIDTH*HEIGHT]={0};
+        for (unsigned frame=0;frame<ORBIT_N;++frame) {
+            f.jitter_x=phase[frame%8][0];
+            f.jitter_y=phase[frame%8][1];
+            f.reset=!run || !frame;
+            begin();
+            orbit_upload(&f,frame,run==2);
+            uint64_t serial;
+            CHECK(pc5_fsr4_record(ctx,&f,&serial));
+            assert(pc5_fsr4_recorded_model(ctx)==preset);
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0,0,NULL,0,NULL,0,NULL);
+            copy_to_cpu(f.output.image);
+            submit();
+            pc5_fsr4_retire(ctx,serial);
+            if (run) orbit_measure(&stats,frame,pixels,reset[frame],previous);
+            else for (unsigned i=0;i<WIDTH*HEIGHT;++i) reset[frame][i]=pixels[4*i+1];
+        }
+        if (!run) continue;
+        assert(stats.revealed==1128 && stats.stable==7100 && stats.lingering && stats.expected>0);
+        printf("FSR4 orbit %s %s %ux%u reversed=%u: revealed=%u dark=%.6f bright=%.6f over0.10=%u "
+               "tail2=%.6f static=%u mae=%.6f delta=%.6f contrast=%.6f wall_dark=%.6f wall_light=%.6f\n",
+               preset==PC5_FSR4_QUALITY?"Quality":"Balanced",run==1?"valid":"conflict",w,h,(unsigned)inverted,
+               stats.revealed,stats.loss/stats.revealed,stats.rise/stats.revealed,stats.dark,
+               stats.tail/stats.lingering,stats.stable,stats.mae/stats.stable,
+               stats.variation/stats.stable,stats.detail/stats.expected,
+               stats.wall_dark/stats.revealed,stats.wall_light/stats.revealed);
+        fflush(stdout);
+        /* Loose regression limits, independent of exact FP16 rounding.
+         * Resetting history every frame could make the residual vanish,
+         * but must not pass the static detail and temporal checks. */
+        assert(stats.loss/stats.revealed<0.015 && stats.rise/stats.revealed<0.045);
+        assert(stats.dark*24<stats.revealed && stats.tail/stats.lingering<0.011);
+        assert(stats.wall_light/stats.revealed<0.0015);
+        assert(stats.wall_dark/stats.revealed<(preset==PC5_FSR4_QUALITY ? 0.023 : 0.050));
+        assert(stats.mae/stats.stable<0.035 && stats.variation/stats.stable<0.012);
+        assert(stats.detail/stats.expected>0.80 && stats.detail/stats.expected<1.15);
+    }
+    vkUnmapMemory(device,dst);
+    free(reset);
+    pc5_fsr4_destroy(ctx);
+    destroy_target(output);
+    destroy_target(mv);
+    destroy_target(depth);
+    destroy_target(color);
+}
+
 int main(void)
 {
     VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_2};
@@ -367,6 +567,10 @@ int main(void)
     verify_output();
     pc5_fsr4_retire(ctx,serial);
     check_motion(ctx,f);
+    check_orbit(cfg,PC5_FSR4_QUALITY,1);
+    check_orbit(cfg,PC5_FSR4_QUALITY,0);
+    check_orbit(cfg,PC5_FSR4_BALANCED,1);
+    check_orbit(cfg,PC5_FSR4_BALANCED,0);
     const VkFormat extra[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32G32B32A32_SFLOAT,
                                VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32 };
     for (unsigned i=0; i<sizeof(extra)/sizeof(*extra); ++i) {
