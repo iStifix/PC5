@@ -1,0 +1,1063 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 21:50:00 +0700
+Subject: [PATCH] PC5: run a validated user LSFG 4 compute graph inside the Vulkan ICD
+
+Keep the driver self contained. No external generation code, model or
+user shader binary is linked. Resolve the opt-in presentation bridge
+through the existing driver dispatch and preserve the PC5 HUD.
+---
+diff --git a/tools/link_radv_prx.sh b/tools/link_radv_prx.sh
+--- a/tools/link_radv_prx.sh
++++ b/tools/link_radv_prx.sh
+@@ -12,13 +12,8 @@
+ # pw_vulkan_radv.c learns the output's handle for the hardware cursor, and
+ # its framebuffer registrations and flips for PC5's frame counter and light bar.
+ #
+-# With a ps5-framegen checkout at FRAMEGEN_COMMIT, its interpolator (AMD
+-# FSR3's optical flow, GPL-3.0-or-later, its shaders MIT) is linked in, behind
+-# wine/ps5/pw_framegen.cpp: frame generation for a game run with
+-# PW_PC5_FRAMEGEN=1 (wine/ps5/pw_framegen.h). Without one, pw_framegen_none.c
+-# leaves every entry point the driver's. MihawkGen (third_party/mihawkgen,
+-# wine/ps5/pw_mihawkgen.cpp) is always linked: frame generation for a game run
+-# with PW_FRAMEGEN=2..4.
++# The legacy checkout pin remains part of the packaging contract.
++# The ICD links only the PC5 LSFG runtime, with no shader data embedded.
+ #
+ # Usage: tools/link_radv_prx.sh RADV_CHECKOUT PRX_DIR NATIVE_TOOL PIE_SCRIPT [FRAMEGEN_CHECKOUT]
+ set -euo pipefail
+@@ -75,43 +70,11 @@
+     "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$install/include" -I"$root/wine/ps5" \
+         -c "$root/wine/ps5/$unit.c" -o "$work/obj/$unit.o"
+ done
+-# Frame generation: ps5-framegen's interpolator and the glue, or none.
+-framegen_objects=()
+-if [[ -n $framegen ]]; then
+-    [[ $(git -C "$framegen" rev-parse HEAD 2>/dev/null) == "$FRAMEGEN_COMMIT" ]] ||
+-        { echo "$framegen is not ps5-framegen $FRAMEGEN_COMMIT" >&2; exit 2; }
+-    for source in "$framegen/src/ps5_framegen.cpp" "$root/wine/ps5/pw_framegen.cpp"; do
+-        "$sdk/bin/prospero-clang++" -std=c++17 -O2 -Wall -Wno-missing-field-initializers -fPIC \
+-            -I"$install/include" -I"$root/wine/ps5" -I"$framegen/src" \
+-            '-DPS5_FRAMEGEN_VULKAN_HEADER="pw_framegen_vk.h"' \
+-            -c "$source" -o "$work/obj/$(basename "$source" .cpp).o"
+-        framegen_objects+=("$work/obj/$(basename "$source" .cpp).o")
+-    done
+-else
+-    "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$install/include" -I"$root/wine/ps5" \
+-        -c "$root/wine/ps5/pw_framegen_none.c" -o "$work/obj/pw_framegen_none.o"
+-    framegen_objects+=("$work/obj/pw_framegen_none.o")
+-fi
+-# MihawkGen (wine/ps5/pw_mihawkgen.cpp, PW_FRAMEGEN): the other generator a
+-# game can have, MihawkGen's (third_party/mihawkgen), compiled with
+-# pw_mihawkgen_vk.h first so its Vulkan calls go through pointers the glue
+-# loads from RADV, and its trained network embedded as data.
+-mihawkgen=$root/third_party/mihawkgen
+-for unit in "$mihawkgen"/src/*.cpp "$root/wine/ps5/pw_mihawkgen.cpp"; do
+-    object=$work/obj/mihawkgen_$(basename "$unit" .cpp).o
+-    # Both leave pNext and the rest to zero-initialisation ({sType}), on
+-    # purpose; warnings stop only the glue, not the vendored sources.
+-    case $unit in "$mihawkgen"/*) strict=-Wno-error ;; *) strict=-Werror ;; esac
+-    "$sdk/bin/prospero-clang++" -std=c++17 -O2 -Wall -Wextra -Wno-missing-field-initializers "$strict" \
+-        -fPIC -fno-exceptions -fno-rtti \
+-        -include "$root/wine/ps5/pw_mihawkgen_vk.h" -I"$install/include" -I"$root/wine/ps5" \
+-        -I"$mihawkgen/include" -I"$mihawkgen/src" -c "$unit" -o "$object"
+-    framegen_objects+=("$object")
+-done
+-printf '\t.section .rodata\n\t.balign 16\n\t.globl pw_mihawkgen_network\npw_mihawkgen_network:\n\t.incbin "%s"\n\t.globl pw_mihawkgen_network_end\npw_mihawkgen_network_end:\n' \
+-    "$mihawkgen/models/network.fgw" > "$work/obj/pw_mihawkgen_network.S"
+-"$sdk/bin/prospero-clang" -fPIC -c "$work/obj/pw_mihawkgen_network.S" -o "$work/obj/pw_mihawkgen_network.o"
+-framegen_objects+=("$work/obj/pw_mihawkgen_network.o")
++# PC5's optional LSFG 4 swapchain path uses the driver's own entry
++# points. The title supplies a verified pack path at run time.
++"$sdk/bin/prospero-clang++" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
++    -fPIC -fno-exceptions -fno-rtti -I"$install/include" -I"$root/wine/ps5" -I"$root/native" \
++    -c "$root/wine/ps5/pw_lsfg.cpp" -o "$work/obj/pw_lsfg.o"
+ python3 "$root/tools/gen_prx_descriptor.py" "$work/obj/libvulkan_desc.c" \
+     vkGetInstanceProcAddr vkGetDeviceProcAddr radv_ps5_recovery_target pw_videoout_set_private_pulse pw_videoout_idle pw_videoout_show_tiled pw_videoout_cursor pw_videoout_cursor_follow pw_videoout_quiesce \
+     pw_vk_radv_profile_set_frame_hook pw_pc5_hud pw_pc5_hud_stats pw_pc5_hud_tick pw_pc5_screen_color \
+@@ -125,7 +88,7 @@
+     --wrap=sceVideoOutUnregisterBuffers --wrap=sceVideoOutSubmitFlip \
+     --warn-unresolved-symbols -o "$prx/libvulkan.shared.elf" \
+     "$work/obj/pw_vulkan_radv.o" "$work/obj/pw_vk_radv_profile.o" "$work/obj/pw_vk_radv_profile_wrap.o" \
+-    "${heap_objects[@]}" "${framegen_objects[@]}" "$work/obj/libvulkan_desc.o" \
++    "${heap_objects[@]}" "$work/obj/pw_lsfg.o" "$work/obj/libvulkan_desc.o" \
+     "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so" \
+     "${radv_link_flags[@]}" "${radv_link_inputs[@]}" \
+     --as-needed "$sdk"/target/lib/*.so > "$log" 2>&1
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -23,8 +23,7 @@
+ #include "pw_vk_radv_profile_wrap.h"
+ #include "pw_pc5_hud.h"
+ #include "pw_pc5_pacing.h"
+-#include "pw_framegen.h"
+-#include "pw_mihawkgen.h"
++PFN_vkVoidFunction pw_lsfg_resolve(VkInstance, const char *, PFN_vkVoidFunction);
+ #include <time.h>
+-
++
+ #if defined(__PROSPERO__)
+@@ -59,21 +58,19 @@
+  * device entry point through it, so both lookups go through the profile's
+  * resolver (pw_vk_radv_profile_wrap.c), which returns a timing wrapper for
+  * the entry points it times while the profile is on, and the driver's own
+- * pointer otherwise; then through frame generation's (pw_framegen.h), which
+- * wraps the swapchain's entry points while it is on, and MihawkGen's
+- * (pw_mihawkgen.h, PW_FRAMEGEN), the other generator a game can have. */
++ * pointer otherwise. The single opt-in LSFG bridge intercepts only
++ * device, queue and swapchain lifecycle entry points. */
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *name)
+ {
+     if (name && !strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+-    pw_framegen_instance(instance);
+-    return pw_mihawkgen_resolve(instance, name,
+-        pw_framegen_resolve(name, pw_vk_radv_profile_resolve(name, vk_icdGetInstanceProcAddr(instance, name))));
++    return pw_lsfg_resolve(instance, name,
++        pw_vk_radv_profile_resolve(name, vk_icdGetInstanceProcAddr(instance, name)));
+ }
+-
++
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *name)
+ {
+-    return pw_mihawkgen_resolve(VK_NULL_HANDLE, name,
+-        pw_framegen_resolve(name, pw_vk_radv_profile_resolve(name, vk_common_GetDeviceProcAddr(device, name))));
++    return pw_lsfg_resolve(VK_NULL_HANDLE, name,
++        pw_vk_radv_profile_resolve(name, vk_common_GetDeviceProcAddr(device, name)));
+ }
+-
++
+ /* 1 when a frame given to pw_videoout_show_tiled would show: the video
+diff --git a/wine/ps5/pw_lsfg.cpp b/wine/ps5/pw_lsfg.cpp
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_lsfg.cpp
+@@ -0,0 +1,928 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Optional LSFG 4 compute graph in PC5's Vulkan driver. The private
++ * pack is read once per chain. No external generator, loader or shader
++ * translator is linked into the user process. */
++#include "pw_mihawkgen_vk.h"
++#include "pc5_lsfg_pack.h"
++#include "pw_framegen.h"
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char *);
++extern "C" PFN_vkVoidFunction VKAPI_CALL vk_common_GetDeviceProcAddr(VkDevice, const char *);
++extern "C" int sceKernelOpen(const char *, int, uint16_t);
++extern "C" int sceKernelClose(int);
++extern "C" int sceKernelFstat(int, struct stat *);
++extern "C" ssize_t sceKernelRead(int, void *, size_t);
++extern "C" int sceKernelClockGettime(clockid_t, struct timespec *);
++#ifdef __PROSPERO__
++static_assert(sizeof(struct stat) == 120 && offsetof(struct stat, st_size) == 72, "PS5 stat ABI");
++#endif
++
++/* Only the existing dispatch declarations are shared with the previous
++ * bridge. Resolve through this ICD, never vkGet*ProcAddr wrappers. */
++#define DEFINE_ENTRY(n) PFN_vk##n pw_mgvk_##n;
++extern "C" {
++PW_MIHAWKGEN_VK_DEVICE(DEFINE_ENTRY)
++PW_MIHAWKGEN_VK_INSTANCE(DEFINE_ENTRY)
++}
++#undef DEFINE_ENTRY
++
++namespace {
++constexpr unsigned MaxImages = 16, MaxResources = 256, MaxPasses = 332, MaxFactor = 3;
++constexpr unsigned MaxObjects = MaxResources + 1;
++constexpr VkAccessFlags ShaderRW = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++constexpr VkPipelineStageFlags Compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++constexpr VkPipelineStageFlags Transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
++constexpr VkImageSubresourceRange Color = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++
++struct Texture {
++    VkImage image;
++    VkImageView view;
++};
++struct Stage {
++    VkDescriptorSetLayout set;
++    VkPipelineLayout layout;
++    VkPipeline pipeline;
++};
++struct Dispatch {
++    VkDescriptorSet set;
++    uint32_t shader, x, y;
++    bool barrier;
++};
++struct Batch {
++    Dispatch ops[MaxPasses];
++    unsigned count;
++    VkCommandBuffer cmd;
++};
++struct Context {
++    VkDevice device;
++    VkPhysicalDevice physical;
++    VkPhysicalDeviceMemoryProperties memory;
++    VkSwapchainKHR swap;
++    VkExtent2D extent;
++    VkQueue queue;
++    VkImage images[MaxImages];
++    unsigned image_count, factor, state;
++    bool previous, unusable, submitted;
++    VkFence fence[2];
++    VkSemaphore acquired[2][2], shown[MaxImages];
++    VkCommandPool pool;
++    VkCommandBuffer before[2], after[2];
++    Texture tex[MaxObjects];
++    unsigned objects, history[2], output[2], index[MaxResources];
++    VkDeviceMemory heaps[MaxObjects];
++    unsigned heap_count;
++    uint64_t allocated;
++    VkBuffer constants;
++    VkDeviceMemory uniforms;
++    VkSampler sampler[4];
++    VkDescriptorPool descriptors;
++    Stage stages[32];
++    Batch real[2], added[2][2];
++    unsigned barriers;
++    uint64_t window;
++    uint32_t real_count, extra_count;
++};
++
++struct Device { VkDevice device; VkPhysicalDevice physical; };
++struct Queue { VkQueue queue; VkDevice device; uint32_t family; };
++pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++Device devices[8];
++Queue queues[32];
++Context *chains[8];
++VkInstance instance;
++bool loaded;
++unsigned active;
++uint64_t total_real, total_added;
++
++PFN_vkCreateDevice orig_CreateDevice;
++PFN_vkDestroyDevice orig_DestroyDevice;
++PFN_vkGetDeviceQueue orig_GetDeviceQueue;
++PFN_vkGetDeviceQueue2 orig_GetDeviceQueue2;
++PFN_vkCreateSwapchainKHR orig_CreateSwapchainKHR;
++PFN_vkDestroySwapchainKHR orig_DestroySwapchainKHR;
++PFN_vkQueuePresentKHR orig_QueuePresentKHR, raw_QueuePresentKHR;
++
++unsigned factor()
++{
++    const char *p = getenv("PW_PC5_LSFG");
++    return p && (p[0] == '2' || p[0] == '3') && !p[1] ? (unsigned)(p[0] - '0') : 0;
++}
++
++uint64_t clock_ns()
++{
++    struct timespec ts;
++    if (sceKernelClockGettime(CLOCK_MONOTONIC, &ts) || ts.tv_sec < 0 || (uint64_t)ts.tv_nsec >= 1000000000) return 0;
++    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
++}
++
++bool load_dispatch(VkDevice device)
++{
++    if (loaded) return true;
++#define LOAD(n) if (!(pw_mgvk_##n = (PFN_vk##n)vk_common_GetDeviceProcAddr(device, "vk" #n))) return false;
++    PW_MIHAWKGEN_VK_DEVICE(LOAD)
++#undef LOAD
++    pw_mgvk_GetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)
++        vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties");
++    raw_QueuePresentKHR = (PFN_vkQueuePresentKHR)vk_common_GetDeviceProcAddr(device, "vkQueuePresentKHR");
++    loaded = pw_mgvk_GetPhysicalDeviceMemoryProperties && raw_QueuePresentKHR;
++    return loaded;
++}
++
++void *read_pack(pc5_ls_graph *g, VkExtent2D extent)
++{
++    const char *path = getenv("PW_PC5_LSFG_PACK");
++    if (!path || path[0] != '/') return nullptr;
++    const int fd = sceKernelOpen(path, O_RDONLY | O_CLOEXEC, 0);
++    if (fd < 0) return nullptr;
++    struct stat st{};
++    void *ptr = nullptr;
++    if (!sceKernelFstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (4 << 20))
++        ptr = malloc((size_t)st.st_size);
++    size_t done = 0;
++    if (ptr) {
++        const size_t size = (size_t)st.st_size;
++        while (done < size) {
++            const ssize_t got = sceKernelRead(fd, (unsigned char *)ptr + done, size - done);
++            if (got <= 0 || (size_t)got > size - done) break;
++            done += (size_t)got;
++        }
++    }
++    int closed = sceKernelClose(fd);
++    if (!ptr || closed || done != (size_t)st.st_size || !pc5_ls_open(g, ptr, done, extent.width, extent.height)) {
++        free(ptr);
++        return nullptr;
++    }
++    return ptr;
++}
++
++uint32_t type_for(Context *c, uint32_t bits, VkMemoryPropertyFlags need)
++{
++    for (unsigned i = 0; i < c->memory.memoryTypeCount; ++i)
++        if ((bits & (1u << i)) && (c->memory.memoryTypes[i].propertyFlags & need) == need) return i;
++    return UINT32_MAX;
++}
++
++bool alloc(Context *c, VkDeviceSize size, unsigned type, VkDeviceMemory *out)
++{
++    VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    info.allocationSize = size;
++    info.memoryTypeIndex = type;
++    if (type == UINT32_MAX || vkAllocateMemory(c->device, &info, nullptr, out) != VK_SUCCESS) return false;
++    c->allocated += size;
++    return true;
++}
++
++void destroy(Context *c)
++{
++    if (!c) return;
++    VkDevice d = c->device;
++    /* Only teardown may wait for the final presentation to consume
++     * its binary semaphore. Never idle the device on a frame boundary. */
++    if (c->submitted) vkDeviceWaitIdle(d);
++    if (c->pool) vkDestroyCommandPool(d, c->pool, nullptr);
++    if (c->descriptors) vkDestroyDescriptorPool(d, c->descriptors, nullptr);
++    for (Stage &s : c->stages) {
++        if (s.pipeline) vkDestroyPipeline(d, s.pipeline, nullptr);
++        if (s.layout) vkDestroyPipelineLayout(d, s.layout, nullptr);
++        if (s.set) vkDestroyDescriptorSetLayout(d, s.set, nullptr);
++    }
++    for (auto sampler : c->sampler) if (sampler) vkDestroySampler(d, sampler, nullptr);
++    for (auto &t : c->tex) {
++        if (t.view) vkDestroyImageView(d, t.view, nullptr);
++        if (t.image) vkDestroyImage(d, t.image, nullptr);
++    }
++    for (auto heap : c->heaps) if (heap) vkFreeMemory(d, heap, nullptr);
++    if (c->constants) vkDestroyBuffer(d, c->constants, nullptr);
++    if (c->uniforms) vkFreeMemory(d, c->uniforms, nullptr);
++    for (auto f : c->fence) if (f) vkDestroyFence(d, f, nullptr);
++    for (auto &slot : c->acquired)
++        for (auto s : slot) if (s) vkDestroySemaphore(d, s, nullptr);
++    for (auto s : c->shown) if (s) vkDestroySemaphore(d, s, nullptr);
++    free(c);
++}
++
++struct Placement {
++    VkMemoryRequirements req;
++    VkFormat format;
++    VkDeviceSize offset;
++};
++
++bool bind_group(Context *c, Placement *items, unsigned first, unsigned end, VkDeviceSize size, uint32_t bits)
++{
++    VkDeviceMemory &heap = c->heaps[c->heap_count++];
++    if (!alloc(c, size, type_for(c, bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), &heap)) return false;
++    for (unsigned i = first; i < end; ++i) {
++        Texture &t = c->tex[i];
++        if (vkBindImageMemory(c->device, t.image, heap, items[i].offset) != VK_SUCCESS) return false;
++        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++        view.image = t.image;
++        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
++        view.format = items[i].format;
++        view.subresourceRange = Color;
++        if (vkCreateImageView(c->device, &view, nullptr, &t.view) != VK_SUCCESS) return false;
++    }
++    return true;
++}
++
++bool textures(Context *c, const pc5_ls_graph &g, Placement *items)
++{
++    const VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8_UNORM,
++        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT};
++    /* All bindings are optimal images. Pack their actual RADV
++     * requirements in groups to avoid hundreds of native BOs. */
++    unsigned first = 0, roles = 0;
++    uint32_t bits = UINT32_MAX;
++    VkDeviceSize size = 0;
++    for (unsigned i = 0; i < g.count + c->factor - 2; ++i) {
++        const pc5_ls_image extra{c->extent.width, c->extent.height, 0, 2};
++        const pc5_ls_image &r = i < g.count ? g.images[i] : extra;
++        if (r.format >= 5 || !r.width || !r.height || r.role > 4) return false;
++        if (r.role && (r.format || r.width != c->extent.width || r.height != c->extent.height)) return false;
++        if (r.role && i < g.count) {
++            if (roles & (1u << r.role)) return false;
++            roles |= 1u << r.role;
++        }
++        if (r.role == 4) continue; /* write-only scratch shares output zero */
++        unsigned index = c->objects++;
++        if (r.role == 1) c->history[0] = index;
++        if (r.role == 3) c->history[1] = index;
++        if (r.role == 2) c->output[i < g.count ? 0 : 1] = index;
++        if (i < g.count) c->index[i] = index;
++        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++        image.imageType = VK_IMAGE_TYPE_2D;
++        image.format = formats[r.format];
++        image.extent = {r.width, r.height, 1};
++        image.mipLevels = image.arrayLayers = 1;
++        image.samples = VK_SAMPLE_COUNT_1_BIT;
++        image.tiling = VK_IMAGE_TILING_OPTIMAL;
++        image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++        if (!r.role || r.role == 2) image.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++        if (r.role == 2) image.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++        if (vkCreateImage(c->device, &image, nullptr, &c->tex[index].image) != VK_SUCCESS) return false;
++        Placement &p = items[index];
++        p.format = image.format;
++        vkGetImageMemoryRequirements(c->device, c->tex[index].image, &p.req);
++        if (!p.req.size || !p.req.alignment) return false;
++        const VkDeviceSize mask = p.req.alignment - 1;
++        p.offset = (size + mask) & ~mask;
++        if (size && (!(bits & p.req.memoryTypeBits) || p.offset + p.req.size > (16u << 20))) {
++            if (!bind_group(c, items, first, index, size, bits)) return false;
++            first = index;
++            bits = UINT32_MAX;
++            p.offset = 0;
++        }
++        size = p.offset + p.req.size;
++        bits &= p.req.memoryTypeBits;
++    }
++    return roles == 30 && size && bind_group(c, items, first, c->objects, size, bits);
++}
++
++
++constexpr unsigned Stride = 256; /* maximum Vulkan minimum uniform offset alignment */
++const VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
++
++bool parameters(Context *c, const pc5_ls_graph &g)
++{
++    for (unsigned i = 0; i < 4; ++i) {
++        VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++        info.minFilter = info.magFilter = i & 1 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
++        info.addressModeU = info.addressModeV = info.addressModeW =
++            i & 2 ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++        info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
++        if (vkCreateSampler(c->device, &info, nullptr, &c->sampler[i]) != VK_SUCCESS) return false;
++    }
++    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++    info.size = c->factor * Stride;
++    info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
++    if (vkCreateBuffer(c->device, &info, nullptr, &c->constants) != VK_SUCCESS) return false;
++    VkMemoryRequirements req;
++    vkGetBufferMemoryRequirements(c->device, c->constants, &req);
++    unsigned type = type_for(c, req.memoryTypeBits,
++                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++    if (!alloc(c, req.size, type, &c->uniforms) ||
++        vkBindBufferMemory(c->device, c->constants, c->uniforms, 0) != VK_SUCCESS) return false;
++    void *ptr = nullptr;
++    if (vkMapMemory(c->device, c->uniforms, 0, info.size, 0, &ptr) != VK_SUCCESS) return false;
++    for (unsigned k = 0; k < c->factor; ++k) {
++        uint8_t *block = (uint8_t *)ptr + k * Stride;
++        memcpy(block, g.block, sizeof(g.block));
++        if (k) {
++            const float phase = (float)k / (float)c->factor;
++            memcpy(block + g.phase, &phase, sizeof(phase));
++        }
++    }
++    vkUnmapMemory(c->device, c->uniforms);
++    return true;
++}
++
++bool pipeline(Context *c, const pc5_ls_graph &g, const pc5_ls_pass &p)
++{
++    Stage &s = c->stages[p.shader];
++    if (s.pipeline) return true;
++    VkDescriptorSetLayoutBinding bindings[17]{};
++    for (unsigned i = 0; i < p.count; ++i) {
++        bindings[i].binding = p.binds[i].binding;
++        bindings[i].descriptorType = types[p.binds[i].kind];
++        bindings[i].descriptorCount = 1;
++        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++    }
++    VkDescriptorSetLayoutCreateInfo set{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++    set.bindingCount = p.count;
++    set.pBindings = bindings;
++    if (vkCreateDescriptorSetLayout(c->device, &set, nullptr, &s.set) != VK_SUCCESS) return false;
++    VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++    layout.setLayoutCount = 1;
++    layout.pSetLayouts = &s.set;
++    if (vkCreatePipelineLayout(c->device, &layout, nullptr, &s.layout) != VK_SUCCESS) return false;
++    VkShaderModuleCreateInfo shader{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++    shader.codeSize = g.shaders[p.shader].bytes;
++    shader.pCode = g.shaders[p.shader].code;
++    VkShaderModule module;
++    if (vkCreateShaderModule(c->device, &shader, nullptr, &module) != VK_SUCCESS) return false;
++    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
++    info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++    info.stage.module = module;
++    info.stage.pName = "main";
++    info.layout = s.layout;
++    VkResult rc = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &info, nullptr, &s.pipeline);
++    vkDestroyShaderModule(c->device, module, nullptr);
++    if (rc != VK_SUCCESS) fprintf(stderr, "pc5_lsfg: pipeline shader=%u rc=%d\n", p.shader, rc);
++    return rc == VK_SUCCESS;
++}
++
++bool schedule(Context *c, const pc5_ls_graph &g, unsigned state, unsigned phase, Batch &batch)
++{
++    const pc5_ls_list &list = phase ? g.added[state] : g.real[state];
++    batch.count = list.count;
++    uint8_t access[MaxObjects]{};
++    for (unsigned n = 0; n < list.count; ++n) {
++        const pc5_ls_pass &p = list.passes[n];
++        if (!pipeline(c, g, p)) return false;
++        Dispatch &op = batch.ops[n];
++        op.shader = p.shader;
++        op.x = p.gx;
++        op.y = p.gy;
++        VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++        info.descriptorPool = c->descriptors;
++        info.descriptorSetCount = 1;
++        info.pSetLayouts = &c->stages[p.shader].set;
++        if (vkAllocateDescriptorSets(c->device, &info, &op.set) != VK_SUCCESS) return false;
++        VkWriteDescriptorSet writes[17]{};
++        VkDescriptorImageInfo images[17]{};
++        VkDescriptorBufferInfo uniform{c->constants, phase * Stride, sizeof(g.block)};
++        unsigned ids[17]{};
++        for (unsigned i = 0; i < p.count; ++i) {
++            const pc5_ls_bind &b = p.binds[i];
++            VkWriteDescriptorSet &w = writes[i];
++            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++            w.dstSet = op.set;
++            w.dstBinding = b.binding;
++            w.descriptorCount = 1;
++            w.descriptorType = types[b.kind];
++            if (!b.kind) {
++                w.pBufferInfo = &uniform;
++                continue;
++            }
++            unsigned id = c->index[b.image];
++            switch (g.images[b.image].role) {
++            case 1: id = c->history[state]; break;
++            case 3: id = c->history[state ^ 1]; break;
++            case 2: if (!phase) return false; id = c->output[phase - 1]; break;
++            case 4: if (b.kind != 2) return false; id = c->output[0]; break;
++            }
++            ids[i] = id;
++            if (access[id] && (access[id] == 2 || b.kind == 2)) op.barrier = true;
++            VkDescriptorImageInfo &img = images[i];
++            img.imageView = c->tex[id].view;
++            img.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++            if (b.kind == 1) img.sampler = c->sampler[2 * b.zero + b.nearest];
++            w.pImageInfo = &img;
++        }
++        /* A single global memory dependency covers all earlier
++         * dispatches. Independent levels can overlap until a hazard. */
++        if (op.barrier) {
++            memset(access, 0, sizeof(access));
++            ++c->barriers;
++        }
++        for (unsigned i = 0; i < p.count; ++i)
++            if (p.binds[i].kind) access[ids[i]] = (uint8_t)p.binds[i].kind;
++        vkUpdateDescriptorSets(c->device, p.count, writes, 0, nullptr);
++    }
++    return true;
++}
++
++bool prepare(Context *c, const pc5_ls_graph &g)
++{
++    vkGetPhysicalDeviceMemoryProperties(c->physical, &c->memory);
++    auto *items = (Placement *)calloc(MaxObjects, sizeof(Placement));
++    if (!items) return false;
++    const bool ok = textures(c, g, items);
++    free(items);
++    if (!ok || !parameters(c, g)) return false;
++    VkDescriptorPoolSize sizes[3]{{types[0],0}, {types[1],0}, {types[2],0}};
++    VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++    for (unsigned s = 0; s < 2; ++s)
++        for (unsigned k = 0; k < c->factor; ++k) {
++            const pc5_ls_list &list = k ? g.added[s] : g.real[s];
++            pool.maxSets += list.count;
++            for (unsigned i = 0; i < list.count; ++i)
++                for (unsigned j = 0; j < list.passes[i].count; ++j)
++                    ++sizes[list.passes[i].binds[j].kind].descriptorCount;
++        }
++    pool.poolSizeCount = 3;
++    pool.pPoolSizes = sizes;
++    if (vkCreateDescriptorPool(c->device, &pool, nullptr, &c->descriptors) != VK_SUCCESS) return false;
++    VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
++    VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++    for (unsigned s = 0; s < 2; ++s) {
++        if (!schedule(c, g, s, 0, c->real[s]) ||
++            vkCreateFence(c->device, &fence, nullptr, &c->fence[s]) != VK_SUCCESS) return false;
++        for (unsigned k = 0; k + 1 < c->factor; ++k)
++            if (!schedule(c, g, s, k + 1, c->added[s][k]) ||
++                vkCreateSemaphore(c->device, &semaphore, nullptr, &c->acquired[s][k]) != VK_SUCCESS) return false;
++    }
++    fprintf(stderr, "pc5_lsfg: graph %ux%u x%u resources=%u heaps=%u kib=%llu sets=%u barriers=%u\n",
++            c->extent.width, c->extent.height, c->factor, c->objects, c->heap_count,
++            (unsigned long long)(c->allocated >> 10), pool.maxSets, c->barriers);
++    return true;
++}
++
++void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst,
++                    VkAccessFlags before, VkAccessFlags after)
++{
++    VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++    memory.srcAccessMask = before;
++    memory.dstAccessMask = after;
++    vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &memory, 0, nullptr, 0, nullptr);
++}
++
++void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
++                VkAccessFlags src, VkAccessFlags dst)
++{
++    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++    b.srcAccessMask = src;
++    b.dstAccessMask = dst;
++    b.oldLayout = from;
++    b.newLayout = to;
++    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    b.image = image;
++    b.subresourceRange = Color;
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                         0, 0, nullptr, 0, nullptr, 1, &b);
++}
++
++void blit(VkCommandBuffer cmd, VkImage src, VkImageLayout from, VkImage dst, VkImageLayout to, VkExtent2D extent)
++{
++    VkImageBlit r{};
++    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    r.srcOffsets[1] = r.dstOffsets[1] = {(int32_t)extent.width, (int32_t)extent.height, 1};
++    vkCmdBlitImage(cmd, src, from, dst, to, 1, &r, VK_FILTER_NEAREST);
++}
++
++bool record(Context *c, Batch &b, VkCommandBuffer cmd)
++{
++    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) return false;
++    b.cmd = cmd;
++    memory_barrier(cmd, Compute | Transfer, Compute, ShaderRW | VK_ACCESS_TRANSFER_WRITE_BIT |
++                   VK_ACCESS_TRANSFER_READ_BIT, ShaderRW);
++    uint32_t last = UINT32_MAX;
++    for (unsigned i = 0; i < b.count; ++i) {
++        const Dispatch &op = b.ops[i];
++        Stage &s = c->stages[op.shader];
++        if (op.barrier) memory_barrier(cmd, Compute, Compute, ShaderRW, ShaderRW);
++        if (last != op.shader) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline);
++        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.layout, 0, 1, &op.set, 0, nullptr);
++        vkCmdDispatch(cmd, op.x, op.y, 1);
++        last = op.shader;
++    }
++    return vkEndCommandBuffer(cmd) == VK_SUCCESS;
++}
++
++bool commands(Context *c, VkQueue queue, uint32_t family)
++{
++    VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++    pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++    pool.queueFamilyIndex = family;
++    if (vkCreateCommandPool(c->device, &pool, nullptr, &c->pool) != VK_SUCCESS) return false;
++    VkCommandBuffer list[4 + 2 * MaxFactor]{};
++    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++    alloc.commandPool = c->pool;
++    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    alloc.commandBufferCount = 4 + 2 * c->factor;
++    if (vkAllocateCommandBuffers(c->device, &alloc, list) != VK_SUCCESS) return false;
++    unsigned next = 0;
++    for (unsigned s = 0; s < 2; ++s) {
++        c->before[s] = list[next++];
++        c->after[s] = list[next++];
++        if (!record(c, c->real[s], list[next++])) return false;
++        for (unsigned k = 0; k + 1 < c->factor; ++k)
++            if (!record(c, c->added[s][k], list[next++])) return false;
++    }
++    c->queue = queue;
++    return true;
++}
++
++bool copy_in(Context *c, VkImage frame)
++{
++    VkCommandBuffer cmd = c->before[c->state];
++    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
++        return false;
++    if (!c->submitted) {
++        VkClearColorValue black{};
++        for (unsigned i = 0; i < c->objects; ++i) {
++            const VkImage image = c->tex[i].image;
++            transition(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
++            if (i != c->history[c->state]) vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &Color);
++        }
++    } else {
++        memory_barrier(cmd, Compute | Transfer, Transfer, ShaderRW | VK_ACCESS_TRANSFER_READ_BIT,
++                       VK_ACCESS_TRANSFER_WRITE_BIT);
++    }
++    transition(cmd, frame, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
++               VK_ACCESS_TRANSFER_READ_BIT);
++    blit(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c->tex[c->history[c->state]].image,
++         VK_IMAGE_LAYOUT_GENERAL, c->extent);
++    transition(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++               VK_ACCESS_TRANSFER_READ_BIT, 0);
++    return vkEndCommandBuffer(cmd) == VK_SUCCESS;
++}
++
++bool copy_out(Context *c, unsigned n, const unsigned *targets)
++{
++    VkCommandBuffer cmd = c->after[c->state];
++    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
++        return false;
++    memory_barrier(cmd, Compute, Transfer, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++    for (unsigned i = 0; i < n; ++i) {
++        const VkImage frame = c->images[targets[i]];
++        transition(cmd, frame, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
++                   VK_ACCESS_TRANSFER_WRITE_BIT);
++        blit(cmd, c->tex[c->output[i]].image, VK_IMAGE_LAYOUT_GENERAL, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++             c->extent);
++        transition(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++                   VK_ACCESS_TRANSFER_WRITE_BIT, 0);
++    }
++    return vkEndCommandBuffer(cmd) == VK_SUCCESS;
++}
++
++
++VKAPI_ATTR VkResult VKAPI_CALL ls_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
++                                               const VkAllocationCallbacks *allocator, VkDevice *device)
++{
++    auto get = (PFN_vkGetPhysicalDeviceFeatures)vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures");
++    VkPhysicalDeviceFeatures supported{};
++    if (get) get(physical, &supported);
++    VkDeviceCreateInfo local = *info;
++    VkPhysicalDeviceFeatures chosen{};
++    VkPhysicalDeviceFeatures2 head{};
++    bool suitable = supported.shaderStorageImageExtendedFormats;
++    if (suitable) {
++        auto *features = (const VkBaseInStructure *)info->pNext;
++        while (features && features->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
++            features = features->pNext;
++        if (!features) {
++            if (info->pEnabledFeatures) chosen = *info->pEnabledFeatures;
++            chosen.shaderStorageImageExtendedFormats = VK_TRUE;
++            local.pEnabledFeatures = &chosen;
++        } else if (((const VkPhysicalDeviceFeatures2 *)features)->features.shaderStorageImageExtendedFormats) {
++            /* Already enabled, including a record deep in an extension chain. */
++        } else if ((const void *)features == info->pNext) {
++            head = *(const VkPhysicalDeviceFeatures2 *)features;
++            head.features.shaderStorageImageExtendedFormats = VK_TRUE;
++            local.pNext = &head;
++        } else {
++            /* Never mutate an application-owned pNext chain. */
++            suitable = false;
++        }
++    }
++    VkResult rc = orig_CreateDevice(physical, &local, allocator, device);
++    if (rc == VK_SUCCESS && suitable) {
++        pthread_mutex_lock(&mutex);
++        for (auto &d : devices)
++            if (!d.device) { d = {*device, physical}; break; }
++        pthread_mutex_unlock(&mutex);
++    } else if (rc == VK_SUCCESS) {
++        fprintf(stderr, "pc5_lsfg: shaderStorageImageExtendedFormats unavailable on this device\n");
++    }
++    return rc;
++}
++
++VKAPI_ATTR void VKAPI_CALL ls_DestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator)
++{
++    pthread_mutex_lock(&mutex);
++    for (auto &d : devices) if (d.device == device) d = {};
++    for (auto &q : queues) if (q.device == device) q = {};
++    pthread_mutex_unlock(&mutex);
++    orig_DestroyDevice(device, allocator);
++}
++
++void remember(VkDevice device, VkQueue queue, uint32_t family)
++{
++    if (!queue) return;
++    pthread_mutex_lock(&mutex);
++    for (auto &q : queues)
++        if (!q.queue || q.queue == queue) { q = {queue, device, family}; break; }
++    pthread_mutex_unlock(&mutex);
++}
++
++VKAPI_ATTR void VKAPI_CALL ls_GetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue *queue)
++{
++    orig_GetDeviceQueue(device, family, index, queue);
++    remember(device, *queue, family);
++}
++
++VKAPI_ATTR void VKAPI_CALL ls_GetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2 *info, VkQueue *queue)
++{
++    orig_GetDeviceQueue2(device, info, queue);
++    remember(device, *queue, info->queueFamilyIndex);
++}
++
++bool supported_format(VkFormat format)
++{
++    return format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM ||
++           format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL ls_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
++                                                     const VkAllocationCallbacks *allocator, VkSwapchainKHR *swap)
++{
++    const unsigned scale = factor();
++    if (!scale || info->minImageCount > 5 || !supported_format(info->imageFormat) || info->imageArrayLayers != 1 ||
++        info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
++        info->minImageCount > MaxImages - (scale - 1) || (info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR))
++        return orig_CreateSwapchainKHR(device, info, allocator, swap);
++    VkPhysicalDevice physical = VK_NULL_HANDLE;
++    pthread_mutex_lock(&mutex);
++    for (auto &d : devices) if (d.device == device && load_dispatch(device)) physical = d.physical;
++    pthread_mutex_unlock(&mutex);
++    if (!physical) return orig_CreateSwapchainKHR(device, info, allocator, swap);
++
++    pc5_ls_graph g{};
++    void *blob = read_pack(&g, info->imageExtent);
++    Context *c = blob ? (Context *)calloc(1, sizeof(Context)) : nullptr;
++    if (c) {
++        c->extent = info->imageExtent;
++        c->device = device;
++        c->physical = physical;
++        c->factor = scale;
++    }
++    const bool ready = c && prepare(c, g);
++    free(blob);
++    if (!ready) {
++        fprintf(stderr, "pc5_lsfg: %ux%u %s, real frames only\n", info->imageExtent.width,
++                info->imageExtent.height, c ? "resource creation failed" : "missing or unsupported pack");
++        destroy(c);
++        return orig_CreateSwapchainKHR(device, info, allocator, swap);
++    }
++    VkSwapchainCreateInfoKHR local = *info;
++    /* The PC5 VideoOut WSI accepts at most five registered surfaces.
++     * If a title already selected that limit, borrow spare images only. */
++    const uint32_t desired = info->minImageCount + scale - 1;
++    local.minImageCount = desired > 5 ? 5 : desired;
++    local.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    local.presentMode = VK_PRESENT_MODE_FIFO_KHR;
++    VkResult rc = orig_CreateSwapchainKHR(device, &local, allocator, swap);
++    if (rc != VK_SUCCESS) {
++        destroy(c);
++        /* A call with oldSwapchain may have retired that handle. */
++        if (info->oldSwapchain || rc == VK_ERROR_DEVICE_LOST) return rc;
++        return orig_CreateSwapchainKHR(device, info, allocator, swap);
++    }
++    c->swap = *swap;
++    c->image_count = MaxImages;
++    bool complete = vkGetSwapchainImagesKHR(device, *swap, &c->image_count, c->images) == VK_SUCCESS &&
++                    c->image_count >= local.minImageCount && c->image_count <= MaxImages;
++    /* A present semaphore is reusable on reacquiring its image. A
++     * submission fence alone says nothing about presentation ownership. */
++    VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++    for (unsigned i = 0; complete && i < c->image_count; ++i)
++        complete = vkCreateSemaphore(device, &semaphore, nullptr, &c->shown[i]) == VK_SUCCESS;
++    if (complete) {
++        pthread_mutex_lock(&mutex);
++        for (auto &slot : chains) {
++            if (slot) continue;
++            slot = c;
++            c = nullptr;
++            break;
++        }
++        pthread_mutex_unlock(&mutex);
++    }
++    if (c) {
++        fprintf(stderr, "pc5_lsfg: swapchain registration failed, real frames only\n");
++        destroy(c);
++    }
++    return rc;
++}
++
++void disengage(Context *c)
++{
++    if (c->previous) __atomic_fetch_sub(&active, 1, __ATOMIC_RELAXED);
++    c->previous = false;
++}
++
++VKAPI_ATTR void VKAPI_CALL ls_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swap,
++                                                 const VkAllocationCallbacks *allocator)
++{
++    Context *old = nullptr;
++    pthread_mutex_lock(&mutex);
++    for (auto &c : chains) {
++        if (c && c->swap == swap && c->device == device) {
++            old = c;
++            c = nullptr;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&mutex);
++    if (old) { disengage(old); destroy(old); }
++    orig_DestroySwapchainKHR(device, swap, allocator);
++}
++
++bool success(VkResult rc) { return rc == VK_SUCCESS || rc == VK_SUBOPTIMAL_KHR; }
++
++void report(Context *c, unsigned shown, bool real)
++{
++    __atomic_fetch_add(&total_added, shown, __ATOMIC_RELAXED);
++    c->extra_count += shown;
++    if (real) {
++        __atomic_fetch_add(&total_real, 1, __ATOMIC_RELAXED);
++        ++c->real_count;
++    }
++    uint64_t now = clock_ns();
++    if (!now) return;
++    if (!c->window || now < c->window) c->window = now;
++    uint64_t elapsed = now - c->window;
++    if (elapsed < 1000000000u) return;
++    fprintf(stderr, "pc5_lsfg: real=%u generated=%u shown=%u elapsed_us=%llu factor=%u\n",
++            c->real_count, c->extra_count, c->real_count + c->extra_count,
++            (unsigned long long)(elapsed / 1000), c->factor);
++    c->real_count = c->extra_count = 0;
++    c->window = now;
++}
++
++VkResult failed(Context *c, const VkPresentInfoKHR *info, VkResult rc)
++{
++    c->unusable = true;
++    disengage(c);
++    if (info->pResults) *info->pResults = rc;
++    fprintf(stderr, "pc5_lsfg: presentation interrupted rc=%d\n", rc);
++    return rc;
++}
++
++/* The two immutable compute schedules alternate between history images.
++ * One fence per state protects both schedules and their transfer command
++ * buffers. The graph sees the previous genuine image, never its own output. */
++VKAPI_ATTR VkResult VKAPI_CALL ls_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info)
++{
++    Context *c = nullptr;
++    unsigned family = UINT32_MAX;
++    pthread_mutex_lock(&mutex);
++    for (const auto &q : queues) if (q.queue == queue) family = q.family;
++    for (auto *item : chains) {
++        if (!item) continue;
++        for (unsigned i = 0; i < info->swapchainCount; ++i) {
++            if (item->swap != info->pSwapchains[i]) continue;
++            if (info->swapchainCount == 1 && !item->unusable && info->waitSemaphoreCount <= 32 &&
++                family == 0 && (!item->queue || item->queue == queue))
++                c = item;
++            else disengage(item);
++        }
++    }
++    pthread_mutex_unlock(&mutex);
++    /* As for normal WSI, the application externally synchronizes the
++     * queue and swapchain. Do not hold the registry across any driver call. */
++    if (!c) return orig_QueuePresentKHR(queue, info);
++    unsigned image = info->pImageIndices[0], s = c->state;
++    if (image >= c->image_count) return failed(c, info, VK_ERROR_OUT_OF_DATE_KHR);
++    if (!c->queue && !commands(c, queue, family)) {
++        c->unusable = true;
++        fprintf(stderr, "pc5_lsfg: graph recording failed, real frames only\n");
++        return orig_QueuePresentKHR(queue, info);
++    }
++    VkResult rc = vkWaitForFences(c->device, 1, &c->fence[s], VK_TRUE, UINT64_MAX);
++    if (rc != VK_SUCCESS) return failed(c, info, rc);
++    if (!copy_in(c, c->images[image])) return failed(c, info, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++    uint32_t targets[2]{}, n = 0;
++    VkResult extra_error = VK_SUCCESS;
++    while (c->previous && n + 1 < c->factor) {
++        /* Avoid a circular wait if the application already acquired
++         * other images. A missed vblank cannot stall the real frame. */
++        rc = vkAcquireNextImageKHR(c->device, c->swap, 0, c->acquired[s][n], VK_NULL_HANDLE, &targets[n]);
++        if (!success(rc)) {
++            if (rc != VK_NOT_READY && rc != VK_TIMEOUT) extra_error = rc;
++            break;
++        }
++        if (targets[n] >= c->image_count || targets[n] == image || (n && targets[n] == targets[0]))
++            return failed(c, info, VK_ERROR_OUT_OF_DATE_KHR);
++        ++n;
++    }
++    if (n && !copy_out(c, n, targets)) return failed(c, info, VK_ERROR_OUT_OF_HOST_MEMORY);
++    VkCommandBuffer buffers[5]{};
++    unsigned used = 0;
++    buffers[used++] = c->before[s];
++    buffers[used++] = c->real[s].cmd;
++    for (unsigned k = 0; k < n; ++k) buffers[used++] = c->added[s][k].cmd;
++    if (n) buffers[used++] = c->after[s];
++
++    VkSemaphore waits[34]{}, signals[3]{};
++    VkPipelineStageFlags stages[34]{};
++    unsigned count = info->waitSemaphoreCount;
++    for (unsigned i = 0; i < count; ++i) {
++        waits[i] = info->pWaitSemaphores[i];
++        stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++    }
++    for (unsigned k = 0; k < n; ++k) {
++        waits[count] = c->acquired[s][k];
++        stages[count++] = Transfer;
++        signals[k] = c->shown[targets[k]];
++    }
++    signals[n] = c->shown[image];
++    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++    submit.waitSemaphoreCount = count;
++    submit.pWaitSemaphores = waits;
++    submit.pWaitDstStageMask = stages;
++    submit.commandBufferCount = used;
++    submit.pCommandBuffers = buffers;
++    submit.signalSemaphoreCount = n + 1;
++    submit.pSignalSemaphores = signals;
++    rc = vkResetFences(c->device, 1, &c->fence[s]);
++    if (rc != VK_SUCCESS) return failed(c, info, rc);
++    rc = vkQueueSubmit(queue, 1, &submit, c->fence[s]);
++    if (rc != VK_SUCCESS) return failed(c, info, rc);
++    c->submitted = true;
++    unsigned shown = 0;
++    for (unsigned k = 0; k < n; ++k) {
++        VkPresentInfoKHR add{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
++        add.waitSemaphoreCount = add.swapchainCount = 1;
++        add.pWaitSemaphores = &signals[k];
++        add.pSwapchains = &c->swap;
++        add.pImageIndices = &targets[k];
++        /* Generated pictures never advance the profiler's game-frame hook. */
++        VkResult added = raw_QueuePresentKHR(queue, &add);
++        if (success(added)) ++shown;
++        else extra_error = added;
++    }
++    VkPresentInfoKHR real = *info;
++    real.waitSemaphoreCount = 1;
++    real.pWaitSemaphores = &signals[n];
++    rc = orig_QueuePresentKHR(queue, &real);
++    bool ok = success(rc) && (!info->pResults || success(info->pResults[0]));
++    report(c, shown, ok);
++    if (!ok || !success(extra_error)) {
++        c->unusable = true;
++        disengage(c);
++        if (ok) return failed(c, info, extra_error);
++        return rc;
++    }
++    if (!c->previous) __atomic_fetch_add(&active, 1, __ATOMIC_RELAXED);
++    c->previous = true;
++    c->state ^= 1;
++    return rc;
++}
++
++} // namespace
++
++extern "C" int pw_framegen_counts(uint64_t *frames, uint64_t *generated)
++{
++    if (frames) *frames = __atomic_load_n(&total_real, __ATOMIC_RELAXED);
++    if (generated) *generated = __atomic_load_n(&total_added, __ATOMIC_RELAXED);
++    return !!__atomic_load_n(&active, __ATOMIC_RELAXED);
++}
++
++extern "C" PFN_vkVoidFunction pw_lsfg_resolve(VkInstance vk, const char *name, PFN_vkVoidFunction real)
++{
++    if (!name || !real || !factor()) return real;
++    PFN_vkVoidFunction fn = real;
++    pthread_mutex_lock(&mutex);
++    if (vk && !instance) instance = vk;
++#define HOOK(n) if (!strcmp(name, "vk" #n)) { \
++    if (!orig_##n) orig_##n = (PFN_vk##n)real; \
++    fn = (PFN_vkVoidFunction)ls_##n; \
++}
++    HOOK(CreateDevice)
++    HOOK(DestroyDevice)
++    HOOK(GetDeviceQueue)
++    HOOK(GetDeviceQueue2)
++    HOOK(CreateSwapchainKHR)
++    HOOK(DestroySwapchainKHR)
++    HOOK(QueuePresentKHR)
++#undef HOOK
++    pthread_mutex_unlock(&mutex);
++    return fn;
++}
