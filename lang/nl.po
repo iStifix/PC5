@@ -260,118 +260,118 @@ msgstr "Alleen 2D"
 msgid "Compatibility (slow)"
 msgstr "Compatibel (traag)"
 
-#: title/pc5_files.c:100
+#: title/pc5_files.c:101
 msgid "The name is empty."
 msgstr "De naam is leeg."
 
-#: title/pc5_files.c:101
+#: title/pc5_files.c:102
 #, c-format
 msgid "\"%s\" can't be a name."
 msgstr "“%s” kan geen naam zijn."
 
-#: title/pc5_files.c:102
+#: title/pc5_files.c:103
 msgid "The name is too long: 255 bytes at most."
 msgstr "De naam is te lang: maximaal 255 bytes."
 
-#: title/pc5_files.c:105
+#: title/pc5_files.c:106
 #, c-format
 msgid "A name can't have %s in it."
 msgstr "Een naam mag geen %s bevatten."
 
-#: title/pc5_files.c:108
+#: title/pc5_files.c:109
 msgid "A name can't end in a space or a dot."
 msgstr "Een naam mag niet eindigen op een spatie of een punt."
 
-#: title/pc5_files.c:240
+#: title/pc5_files.c:241
 #, c-format
 msgid "%s has folders too deep to copy."
 msgstr "%s heeft mappen die te diep liggen om te kopiëren."
 
-#: title/pc5_files.c:241 title/pc5_files.c:251 title/pc5_files.c:381
-#: title/pc5_files.c:398
+#: title/pc5_files.c:242 title/pc5_files.c:252 title/pc5_files.c:382
+#: title/pc5_files.c:400
 #, c-format
 msgid "PC5 can't read %s: %s."
 msgstr "PC5 kan %s niet lezen: %s."
 
-#: title/pc5_files.c:256
+#: title/pc5_files.c:257
 #, c-format
 msgid "A path in %s is too long."
 msgstr "Een pad in %s is te lang."
 
-#: title/pc5_files.c:267
+#: title/pc5_files.c:268
 msgid "PC5 ran out of memory planning the copy."
 msgstr "PC5 had te weinig geheugen om het kopiëren te plannen."
 
-#: title/pc5_files.c:281
+#: title/pc5_files.c:282
 msgid "Nothing is chosen."
 msgstr "Er is niets gekozen."
 
-#: title/pc5_files.c:284 title/pc5_files.c:289 title/pc5_tile.c:634
+#: title/pc5_files.c:285 title/pc5_files.c:290 title/pc5_tile.c:634
 #: title/pc5_upgrade.c:637
 msgid "PC5 ran out of memory."
 msgstr "PC5 heeft te weinig geheugen."
 
-#: title/pc5_files.c:288
+#: title/pc5_files.c:289
 msgid "The folder to paste into isn't there any more."
 msgstr "De map om in te plakken is er niet meer."
 
-#: title/pc5_files.c:296
+#: title/pc5_files.c:297
 #, c-format
 msgid "%s isn't there any more."
 msgstr "%s is er niet meer."
 
-#: title/pc5_files.c:300
+#: title/pc5_files.c:301
 #, c-format
 msgid "%s can't go into itself or a folder inside it."
 msgstr "%s kan niet in zichzelf of in een map daarbinnen."
 
-#: title/pc5_files.c:304
+#: title/pc5_files.c:305
 #, c-format
 msgid "The path of %s would be too long."
 msgstr "Het pad van %s zou te lang worden."
 
-#: title/pc5_files.c:319
+#: title/pc5_files.c:320
 #, c-format
 msgid "PC5 can't find a free name for %s."
 msgstr "PC5 vindt geen vrije naam voor %s."
 
-#: title/pc5_files.c:351
+#: title/pc5_files.c:352
 #, c-format
 msgid "There isn't room: it needs %s and the drive has %s free."
 msgstr "Er is niet genoeg ruimte: er is %s nodig en de schijf heeft %s vrij."
 
-#: title/pc5_files.c:357
+#: title/pc5_files.c:358
 msgid "PC5 ran out of memory planning the work."
 msgstr "PC5 had te weinig geheugen om het werk te plannen."
 
-#: title/pc5_files.c:385 title/pc5_files.c:406 title/pc5_files.c:419
+#: title/pc5_files.c:386 title/pc5_files.c:409 title/pc5_files.c:423
 #: title/pc5_library.c:3427 title/pc5_library.c:3681 title/pc5_library.c:3691
 #: title/pc5_library.c:3704
 #, c-format
 msgid "PC5 can't write %s: %s."
 msgstr "PC5 kan %s niet schrijven: %s."
 
-#: title/pc5_files.c:391
+#: title/pc5_files.c:392
 #, c-format
 msgid "PC5 ran out of memory copying %s."
 msgstr "PC5 had te weinig geheugen bij het kopiëren van %s."
 
-#: title/pc5_files.c:427 title/pc5_library.c:2395
+#: title/pc5_files.c:431 title/pc5_library.c:2395
 #, c-format
 msgid "PC5 can't put %s in place: %s."
 msgstr "PC5 kan %s niet op zijn plaats zetten: %s."
 
-#: title/pc5_files.c:453
+#: title/pc5_files.c:457
 #, c-format
 msgid "PC5 can't make the folder %s: %s."
 msgstr "PC5 kan de map %s niet maken: %s."
 
-#: title/pc5_files.c:459
+#: title/pc5_files.c:463
 #, c-format
 msgid "PC5 can't move %s: %s."
 msgstr "PC5 kan %s niet verplaatsen: %s."
 
-#: title/pc5_files.c:464
+#: title/pc5_files.c:468
 #, c-format
 msgid "PC5 ran out of memory deleting %s."
 msgstr "PC5 had te weinig geheugen bij het verwijderen van %s."
@@ -394,23 +394,23 @@ msgstr "Poort %u is bezet, of er is geen netwerk."
 msgid "PC5 can't start it."
 msgstr "PC5 kan het niet starten."
 
-#: title/pc5_game.c:2265
+#: title/pc5_game.c:2280
 msgid "The app's path is too long."
 msgstr "Het pad van de app is te lang."
 
-#: title/pc5_game.c:2271
+#: title/pc5_game.c:2286
 msgid "PC5 can't read the app's .NET runtime."
 msgstr "PC5 kan de .NET-runtime van de app niet lezen."
 
-#: title/pc5_game.c:2296
+#: title/pc5_game.c:2311
 msgid "A path of the .NET runtime is too long."
 msgstr "Een pad van de .NET-runtime is te lang."
 
-#: title/pc5_game.c:2301
+#: title/pc5_game.c:2316
 msgid "PC5 can't make the .NET runtime's folders: is the console full?"
 msgstr "PC5 kan de mappen van de .NET-runtime niet maken: is de console vol?"
 
-#: title/pc5_game.c:2312
+#: title/pc5_game.c:2327
 #, c-format
 msgid ""
 "The app's .NET runtime has no %.80s. Copy the PPSA11018 folder to the "
@@ -419,33 +419,33 @@ msgstr ""
 "De .NET-runtime van de app mist %.80s. Kopieer de map PPSA11018 opnieuw "
 "naar de console."
 
-#: title/pc5_game.c:2318
+#: title/pc5_game.c:2333
 msgid "PC5 can't copy the .NET runtime: is the console full?"
 msgstr "PC5 kan de .NET-runtime niet kopiëren: is de console vol?"
 
-#: title/pc5_game.c:2326
+#: title/pc5_game.c:2341
 msgid "PC5 can't finish the .NET runtime's copy."
 msgstr "PC5 kan het kopiëren van de .NET-runtime niet afronden."
 
-#: title/pc5_gamezip.c:108
+#: title/pc5_gamezip.c:112
 msgid "The zip has a file with no name."
 msgstr ""
 
-#: title/pc5_gamezip.c:112 title/pc5_gamezip.c:118
+#: title/pc5_gamezip.c:116 title/pc5_gamezip.c:122
 msgid "The zip has a name that isn't proper UTF-8."
 msgstr ""
 
-#: title/pc5_gamezip.c:129
+#: title/pc5_gamezip.c:133
 msgid "The zip has a name too long for the console."
 msgstr ""
 
-#: title/pc5_gamezip.c:146
+#: title/pc5_gamezip.c:150
 #, c-format
 msgid "The zip has a name PC5 won't unpack: %.120s"
 msgstr ""
 
-#: title/pc5_gamezip.c:191 title/pc5_gamezip.c:274 title/pc5_gamezip.c:365
-#: title/pc5_gamezip.c:708 title/pc5_inno.c:1524 title/pc5_inno.c:1542
+#: title/pc5_gamezip.c:195 title/pc5_gamezip.c:278 title/pc5_gamezip.c:369
+#: title/pc5_gamezip.c:712 title/pc5_inno.c:1524 title/pc5_inno.c:1542
 #: title/pc5_inno.c:1671 title/pc5_inno.c:2279 title/pc5_inno.c:2294
 #: title/pc5_inno.c:2335 title/pc5_inno.c:2337 title/pc5_inno.c:2440
 #: title/pc5_inno.c:2455 title/pc5_inno.c:2481 title/pc5_inno.c:2570
@@ -453,46 +453,46 @@ msgstr ""
 msgid "Out of memory"
 msgstr "Te weinig geheugen"
 
-#: title/pc5_gamezip.c:219
+#: title/pc5_gamezip.c:223
 msgid "The zip has too many files for PC5 to unpack it."
 msgstr ""
 
-#: title/pc5_gamezip.c:225 title/pc5_gamezip.c:323
+#: title/pc5_gamezip.c:229 title/pc5_gamezip.c:327
 msgid "This zip is in several parts; PC5 needs the game in one .zip."
 msgstr ""
 
-#: title/pc5_gamezip.c:228 title/pc5_gamezip.c:269 title/pc5_gamezip.c:278
-#: title/pc5_gamezip.c:288 title/pc5_gamezip.c:299 title/pc5_gamezip.c:387
+#: title/pc5_gamezip.c:232 title/pc5_gamezip.c:273 title/pc5_gamezip.c:282
+#: title/pc5_gamezip.c:292 title/pc5_gamezip.c:303 title/pc5_gamezip.c:391
 msgid "This isn't a zip PC5 can read, or it isn't all there."
 msgstr ""
 
-#: title/pc5_gamezip.c:263
+#: title/pc5_gamezip.c:267
 #, fuzzy
 msgid "PC5 can't open the zip."
 msgstr "PC5 kan deze map niet openen"
 
-#: title/pc5_gamezip.c:269 title/pc5_gamezip.c:371
+#: title/pc5_gamezip.c:273 title/pc5_gamezip.c:375
 #, fuzzy
 msgid "The zip is empty."
 msgstr "De naam is leeg."
 
-#: title/pc5_gamezip.c:319
+#: title/pc5_gamezip.c:323
 msgid "This zip is protected with a password, so PC5 can't unpack it."
 msgstr ""
 
-#: title/pc5_gamezip.c:334
+#: title/pc5_gamezip.c:338
 #, c-format
 msgid ""
 "The zip's files are packed in a way PC5 can't unpack (method %u). Make the "
 "zip again with Store or Deflate."
 msgstr ""
 
-#: title/pc5_gamezip.c:784
+#: title/pc5_gamezip.c:788
 #, c-format
 msgid "The zip is damaged: %.160s doesn't unpack as the zip says it should."
 msgstr ""
 
-#: title/pc5_gamezip.c:787 title/pc5_upgrade.c:411
+#: title/pc5_gamezip.c:791 title/pc5_upgrade.c:411
 #, c-format
 msgid "Files can't be written on the drive (%s)."
 msgstr "Er kunnen geen bestanden op de schijf worden geschreven (%s)."
