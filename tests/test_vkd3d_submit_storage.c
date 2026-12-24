@@ -8,6 +8,13 @@
 
 typedef unsigned int UINT;
 typedef int HRESULT;
+typedef int VkResult;
+typedef uint64_t VkSemaphore;
+typedef struct {
+    uint32_t sType, semaphoreCount;
+    const VkSemaphore *pSemaphores;
+    const uint64_t *pValues;
+} VkSemaphoreWaitInfo;
 typedef struct { unsigned sType; void *pNext; uintptr_t commandBuffer; unsigned deviceMask; } VkCommandBufferSubmitInfo;
 struct d3d12_command_allocator { unsigned refs; };
 struct d3d12_resource { unsigned internal_refcount; };
@@ -15,7 +22,17 @@ struct vkd3d_initial_transition {
     int type;
     struct { struct d3d12_resource *resource; bool perform_initial_transition; } resource;
 };
-struct vkd3d_fence_worker { int unused; };
+struct vkd3d_fence_worker {
+    int mutex, cond;
+    uint32_t enqueued_fence_count;
+    size_t enqueued_fences_size;
+    struct vkd3d_waiting_fence *enqueued_fences;
+    struct vkd3d_pc5_execute_fence *execute_head, *execute_tail;
+    struct device *device;
+};
+typedef void (*vkd3d_waiting_fence_callback)(struct vkd3d_fence_worker *, void *, bool);
+static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *,
+        const struct vkd3d_waiting_fence *);
 struct vkd3d_query_range { unsigned vk_pool, index, count, flags; };
 struct vkd3d_query_ranges { struct vkd3d_query_range *ranges; size_t size, count; };
 struct vkd3d_queue_timeline_trace_cookie { unsigned id; };
@@ -40,7 +57,10 @@ struct d3d12_command_list {
     unsigned breadcrumb_context_index;
     struct vkd3d_query_ranges query_ranges;
 };
+struct vkd3d_vk_device_procs { int unused; };
 struct device {
+    struct vkd3d_vk_device_procs vk_procs;
+    unsigned vk_device;
     int memory_transfers, queue_timeline_trace;
     struct { struct { unsigned driverID; } vulkan_1_2_properties; } device_info;
     struct { unsigned render; } frame_markers;
@@ -57,6 +77,8 @@ typedef struct d3d12_resource ID3D12Resource;
 typedef struct d3d12_command_queue ID3D12CommandQueue;
 
 enum {
+    VK_SUCCESS = 0, VK_ERROR_DEVICE_LOST = -4, VK_TIMEOUT = 2, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO = 7,
+    S_OK = 0, DXGI_ERROR_DEVICE_REMOVED = -10,
     E_OUTOFMEMORY = -2, DXGI_ERROR_INVALID_CALL = -3, VKD3D_SUBMISSION_EXECUTE = 1,
     VKD3D_INITIAL_TRANSITION_TYPE_RESOURCE = 2, VKD3D_COMMAND_COST_LOW = 1,
     VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE = 1,
@@ -67,6 +89,20 @@ enum {
 static unsigned attempts, live, fail_at, barriers, opened, closed, dumps, vkd3d_config_flags;
 static int removed;
 static bool fail_lock;
+static unsigned waited, confirms;
+static VkResult wait_result;
+
+static VkResult vkWaitSemaphores(unsigned device, const VkSemaphoreWaitInfo *wait, uint64_t timeout)
+{
+    assert(wait->sType == VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO && wait->semaphoreCount == 1);
+    assert(*wait->pSemaphores == 7 && *wait->pValues == 42 && timeout == 5000000000ull);
+    ++confirms;
+    return wait_result;
+}
+#define VK_CALL(fn) ((void)vk_procs, fn)
+#define d3d12_device device
+#define hresult_from_errno(rc) (-(rc))
+#define vkd3d_queue_timeline_trace_begin_execute(a,b) ((void)0)
 
 static void *vkd3d_malloc(size_t size)
 {
@@ -131,6 +167,88 @@ static int lock(int *p) { assert(!*p); if (fail_lock) return 1; *p = 1; return 0
 
 static struct device dev;
 static struct low_queue low = {.barrier_command_buffer = 95};
+
+static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *worker,
+        const struct vkd3d_waiting_fence *fence)
+{
+    assert(!worker->mutex && fence->fence_info.vk_semaphore_value == ++waited);
+    assert(fence->timeline_cookie.id == waited);
+    vkd3d_waiting_fence_complete_submissions(worker->device, worker, fence, true);
+}
+
+static void prepare_execute(struct vkd3d_fence_wait_info *fence, struct d3d12_command_allocator *a,
+        struct d3d12_resource *resource)
+{
+    struct d3d12_command_queue_submission_execute e = {0};
+    struct vkd3d_waiting_fence_submission_info info;
+    assert(vkd3d_pc5_allocate_execute(&e, 1, 1, 1, 0));
+    e.command_allocators[0] = a;
+    e.retained_resources[0] = resource;
+    e.num_command_allocators = e.num_retained_resources = 1;
+    ++a->refs;
+    ++resource->internal_refcount;
+    transfer_refs(&e, &info);
+    memcpy(fence->userdata, &info, sizeof(info));
+    fence->release_callback = vkd3d_waiting_fence_release_submission;
+    vkd3d_free(e.cmd);
+}
+static void mixed_fences(void)
+{
+    struct d3d12_command_allocator a = {1};
+    struct d3d12_resource r = {1};
+    for (unsigned mask = 0; mask < 256; ++mask) {
+        struct vkd3d_fence_worker worker = {.device = &dev};
+        waited = closed = 0;
+        unsigned regular = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            struct vkd3d_fence_wait_info fence = {.vk_semaphore = 7, .vk_semaphore_value = i + 1};
+            struct vkd3d_queue_timeline_trace_cookie cookie = {i + 1};
+            bool execute = (mask & (1u << i)) != 0;
+            if (execute) {
+                prepare_execute(&fence, &a, &r);
+                fail_at = attempts + 1; /* No allocation is allowed after submit. */
+            } else ++regular;
+            assert(!vkd3d_enqueue_timeline_semaphore(&worker, &fence, &cookie));
+            if (execute) assert(attempts + 1 == fail_at);
+            fail_at = 0;
+            assert(worker.enqueued_fence_count == regular && !worker.mutex);
+            assert(a.refs == 2 + i - regular && r.internal_refcount == a.refs);
+        }
+        assert(worker.cond == 8 && !waited && !closed && !confirms);
+        vkd3d_pc5_drain_fences(&worker, worker.enqueued_fences, regular, worker.execute_head);
+        assert(waited == 8 && closed == 8 && a.refs == 1 && r.internal_refcount == 1);
+        vkd3d_free(worker.enqueued_fences);
+        assert(!live);
+    }
+}
+static void failed_enqueue(void)
+{
+    struct vkd3d_fence_worker worker = {.device = &dev};
+    struct d3d12_command_allocator a = {1};
+    struct d3d12_resource r = {1};
+    struct vkd3d_queue_timeline_trace_cookie cookie = {1};
+    struct vkd3d_fence_wait_info fence = {.vk_semaphore = 7, .vk_semaphore_value = 42};
+    fail_at = attempts + 1;
+    assert(vkd3d_enqueue_timeline_semaphore(&worker, &fence, &cookie) == E_OUTOFMEMORY);
+    assert(!worker.enqueued_fence_count && !worker.execute_head && !worker.mutex && !confirms);
+    fail_at = 0;
+    VkResult results[] = {VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_TIMEOUT};
+    for (unsigned i = 0; i < 3; ++i) {
+        removed = 0;
+        prepare_execute(&fence, &a, &r);
+        fail_lock = true;
+        wait_result = results[i];
+        assert(vkd3d_enqueue_timeline_semaphore(&worker, &fence, &cookie) < 0);
+        fail_lock = false;
+        assert(confirms == i + 1 && !worker.cond && !worker.execute_head);
+        if (wait_result == VK_TIMEOUT) {
+            assert(removed == DXGI_ERROR_DEVICE_REMOVED && a.refs == 2 && r.internal_refcount == 2);
+            /* The fixture owns the quarantined record after simulated device teardown. */
+            vkd3d_waiting_fence_release(&worker, &fence, true);
+        } else assert(!removed);
+        assert(!live && a.refs == 1 && r.internal_refcount == 1);
+    }
+}
 
 static void exercise(unsigned lists, unsigned resources, unsigned transitions, unsigned fail, unsigned retire)
 {
@@ -275,6 +393,7 @@ int main(void)
     assert(!vkd3d_pc5_allocate_execute(&e, 1, 1, SIZE_MAX, 0));
     assert(!vkd3d_pc5_allocate_execute(&e, 1, 1, 0, SIZE_MAX));
     assert(!vkd3d_pc5_allocate_execute(&e, 1, SIZE_MAX / sizeof(void *), 1, 0));
+    assert(!vkd3d_pc5_allocate_execute(&e, 1, SIZE_MAX / sizeof(void *), 0, 0));
     assert(!attempts);
     for (unsigned trace = 0; trace < 2; ++trace) {
         vkd3d_config_flags = trace;
@@ -290,6 +409,8 @@ int main(void)
     fail_lock = false;
     preflight();
     transition_only();
-    puts("VKD3D execute storage: two owners, transition-only, worker and fence, allocation faults passed");
+    mixed_fences();
+    failed_enqueue();
+    puts("VKD3D execute lifetime passed both producers, 256 FIFO interleavings and retirement failures");
     return 0;
 }

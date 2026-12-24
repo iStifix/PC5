@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 10:50:00 +0700
+Subject: [PATCH] vkd3d: reserve Execute retirement before submitting command buffers
+
+A failed resize of the fence queue used to release Execute ownership
+without GPU completion. Embed its fence record in the existing reference
+allocation. Interleave these records with the worker array by the number
+of regular entries ahead of each record. No additional allocation, lock
+or wait is needed on submission.
+
+Check a failed wait or worker mutex operation against the actual timeline
+before retiring submitted work. Treat an unconfirmed terminal failure as
+device removal and do not return potentially live storage to a pool.
+---
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -288,6 +288,7 @@
+     uint32_t enqueued_fence_count;
+     struct vkd3d_waiting_fence *enqueued_fences;
+     size_t enqueued_fences_size;
++    struct vkd3d_pc5_execute_fence *execute_head, *execute_tail;
+
+     struct d3d12_device *device;
+     struct d3d12_command_queue *queue;
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -637,13 +637,6 @@
+     return hresult_from_vk_result(vr);
+ }
+
+-static void vkd3d_waiting_fence_release(struct vkd3d_fence_worker *worker,
+-        const struct vkd3d_fence_wait_info *fence_info, bool complete)
+-{
+-    if (fence_info->release_callback)
+-        fence_info->release_callback(worker, (void *)fence_info->userdata, complete);
+-}
+-
+ static void *vkd3d_waiting_fence_set_callback(struct vkd3d_fence_wait_info *fence_info,
+         vkd3d_waiting_fence_callback callback, size_t userdata_size)
+ {
+@@ -661,8 +654,16 @@
+     size_t num_retained_resources;
+ };
+
+-/* The two pointer arrays occupy one allocation. The command data have a
+- * shorter lifetime and are released separately by the submission worker. */
++/* Each Execute owns its retirement record before it can enter a queue.
++ * The two pointer arrays follow this header in the same allocation.
++ * Command data still have the shorter submission-worker lifetime. */
++struct vkd3d_pc5_execute_fence
++{
++    struct vkd3d_waiting_fence wait;
++    struct vkd3d_pc5_execute_fence *next;
++    uint32_t regular_before;
++};
++
+ static void vkd3d_pc5_release_execute_refs(struct d3d12_command_allocator **allocators, size_t allocator_count,
+         struct d3d12_resource **resources, size_t resource_count)
+ {
+@@ -672,7 +673,8 @@
+         d3d12_command_allocator_dec_ref(allocators[i]);
+     for (i = 0; i < resource_count; i++)
+         d3d12_resource_decref_retained(resources[i]);
+-    vkd3d_free(allocators);
++    if (allocators)
++        vkd3d_free((struct vkd3d_pc5_execute_fence *)allocators - 1);
+ }
+
+ static void vkd3d_waiting_fence_release_submission(struct vkd3d_fence_worker *worker,
+@@ -682,6 +684,40 @@
+
+     vkd3d_pc5_release_execute_refs(info->command_allocators, info->num_command_allocators,
+             info->retained_resources, info->num_retained_resources);
++}
++
++/* Only reached after a worker lock or timeline wait failure. A failed
++ * bookkeeping operation does not prove the submitted work is finished. */
++static bool vkd3d_pc5_confirm_submit(struct vkd3d_fence_worker *worker,
++        const struct vkd3d_fence_wait_info *info)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &worker->device->vk_procs;
++    VkSemaphoreWaitInfo wait;
++    VkResult vr;
++
++    memset(&wait, 0, sizeof(wait));
++    wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
++    wait.semaphoreCount = 1;
++    wait.pSemaphores = &info->vk_semaphore;
++    wait.pValues = &info->vk_semaphore_value;
++    vr = VK_CALL(vkWaitSemaphores(worker->device->vk_device, &wait, 5000000000ull));
++    if (vr == VK_SUCCESS || vr == VK_ERROR_DEVICE_LOST)
++        return true;
++
++    /* Keep references pinned on an indeterminate terminal error. */
++    d3d12_device_mark_as_removed(worker->device, DXGI_ERROR_DEVICE_REMOVED,
++            "Could not confirm completion of submitted command buffers, vr %d.\n", vr);
++    return false;
++}
++
++static void vkd3d_waiting_fence_release(struct vkd3d_fence_worker *worker,
++        const struct vkd3d_fence_wait_info *fence_info, bool complete)
++{
++    if (!complete && fence_info->release_callback == vkd3d_waiting_fence_release_submission
++            && !vkd3d_pc5_confirm_submit(worker, fence_info))
++        return;
++    if (fence_info->release_callback)
++        fence_info->release_callback(worker, (void *)fence_info->userdata, complete);
+ }
+
+ struct vkd3d_waiting_fence_sparse_bind_info
+@@ -761,8 +797,23 @@
+         return hresult_from_errno(rc);
+     }
+
+-    if (!vkd3d_array_reserve((void **)&worker->enqueued_fences, &worker->enqueued_fences_size,
+-                             worker->enqueued_fence_count + 1, sizeof(*worker->enqueued_fences)))
++    if (fence_info->release_callback == vkd3d_waiting_fence_release_submission)
++    {
++        const struct vkd3d_waiting_fence_submission_info *refs = (const void *)fence_info->userdata;
++        struct vkd3d_pc5_execute_fence *node = (struct vkd3d_pc5_execute_fence *)refs->command_allocators - 1;
++
++        node->regular_before = worker->enqueued_fence_count;
++        node->next = NULL;
++        if (worker->execute_tail)
++            worker->execute_tail->next = node;
++        else
++            worker->execute_head = node;
++        worker->execute_tail = node;
++        waiting_fence = &node->wait;
++    }
++    else if (worker->enqueued_fence_count == UINT32_MAX ||
++            !vkd3d_array_reserve((void **)&worker->enqueued_fences, &worker->enqueued_fences_size,
++                    (size_t)worker->enqueued_fence_count + 1, sizeof(*worker->enqueued_fences)))
+     {
+         ERR("Failed to add GPU timeline semaphore.\n");
+         pthread_mutex_unlock(&worker->mutex);
+@@ -775,7 +826,8 @@
+         return E_OUTOFMEMORY;
+     }
+-
+-    waiting_fence = &worker->enqueued_fences[worker->enqueued_fence_count];
++    else
++        waiting_fence = &worker->enqueued_fences[worker->enqueued_fence_count++];
++
+     memcpy(&waiting_fence->fence_info, fence_info, sizeof(*fence_info));
+     if (timeline_cookie)
+     {
+@@ -784,7 +836,6 @@
+     }
+     else
+         memset(&waiting_fence->timeline_cookie, 0, sizeof(waiting_fence->timeline_cookie));
+-    ++worker->enqueued_fence_count;
+
+     pthread_cond_signal(&worker->cond);
+     pthread_mutex_unlock(&worker->mutex);
+@@ -794,8 +845,10 @@
+ static void vkd3d_waiting_fence_complete_submissions(struct d3d12_device *device,
+         struct vkd3d_fence_worker *worker, const struct vkd3d_waiting_fence *fence, bool complete)
+ {
++    /* The release callback can free the enclosing Execute record. */
++    struct vkd3d_queue_timeline_trace_cookie cookie = fence->timeline_cookie;
+     vkd3d_waiting_fence_release(worker, &fence->fence_info, complete);
+-    vkd3d_queue_timeline_trace_complete_execute(&device->queue_timeline_trace, worker, fence->timeline_cookie);
++    vkd3d_queue_timeline_trace_complete_execute(&device->queue_timeline_trace, worker, cookie);
+ }
+
+ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *worker, const struct vkd3d_waiting_fence *fence)
+@@ -857,15 +910,34 @@
+     vkd3d_waiting_fence_complete_submissions(device, worker, fence, true);
+ }
+
++/* Both lists were detached under the same worker mutex. Preserve FIFO
++ * across signal, sparse and Execute callbacks, including equal offsets. */
++static void vkd3d_pc5_drain_fences(struct vkd3d_fence_worker *worker,
++        struct vkd3d_waiting_fence *regular, uint32_t count, struct vkd3d_pc5_execute_fence *execute)
++{
++    uint32_t i = 0;
++    while (execute)
++    {
++        struct vkd3d_pc5_execute_fence *next = execute->next;
++        assert(i <= execute->regular_before && execute->regular_before <= count);
++        while (i < execute->regular_before)
++            vkd3d_wait_for_gpu_timeline_semaphore(worker, &regular[i++]);
++        vkd3d_wait_for_gpu_timeline_semaphore(worker, &execute->wait);
++        execute = next;
++    }
++    while (i < count)
++        vkd3d_wait_for_gpu_timeline_semaphore(worker, &regular[i++]);
++}
++
+ static void *vkd3d_fence_worker_main(void *arg)
+ {
++    struct vkd3d_pc5_execute_fence *execute;
+     struct vkd3d_waiting_fence *cur_fences, *old_fences;
+     struct vkd3d_fence_worker *worker = arg;
+     size_t cur_fences_size, old_fences_size;
+     uint32_t cur_fence_count;
+     const char *type_str;
+     bool do_exit;
+-    uint32_t i;
+     int rc;
+
+     static const char *type_to_str[] =
+@@ -907,7 +979,7 @@
+             break;
+         }
+
+-        if (!worker->enqueued_fence_count && !worker->should_exit)
++        if (!worker->enqueued_fence_count && !worker->execute_head && !worker->should_exit)
+         {
+             if ((rc = pthread_cond_wait(&worker->cond, &worker->mutex)))
+             {
+@@ -924,6 +996,8 @@
+         cur_fences_size = worker->enqueued_fences_size;
+         cur_fences = worker->enqueued_fences;
+         do_exit = worker->should_exit;
++        execute = worker->execute_head;
++        worker->execute_head = worker->execute_tail = NULL;
+
+         worker->enqueued_fence_count = 0;
+         worker->enqueued_fences_size = old_fences_size;
+@@ -931,8 +1005,7 @@
+
+         pthread_mutex_unlock(&worker->mutex);
+
+-        for (i = 0; i < cur_fence_count; i++)
+-            vkd3d_wait_for_gpu_timeline_semaphore(worker, &cur_fences[i]);
++        vkd3d_pc5_drain_fences(worker, cur_fences, cur_fence_count, execute);
+
+         if (do_exit)
+             break;
+@@ -957,6 +1030,7 @@
+     worker->enqueued_fence_count = 0;
+     worker->enqueued_fences = NULL;
+     worker->enqueued_fences_size = 0;
++    worker->execute_head = worker->execute_tail = NULL;
+
+     if ((rc = pthread_mutex_init(&worker->mutex, NULL)))
+     {
+@@ -21954,6 +22028,7 @@
+         uint64_t commands, size_t lists, size_t retained, size_t transitions)
+ {
+     const size_t stride = sizeof(*exec->cmd) + sizeof(*exec->cmd_cost);
++    struct vkd3d_pc5_execute_fence *record = NULL;
+     size_t ref_bytes, crumb_bytes = 0;
+
+     if (!lists || !commands || commands > UINT32_MAX || retained > UINT32_MAX ||
+@@ -21964,6 +22039,8 @@
+     if (retained > (SIZE_MAX - ref_bytes) / sizeof(*exec->retained_resources))
+         return false;
+     ref_bytes += retained * sizeof(*exec->retained_resources);
++    if (ref_bytes > SIZE_MAX - sizeof(*record))
++        return false;
+
+ #ifdef VKD3D_ENABLE_BREADCRUMBS
+     if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_BREADCRUMBS_TRACE)
+@@ -21981,8 +22058,9 @@
+         exec->breadcrumb_indices_count = lists;
+     }
+ #endif
+-    if (!(exec->command_allocators = vkd3d_malloc(ref_bytes)))
++    if (!(record = vkd3d_malloc(sizeof(*record) + ref_bytes)))
+         goto fail;
++    exec->command_allocators = (struct d3d12_command_allocator **)(record + 1);
+     if (retained)
+         exec->retained_resources = (struct d3d12_resource **)(exec->command_allocators + lists);
+     if (lists > 1 && transitions &&
+@@ -21991,7 +22069,7 @@
+     return true;
+
+ fail:
+-    vkd3d_free(exec->command_allocators);
++    vkd3d_free(record);
+     vkd3d_free(exec->cmd);
+     return false;
+ }

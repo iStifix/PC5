@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 10:46:00 +0700
+Subject: [PATCH] vkd3d: retire idle Vulkan command buffers and driver caches
+
+Keep two 32-reset demand windows but let unused allocators reach zero
+live buffers. Release at most eight cold handles per successful reset.
+After a burst above the existing 256-handle cap, give the Vulkan driver
+one window to reuse overflow before trimming its private free list.
+
+Do not park large or untrimmed pools in the optional device cache.
+Destroy the primary pool when fallback pool creation fails.
+---
+diff --git a/libs/vkd3d/vulkan_procs.h b/libs/vkd3d/vulkan_procs.h
+--- a/libs/vkd3d/vulkan_procs.h
++++ b/libs/vkd3d/vulkan_procs.h
+@@ -194,6 +194,7 @@
+ VK_DEVICE_PFN(vkResetFences)
+ VK_DEVICE_PFN(vkSetEvent)
+ VK_DEVICE_PFN(vkSignalSemaphore)
++VK_DEVICE_PFN(vkTrimCommandPool)
+ VK_DEVICE_PFN(vkUnmapMemory)
+ VK_DEVICE_PFN(vkUpdateDescriptorSets)
+ VK_DEVICE_PFN(vkWaitForFences)
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -2639,7 +2639,7 @@
+     size_t capacity;
+     uint32_t count, issued;
+     uint16_t recent_peak, previous_peak;
+-    uint8_t age;
++    uint8_t age, resets_until_trim;
+ };
+
+ /* ID3D12CommandAllocator */
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -2423,6 +2423,8 @@
+     --pool->issued;
+     pool->command_buffers[pool->issued] = pool->command_buffers[--pool->count];
+     VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool, 1, cmd));
++    if (!pool->resets_until_trim)
++        pool->resets_until_trim = 1;
+     *cmd = VK_NULL_HANDLE;
+ }
+
+@@ -2694,6 +2696,7 @@
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     uint32_t keep, peak;
++    bool trim = false;
+     VkResult vr;
+
+     if (!pool->vk_command_pool)
+@@ -2704,6 +2707,14 @@
+         WARN("Resetting command pool failed, vr %d.\n", vr);
+         return hresult_from_vk_result(vr);
+     }
++
++    /* Mesa can keep freed command buffers and their command streams in
++     * this very pool. Leave a hot overflow available for the next burst,
++     * then release the driver cache after one quiet demand window. */
++    if (pool->issued > 256)
++        pool->resets_until_trim = 32;
++    else if (pool->resets_until_trim && !--pool->resets_until_trim)
++        trim = true;
+
+     pool->recent_peak = max(pool->recent_peak, min(pool->issued, 256u));
+     pool->issued = 0;
+@@ -2716,14 +2727,18 @@
+     }
+
+     keep = min(pool->count, 256u);
+-    if (keep > 8)
+-        keep = min(keep, max(keep - 8, max(8u, peak + peak / 4)));
++    /* Keep one eighth slack for variable demand. Empty fallback pools
++     * and dormant allocators need no permanently live command streams. */
++    keep = min(keep, max(keep > 8 ? keep - 8 : 0u, peak + peak / 8));
+     if (keep < pool->count)
+     {
+         VK_CALL(vkFreeCommandBuffers(device->vk_device, pool->vk_command_pool,
+                 pool->count - keep, pool->command_buffers + keep));
+         pool->count = keep;
+-    }
++        trim = !pool->resets_until_trim;
++    }
++    if (trim)
++        VK_CALL(vkTrimCommandPool(device->vk_device, pool->vk_command_pool, 0));
+     return S_OK;
+ }
+
+@@ -2935,10 +2950,11 @@
+         vkd3d_free(allocator->views);
+         vkd3d_free(allocator->pipelines);
+
+-        if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_RECYCLE_COMMAND_POOLS)
+-        {
+-            /* Don't want to do this unless we have to, so hide it behind a config.
+-             * For well-behaving apps, we'll just bloat memory. */
++        /* Recycle only small pools. Destroy larger ones outside the
++         * device lock, including private driver buffers from overflow. */
++        if ((vkd3d_config_flags & VKD3D_CONFIG_FLAG_RECYCLE_COMMAND_POOLS)
++                && allocator->primary_pool.count <= 8 && !allocator->primary_pool.resets_until_trim)
++        {
+             if (pthread_mutex_lock(&device->mutex) == 0)
+             {
+                 if (device->cached_command_allocator_count < ARRAY_SIZE(device->cached_command_allocators))
+@@ -3382,6 +3398,7 @@
+                 &allocator->fallback_pool.vk_command_pool))) < 0)
+         {
+             WARN("Failed to create Vulkan command pool, vr %d.\n", vr);
++            d3d12_command_allocator_free_command_pool(&allocator->primary_pool, device);
+             vkd3d_private_store_destroy(&allocator->private_store);
+             return hresult_from_vk_result(vr);
+         }

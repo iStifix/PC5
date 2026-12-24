@@ -30,6 +30,7 @@ struct d3d12_command_allocator {
     Pool primary_pool, fallback_pool;
     struct d3d12_device *device;
     int internal_refcount;
+    int private_store;
 };
 typedef struct d3d12_command_allocator ID3D12CommandAllocator;
 typedef int LONG;
@@ -60,6 +61,11 @@ struct d3d12_device {
 };
 static struct d3d12_device device = {.vk_device = 42};
 static unsigned owner[50000], issued[50000], allocated, freed, resets, reserves, destroyed;
+/* Mesa recycles the storage behind freed handles until a trim or pool
+ * destruction. Track driver objects separately from application handles. */
+static unsigned cached[16], created[16], trims[16], reset_pool, stores_freed;
+enum { VKD3D_CONFIG_FLAG_RECYCLE_COMMAND_POOLS = 1 };
+static unsigned vkd3d_config_flags = VKD3D_CONFIG_FLAG_RECYCLE_COMMAND_POOLS;
 static int fail_reserve, fail_allocate, fail_reset;
 static VkCommandPool failed_pool;
 static void *vkd3d_realloc(void *p, size_t size)
@@ -73,6 +79,8 @@ static int vkAllocateCommandBuffers(unsigned dev, VkCommandBufferAllocateInfo *a
     assert(a->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && a->commandBufferCount == 1 && a->commandPool);
     if (fail_allocate) { *cmd = 0; return fail_allocate; }
     assert(allocated + 1 < 50000);
+    if (cached[a->commandPool]) --cached[a->commandPool];
+    else ++created[a->commandPool];
     owner[++allocated] = a->commandPool;
     *cmd = allocated;
     return 0;
@@ -81,8 +89,10 @@ static int vkResetCommandPool(unsigned dev, VkCommandPool pool, unsigned flags)
 {
     assert(dev == 42 && pool && !flags);
     ++resets;
+    reset_pool = 0;
     if (failed_pool == pool && fail_reset == 2) return E_OUTOFMEMORY;
     if (fail_reset == 1 || failed_pool == pool) return -3;
+    reset_pool = pool;
     for (unsigned i = 1; i <= allocated; ++i) if (owner[i] == pool) issued[i] = 0;
     return 0;
 }
@@ -93,14 +103,24 @@ static void vkFreeCommandBuffers(unsigned dev, VkCommandPool pool, unsigned coun
         unsigned id = handles[i];
         assert(id && id <= allocated && owner[id] == pool && !issued[id]);
         owner[id] = 0;
+        ++cached[pool];
         ++freed;
     }
+}
+static void vkTrimCommandPool(unsigned dev, VkCommandPool pool, unsigned flags)
+{
+    assert(dev == 42 && pool && !flags && pool == reset_pool);
+    for (unsigned i = 1; i <= allocated; ++i)
+        assert(owner[i] != pool || !issued[i]);
+    cached[pool] = 0;
+    ++trims[pool];
 }
 static void vkDestroyCommandPool(unsigned dev, VkCommandPool pool, void *callbacks)
 {
     assert(dev == 42 && !callbacks);
     if (!pool) return;
     ++destroyed;
+    cached[pool] = 0;
     for (unsigned i = 1; i <= allocated; ++i) {
         if (owner[i] != pool) continue;
         owner[i] = 0;
@@ -108,6 +128,10 @@ static void vkDestroyCommandPool(unsigned dev, VkCommandPool pool, void *callbac
     }
 }
 #include "functions.inc"
+#define vkd3d_private_store_destroy(p) ((void)(p), ++stores_freed)
+static int fallback_failure(struct d3d12_device *device, struct d3d12_command_allocator *allocator, int vr)
+#include "failure.inc"
+
 static void recycle(struct d3d12_device *device, struct d3d12_command_allocator *allocator)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
@@ -183,23 +207,61 @@ static void test_peak(void)
     for (unsigned i = 0; i < 1025; ++i) take(&p);
     VkCommandBuffer other = take(&fallback);
     assert(!reset(&p) && p.count == 256 && issued[other]);
+    assert(cached[2] == 769 && !trims[2]);
     unsigned start = allocated;
     for (unsigned frame = 0; frame < 300; ++frame) {
         unsigned count = frame % 31 ? 3 : 256;
         for (unsigned i = 0; i < count; ++i) take(&p);
         assert(!reset(&p) && p.count == 256 && allocated == start);
     }
+    assert(!cached[2] && trims[2] == 1);
     for (unsigned frame = 0; frame < 128; ++frame) {
         unsigned n = p.count;
         for (unsigned i = 0; i < 12; ++i) take(&p);
         assert(!reset(&p) && p.count >= 12 && p.count + 8 >= n && allocated == start);
     }
-    assert(p.count == 15);
+    assert(p.count == 13 && !cached[2]);
     for (unsigned i = 0; i < 96; ++i) assert(!reset(&p));
-    assert(p.count == 8 && issued[other]);
+    assert(!p.count && !cached[2] && issued[other]);
     d3d12_command_allocator_free_command_pool(&fallback, &device);
     d3d12_command_allocator_free_command_pool(&p, &device);
     assert(freed == allocated);
+}
+static void test_driver_cache(void)
+{
+    Pool p = {.vk_command_pool = 7};
+    for (unsigned frame = 0; frame < 4; ++frame) {
+        for (unsigned n = 0; n < 300; ++n) take(&p);
+        assert(!reset(&p) && p.count == 256 && p.resets_until_trim == 32);
+        assert(!trims[7] && created[7] == 300 && cached[7] == 44);
+        for (unsigned i = 0; i < 31; ++i) {
+            take(&p);
+            assert(!reset(&p) && !trims[7] && p.count == 256);
+        }
+    }
+    Pool before = p;
+    fail_reset = 1;
+    assert(reset(&p) == -3 && !memcmp(&before, &p, sizeof(p)));
+    assert(!trims[7] && cached[7] == 44);
+    fail_reset = 0;
+    assert(!reset(&p) && trims[7] == 1 && !cached[7]);
+    for (unsigned i = 0; i < 128; ++i) {
+        unsigned prior = p.count;
+        take(&p);
+        assert(!reset(&p) && p.count + 8 >= prior);
+    }
+    assert(p.count == 1 && !cached[7] && created[7] == 300);
+    for (unsigned i = 0; i < 96; ++i) assert(!reset(&p));
+    assert(!p.count && !cached[7]);
+    unsigned total = trims[7];
+    for (unsigned i = 0; i < 64; ++i) assert(!reset(&p) && trims[7] == total);
+    VkCommandBuffer cmd = d3d12_command_allocator_allocate_vk_command_buffer(&p, &device, NULL);
+    assert(cmd && created[7] == 301);
+    vkd3d_pc5_abort_begin(&p, &device, &cmd);
+    assert(!cmd && !p.issued && !p.count && cached[7] == 1);
+    assert(!reset(&p) && !cached[7] && trims[7] == total + 1);
+    d3d12_command_allocator_free_command_pool(&p, &device);
+    assert(allocated == freed);
 }
 static void test_reset_guards(void)
 {
@@ -244,7 +306,7 @@ static void test_recycle(void)
         Pool *p = &a.primary_pool;
         p->vk_command_pool = 6;
         p->vk_family_index = 3;
-        for (unsigned i = 0; i < 10; ++i) take(p);
+        for (unsigned i = 0; i < 8; ++i) take(p);
         assert(!reset(p));
         for (unsigned i = 0; i < 3; ++i) issued[take(p)] = 0; /* Last fence signalled. */
         unsigned old = destroyed;
@@ -256,12 +318,37 @@ static void test_recycle(void)
         d3d12_command_allocator_free_command_pool(p, &device);
         assert(freed == allocated && destroyed == old + bad);
     }
+    fail_reset = 0;
+    for (unsigned n = 0; n < 3; ++n) {
+        struct d3d12_command_allocator a = {0};
+        Pool *p = &a.primary_pool;
+        p->vk_command_pool = 8;
+        unsigned old = destroyed;
+        for (unsigned i = 0; i < (n ? 1u : 9u); ++i) take(p);
+        assert(!reset(p));
+        if (n == 1) p->resets_until_trim = 1;
+        if (n == 2) vkd3d_config_flags = 0;
+        recycle(&device, &a);
+        assert(device.cached_command_allocator_count == 1 && p->vk_command_pool == 8);
+        d3d12_command_allocator_free_command_pool(p, &device);
+        assert(freed == allocated && destroyed == old + 1);
+    }
+}
+static void test_fallback_creation_error(void)
+{
+    struct d3d12_command_allocator a = {.primary_pool = {.vk_command_pool = 9}};
+    unsigned old = destroyed;
+    cached[9] = 5; /* The primary pool can also have come from the device cache. */
+    assert(fallback_failure(&device, &a, -2) == -2);
+    assert(destroyed == old + 1 && !cached[9] && stores_freed == 1);
 }
 int main(void)
 {
     test_errors();
     test_peak();
+    test_driver_cache();
     test_reset_guards();
     test_recycle();
-    puts("VKD3D command pool passed ownership, begin/reset failures, hard limit, periodic peaks and idle retirement");
+    test_fallback_creation_error();
+    puts("VKD3D command pool passed ownership, reset guards, overflow reuse, cold trimming and fallback OOM");
 }

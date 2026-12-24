@@ -28,13 +28,26 @@ def extract(src, memory, header):
     abort = src.index("        vkd3d_pc5_release_execute_refs(exec->command_allocators")
     refs = src.index("        submission_info->command_allocators = exec->command_allocators;")
     callback = src[refs:src.index("        if (FAILED(hr = vkd3d_enqueue_timeline_semaphore", refs)]
+    worker = block(src, "static void *vkd3d_fence_worker_main(")
+    assert "!worker->enqueued_fence_count && !worker->execute_head" in worker
+    take = worker.index("execute = worker->execute_head;")
+    detach = worker.index("worker->execute_head = worker->execute_tail = NULL;", take)
+    assert detach < worker.index("pthread_mutex_unlock", detach) < worker.index("vkd3d_pc5_drain_fences(")
     return "\n".join((
         block(memory, "bool vkd3d_array_reserve("),
         block(header, "struct d3d12_command_queue_submission_execute\n{") + ";",
         "struct d3d12_command_queue_submission { int type; struct d3d12_command_queue_submission_execute execute; };",
+        block(header, "struct vkd3d_fence_wait_info\n{") + ";",
+        block(header, "struct vkd3d_waiting_fence\n{") + ";",
+        block(src, "struct vkd3d_pc5_execute_fence\n{") + ";",
         block(src, "struct vkd3d_waiting_fence_submission_info\n{") + ";",
         block(src, "static void vkd3d_pc5_release_execute_refs("),
         block(src, "static void vkd3d_waiting_fence_release_submission("),
+        block(src, "static bool vkd3d_pc5_confirm_submit("),
+        block(src, "static void vkd3d_waiting_fence_release("),
+        block(src, "HRESULT vkd3d_enqueue_timeline_semaphore("),
+        block(src, "static void vkd3d_waiting_fence_complete_submissions("),
+        block(src, "static void vkd3d_pc5_drain_fences("),
         block(src, "static void d3d12_command_queue_add_submission_locked(", True),
         block(src, "static bool vkd3d_pc5_publish_execute(", True),
         block(src, "static bool vkd3d_submission_has_query_reset_hazard("),
