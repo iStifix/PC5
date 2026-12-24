@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 03:10:00 +0700
+Subject: [PATCH] PC5: preserve SDR codes through LSFG and reuse completed transfers
+
+Capture UNORM and sRGB at full byte precision with a matching channel
+order. Keep intermediate presentation in code space. Cache transfers
+per completed history slot and pre-record a midpoint for partial x3
+acquisition. Preserve all original and available generated frames.
+
+---
+diff --git a/wine/ps5/pw_lsfg.cpp b/wine/ps5/pw_lsfg.cpp
+--- a/wine/ps5/pw_lsfg.cpp
++++ b/wine/ps5/pw_lsfg.cpp
+@@ -70,12 +70,23 @@
+     unsigned count;
+     VkCommandBuffer cmd;
+ };
++/* Besides the two thirds, x3 can generate the midpoint when only one
++ * intermediate surface is free. The choice never changes a live UBO. */
++constexpr unsigned HalfPhase = 3;
++constexpr unsigned phases(unsigned factor) { return factor == 3 ? 4 : 2; }
++
++struct TransferKey {
++    VkImage source;
++    uint32_t count, targets[2];
++};
++
+ struct Context {
+     VkDevice device;
+     VkPhysicalDevice physical;
+     VkPhysicalDeviceMemoryProperties memory;
+     VkSwapchainKHR swap;
+     VkExtent2D extent;
++    VkFormat format;
+     VkQueue queue;
+     VkImage images[MaxImages];
+     unsigned image_count, factor, state;
+@@ -84,6 +95,7 @@
+     VkSemaphore acquired[2][2], shown[MaxImages];
+     VkCommandPool pool;
+     VkCommandBuffer before[2], after[2];
++    TransferKey recorded[2];
+     Texture tex[MaxObjects];
+     unsigned objects, history[2], output[2], index[MaxResources];
+     VkDeviceMemory heaps[MaxObjects];
+@@ -94,10 +106,10 @@
+     VkSampler sampler[4];
+     VkDescriptorPool descriptors;
+     Stage stages[32];
+-    Batch real[2], added[2][2];
++    Batch real[2], added[2][HalfPhase];
+     /* Each generated phase contains exactly one pass in the verified
+      * pack. Reserve the full pass limit only for the two real frames. */
+-    Dispatch ops[2 * (MaxPasses + MaxFactor - 1)];
++    Dispatch ops[2 * (MaxPasses + HalfPhase)];
+     unsigned scheduled, barriers, pipelines;
+     uint64_t window;
+     uint32_t real_count, extra_count;
+@@ -121,6 +133,7 @@
+ PFN_vkCreateSwapchainKHR orig_CreateSwapchainKHR;
+ PFN_vkDestroySwapchainKHR orig_DestroySwapchainKHR;
+ PFN_vkQueuePresentKHR orig_QueuePresentKHR, raw_QueuePresentKHR;
++PFN_vkCmdCopyImage raw_CopyImage;
+
+ unsigned factor()
+ {
+@@ -144,7 +157,8 @@
+     pw_mgvk_GetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)
+         vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties");
+     raw_QueuePresentKHR = (PFN_vkQueuePresentKHR)vk_common_GetDeviceProcAddr(device, "vkQueuePresentKHR");
+-    loaded = pw_mgvk_GetPhysicalDeviceMemoryProperties && raw_QueuePresentKHR;
++    raw_CopyImage = (PFN_vkCmdCopyImage)vk_common_GetDeviceProcAddr(device, "vkCmdCopyImage");
++    loaded = pw_mgvk_GetPhysicalDeviceMemoryProperties && raw_QueuePresentKHR && raw_CopyImage;
+     return loaded;
+ }
+
+@@ -285,14 +299,19 @@
+         if (i < g.count) c->index[i] = index;
+         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+         image.imageType = VK_IMAGE_TYPE_2D;
+-        image.format = formats[r.format];
++        /* The network samples SDR code values. A bit-preserving copy
++         * into an UNORM texture keeps even the first sRGB levels. The
++         * view supplies the right channel order to the sampler. */
++        const bool history = r.role == 1 || r.role == 3;
++        const bool bgra = c->format == VK_FORMAT_B8G8R8A8_SRGB || c->format == VK_FORMAT_B8G8R8A8_UNORM;
++        image.format = history && bgra ? VK_FORMAT_B8G8R8A8_UNORM : formats[r.format];
+         image.extent = {r.width, r.height, 1};
+         image.mipLevels = image.arrayLayers = 1;
+         image.samples = VK_SAMPLE_COUNT_1_BIT;
+         image.tiling = VK_IMAGE_TILING_OPTIMAL;
+         image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+         if (!r.role || r.role == 2) image.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+-        if (r.role == 2) image.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++        if (history || r.role == 2) image.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+         if (vkCreateImage(c->device, &image, nullptr, &c->tex[index].image) != VK_SUCCESS) return false;
+         Placement &p = items[index];
+         p.format = image.format;
+@@ -328,7 +347,7 @@
+         if (vkCreateSampler(c->device, &info, nullptr, &c->sampler[i]) != VK_SUCCESS) return false;
+     }
+     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+-    info.size = c->factor * Stride;
++    info.size = phases(c->factor) * Stride;
+     info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+     if (vkCreateBuffer(c->device, &info, nullptr, &c->constants) != VK_SUCCESS) return false;
+     VkMemoryRequirements req;
+@@ -339,11 +358,11 @@
+         vkBindBufferMemory(c->device, c->constants, c->uniforms, 0) != VK_SUCCESS) return false;
+     void *ptr = nullptr;
+     if (vkMapMemory(c->device, c->uniforms, 0, info.size, 0, &ptr) != VK_SUCCESS) return false;
+-    for (unsigned k = 0; k < c->factor; ++k) {
++    for (unsigned k = 0; k < phases(c->factor); ++k) {
+         uint8_t *block = (uint8_t *)ptr + k * Stride;
+         memcpy(block, g.block, sizeof(g.block));
+         if (k) {
+-            const float phase = (float)k / (float)c->factor;
++            const float phase = k == HalfPhase ? 0.5f : (float)k / (float)c->factor;
+             memcpy(block + g.phase, &phase, sizeof(phase));
+         }
+     }
+@@ -402,7 +421,7 @@
+         switch (g.images[i].role) {
+         case 1: physical[i] = c->history[state]; break;
+         case 3: physical[i] = c->history[state ^ 1]; break;
+-        case 2: physical[i] = phase ? c->output[phase - 1] : MaxObjects; break;
++        case 2: physical[i] = phase ? c->output[phase == HalfPhase ? 0 : phase - 1] : MaxObjects; break;
+         case 4: physical[i] = c->output[0]; break;
+         default: physical[i] = c->index[i]; break;
+         }
+@@ -503,7 +522,7 @@
+     VkDescriptorPoolSize sizes[3]{{types[0],0}, {types[1],0}, {types[2],0}};
+     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+     for (unsigned s = 0; s < 2; ++s)
+-        for (unsigned k = 0; k < c->factor; ++k) {
++        for (unsigned k = 0; k < phases(c->factor); ++k) {
+             const pc5_ls_list &list = k ? g.added[s] : g.real[s];
+             pool.maxSets += list.count;
+             for (unsigned i = 0; i < list.count; ++i)
+@@ -519,9 +538,10 @@
+     for (unsigned s = 0; s < 2; ++s) {
+         if (!schedule(c, g, s, 0, c->real[s]) ||
+             vkCreateFence(c->device, &fence, nullptr, &c->fence[s]) != VK_SUCCESS) return false;
++        for (unsigned k = 0; k + 1 < phases(c->factor); ++k)
++            if (!schedule(c, g, s, k + 1, c->added[s][k])) return false;
+         for (unsigned k = 0; k + 1 < c->factor; ++k)
+-            if (!schedule(c, g, s, k + 1, c->added[s][k]) ||
+-                vkCreateSemaphore(c->device, &semaphore, nullptr, &c->acquired[s][k]) != VK_SUCCESS) return false;
++            if (vkCreateSemaphore(c->device, &semaphore, nullptr, &c->acquired[s][k]) != VK_SUCCESS) return false;
+     }
+     fprintf(stderr, "pc5_lsfg: graph %ux%u x%u resources=%u heaps=%u kib=%llu sets=%u barriers=%u binds=%u\n",
+             c->extent.width, c->extent.height, c->factor, c->objects, c->heap_count,
+@@ -559,6 +579,17 @@
+     r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+     r.srcOffsets[1] = r.dstOffsets[1] = {(int32_t)extent.width, (int32_t)extent.height, 1};
+     vkCmdBlitImage(cmd, src, from, dst, to, 1, &r, VK_FILTER_NEAREST);
++}
++
++/* Transfer exact bytes between matching channel orders. A blit from
++ * sRGB would decode its samples and round them to linear UNORM8. */
++void copy_codes(VkCommandBuffer cmd, VkImage src, VkImageLayout from,
++                VkImage dst, VkImageLayout to, VkExtent2D extent)
++{
++    VkImageCopy r{};
++    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    r.extent = {extent.width, extent.height, 1};
++    raw_CopyImage(cmd, src, from, dst, to, 1, &r);
+ }
+
+ /* Publish every write to all later compute work, including consumers
+@@ -621,18 +652,18 @@
+     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+     pool.queueFamilyIndex = family;
+     if (vkCreateCommandPool(c->device, &pool, nullptr, &c->pool) != VK_SUCCESS) return false;
+-    VkCommandBuffer list[4 + 2 * MaxFactor]{};
++    VkCommandBuffer list[4 + 2 * phases(MaxFactor)]{};
+     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+     alloc.commandPool = c->pool;
+     alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+-    alloc.commandBufferCount = 4 + 2 * c->factor;
++    alloc.commandBufferCount = 4 + 2 * phases(c->factor);
+     if (vkAllocateCommandBuffers(c->device, &alloc, list) != VK_SUCCESS) return false;
+     unsigned next = 0;
+     for (unsigned s = 0; s < 2; ++s) {
+         c->before[s] = list[next++];
+         c->after[s] = list[next++];
+         if (!record(c, c->real[s], list[next++])) return false;
+-        for (unsigned k = 0; k + 1 < c->factor; ++k)
++        for (unsigned k = 0; k + 1 < phases(c->factor); ++k)
+             if (!record(c, c->added[s][k], list[next++])) return false;
+     }
+     c->queue = queue;
+@@ -641,9 +672,13 @@
+
+ bool copy_in(Context *c, VkImage frame)
+ {
++    /* The caller waited for this history slot's fence. Transfers refer
++     * only to immutable images of this swapchain and this state. Never
++     * replay the first upload, which also initializes the graph. */
++    TransferKey &key = c->recorded[c->state];
++    if (key.source == frame) return true;
+     VkCommandBuffer cmd = c->before[c->state];
+     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
+         return false;
+     if (!c->submitted) {
+@@ -654,23 +689,28 @@
+             if (i != c->history[c->state]) vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &Color);
+         }
+     } else {
+-        memory_barrier(cmd, Compute | Transfer, Transfer, ShaderRW | VK_ACCESS_TRANSFER_READ_BIT,
+-                       VK_ACCESS_TRANSFER_WRITE_BIT);
++        VkAccessFlags previous = ShaderRW | VK_ACCESS_TRANSFER_READ_BIT;
++        if (c->format == VK_FORMAT_B8G8R8A8_SRGB) previous |= VK_ACCESS_TRANSFER_WRITE_BIT;
++        memory_barrier(cmd, Compute | Transfer, Transfer, previous, VK_ACCESS_TRANSFER_WRITE_BIT);
+     }
+     transition(cmd, frame, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_READ_BIT);
+-    blit(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c->tex[c->history[c->state]].image,
+-         VK_IMAGE_LAYOUT_GENERAL, c->extent);
++    copy_codes(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c->tex[c->history[c->state]].image,
++               VK_IMAGE_LAYOUT_GENERAL, c->extent);
+     transition(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                VK_ACCESS_TRANSFER_READ_BIT, 0);
+-    return vkEndCommandBuffer(cmd) == VK_SUCCESS;
++    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
++    if (c->submitted) key.source = frame;
++    return true;
+ }
+
+ bool copy_out(Context *c, unsigned n, const unsigned *targets)
+ {
++    TransferKey &key = c->recorded[c->state];
++    if (key.count == n && key.targets[0] == targets[0] && (n == 1 || key.targets[1] == targets[1]))
++        return true;
+     VkCommandBuffer cmd = c->after[c->state];
+     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
+         return false;
+     memory_barrier(cmd, Compute, Transfer, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+@@ -678,12 +718,28 @@
+         const VkImage frame = c->images[targets[i]];
+         transition(cmd, frame, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT);
+-        blit(cmd, c->tex[c->output[i]].image, VK_IMAGE_LAYOUT_GENERAL, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+-             c->extent);
++        VkImage output = c->tex[c->output[i]].image;
++        if (c->format == VK_FORMAT_B8G8R8A8_SRGB) {
++            /* All phases have consumed the old history. Its next use
++             * is a full overwrite by copy_in. Swap channels there in
++             * UNORM, then transfer the encoded bytes into sRGB. */
++            const VkImage scratch = c->tex[c->history[c->state ^ 1]].image;
++            if (i) memory_barrier(cmd, Transfer, Transfer, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++            blit(cmd, output, VK_IMAGE_LAYOUT_GENERAL, scratch, VK_IMAGE_LAYOUT_GENERAL, c->extent);
++            memory_barrier(cmd, Transfer, Transfer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++            output = scratch;
++        }
++        if (c->format == VK_FORMAT_B8G8R8A8_UNORM)
++            blit(cmd, output, VK_IMAGE_LAYOUT_GENERAL, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, c->extent);
++        else
++            copy_codes(cmd, output, VK_IMAGE_LAYOUT_GENERAL, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, c->extent);
+         transition(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+     }
+-    return vkEndCommandBuffer(cmd) == VK_SUCCESS;
++    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
++    key.count = n;
++    for (unsigned i = 0; i < n; ++i) key.targets[i] = targets[i];
++    return true;
+ }
+
+
+@@ -767,6 +823,8 @@
+ VKAPI_ATTR VkResult VKAPI_CALL ls_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
+                                                      const VkAllocationCallbacks *allocator, VkSwapchainKHR *swap)
+ {
++    /* The current network uses SDR inputs and RGBA8 storage. Leave
++     * HDR10, scRGB and every unsupported color space with the WSI. */
+     const unsigned scale = factor();
+     if (!scale || info->minImageCount > 5 || !supported_format(info->imageFormat) || info->imageArrayLayers != 1 ||
+         info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+@@ -783,6 +841,7 @@
+     Context *c = blob ? (Context *)calloc(1, sizeof(Context)) : nullptr;
+     if (c) {
+         c->extent = info->imageExtent;
++        c->format = info->imageFormat;
+         c->device = device;
+         c->physical = physical;
+         c->factor = scale;
+@@ -952,7 +1011,10 @@
+     unsigned used = 0;
+     buffers[used++] = c->before[s];
+     buffers[used++] = c->real[s].cmd;
+-    for (unsigned k = 0; k < n; ++k) buffers[used++] = c->added[s][k].cmd;
++    if (n == 1 && c->factor == 3)
++        buffers[used++] = c->added[s][HalfPhase - 1].cmd;
++    else
++        for (unsigned k = 0; k < n; ++k) buffers[used++] = c->added[s][k].cmd;
+     if (n) buffers[used++] = c->after[s];
+
+     VkSemaphore waits[34]{}, signals[3]{};
