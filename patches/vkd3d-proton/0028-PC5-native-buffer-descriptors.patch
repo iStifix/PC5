@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 00:23:00 +0700
+Subject: [PATCH] PC5: write validated RADV buffer descriptors in the Windows caller
+
+---
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -7601,6 +7601,18 @@
+                 vkd3d_bindless_embedded_mutable_raw_buffer_offset(device);
+         bindless_state->descriptor_buffer_packed_metadata_offset =
+                 vkd3d_bindless_embedded_mutable_packed_metadata_offset(device);
++        /* The deferred Wine path owns the destination until replay.
++         * Never interleave direct writes with deferred descriptors. */
++        if (bindless_state->flags & VKD3D_BINDLESS_MUTABLE_EMBEDDED)
++        {
++            static const char ps5[] = "PlayStation 5 GPU (RADV ";
++            char deferred[16];
++            bindless_state->pc5_native_buffers =
++                    device_info->vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV &&
++                    device_info->properties2.properties.vendorID == 0x1002 &&
++                    !strncmp(device_info->properties2.properties.deviceName, ps5, sizeof(ps5) - 1) &&
++                    !vkd3d_get_env_var("PW_VK_DEFER_DESCRIPTORS", deferred, sizeof(deferred));
++        }
+     }
+
+     return S_OK;
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -4353,6 +4353,9 @@
+     unsigned int descriptor_buffer_sampler_size_log2;
+     unsigned int descriptor_buffer_packed_raw_buffer_offset;
+     unsigned int descriptor_buffer_packed_metadata_offset;
++    bool pc5_native_buffers;
++    /* Rows select uniform/storage. Index zero holds the untyped form. */
++    uint32_t pc5_word3[2][VK_FORMAT_R32G32B32A32_SFLOAT + 1];
+ };
+
+ HRESULT vkd3d_bindless_state_init(struct vkd3d_bindless_state *bindless_state,
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -5806,13 +5806,125 @@
+                     VKD3D_DESCRIPTOR_QA_TYPE_RT_ACCELERATION_STRUCTURE_BIT, vkd3d_null_cookie());
+ }
+
++/* The PS5 RADV buffer descriptor is four dwords. Only the last one is
++ * format dependent. Learn it from a real request for this device, type
++ * and format. Never read back the destination (it can be write-combined).
++ * Do not cache addresses, bounds, descriptors or resource references. */
++static unsigned int vkd3d_pc5_texel_stride(VkFormat format)
++{
++    switch (format)
++    {
++        case VK_FORMAT_R8_UINT:
++        case VK_FORMAT_R8_UNORM:
++            return 1;
++        case VK_FORMAT_R16_UINT:
++        case VK_FORMAT_R16_SFLOAT:
++            return 2;
++        case VK_FORMAT_R32_UINT:
++        case VK_FORMAT_R32_SFLOAT:
++        case VK_FORMAT_R32_SINT:
++        case VK_FORMAT_R16G16_SFLOAT:
++        case VK_FORMAT_R8G8B8A8_UNORM:
++            return 4;
++        case VK_FORMAT_R32G32_UINT:
++        case VK_FORMAT_R32G32_SFLOAT:
++        case VK_FORMAT_R16G16B16A16_SFLOAT:
++            return 8;
++        case VK_FORMAT_R32G32B32_UINT:
++        case VK_FORMAT_R32G32B32_SFLOAT:
++            return 12;
++        case VK_FORMAT_R32G32B32A32_UINT:
++        case VK_FORMAT_R32G32B32A32_SFLOAT:
++            return 16;
++        default:
++            return 0;
++    }
++}
++
++static inline __attribute__((always_inline)) void vkd3d_pc5_buffer_descriptor(struct d3d12_device *device, VkDescriptorType type,
++        const VkDescriptorAddressInfoEXT *addr, size_t size, void *payload)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    struct vkd3d_bindless_state *state = &device->bindless_state;
++    const uint64_t va = addr->address, range = addr->range;
++    VkDescriptorGetInfoEXT get_info;
++    uint32_t words[4], *slot = NULL;
++    unsigned int stride = 0;
++    bool storage;
++
++    if (state->pc5_native_buffers && size == sizeof(words) && va && !(va >> 47) &&
++            range && range <= UINT32_MAX - 3 && range <= (UINT64_C(1) << 47) - va)
++    {
++        storage = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
++        if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
++        {
++            /* PS5's reserved PRT control bit is zero. Only take aligned
++             * CBVs, where RADV's UBO address correction is a no-op. */
++            if (addr->format != VK_FORMAT_UNDEFINED || (!storage && (va & 255)))
++                goto driver;
++        }
++        else
++        {
++            if (!(stride = vkd3d_pc5_texel_stride(addr->format)) || range < stride)
++                goto driver;
++        }
++        slot = &state->pc5_word3[storage][addr->format];
++        words[0] = (uint32_t)va;
++        words[1] = (uint32_t)(va >> 32) | (stride << 16);
++        /* No variable integer divide in the descriptor loop. */
++        switch (stride)
++        {
++            case 0: words[2] = ((uint32_t)range + 3) & ~3u; break;
++            case 1: words[2] = (uint32_t)range; break;
++            case 2: words[2] = (uint32_t)range >> 1; break;
++            case 4: words[2] = (uint32_t)range >> 2; break;
++            case 8: words[2] = (uint32_t)range >> 3; break;
++            case 12: words[2] = (uint32_t)range / 12; break;
++            case 16: words[2] = (uint32_t)range >> 4; break;
++            default: slot = NULL; goto driver;
++        }
++        words[3] = __atomic_load_n(slot, __ATOMIC_RELAXED);
++        if (__builtin_expect(words[3] != 0, 1))
++        {
++            memcpy(payload, words, sizeof(words));
++            return;
++        }
++    }
++
++driver:
++    get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
++    get_info.pNext = NULL;
++    get_info.type = type;
++    switch (type)
++    {
++        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: get_info.data.pUniformBuffer = addr; break;
++        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: get_info.data.pStorageBuffer = addr; break;
++        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: get_info.data.pUniformTexelBuffer = addr; break;
++        default: get_info.data.pStorageTexelBuffer = addr; break;
++    }
++    if (slot)
++    {
++        uint32_t sample[4] = {0};
++        VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info, sizeof(sample), sample));
++        memcpy(payload, sample, sizeof(sample));
++        if (sample[3] && sample[0] == words[0] && sample[1] == words[1] && sample[2] == words[2])
++        {
++            /* Only this single immutable word is shared between threads.
++             * Independent concurrent first users observe the same format. */
++            __atomic_store_n(slot, sample[3], __ATOMIC_RELAXED);
++            if (addr->format == VK_FORMAT_UNDEFINED || addr->format == VK_FORMAT_R32_UINT)
++                INFO("PC5 native buffer descriptor type=%u format=%u stride=%u.\n", type, addr->format, stride);
++        }
++    }
++    else
++        VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info, size, payload));
++}
++
+ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc)
+ {
+-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     VkDescriptorAddressInfoEXT addr_info;
+     struct d3d12_desc_split_embedded d;
+-    VkDescriptorGetInfoEXT get_info;
+
+     if (!desc)
+     {
+@@ -5837,10 +5949,6 @@
+
+     /* Metadata is irrelevant for CBV since we don't enable table hoisting. */
+
+-    get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+-    get_info.pNext = NULL;
+-    get_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+-    get_info.data.pUniformBuffer = &addr_info;
+     addr_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+     addr_info.pNext = NULL;
+     addr_info.format = VK_FORMAT_UNDEFINED;
+@@ -5856,9 +5964,9 @@
+     d3d12_descriptor_heap_write_null_descriptor_template_embedded_partial(device, desc_va,
+             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, device->bindless_state.descriptor_buffer_packed_raw_buffer_offset);
+
+-    VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
++    vkd3d_pc5_buffer_descriptor(device, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &addr_info,
+             device->device_info.descriptor_buffer_properties.robustUniformBufferDescriptorSize,
+-            d.payload + device->bindless_state.descriptor_buffer_packed_raw_buffer_offset));
++            d.payload + device->bindless_state.descriptor_buffer_packed_raw_buffer_offset);
+ }
+
+ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
+@@ -6131,11 +6239,9 @@
+         struct d3d12_device *device, struct d3d12_resource *resource,
+         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+ {
+-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     struct vkd3d_descriptor_metadata_buffer_view view;
+     VkDescriptorAddressInfoEXT addr_info;
+     struct d3d12_desc_split_embedded d;
+-    VkDescriptorGetInfoEXT get_info;
+
+     if (!desc)
+     {
+@@ -6178,22 +6284,16 @@
+             desc->Buffer.StructureByteStride, &view);
+
+     /* Emit SSBO. */
+-    get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+-    get_info.pNext = NULL;
+-    get_info.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-    get_info.data.pStorageBuffer = &addr_info;
+     addr_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+     addr_info.pNext = NULL;
+     addr_info.address = view.va;
+     addr_info.range = view.range;
+     addr_info.format = VK_FORMAT_UNDEFINED;
+-    VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
++    vkd3d_pc5_buffer_descriptor(device, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &addr_info,
+             device->device_info.descriptor_buffer_properties.robustStorageBufferDescriptorSize,
+-            d.payload + device->bindless_state.descriptor_buffer_packed_raw_buffer_offset));
++            d.payload + device->bindless_state.descriptor_buffer_packed_raw_buffer_offset);
+
+     /* Emit texel buffer alias. */
+-    get_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+-    get_info.data.pUniformTexelBuffer = &addr_info;
+     addr_info.format = vkd3d_internal_get_vk_format(device, view.dxgi_format);
+     /* If we really intended to emit raw buffers, the fallback will be inferred as R32_UINT. */
+     if (addr_info.format == VK_FORMAT_UNDEFINED)
+@@ -6216,9 +6316,9 @@
+             }
+         }
+     }
+-    VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
++    vkd3d_pc5_buffer_descriptor(device, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, &addr_info,
+             device->device_info.descriptor_buffer_properties.robustUniformTexelBufferDescriptorSize,
+-            d.payload));
++            d.payload);
+ }
+
+ static void vkd3d_create_buffer_srv(vkd3d_cpu_descriptor_va_t desc_va,
+@@ -6921,12 +7021,10 @@
+         struct d3d12_resource *resource, struct d3d12_resource *counter_resource,
+         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
+ {
+-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     struct vkd3d_descriptor_metadata_buffer_view view;
+     VkDescriptorAddressInfoEXT addr_info;
+     struct d3d12_desc_split_embedded d;
+     struct d3d12_desc_split_metadata m;
+-    VkDescriptorGetInfoEXT get_info;
+
+     if (!desc)
+     {
+@@ -6958,26 +7056,19 @@
+     if (m.view)
+         m.view->info.buffer = view;
+
+-    get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+-    get_info.pNext = NULL;
+-    get_info.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-    get_info.data.pStorageBuffer = &addr_info;
+     addr_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+     addr_info.pNext = NULL;
+     addr_info.address = view.va;
+     addr_info.range = view.range;
+     addr_info.format = VK_FORMAT_UNDEFINED;
+-    VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
++    vkd3d_pc5_buffer_descriptor(device, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &addr_info,
+             device->device_info.descriptor_buffer_properties.robustStorageBufferDescriptorSize,
+-            d.payload + device->bindless_state.descriptor_buffer_packed_raw_buffer_offset));
++            d.payload + device->bindless_state.descriptor_buffer_packed_raw_buffer_offset);
+
+     /* UAV counter and texel buffers alias. This is fine. We don't expect having to work around
+      * scenarios where this happens.
+      * Reuse the texel buffer system here directly.
+      * We might as well use it when it's practical. */
+-
+-    get_info.type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+-    get_info.data.pStorageTexelBuffer = &addr_info;
+
+     if (resource && counter_resource)
+     {
+@@ -7013,9 +7104,9 @@
+         }
+     }
+
+-    VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
++    vkd3d_pc5_buffer_descriptor(device, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, &addr_info,
+             device->device_info.descriptor_buffer_properties.robustStorageTexelBufferDescriptorSize,
+-            d.payload));
++            d.payload);
+ }
+
+ static void vkd3d_create_buffer_uav(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
