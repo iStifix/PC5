@@ -219,7 +219,7 @@ parallel() { # function...
 src_pw() {
     local id=(-c user.name="PC5 build" -c user.email="pc5@invalid") made want
     want=$(cd "$here" && { echo "$PW_COMMIT"
-        sha256sum patches/prospero-win/*.patch tools/pc5-lsfg/pc5_lsfg_pack.h title/pc5*.c title/pc5*.h title/child/*.c title/third_party/stb_image.h \
+        sha256sum patches/prospero-win/*.patch tools/pc5-lsfg/{pc5_lsfg_pack.h,resolve.comp,build-resolve.py} title/pc5*.c title/pc5*.h title/child/*.c title/third_party/stb_image.h \
             title/third_party/stb_image_write.h title/third_party/dr_mp3.h $(find title/third_party/psfwd title/third_party/qrcodegen title/third_party/lzma title/third_party/zstd -type f | sort)
     } | sha256sum | cut -c1-64)
     made=$(git -C "$PW" rev-parse -q --verify HEAD 2>/dev/null || true)
@@ -232,7 +232,8 @@ src_pw() {
     git -C "$PW" "${id[@]}" am -q --committer-date-is-author-date "$here"/patches/prospero-win/*.patch
     cp "$here"/title/pc5*.c "$here"/title/pc5*.h "$PW/native/"
     cp "$here/tools/pc5-lsfg/pc5_lsfg_pack.h" "$PW/wine/ps5/"
-    git -C "$PW" add wine/ps5/pc5_lsfg_pack.h
+    python3 "$here/tools/pc5-lsfg/build-resolve.py" "$PW/wine/ps5/pc5_lsfg_resolve.h"
+    git -C "$PW" add wine/ps5/pc5_lsfg_pack.h wine/ps5/pc5_lsfg_resolve.h
     mkdir -p "$PW/native/child"
     cp "$here"/title/child/*.c "$PW/native/child/"   # pc5child.elf's, not the eboot's
     mkdir -p "$PW/native/third_party"
@@ -634,6 +635,8 @@ radv_cache_revision() {
                 6ffe335fd59ec2b830790cc5b7922e8808921022fbd1965fa043c618fa508846) ;; # 0131, image wait metrics
                 cd1f2b2d084357b7fd8f4245cbdc870e97015e45f1f05c80ec71a6f2becea351) ;; # 0132, optional driver diagnostics
                 806fba152f70e655501ada2b43abf99aa088de4a138fbce04352d14b22097b92) ;; # 0133, native scanout colour capabilities
+                c3adf1db7ae1c1550db39ffb0d714186d453caaf5d17114e713a6666847d588d) ;; # 0134, VideoOut FIFO pacing
+                ceb47457fcb1c1844fe8f34804309e00e6a49f8eeb15775465585bb3bc6a388b) ;; # 0135, native AGC entry points
                 *) continue ;;
             esac
         fi

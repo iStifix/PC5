@@ -92,13 +92,14 @@ static void native_color_test()
                                      VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     for (auto fmt : formats) for (auto space : spaces) {
         if (fmt == VK_FORMAT_B8G8R8A8_UNORM && space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
+        if (fmt == PQ10 && space == VK_COLOR_SPACE_HDR10_ST2084_EXT) continue;
         assert(!supported_format(fmt) || space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
         ci.imageFormat = fmt;
         ci.imageColorSpace = space;
         assert(ls_CreateSwapchainKHR(device, &ci, nullptr, nullptr) == VK_ERROR_FORMAT_NOT_SUPPORTED);
     }
     untouched = nullptr;
-    puts("LSFG preserves original HDR10, scRGB and unsupported swapchain requests");
+    puts("LSFG leaves mismatched HDR10, scRGB and unsupported swapchains with WSI");
 }
 
 /* A quadratic test oracle checks all original pairs independently
@@ -219,8 +220,8 @@ static void verify_schedule(Context *c)
     }
     const bool large = c->extent.width == 3840;
     assert(c->scheduled == 2 * ((large ? 332 : 300) + phases(c->factor) - 1));
-    assert(c->barriers == 2u * (large ? 270 : 245));
-    assert(c->pipelines == 2 * ((large ? 292 : 265) + phases(c->factor) - 1));
+    assert(c->barriers == 2u * ((large ? 270 : 245) + phases(c->factor) - 1));
+    assert(c->pipelines == 2 * ((large ? 292 : 265) + 2 * (phases(c->factor) - 1)));
     free(pack);
 }
 
@@ -331,6 +332,7 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     vkGetPhysicalDeviceMemoryProperties(physical, &scratch->memory);
     VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+    const bool hdr = format == PQ10;
     image.format = format;
     image.imageType = VK_IMAGE_TYPE_2D;
     image.extent = {width,height,1};
@@ -347,6 +349,7 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     VkSwapchainCreateInfoKHR create{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     create.minImageCount = 4;
     create.imageFormat = image.format;
+    create.imageColorSpace = hdr ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     create.imageArrayLayers = 1;
     create.imageExtent = {width, height};
     VkSwapchainKHR swap;
@@ -365,7 +368,7 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     VkCommandBuffer cmd;
     assert(vkAllocateCommandBuffers(device, &command, &cmd) == VK_SUCCESS);
     VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    buffer.size = 8192;
+    buffer.size = 24576;
     buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     assert(vkCreateBuffer(device, &buffer, nullptr, &scratch->constants) == VK_SUCCESS);
     VkMemoryRequirements req;
@@ -376,7 +379,13 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     void *ptr;
     assert(vkMapMemory(device, scratch->uniforms, 0, buffer.size, 0, &ptr) == VK_SUCCESS);
     auto *bytes = (uint8_t *)ptr;
-    for (unsigned i = 0; i < 256; ++i) {
+    const unsigned codes = hdr ? 1024 : 256;
+    for (unsigned i = 0; i < codes; ++i) {
+        if (hdr) {
+            const uint32_t word = i | ((i ^ 71u) << 10) | ((1023u - i) << 20) | (3u << 30);
+            memcpy(bytes + 1024 + 4*i, &word, 4);
+            continue;
+        }
         bytes[1024+4*i] = i;
         bytes[1025+4*i] = i ^ 71;
         bytes[1026+4*i] = 255-i;
@@ -412,16 +421,21 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
         VkBufferImageCopy region{};
         region.bufferOffset = 1024;
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = {256,1,1};
+        region.imageExtent = {codes,1,1};
         vkCmdCopyBufferToImage(cmd, scratch->constants, images[0], VK_IMAGE_LAYOUT_GENERAL, 1, &region);
         const uint8_t red = 51 * (1 + it % 3);
         for (unsigned p = 0; p < 32 * 32; ++p) {
-            bytes[4096+4*p+0] = bgra ? 0 : red;
-            bytes[4096+4*p+1] = 0;
-            bytes[4096+4*p+2] = bgra ? red : 0;
-            bytes[4096+4*p+3] = 255;
+            if (hdr) {
+                const uint32_t word = (red * 4u + 1u) | (3u << 30);
+                memcpy(bytes + 8192 + p*4, &word, 4);
+                continue;
+            }
+            bytes[8192+4*p+0] = bgra ? 0 : red;
+            bytes[8192+4*p+1] = 0;
+            bytes[8192+4*p+2] = bgra ? red : 0;
+            bytes[8192+4*p+3] = 255;
         }
-        region.bufferOffset = 4096;
+        region.bufferOffset = 8192;
         region.imageOffset = {(int)width/2-16, (int)height/2-16, 0};
         region.imageExtent = {32,32,1};
         vkCmdCopyBufferToImage(cmd, scratch->constants, images[0], VK_IMAGE_LAYOUT_GENERAL, 1, &region);
@@ -449,9 +463,15 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
             DEV(CmdCopyImageToBuffer)(cmd, images[k + 1], VK_IMAGE_LAYOUT_GENERAL, scratch->constants, 1, &region);
         }
         const Context *c = chains[0];
-        region.bufferOffset = 2048;
+        if (hdr && acquire_count) {
+            region.imageOffset = {};
+            region.imageExtent = {codes,1,1};
+            region.bufferOffset = 16384;
+            DEV(CmdCopyImageToBuffer)(cmd, images[1], VK_IMAGE_LAYOUT_GENERAL, scratch->constants, 1, &region);
+        }
+        region.bufferOffset = 12288;
         region.imageOffset = {};
-        region.imageExtent = {256,1,1};
+        region.imageExtent = {codes,1,1};
         memory_barrier(cmd, Compute | Transfer, Transfer, ShaderRW | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_ACCESS_TRANSFER_READ_BIT);
         DEV(CmdCopyImageToBuffer)(cmd, c->tex[c->history[c->state ^ 1]].image,
@@ -460,9 +480,32 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
         assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
         submit.signalSemaphoreCount = 0;
         assert(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS && vkDeviceWaitIdle(device) == VK_SUCCESS);
-        assert(!memcmp(bytes+1024,bytes+2048,1024));
+        assert(!memcmp(bytes+1024,bytes+12288,4*codes));
+        if (hdr && acquire_count) {
+            // A static ramp exercises quantization across the entire PQ range.
+            unsigned max_error = 0, changed = 0;
+            for (unsigned x=0; x<codes; ++x) {
+                uint32_t raw;
+                memcpy(&raw, bytes + 16384 + 4*x, 4);
+                unsigned r = raw & 1023u;
+                unsigned error = x >= r ? x-r : r-x;
+                if (error > max_error) max_error = error;
+                changed += error > 0;
+            }
+            // The monotonically increasing PQ red ramp is static
+            // even on the first interpolation during flow warm-up.
+            assert(max_error == 0 && changed == 0);
+            printf("PQ ramp static max error=%u changed=%u\n",max_error,changed);
+        }
         for (unsigned k = 0; k < acquire_count; ++k) {
             const auto *pixel = (const uint8_t *)ptr + 64 * k;
+            if (hdr) {
+                uint32_t word;
+                memcpy(&word,pixel,4);
+                assert((word & 1023u) > (red-51)*4u+1 && (word & 1023u) < red*4u+1);
+                assert(!(word & 0x3ffffc00u) && word >> 30 == 3);
+                continue;
+            }
             assert(pixel[bgra ? 2 : 0] > red - 51 && pixel[bgra ? 2 : 0] < red);
             assert(!pixel[1] && !pixel[bgra ? 0 : 2] && pixel[3] == 255);
         }
@@ -479,7 +522,14 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     VkBufferImageCopy ramp{};
     ramp.bufferOffset = 1024;
     ramp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
-    ramp.imageExtent = {256,1,1};
+    ramp.imageExtent = {codes,1,1};
+    // Supply codes as written by the in-place output stage.
+    if (bgra) {
+        for (unsigned j=0; j<256; ++j) {
+            bytes[1024+4*j] = 255-j;
+            bytes[1024+4*j+2] = j;
+        }
+    }
     assert(vkResetCommandBuffer(cmd,0)==VK_SUCCESS && vkBeginCommandBuffer(cmd,&begin)==VK_SUCCESS);
     memory_barrier(cmd,Compute|Transfer,Transfer,ShaderRW|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -495,7 +545,7 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     assert(vkResetCommandBuffer(cmd,0)==VK_SUCCESS && vkBeginCommandBuffer(cmd,&begin)==VK_SUCCESS);
     memory_barrier(cmd,Transfer,Transfer,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
     for (unsigned i=0; i<n; ++i) {
-        ramp.bufferOffset = 2048+i*1024;
+        ramp.bufferOffset = 12288+i*4096;
         DEV(CmdCopyImageToBuffer)(cmd,images[targets[i]],VK_IMAGE_LAYOUT_GENERAL,scratch->constants,1,&ramp);
     }
     memory_barrier(cmd,Transfer,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT);
@@ -503,8 +553,9 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     submit.commandBufferCount = 1;
     assert(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE)==VK_SUCCESS && vkDeviceWaitIdle(device)==VK_SUCCESS);
     for (unsigned i=0; i<n; ++i)
-        for (unsigned j=0; j<256; ++j) {
-            const uint8_t *pixel = bytes+2048+i*1024+j*4;
+        for (unsigned j=0; j<codes; ++j) {
+            const uint8_t *pixel = bytes+12288+i*4096+j*4;
+            if (hdr) { assert(!memcmp(pixel, bytes+1024+4*j, 4)); continue; }
             assert(pixel[bgra ? 2 : 0]==j && pixel[1]==(j^71) && pixel[bgra ? 0 : 2]==255-j && pixel[3]==255);
         }
     vkUnmapMemory(device, scratch->uniforms);
@@ -515,8 +566,8 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
         vkDestroyImage(device, images[i], nullptr);
         vkFreeMemory(device, backing[i], nullptr);
     }
-    printf("LSFG %ux%u x%u format=%d passed compute, all 256 codes, transfer reuse, partial and failed presents\n",
-           width, height, scale, (int)format);
+    printf("LSFG %ux%u x%u format=%d passed compute, all %u codes, transfer reuse, partial and failed presents\n",
+           width, height, scale, (int)format, codes);
 }
 
 int main(int argc, char **argv)
@@ -570,6 +621,9 @@ int main(int argc, char **argv)
     vkAcquireNextImageKHR = acquire_image;
     real_barrier = vkCmdPipelineBarrier;
     vkCmdPipelineBarrier = barrier_model;
+    exercise(physical, 1920, 1080, 3, PQ10);
+    exercise(physical, 2560, 1440, 2, PQ10);
+    exercise(physical, 3840, 2160, 2, PQ10);
     exercise(physical, 1920, 1080, 3);
     exercise(physical, 1920, 1080, 3, VK_FORMAT_B8G8R8A8_SRGB);
     exercise(physical, 1920, 1080, 2, VK_FORMAT_R8G8B8A8_SRGB);

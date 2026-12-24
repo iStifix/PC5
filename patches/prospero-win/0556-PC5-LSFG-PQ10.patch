@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:32:00 +0700
+Subject: [PATCH] LSFG: resolve moving contours in place and keep the HDR10 path in PQ10
+
+---
+diff --git a/wine/ps5/pw_lsfg.cpp b/wine/ps5/pw_lsfg.cpp
+--- a/wine/ps5/pw_lsfg.cpp
++++ b/wine/ps5/pw_lsfg.cpp
+@@ -4,6 +4,7 @@
+  * translator is linked into the user process. */
+ #include "pw_mihawkgen_vk.h"
+ #include "pc5_lsfg_pack.h"
++#include "pc5_lsfg_resolve.h"
+ #include "pw_framegen.h"
+ #include <fcntl.h>
+ #include <sys/stat.h>
+@@ -43,6 +44,8 @@
+
+ namespace {
+ constexpr unsigned MaxImages = 16, MaxResources = 256, MaxPasses = 332, MaxFactor = 3;
++constexpr VkFormat PQ10 = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
++constexpr unsigned Resolve = 32;
+ constexpr unsigned MaxObjects = MaxResources + 1;
+ constexpr VkAccessFlags ShaderRW = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+ constexpr VkPipelineStageFlags Compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+@@ -52,6 +55,7 @@
+ struct Texture {
+     VkImage image;
+     VkImageView view;
++    VkImageView scratch; // RGBA8 alias of the first PQ output, used only by real pass 0
+ };
+ struct Stage {
+     VkDescriptorSetLayout set;
+@@ -69,6 +73,8 @@
+     Dispatch *ops;
+     unsigned count;
+     VkCommandBuffer cmd;
++    VkDescriptorSet resolve;
++    unsigned phase;
+ };
+ /* Besides the two thirds, x3 can generate the midpoint when only one
+  * intermediate surface is free. The choice never changes a live UBO. */
+@@ -105,7 +111,7 @@
+     VkDeviceMemory uniforms;
+     VkSampler sampler[4];
+     VkDescriptorPool descriptors;
+-    Stage stages[32];
++    Stage stages[Resolve + 1];
+     Batch real[2], added[2][HalfPhase];
+     /* Each generated phase contains exactly one pass in the verified
+      * pack. Reserve the full pass limit only for the two real frames. */
+@@ -113,6 +119,10 @@
+     unsigned scheduled, barriers, pipelines;
+     uint64_t window;
+     uint32_t real_count, extra_count;
++#if PC5_TELEMETRY
++    uint64_t reuse_ns, submit_ns, added_ns, real_ns;
++    uint32_t max_reuse_us, max_submit_us, misses, samples;
++#endif
+ };
+
+ struct Device { VkDevice device; VkPhysicalDevice physical; };
+@@ -222,6 +232,7 @@
+     }
+     for (auto sampler : c->sampler) if (sampler) vkDestroySampler(d, sampler, nullptr);
+     for (auto &t : c->tex) {
++        if (t.scratch) vkDestroyImageView(d, t.scratch, nullptr);
+         if (t.view) vkDestroyImageView(d, t.view, nullptr);
+         if (t.image) vkDestroyImage(d, t.image, nullptr);
+     }
+@@ -269,6 +280,12 @@
+         view.format = items[i].format;
+         view.subresourceRange = Color;
+         if (vkCreateImageView(c->device, &view, nullptr, &t.view) != VK_SUCCESS) return false;
++        if (c->format == PQ10 && i == c->output[0]) {
++            // The verified real pass writes a disposable RGBA8 scratch
++            // image here. A compute dependency precedes the PQ writer.
++            view.format = VK_FORMAT_R8G8B8A8_UNORM;
++            if (vkCreateImageView(c->device, &view, nullptr, &t.scratch) != VK_SUCCESS) return false;
++        }
+     }
+     return true;
+ }
+@@ -279,6 +296,7 @@
+         VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT};
+     /* All bindings are optimal images. Pack their actual RADV
+      * requirements in groups to avoid hundreds of native BOs. */
++    c->output[0] = MaxObjects;
+     unsigned first = 0, roles = 0;
+     uint32_t bits = UINT32_MAX;
+     VkDeviceSize size = 0;
+@@ -304,7 +322,10 @@
+          * view supplies the right channel order to the sampler. */
+         const bool history = r.role == 1 || r.role == 3;
+         const bool bgra = c->format == VK_FORMAT_B8G8R8A8_SRGB || c->format == VK_FORMAT_B8G8R8A8_UNORM;
+-        image.format = history && bgra ? VK_FORMAT_B8G8R8A8_UNORM : formats[r.format];
++        image.format = (history || r.role == 2) && c->format == PQ10 ? PQ10 :
++                       history && bgra ? VK_FORMAT_B8G8R8A8_UNORM : formats[r.format];
++        if (c->format == PQ10 && r.role == 2 && i < g.count)
++            image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+         image.extent = {r.width, r.height, 1};
+         image.mipLevels = image.arrayLayers = 1;
+         image.samples = VK_SAMPLE_COUNT_1_BIT;
+@@ -370,6 +391,43 @@
+     return true;
+ }
+
++// The authenticated graph has a single, write-only RGBA8 storage
++// image at binding 16 of its interpolation pass. Specialize only this
++// typed store for PQ. Sampling and network arithmetic stay in float.
++// The disposable RGBA8 scratch binding of pass zero is unchanged.
++// SPIR-V 1.3: OpCapability StorageImageExtendedFormats, OpTypeImage
++// Rgba8 -> Rgb10A2. No IDs, entry points or data dependencies change.
++bool pq_store(const uint32_t *in, size_t n, uint32_t *out)
++{
++    constexpr uint32_t Capability = 17, ExtendedStorage = 49, TypeImage = 25, Rgba8 = 4, Rgb10A2 = 11;
++    if (n < 7 || in[0] != 0x07230203 || (in[5] & 65535u) != Capability) return false;
++    memcpy(out, in, 5 * sizeof(*in));
++    out[5] = (2u << 16) | Capability;
++    out[6] = ExtendedStorage;
++    memcpy(out + 7, in + 5, (n - 5) * sizeof(*in));
++    unsigned stores = 0;
++    for (size_t i = 5; i < n;) {
++        const unsigned len = in[i] >> 16;
++        if (!len || len > n - i) return false;
++        if ((in[i] & 65535u) == TypeImage) {
++            if (len != 9) return false;
++            if (in[i + 7] == 2) {
++                if (in[i + 8] != Rgba8 || ++stores != 1) return false;
++                out[i + 2 + 8] = Rgb10A2;
++            }
++        }
++        i += len;
++    }
++    return stores == 1;
++}
++
++struct ResolveParams {
++    float phase;
++    uint32_t bgra;
++    float white, peak;
++};
++static_assert(sizeof(ResolveParams) == 16, "resolve push ABI");
++
+ bool pipeline(Context *c, const pc5_ls_graph &g, const pc5_ls_pass &p)
+ {
+     Stage &s = c->stages[p.shader];
+@@ -388,12 +446,34 @@
+     VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+     layout.setLayoutCount = 1;
+     layout.pSetLayouts = &s.set;
++    const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ResolveParams)};
++    if (p.shader == Resolve) {
++        layout.pushConstantRangeCount = 1;
++        layout.pPushConstantRanges = &push;
++    }
+     if (vkCreatePipelineLayout(c->device, &layout, nullptr, &s.layout) != VK_SUCCESS) return false;
+     VkShaderModuleCreateInfo shader{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+-    shader.codeSize = g.shaders[p.shader].bytes;
+-    shader.pCode = g.shaders[p.shader].code;
++    uint32_t *pq = nullptr;
++    if (p.shader == Resolve) {
++        shader.codeSize = c->format == PQ10 ? sizeof(pc5_resolve_pq) : sizeof(pc5_resolve_sdr);
++        shader.pCode = c->format == PQ10 ? pc5_resolve_pq : pc5_resolve_sdr;
++    } else {
++        shader.codeSize = g.shaders[p.shader].bytes;
++        shader.pCode = g.shaders[p.shader].code;
++        if (p.shader == 31 && c->format == PQ10) {
++            pq = (uint32_t *)malloc(shader.codeSize + 8);
++            if (!pq || !pq_store(shader.pCode, shader.codeSize / 4, pq)) {
++                free(pq);
++                return false;
++            }
++            shader.codeSize += 8;
++            shader.pCode = pq;
++        }
++    }
+     VkShaderModule module;
+-    if (vkCreateShaderModule(c->device, &shader, nullptr, &module) != VK_SUCCESS) return false;
++    VkResult made = vkCreateShaderModule(c->device, &shader, nullptr, &module);
++    free(pq);
++    if (made != VK_SUCCESS) return false;
+     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+@@ -501,13 +581,55 @@
+             const unsigned id = physical[b.image];
+             if (b.kind == 2) op.writes[op.count++] = (uint16_t)id;
+             VkDescriptorImageInfo &img = images[i];
+-            img.imageView = c->tex[id].view;
++            img.imageView = (c->format == PQ10 && g.images[b.image].role == 4)
++                                ? c->tex[id].scratch : c->tex[id].view;
++            if (!img.imageView) return false;
+             img.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+             if (b.kind == 1) img.sampler = c->sampler[2 * b.zero + b.nearest];
+             w.pImageInfo = &img;
+         }
+         vkUpdateDescriptorSets(c->device, p.count, writes, 0, nullptr);
+     }
++    return true;
++}
++
++// Bind immutable descriptors once for each history slot and phase.
++// Each invocation reads and updates just its own generated pixel.
++// All neighborhood taps go to the two read-only real frames.
++bool resolve_set(Context *c, const pc5_ls_graph &g, unsigned state, unsigned phase)
++{
++    Batch &b = c->added[state][phase - 1];
++    if (b.count != 1 || b.ops->shader != 31 || b.ops->count != 1) return false;
++    pc5_ls_pass p{};
++    p.shader = Resolve;
++    p.count = 3;
++    p.binds[0] = {0,1,0,0,0};
++    p.binds[1] = {1,1,0,0,0};
++    p.binds[2] = {3,2,0,0,0};
++    if (!pipeline(c, g, p)) return false;
++    VkDescriptorSetAllocateInfo set{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++    set.descriptorPool = c->descriptors;
++    set.descriptorSetCount = 1;
++    set.pSetLayouts = &c->stages[Resolve].set;
++    if (vkAllocateDescriptorSets(c->device, &set, &b.resolve) != VK_SUCCESS) return false;
++    b.phase = phase;
++    const unsigned ids[] = {c->history[state ^ 1], c->history[state], b.ops->writes[0]};
++    VkWriteDescriptorSet writes[3]{};
++    VkDescriptorImageInfo images[3]{};
++    for (unsigned i = 0; i < 3; ++i) {
++        images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++        images[i].imageView = c->tex[ids[i]].view;
++        if (i < 2) images[i].sampler = c->sampler[0];
++        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++        writes[i].dstSet = b.resolve;
++        writes[i].dstBinding = p.binds[i].binding;
++        writes[i].descriptorType = types[p.binds[i].kind];
++        writes[i].descriptorCount = 1;
++        writes[i].pImageInfo = images + i;
++    }
++    vkUpdateDescriptorSets(c->device, 3, writes, 0, nullptr);
++    ++c->barriers;
++    ++c->pipelines;
+     return true;
+ }
+
+@@ -529,6 +651,10 @@
+                 for (unsigned j = 0; j < list.passes[i].count; ++j)
+                     ++sizes[list.passes[i].binds[j].kind].descriptorCount;
+         }
++    const unsigned resolves = 2 * (phases(c->factor) - 1);
++    pool.maxSets += resolves;
++    sizes[1].descriptorCount += 2 * resolves;
++    sizes[2].descriptorCount += resolves;
+     pool.poolSizeCount = 3;
+     pool.pPoolSizes = sizes;
+     if (vkCreateDescriptorPool(c->device, &pool, nullptr, &c->descriptors) != VK_SUCCESS) return false;
+@@ -539,10 +665,13 @@
+         if (!schedule(c, g, s, 0, c->real[s]) ||
+             vkCreateFence(c->device, &fence, nullptr, &c->fence[s]) != VK_SUCCESS) return false;
+         for (unsigned k = 0; k + 1 < phases(c->factor); ++k)
+-            if (!schedule(c, g, s, k + 1, c->added[s][k])) return false;
++            if (!schedule(c, g, s, k + 1, c->added[s][k]) ||
++                !resolve_set(c, g, s, k + 1)) return false;
+         for (unsigned k = 0; k + 1 < c->factor; ++k)
+             if (vkCreateSemaphore(c->device, &semaphore, nullptr, &c->acquired[s][k]) != VK_SUCCESS) return false;
+     }
++    fprintf(stderr, "pc5_lsfg: resolve transfer=%s format=%u in_place=1\n",
++            c->format == PQ10 ? "PQ10" : "SDR", (unsigned)c->format);
+     fprintf(stderr, "pc5_lsfg: graph %ux%u x%u resources=%u heaps=%u kib=%llu sets=%u barriers=%u binds=%u\n",
+             c->extent.width, c->extent.height, c->factor, c->objects, c->heap_count,
+             (unsigned long long)(c->allocated >> 10), pool.maxSets, c->barriers, c->pipelines);
+@@ -571,14 +700,6 @@
+     b.subresourceRange = Color;
+     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          0, 0, nullptr, 0, nullptr, 1, &b);
+-}
+-
+-void blit(VkCommandBuffer cmd, VkImage src, VkImageLayout from, VkImage dst, VkImageLayout to, VkExtent2D extent)
+-{
+-    VkImageBlit r{};
+-    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+-    r.srcOffsets[1] = r.dstOffsets[1] = {(int32_t)extent.width, (int32_t)extent.height, 1};
+-    vkCmdBlitImage(cmd, src, from, dst, to, 1, &r, VK_FILTER_NEAREST);
+ }
+
+ /* Transfer exact bytes between matching channel orders. A blit from
+@@ -642,6 +763,19 @@
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.layout, 0, 1, &op.set, 0, nullptr);
+         vkCmdDispatch(cmd, op.x, op.y, 1);
+         last = op.shader;
++    }
++    if (b.resolve) {
++        // Same queue, same command buffer. No extra submission, host
++        // wait, allocation or descriptor mutation on a frame boundary.
++        publish(c, cmd, b.ops, b.ops + b.count);
++        const Stage &filter = c->stages[Resolve];
++        const ResolveParams push{
++            b.phase == HalfPhase ? 0.5f : (float)b.phase / c->factor,
++            (uint32_t)(c->format == VK_FORMAT_B8G8R8A8_SRGB || c->format == VK_FORMAT_B8G8R8A8_UNORM), 0, 0};
++        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, filter.pipeline);
++        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, filter.layout, 0, 1, &b.resolve, 0, nullptr);
++        vkCmdPushConstants(cmd, filter.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
++        vkCmdDispatch(cmd, (c->extent.width + 7) / 8, (c->extent.height + 7) / 8, 1);
+     }
+     return vkEndCommandBuffer(cmd) == VK_SUCCESS;
+ }
+@@ -690,7 +824,6 @@
+         }
+     } else {
+         VkAccessFlags previous = ShaderRW | VK_ACCESS_TRANSFER_READ_BIT;
+-        if (c->format == VK_FORMAT_B8G8R8A8_SRGB) previous |= VK_ACCESS_TRANSFER_WRITE_BIT;
+         memory_barrier(cmd, Compute | Transfer, Transfer, previous, VK_ACCESS_TRANSFER_WRITE_BIT);
+     }
+     transition(cmd, frame, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
+@@ -718,21 +851,10 @@
+         const VkImage frame = c->images[targets[i]];
+         transition(cmd, frame, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT);
+-        VkImage output = c->tex[c->output[i]].image;
+-        if (c->format == VK_FORMAT_B8G8R8A8_SRGB) {
+-            /* All phases have consumed the old history. Its next use
+-             * is a full overwrite by copy_in. Swap channels there in
+-             * UNORM, then transfer the encoded bytes into sRGB. */
+-            const VkImage scratch = c->tex[c->history[c->state ^ 1]].image;
+-            if (i) memory_barrier(cmd, Transfer, Transfer, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+-            blit(cmd, output, VK_IMAGE_LAYOUT_GENERAL, scratch, VK_IMAGE_LAYOUT_GENERAL, c->extent);
+-            memory_barrier(cmd, Transfer, Transfer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+-            output = scratch;
+-        }
+-        if (c->format == VK_FORMAT_B8G8R8A8_UNORM)
+-            blit(cmd, output, VK_IMAGE_LAYOUT_GENERAL, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, c->extent);
+-        else
+-            copy_codes(cmd, output, VK_IMAGE_LAYOUT_GENERAL, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, c->extent);
++        // Resolve performs the channel swizzle. Keep all 10 PQ bits,
++        // avoid the SDR blit and never overwrite the previous real image.
++        copy_codes(cmd, c->tex[c->output[i]].image, VK_IMAGE_LAYOUT_GENERAL, frame,
++                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, c->extent);
+         transition(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+     }
+@@ -823,11 +945,13 @@
+ VKAPI_ATTR VkResult VKAPI_CALL ls_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
+                                                      const VkAllocationCallbacks *allocator, VkSwapchainKHR *swap)
+ {
+-    /* The current network uses SDR inputs and RGBA8 storage. Leave
+-     * HDR10, scRGB and every unsupported color space with the WSI. */
++    // Only the exact format and colour space exposed by VideoOut
++    // carry PQ. Never infer HDR from a ten-bit SDR surface.
+     const unsigned scale = factor();
+-    if (!scale || info->minImageCount > 5 || !supported_format(info->imageFormat) || info->imageArrayLayers != 1 ||
+-        info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
++    const bool pq = info->imageFormat == PQ10 && info->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
++    const bool sdr = supported_format(info->imageFormat) &&
++                     info->imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++    if (!scale || info->minImageCount > 5 || !(pq || sdr) || info->imageArrayLayers != 1 ||
+         info->minImageCount > MaxImages - (scale - 1) || (info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR))
+         return orig_CreateSwapchainKHR(device, info, allocator, swap);
+     VkPhysicalDevice physical = VK_NULL_HANDLE;
+@@ -945,6 +1069,15 @@
+     fprintf(stderr, "pc5_lsfg: real=%u generated=%u shown=%u elapsed_us=%llu factor=%u\n",
+             c->real_count, c->extra_count, c->real_count + c->extra_count,
+             (unsigned long long)(elapsed / 1000), c->factor);
++#if PC5_TELEMETRY
++    fprintf(stderr, "pc5_lsfg: cpu samples=%u misses=%u reuse_us=%llu submit_us=%llu extra_us=%llu "
++                    "real_us=%llu max_reuse_us=%u max_submit_us=%u\n", c->samples, c->misses,
++            (unsigned long long)(c->reuse_ns / 1000), (unsigned long long)(c->submit_ns / 1000),
++            (unsigned long long)(c->added_ns / 1000), (unsigned long long)(c->real_ns / 1000),
++            c->max_reuse_us, c->max_submit_us);
++    c->reuse_ns = c->submit_ns = c->added_ns = c->real_ns = 0;
++    c->samples = c->misses = c->max_reuse_us = c->max_submit_us = 0;
++#endif
+     c->real_count = c->extra_count = 0;
+     c->window = now;
+ }
+@@ -988,8 +1121,14 @@
+         fprintf(stderr, "pc5_lsfg: graph recording failed, real frames only\n");
+         return orig_QueuePresentKHR(queue, info);
+     }
++#if PC5_TELEMETRY
++    const uint64_t begin = clock_ns();
++#endif
+     VkResult rc = vkWaitForFences(c->device, 1, &c->fence[s], VK_TRUE, UINT64_MAX);
+     if (rc != VK_SUCCESS) return failed(c, info, rc);
++#if PC5_TELEMETRY
++    const uint64_t reused = clock_ns();
++#endif
+     if (!copy_in(c, c->images[image])) return failed(c, info, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+     uint32_t targets[2]{}, n = 0;
+@@ -1040,8 +1179,14 @@
+     submit.pSignalSemaphores = signals;
+     rc = vkResetFences(c->device, 1, &c->fence[s]);
+     if (rc != VK_SUCCESS) return failed(c, info, rc);
++#if PC5_TELEMETRY
++    const uint64_t start_submit = clock_ns();
++#endif
+     rc = vkQueueSubmit(queue, 1, &submit, c->fence[s]);
+     if (rc != VK_SUCCESS) return failed(c, info, rc);
++#if PC5_TELEMETRY
++    const uint64_t queued = clock_ns();
++#endif
+     c->submitted = true;
+     unsigned shown = 0;
+     for (unsigned k = 0; k < n; ++k) {
+@@ -1058,8 +1203,27 @@
+     VkPresentInfoKHR real = *info;
+     real.waitSemaphoreCount = 1;
+     real.pWaitSemaphores = &signals[n];
++#if PC5_TELEMETRY
++    const uint64_t real_begin = clock_ns();
++#endif
+     rc = orig_QueuePresentKHR(queue, &real);
+     bool ok = success(rc) && (!info->pResults || success(info->pResults[0]));
++#if PC5_TELEMETRY
++    const uint64_t done = clock_ns();
++    if (begin && begin <= reused && reused <= start_submit && start_submit <= queued &&
++        queued <= real_begin && real_begin <= done) {
++        ++c->samples;
++        c->misses += c->previous && n + 1 < c->factor;
++        c->reuse_ns += reused - begin;
++        c->submit_ns += queued - start_submit;
++        c->added_ns += real_begin - queued;
++        c->real_ns += done - real_begin;
++        const uint64_t wait_us = (reused - begin) / 1000;
++        const uint64_t submit_us = (queued - start_submit) / 1000;
++        if (wait_us > c->max_reuse_us) c->max_reuse_us = (uint32_t)wait_us;
++        if (submit_us > c->max_submit_us) c->max_submit_us = (uint32_t)submit_us;
++    }
++#endif
+     if (PC5_TELEMETRY) report(c, shown, ok);
+     if (!ok || !success(extra_error)) {
+         c->unusable = true;

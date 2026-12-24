@@ -407,6 +407,7 @@ check_pc5_wine() {
     local check
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_flip_probes.py "$PW"
+    python3 -B tests/test_pc5_pad_latency.py "$PW"
     for check in direct_fd fd_cache demand_zero refault pressure_burst recommit vulkan_import server_io direct_submit pthread_report wait_targets select_client; do
         python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
     done
@@ -469,6 +470,7 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
     python3 -B tests/test_radv_descriptor_offsets.py "$amd_work/radv-src"
     python3 -B tests/test_radv_videoout_public.py "$amd_work/radv-src"
     python3 -B tests/test_radv_videoout_hdr.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_videoout_latch.py "$amd_work/radv-src"
     if [[ -d $B/dxvk-source && -d $B/vkd3d-proton-source ]]; then
         python3 -B tests/test_pc5_hdr_chain.py "$B"
     fi
