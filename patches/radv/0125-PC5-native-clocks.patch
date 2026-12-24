@@ -1,0 +1,396 @@
+Subject: [PATCH] radv/ps5: use native clocks and bound failed samples in queue and placement paths
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -138,6 +138,58 @@
+ int radv_ps5_set_hs_offchip_param(uint32_t granularity, uint32_t buffering);
+ 
+ uint64_t radv_ps5_now_ns(void);
++/* PC5_NATIVE_TIME_BEGIN */
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_MEMORY)
++#include <time.h>
++extern int sceKernelClockGettime(clockid_t, struct timespec *);
++#ifdef __PROSPERO__
++_Static_assert(CLOCK_MONOTONIC == 4 && CLOCK_THREAD_CPUTIME_ID == 14 &&
++               sizeof(struct timespec) == 16, "PS5 clock ABI");
++#endif
++/* The boolean carries failure separately from a valid zero CPU time.
++ * Leave room for the largest local relative deadline in signed ns. */
++static inline __attribute__((always_inline)) bool
++radv_ps5_native_time(clockid_t id, uint64_t *out)
++{
++   struct timespec ts;
++   if (__builtin_expect(sceKernelClockGettime(id, &ts) != 0, 0) ||
++       (uint64_t)ts.tv_nsec >= UINT64_C(1000000000) ||
++       (uint64_t)ts.tv_sec >= INT64_MAX / INT64_C(1000000000) - 1)
++      return false;
++   *out = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
++   return true;
++}
++
++static inline __attribute__((always_inline)) uint64_t
++radv_ps5_native_wall(void)
++{
++   uint64_t now;
++   return radv_ps5_native_time(CLOCK_MONOTONIC, &now) ? now : 0;
++}
++#endif
++
++/* Zero denotes an unavailable native wall sample. Expire optional
++ * placement work rather than extending its budget on clock failure.
++ * The host allocation models can deliberately start at epoch zero. */
++static inline uint64_t
++radv_ps5_budget_elapsed(uint64_t start)
++{
++   const uint64_t now = radv_ps5_now_ns();
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_MEMORY)
++   if (!start || now < start)
++      return UINT64_MAX;
++#endif
++   return now - start;
++}
++
++static inline uint64_t
++radv_ps5_sample_us(uint64_t start)
++{
++   const uint64_t elapsed = radv_ps5_budget_elapsed(start);
++   return elapsed == UINT64_MAX ? 0 : elapsed / 1000;
++}
++/* PC5_NATIVE_TIME_END */
++
+ void radv_ps5_sleep_us(unsigned microseconds);
+ 
+ #endif /* RADV_PS5_PLATFORM_H */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -156,24 +156,14 @@
+ uint64_t
+ radv_ps5_now_ns(void)
+ {
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_MEMORY)
++   return radv_ps5_native_wall();
++#else
+    struct timespec now;
+-#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_MEMORY)
+-   extern int sceKernelClockGettime(clockid_t, struct timespec *);
+-#ifdef __PROSPERO__
+-   _Static_assert(CLOCK_MONOTONIC == 4 && sizeof(struct timespec) == 16, "PS5 clock ABI");
+-#endif
+-   /* Allocation and placement deadlines share this monotonic epoch.
+-    * A failed sample must never expose uninitialised fields. */
+-   if (__builtin_expect(sceKernelClockGettime(CLOCK_MONOTONIC, &now) != 0, 0))
+-#endif
+-   {
+-      if (clock_gettime(CLOCK_MONOTONIC, &now))
+-         return 0;
+-   }
+-   if ((uint64_t)now.tv_nsec >= UINT64_C(1000000000) ||
+-       (uint64_t)now.tv_sec > (UINT64_MAX - 999999999) / 1000000000)
++   if (clock_gettime(CLOCK_MONOTONIC, &now))
+       return 0;
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
++#endif
+ }
+ 
+ void
+@@ -558,7 +548,7 @@
+    unsigned depth = 0;
+    const uint64_t page = RADV_PS5_PAGE_BYTES;
+    for (unsigned i = 0; i < limit; ++i) {
+-      if (!(i & 15) && radv_ps5_now_ns() - start_ns >= budget_ns)
++      if (!(i & 15) && radv_ps5_budget_elapsed(start_ns) >= budget_ns)
+          return false;
+       int64_t pos = -1;
+       size_t length = 0;
+@@ -852,16 +842,16 @@
+              done - blocks[count - 129].end <= 128 * step) {
+             dense = true;
+             if (!large) {
+-               const uint64_t elapsed = radv_ps5_now_ns() - recovery_ns;
++               const uint64_t elapsed = radv_ps5_budget_elapsed(recovery_ns);
+                large = elapsed && elapsed < RADV_PS5_SPLIT_NS;
+             }
+          }
+          if (large)
+             expired = (!(count & 15) || retry_query || retry_cap) &&
+-                      !radv_ps5_split_continue(&progress, radv_ps5_now_ns() - recovery_ns, bytes, done, count);
++                      !radv_ps5_split_continue(&progress, radv_ps5_budget_elapsed(recovery_ns), bytes, done, count);
+          else
+ #endif
+-            expired = count >= 192 && !(count & 63) && radv_ps5_now_ns() - start_ns >= RADV_PS5_SPLIT_NS;
++            expired = count >= 192 && !(count & 63) && radv_ps5_budget_elapsed(start_ns) >= RADV_PS5_SPLIT_NS;
+          if (expired) {
+             stage = SPLIT_TIMEOUT;
+             timed_out = true;
+@@ -886,7 +876,7 @@
+             if (flex_uncertain)
+                break;
+          }
+-         if (!large && (retry_query || retry_cap) && radv_ps5_now_ns() - recovery_ns >= RADV_PS5_SPLIT_NS) {
++         if (!large && (retry_query || retry_cap) && radv_ps5_budget_elapsed(recovery_ns) >= RADV_PS5_SPLIT_NS) {
+             stage = SPLIT_TIMEOUT;
+             timed_out = true;
+             break;
+@@ -1130,7 +1120,7 @@
+    if ((plan == 1 || plan == 2 || cursor.native || (split_start && first_align)) && (!tail || flexible)) {
+       /* A completed direct prefix by itself needs no new search.
+        * Charge the required headroom check to the same budget. */
+-      if (large && !radv_ps5_split_continue(&progress, radv_ps5_now_ns() - recovery_ns, bytes, done, count)) {
++      if (large && !radv_ps5_split_continue(&progress, radv_ps5_budget_elapsed(recovery_ns), bytes, done, count)) {
+          stage = SPLIT_TIMEOUT;
+          timed_out = true;
+       } else {
+@@ -1167,7 +1157,7 @@
+    }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+    const unsigned failed = done != bytes || blocks == prefix_blocks || headroom_failed || (large && timed_out);
+-   elapsed_us = (radv_ps5_now_ns() - recovery_ns) / 1000;
++   elapsed_us = radv_ps5_sample_us(recovery_ns);
+    if (large || plan || split_start || cursor.native || cursor.skipped) {
+       static unsigned reports[2];
+       if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) < 32 &&
+@@ -1359,7 +1349,7 @@
+       const bool can_split = done || alignment <= RADV_PS5_LARGE_BYTES;
+       align_phys = cursor.native ? page : can_split ? step : alignment;
+       if (count && !(count & 31)) {
+-         const uint64_t elapsed = radv_ps5_now_ns() - start_ns;
++         const uint64_t elapsed = radv_ps5_budget_elapsed(start_ns);
+          if (elapsed >= budget_ns) {
+             /* Grant another slice only on measured, sustained progress
+              * through tiny native extents. Both the whole placement and
+@@ -1531,7 +1521,7 @@
+                          " first=%zu last=%zu rc=%#x unmap=%#x us=%" PRIu64 " page_level=%u skipped=%u"
+                          " groups=%u mapped=%u held=%u reprobes=%u budget_us=%" PRIu64 "\n",
+                  stage, bytes, done, count, alignment, align_phys, pool, extent, last,
+-                 (unsigned)rc, (unsigned)unmap, (radv_ps5_now_ns() - start_ns) / 1000,
++                 (unsigned)rc, (unsigned)unmap, radv_ps5_sample_us(start_ns),
+                  (unsigned)cursor.native, cursor.skipped, groups, mapped, held, reprobes, budget_ns / 1000);
+       return !failed;
+    }
+@@ -2290,7 +2280,7 @@
+             if ((uint64_t)(range.high - end) >= page)
+                ranges[tail++] = (struct span){end, range.high};
+          }
+-         if (head == tail || calls == queries || radv_ps5_now_ns() - now >= UINT64_C(250000))
++         if (head == tail || calls == queries || radv_ps5_budget_elapsed(now) >= UINT64_C(250000))
+             break;
+          range = ranges[head++];
+          ++calls;
+@@ -2307,7 +2297,7 @@
+       if (bytes < (UINT64_C(64) << 20) && reports < 12) {
+          ++reports;
+          fprintf(stderr, "radv/ps5: budget extent=%zu measured=%" PRIu64 " calls=%u us=%" PRIu64 "\n",
+-                 bytes, total, calls, (radv_ps5_now_ns() - now) / 1000);
++                 bytes, total, calls, radv_ps5_sample_us(now));
+       }
+    }
+    __atomic_clear(&busy, __ATOMIC_RELEASE);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_clock.h b/src/amd/vulkan/winsys/ps5/radv_ps5_clock.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_clock.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_clock.h
+@@ -4,24 +4,30 @@
+ 
+ #include <stdint.h>
+ #include <time.h>
+-#ifndef PC5_TEST_NATIVE_CLOCK
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_MEMORY)
++#include "radv_ps5_platform.h"
++#elif !defined(PC5_TEST_NATIVE_CLOCK)
+ #include "util/os_time.h"
+ #endif
+ 
+ /* Match Mesa's TIME_MONOTONIC domain and signed nanoseconds exactly.
+  * Queue deadlines also come from os_time_get_absolute_timeout. No host
+  * cycle count, process epoch, wall-clock conversion or cached sample.
+- * On an unexpected kernel error retry through the original Mesa path
+- * without consuming any fields of a failed timespec. */
++ * A failed native sample returns zero. Waiters distinguish this from
++ * both timeout and completion. The host fixture retains its own clock. */
+ static inline __attribute__((always_inline)) int64_t
+ radv_ps5_monotonic_ns(void)
+ {
+-#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_CLOCK)
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_MEMORY)
++   return (int64_t)radv_ps5_native_wall();
++#else
++#ifdef PC5_TEST_NATIVE_CLOCK
+    struct timespec ts;
+    if (__builtin_expect(clock_gettime(CLOCK_MONOTONIC, &ts) == 0, 1))
+       return ts.tv_nsec + ts.tv_sec * INT64_C(1000000000);
+ #endif
+    return os_time_get_nano();
++#endif
+ }
+ 
+ #endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+@@ -19,10 +19,14 @@
+ static inline uint64_t
+ radv_ps5_agc_clock(void)
+ {
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_MEMORY)
++   return radv_ps5_native_wall();
++#else
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+       return 0;
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
++#endif
+ }
+ 
+ /* A constant NULL sample removes all clock reads on ordinary submissions. */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -250,10 +250,15 @@
+ static uint64_t
+ radv_ps5_thread_clock(void)
+ {
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_MEMORY)
++   uint64_t cpu;
++   return radv_ps5_native_time(CLOCK_THREAD_CPUTIME_ID, &cpu) ? cpu : UINT64_MAX;
++#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
+       return UINT64_MAX;
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++#endif
+ }
+ 
+ /* Only the compiler backend touches these counters. Hash the native
+@@ -1395,11 +1400,12 @@
+    words[7] = 0;
+    uint64_t clock = 0;
+    if (radv_ps5_submit(words, 8, NULL, 0) == 0) {
+-      const int64_t deadline = radv_ps5_monotonic_ns() + INT64_C(1000000000);
++      const uint64_t started = radv_ps5_monotonic_ns();
+       do {
+          radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+          clock = *value;
+-      } while (clock == UINT64_MAX && radv_ps5_monotonic_ns() < deadline);
++      } while (clock == UINT64_MAX && started &&
++               (uint64_t)radv_ps5_monotonic_ns() - started < UINT64_C(1000000000));
+       if (clock == UINT64_MAX)
+          clock = 0;
+    }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -285,6 +285,8 @@
+ bool radv_ps5_queue_stalled(struct radv_ps5_queue *queue, struct radv_ps5_progress *progress,
+                             uint64_t seq, uint64_t completed, uint64_t now);
+ /* False on timeout or loss of the hardware queue. */
++bool radv_ps5_queue_wait_checked(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns,
++                                 bool *clock_failed);
+ bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);
+ 
+ /* The sync object type: binary, signalled by a submission's sequence number or
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -222,9 +222,13 @@
+             uint64_t cpu = UINT64_MAX;
+             uintptr_t thread = 0;
+             if (phase < 200000000ull || phase >= 950000000ull) {
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_MEMORY)
++               (void)radv_ps5_native_time(CLOCK_THREAD_CPUTIME_ID, &cpu);
++#else
+                struct timespec ts;
+                if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
+                   cpu = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++#endif
+                thread = (uintptr_t)pthread_self();
+             }
+             queue->trace[slot].poll_thread = thread;
+@@ -315,10 +319,13 @@
+ }
+ 
+ bool
+-radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
++radv_ps5_queue_wait_checked(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns,
++                            bool *clock_failed)
+ {
+    unsigned delay_us = RADV_PS5_FIRST_SLEEP_US;
+    struct radv_ps5_progress progress = {0};
++   if (clock_failed)
++      *clock_failed = false;
+    for (;;) {
+       if (p_atomic_read(&queue->lost))
+          return false;
+@@ -330,6 +337,13 @@
+       if (completed >= seq)
+          return true;
+       const uint64_t now = radv_ps5_monotonic_ns();
++      /* Never manufacture progress, expiration or a lost device when
++       * the monotonic source fails. UINT64_MAX stays an infinite wait. */
++      if (!now || now < progress.since) {
++         if (clock_failed)
++            *clock_failed = true;
++         return false;
++      }
+       if (now >= abs_timeout_ns)
+          return false;
+       if (completed != progress.completed)
+@@ -345,6 +359,12 @@
+                                       RADV_PS5_FRAME_SLEEP_US : RADV_PS5_MAX_SLEEP_US);
+       }
+    }
++}
++
++bool
++radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
++{
++   return radv_ps5_queue_wait_checked(queue, seq, abs_timeout_ns, NULL);
+ }
+ 
+ /* ----------------------------------------------------------- the GPU itself */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -162,15 +162,19 @@
+          return VK_SUCCESS;
+       }
+       const uint64_t now = radv_ps5_monotonic_ns();
+-      if (now >= abs_timeout_ns) {
+-         mtx_unlock(&queue->sync_lock);
+-         return VK_TIMEOUT;
++      if (!now || now < progress.since || now >= abs_timeout_ns) {
++         mtx_unlock(&queue->sync_lock);
++         return !now || now < progress.since ? VK_ERROR_UNKNOWN : VK_TIMEOUT;
+       }
+       if (all_pending && need) {
+          /* The first (any) or last (all) pending sequence is enough. */
+          mtx_unlock(&queue->sync_lock);
+-         if (!radv_ps5_queue_wait_seq(queue, need, abs_timeout_ns))
++         bool clock_failed;
++         if (!radv_ps5_queue_wait_checked(queue, need, abs_timeout_ns, &clock_failed)) {
++            if (clock_failed)
++               return VK_ERROR_UNKNOWN;
+             return p_atomic_read(&queue->lost) ? radv_ps5_wait_lost(device) : VK_TIMEOUT;
++         }
+          mtx_lock(&queue->sync_lock);
+          continue;
+       }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -643,7 +643,12 @@
+          return true;
+    }
+    *stage = 2;
+-   const uint64_t deadline = radv_ps5_monotonic_ns() + RADV_PS5_RECLAIM_NS;
++   const uint64_t start = radv_ps5_monotonic_ns();
++#ifdef __PROSPERO__
++   if (!start)
++      return false;
++#endif
++   const uint64_t deadline = start + RADV_PS5_RECLAIM_NS;
+    uint64_t first = 0, target = 0, left = size;
+    unsigned scanned = 0;
+    simple_mtx_lock(&queue->reclaim_lock);
