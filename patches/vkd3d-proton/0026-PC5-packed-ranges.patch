@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 13:55:00 +0700
+Subject: [PATCH] vkd3d: stream packed descriptor ranges directly to mapped heaps
+
+Select the packed copy implementation once at device setup. Stream
+independently encoded source ranges to each destination, preserving
+the cached store policy for CPU heaps. Keep planar and split heaps
+on the original path and leave the command submission barrier intact.
+---
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -6443,7 +6443,8 @@
+     }
+ }
+ 
+-static void STDMETHODCALLTYPE d3d12_device_CopyDescriptors(d3d12_device_iface *iface,
++/* Keep the generic fallback out of the packed copy loop. */
++static __attribute__((noinline)) void STDMETHODCALLTYPE d3d12_device_CopyDescriptors(d3d12_device_iface *iface,
+         UINT dst_descriptor_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_descriptor_range_offsets,
+         const UINT *dst_descriptor_range_sizes,
+         UINT src_descriptor_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_descriptor_range_offsets,
+@@ -6464,6 +6465,114 @@
+             src_descriptor_range_count, src_descriptor_range_offsets,
+             src_descriptor_range_sizes,
+             descriptor_heap_type);
++}
++
++/* The packed 64/16 vtable already guarantees one complete descriptor per
++ * slot, including UAV metadata. Source ranges may come from unrelated
++ * heaps. Never merge or speculate across their allocation boundaries. */
++static void STDMETHODCALLTYPE d3d12_device_CopyDescriptors_embedded_64_16_packed(d3d12_device_iface *iface,
++        UINT dst_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_ranges, const UINT *dst_sizes,
++        UINT src_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_ranges, const UINT *src_sizes,
++        D3D12_DESCRIPTOR_HEAP_TYPE type)
++{
++    const bool sampler = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
++    const uintptr_t tag = sampler ? 0 : VKD3D_RESOURCE_EMBEDDED_CACHED_MASK;
++    UINT di, si = 0, src_left = 0;
++    uintptr_t src = 0;
++
++    if (!sampler && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++    {
++        d3d12_device_CopyDescriptors(iface, dst_count, dst_ranges, dst_sizes,
++                src_count, src_ranges, src_sizes, type);
++        return;
++    }
++
++    for (di = 0; di < dst_count && (src_left || si < src_count); ++di)
++    {
++        UINT left = dst_sizes ? dst_sizes[di] : 1;
++        const bool cached = sampler || (dst_ranges[di].ptr & tag);
++        uintptr_t dst = dst_ranges[di].ptr & ~tag;
++
++        /* An omitted sizes array is a gather. Keep the address decoder
++         * and store policy outside each inner loop. */
++        if (!src_sizes)
++        {
++            UINT end = si + min(left, src_count - si);
++
++            if (sampler)
++            {
++                for (; si < end; ++si, dst += 16)
++                    vkd3d_memcpy_aligned_16_cached((void *)dst, (const void *)src_ranges[si].ptr);
++            }
++            else if (cached)
++            {
++                for (; si < end; ++si, dst += 64)
++                {
++                    src = src_ranges[si].ptr & ~tag;
++                    vkd3d_memcpy_aligned_64_cached((void *)dst, (const void *)src);
++                }
++            }
++            else
++            {
++                for (; si < end; ++si, dst += 64)
++                {
++                    src = src_ranges[si].ptr & ~tag;
++                    vkd3d_memcpy_aligned_64_non_temporal((void *)dst, (const void *)src);
++                }
++            }
++            continue;
++        }
++
++        /* Keep the unconsumed suffix when the destination changes.
++         * A zero-length range consumes no descriptors on the other side. */
++        while (left)
++        {
++            UINT count;
++
++            while (!src_left)
++            {
++                if (si == src_count)
++                    return;
++                src_left = src_sizes[si];
++                src = src_ranges[si].ptr & ~tag;
++                ++si;
++            }
++
++            count = min(left, src_left);
++            left -= count;
++            src_left -= count;
++
++            /* Both operands have nonzero remaining counts. Move a full slot
++             * per iteration, even for explicit arrays of singleton sizes. */
++            if (sampler)
++            {
++                do
++                {
++                    vkd3d_memcpy_aligned_16_cached((void *)dst, (const void *)src);
++                    src += 16;
++                    dst += 16;
++                } while (--count);
++            }
++            else if (cached)
++            {
++                do
++                {
++                    vkd3d_memcpy_aligned_64_cached((void *)dst, (const void *)src);
++                    src += 64;
++                    dst += 64;
++                } while (--count);
++            }
++            else
++            {
++                do
++                {
++                    vkd3d_memcpy_aligned_64_non_temporal((void *)dst, (const void *)src);
++                    src += 64;
++                    dst += 64;
++                } while (--count);
++            }
++        }
++    }
+ }
+ 
+ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_descriptor_buffer_16_16_4(d3d12_device_iface *iface,
+@@ -8934,7 +9043,7 @@
+ }
+ 
+ /* Gotta love C sometimes ... :') */
+-#define VKD3D_DECLARE_D3D12_DEVICE_VARIANT(name, create_desc, copy_desc_variant) \
++#define VKD3D_DECLARE_D3D12_DEVICE_VARIANT(name, create_desc, copy_desc_variant, copy_ranges) \
+ CONST_VTBL struct ID3D12Device12Vtbl d3d12_device_vtbl_##name = \
+ { \
+     /* IUnknown methods */ \
+@@ -8963,7 +9072,7 @@
+     d3d12_device_CreateRenderTargetView, \
+     d3d12_device_CreateDepthStencilView, \
+     d3d12_device_CreateSampler_##create_desc, \
+-    d3d12_device_CopyDescriptors, \
++    copy_ranges, \
+     d3d12_device_CopyDescriptorsSimple_##copy_desc_variant, \
+     d3d12_device_GetResourceAllocationInfo, \
+     d3d12_device_GetCustomHeapProperties, \
+@@ -9035,12 +9144,18 @@
+     d3d12_device_GetResourceAllocationInfo3, \
+ }
+ 
+-VKD3D_DECLARE_D3D12_DEVICE_VARIANT(default, default, default);
+-VKD3D_DECLARE_D3D12_DEVICE_VARIANT(embedded_64_16_packed, embedded, embedded_64_16_packed);
+-VKD3D_DECLARE_D3D12_DEVICE_VARIANT(embedded_32_16_planar, embedded, embedded_32_16_planar);
+-VKD3D_DECLARE_D3D12_DEVICE_VARIANT(embedded_generic, embedded, embedded_generic);
+-VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_16_16_4, default, descriptor_buffer_16_16_4);
+-VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_64_64_32, default, descriptor_buffer_64_64_32);
++VKD3D_DECLARE_D3D12_DEVICE_VARIANT(default, default, default,
++        d3d12_device_CopyDescriptors);
++VKD3D_DECLARE_D3D12_DEVICE_VARIANT(embedded_64_16_packed, embedded, embedded_64_16_packed,
++        d3d12_device_CopyDescriptors_embedded_64_16_packed);
++VKD3D_DECLARE_D3D12_DEVICE_VARIANT(embedded_32_16_planar, embedded, embedded_32_16_planar,
++        d3d12_device_CopyDescriptors);
++VKD3D_DECLARE_D3D12_DEVICE_VARIANT(embedded_generic, embedded, embedded_generic,
++        d3d12_device_CopyDescriptors);
++VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_16_16_4, default, descriptor_buffer_16_16_4,
++        d3d12_device_CopyDescriptors);
++VKD3D_DECLARE_D3D12_DEVICE_VARIANT(descriptor_buffer_64_64_32, default, descriptor_buffer_64_64_32,
++        d3d12_device_CopyDescriptors);
+ 
+ static struct d3d12_device *impl_from_ID3D12DeviceConfiguration1(ID3D12DeviceConfiguration1 *iface)
+ {
+@@ -10481,9 +10596,6 @@
+     /* Add special optimized paths that are tailored for known configurations.
+      * If we don't find any, fall back to the generic path
+      * (which is still very fast, but every nanosecond counts in these functions). */
+-
+-    /* Don't bother modifying CopyDescriptors path, its main overhead is chasing other pointers anyway,
+-     * and that code path handles embedded mutable descriptors. */
+ 
+     if (d3d12_device_use_embedded_mutable_descriptors(device))
+     {
