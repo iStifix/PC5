@@ -1,13 +1,37 @@
 --- a/platform/src/heap.c
 +++ b/platform/src/heap.c
-@@ -53,2 +53,3 @@
+@@ -51,6 +51,7 @@
+    size_t offset;
+    size_t bytes;
     int64_t direct_start;
 +   bool quarantined;
  };
-@@ -59,6 +60,45 @@
+
+ /* Sorted by offset. */
+@@ -58,6 +59,64 @@
+ static unsigned segment_count;
  static size_t mapped_bytes, peak_bytes;
  static unsigned long long libc_fallbacks;
- 
++
++/* The pressure sampler must not wait for or race a VM operation.
++ * Exactly one publisher holds segment_lock. Store (used, peak, count)
++ * atomically after both success and partial quarantine, using the same
++ * direct-memory granularity as the mapper. No per-allocation RMW. */
++#define PC5_COUNT_BITS 12
++#define PC5_UNITS_BITS 26
++#define PC5_UNITS_MASK ((1ull << PC5_UNITS_BITS) - 1)
++_Static_assert(HEAP_MAX_SEGMENTS < (1u << PC5_COUNT_BITS), "segment field");
++_Static_assert(PS5_HEAP_RANGE / HEAP_UNIT <= PC5_UNITS_MASK, "heap field");
++_Static_assert(__atomic_always_lock_free(8, 0), "heap snapshot must be lock-free");
++static uint64_t pc5_segment_snapshot;
++static inline void pc5_publish_segments(void)
++{
++   const uint64_t value = segment_count |
++      ((uint64_t)(mapped_bytes / HEAP_UNIT) << PC5_COUNT_BITS) |
++      ((uint64_t)(peak_bytes / HEAP_UNIT) << (PC5_COUNT_BITS + PC5_UNITS_BITS));
++   __atomic_store_n(&pc5_segment_snapshot, value, __ATOMIC_RELAXED);
++}
++
 +/* PC5: one cold, nonblocking pass over already initialized peers.
 + * No allocation may return with ownership split across two mspaces. */
 +void *pc5_mspace_try_resident(mspace space, size_t bytes);
@@ -46,14 +70,13 @@
 +                   " batch_calls=%llu batch_ok=%llu batch_parts=%llu batch_refused=%llu batch_quarantine=%llu early=%llu\n",
 +           peer, exact, split, parts, aborted, lost, calls, ok, batch_parts, refused, held, early);
 +}
-+
+
  static uintptr_t range_base;
  static size_t range_bytes;
- 
-@@ -88,6 +121,189 @@
+@@ -88,6 +147,189 @@
     return false;
  }
- 
+
 +/* The SDK range is already reserved and segment_lock is held. Obtain
 + * the physical owners before mapping anything. A failed plan publishes
 + * no segment. A failed unwind quarantines the VA instead of making it
@@ -240,9 +263,9 @@
  static void *
  heap_map_locked(size_t bytes)
  {
-@@ -106,9 +322,13 @@
+@@ -106,9 +348,13 @@
        return (void *)-1;
- 
+
     int64_t start = -1;
 -   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, HEAP_UNIT,
 -                                     PS5_KERNEL_DIRECT_TYPE_CPU, &start) != 0)
@@ -256,7 +279,15 @@
     void *const at = (void *)(range_base + offset);
     void *mapped = at;
     if (sceKernelMapDirectMemory(&mapped, bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start,
-@@ -154,21 +374,35 @@
+@@ -133,6 +379,7 @@
+ {
+    pthread_mutex_lock(&segment_lock);
+    void *const at = heap_map_locked(bytes);
++   pc5_publish_segments();
+    pthread_mutex_unlock(&segment_lock);
+    return at;
+ }
+@@ -154,21 +401,35 @@
     size_t covered = 0;
     while (last < segment_count && covered < bytes &&
            segments[last].offset == offset + covered) {
@@ -266,13 +297,16 @@
     }
     if (covered != bytes)
        return -1;
- 
+
 -   for (unsigned i = first; i < last; i++) {
 -      void *at = (void *)(range_base + segments[i].offset);
 -      sceKernelMunmap(at, segments[i].bytes);
 -      sceKernelReserveVirtualRange(&at, segments[i].bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE);
 -      sceKernelReleaseDirectMemory(segments[i].direct_start, segments[i].bytes);
 -      mapped_bytes -= segments[i].bytes;
+-   }
+-   memmove(&segments[first], &segments[last], (segment_count - last) * sizeof(segments[0]));
+-   segment_count -= last - first;
 +   /* From this point dlmalloc must retire the entire range. A failed
 +    * teardown may have released a prefix, so returning an error could
 +    * send the allocator back into unmapped memory. Quarantine the failed
@@ -291,19 +325,40 @@
 +         continue;
 +      }
 +      mapped_bytes -= s.bytes;
-    }
--   memmove(&segments[first], &segments[last], (segment_count - last) * sizeof(segments[0]));
--   segment_count -= last - first;
++   }
 +   if (last < segment_count)
 +      memmove(segments + kept, segments + last, (segment_count - last) * sizeof(*segments));
 +   segment_count -= last - kept;
     return 0;
  }
- 
-@@ -276,20 +510,94 @@
+
+@@ -177,6 +438,7 @@
+ {
+    pthread_mutex_lock(&segment_lock);
+    const int result = heap_unmap_locked(address, bytes);
++   pc5_publish_segments();
+    pthread_mutex_unlock(&segment_lock);
+    return result;
+ }
+@@ -260,10 +522,10 @@
+    const bool ready = __atomic_load_n(&range_state, __ATOMIC_ACQUIRE) == 2;
+    stats->range_base = ready ? range_base : 0;
+    stats->range_bytes = ready ? range_bytes : 0;
+-   /* Read without the segment lock: a report, not a decision. */
+-   stats->mapped_bytes = mapped_bytes;
+-   stats->peak_bytes = peak_bytes;
+-   stats->segments = segment_count;
++   const uint64_t state = __atomic_load_n(&pc5_segment_snapshot, __ATOMIC_RELAXED);
++   stats->mapped_bytes = ((state >> PC5_COUNT_BITS) & PC5_UNITS_MASK) * HEAP_UNIT;
++   stats->peak_bytes = (state >> (PC5_COUNT_BITS + PC5_UNITS_BITS)) * HEAP_UNIT;
++   stats->segments = state & ((1u << PC5_COUNT_BITS) - 1);
+    stats->arenas = 0;
+    for (unsigned i = 0; i < HEAP_ARENAS; i++)
+       stats->arenas += __atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2;
+@@ -276,20 +538,94 @@
     __atomic_fetch_add(&libc_fallbacks, 1, __ATOMIC_RELAXED);
  }
- 
+
 +/* Only outer calls can change arenas. Nested memalign and realloc depend
 + * on dlmalloc's internal_malloc returning an object in the same mspace. */
 +static void * __attribute__((cold, noinline))
@@ -363,7 +418,7 @@
 +}
 +
  /* ------------------------------------------------------------ the heap */
- 
+
  void *
  ps5_heap_malloc(size_t bytes)
  {
@@ -375,7 +430,7 @@
 +   block = space ? mspace_malloc(space, bytes) : NULL;
 +   return block ? block : pc5_pressure_malloc(space, bytes, true);
  }
- 
+
  void *
  ps5_heap_calloc(size_t count, size_t bytes)
  {
@@ -395,5 +450,5 @@
 +      memset(block, 0, total);
 +   return block;
  }
- 
+
  void *

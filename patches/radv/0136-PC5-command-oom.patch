@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 05:40:00 +0700
+Subject: [PATCH] radv: unwind command owners safely on recording allocation failure
+
+PC5-Cache-Compatible: yes
+
+Acquire the fallible command stream before constructing the child
+objects. On error remove the initialized Vulkan base from the pool.
+Initialize RRA tracking in place, release references only after successful
+insertion, and keep the original host or device error on each path.
+---
+diff --git a/src/amd/vulkan/radv_cs.c b/src/amd/vulkan/radv_cs.c
+--- a/src/amd/vulkan/radv_cs.c
++++ b/src/amd/vulkan/radv_cs.c
+@@ -475,6 +475,7 @@
+    struct radeon_winsys *ws = device->ws;
+    struct radv_cmd_stream *cs;
+
++   *cs_out = NULL;
+    cs = malloc(sizeof(*cs));
+    if (!cs)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -646,7 +646,8 @@
+
+    uint32_t sqtt_cb_id;
+
+-   struct set *accel_struct_buffers;
++   /* Small RRA sets use their own initial storage, as do the shader caches. */
++   struct set accel_struct_buffers;
+    struct util_dynarray ray_history;
+
+    struct list_head msrtss_transients;
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1219,8 +1219,8 @@
+
+       radv_destroy_msrtss_transients(cmd_buffer);
+
+-      radv_rra_accel_struct_buffers_unref(device, cmd_buffer->accel_struct_buffers);
+-      _mesa_set_destroy(cmd_buffer->accel_struct_buffers, NULL);
++      radv_rra_accel_struct_buffers_unref(device, &cmd_buffer->accel_struct_buffers);
++      _mesa_set_fini(&cmd_buffer->accel_struct_buffers, NULL);
+
+       list_for_each_entry_safe (struct radv_cmd_buffer_upload, up, &cmd_buffer->upload.list, list) {
+          radv_rmv_log_command_buffer_bo_destroy(device, up->upload_bo);
+@@ -1278,13 +1278,14 @@
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    struct radv_cmd_buffer *cmd_buffer;
+
++   *cmd_buffer_out = NULL;
+    cmd_buffer = vk_zalloc(&pool->alloc, sizeof(*cmd_buffer), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (cmd_buffer == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+    VkResult result = vk_command_buffer_init(pool, &cmd_buffer->vk, &radv_cmd_buffer_ops, level);
+    if (result != VK_SUCCESS) {
+-      vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
++      vk_free(&pool->alloc, cmd_buffer);
+       return result;
+    }
+
+@@ -1292,22 +1293,24 @@
+
+    if (cmd_buffer->qf != RADV_QUEUE_SPARSE) {
+       const enum amd_ip_type ip = radv_queue_family_to_ring(pdev, cmd_buffer->qf);
+-      list_inithead(&cmd_buffer->upload.list);
+-
+-      radv_cmd_buffer_init_shader_part_cache(device, cmd_buffer);
++      /* The base has already joined the pool. A failed stream owns
++       * nothing and no list, set or descriptor below is live yet. */
+       result =
+          radv_create_cmd_stream(device, ip, cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY, &cmd_buffer->cs);
+       if (result != VK_SUCCESS) {
+-         radv_destroy_cmd_buffer(&cmd_buffer->vk);
+-         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+-      }
++         vk_command_buffer_finish(&cmd_buffer->vk);
++         vk_free(&pool->alloc, cmd_buffer);
++         return vk_error(device, result);
++      }
++
++      list_inithead(&cmd_buffer->upload.list);
++      list_inithead(&cmd_buffer->msrtss_transients);
++      cmd_buffer->ray_history = UTIL_DYNARRAY_INIT;
++      _mesa_pointer_set_init(&cmd_buffer->accel_struct_buffers, NULL);
++      radv_cmd_buffer_init_shader_part_cache(device, cmd_buffer);
+
+       for (unsigned i = 0; i < MAX_BIND_POINTS; i++)
+          vk_object_base_init(&device->vk, &cmd_buffer->descriptors[i].push_set.set.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+-
+-      cmd_buffer->accel_struct_buffers = _mesa_pointer_set_create(NULL);
+-      cmd_buffer->ray_history = UTIL_DYNARRAY_INIT;
+-      list_inithead(&cmd_buffer->msrtss_transients);
+    }
+
+    if (device->utrace.context) {
+@@ -1453,7 +1456,7 @@
+
+    radv_destroy_msrtss_transients(cmd_buffer);
+
+-   radv_rra_accel_struct_buffers_unref(device, cmd_buffer->accel_struct_buffers);
++   radv_rra_accel_struct_buffers_unref(device, &cmd_buffer->accel_struct_buffers);
+
+    cmd_buffer->push_constant_stages = 0;
+    cmd_buffer->gang.flush_bits = 0;
+diff --git a/src/amd/vulkan/layers/radv_rra_layer.c b/src/amd/vulkan/layers/radv_rra_layer.c
+--- a/src/amd/vulkan/layers/radv_rra_layer.c
++++ b/src/amd/vulkan/layers/radv_rra_layer.c
+@@ -87,7 +87,7 @@
+ }
+
+ static VkResult
+-rra_init_accel_struct_data_buffer(VkDevice vk_device, struct radv_rra_accel_struct_buffer *buffer, uint32_t size)
++rra_init_accel_struct_data_buffer(VkDevice vk_device, struct radv_rra_accel_struct_buffer *buffer, uint64_t size)
+ {
+    VK_FROM_HANDLE(radv_device, device, vk_device);
+
+@@ -199,16 +199,23 @@
+    }
+
+    if (data->size < size) {
+-      data->size = size;
+-
+       if (device->rra_trace.copy_after_build) {
++         struct radv_rra_accel_struct_buffer *next = calloc(1, sizeof(*next));
++         if (!next) {
++            vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++            return;
++         }
++         VkResult result = rra_init_accel_struct_data_buffer(_device, next, size);
++         if (result != VK_SUCCESS) {
++            free(next);
++            vk_command_buffer_set_error(&cmd_buffer->vk, result);
++            return;
++         }
+          if (data->buffer)
+             radv_rra_accel_struct_buffer_unref(device, data->buffer);
+-
+-         data->buffer = calloc(1, sizeof(struct radv_rra_accel_struct_buffer));
+-         if (rra_init_accel_struct_data_buffer(_device, data->buffer, size) != VK_SUCCESS)
+-            return;
++         data->buffer = next;
+       }
++      data->size = size;
+    }
+
+    data->can_be_tlas |= can_be_tlas;
+@@ -216,10 +223,13 @@
+    if (!data->buffer)
+       return;
+
+-   if (!_mesa_set_search(cmd_buffer->accel_struct_buffers, data->buffer)) {
++   bool found;
++   if (!_mesa_set_search_and_add(&cmd_buffer->accel_struct_buffers, data->buffer, &found)) {
++      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return;
++   }
++   if (!found)
+       radv_radv_rra_accel_struct_buffer_ref(data->buffer);
+-      _mesa_set_add(cmd_buffer->accel_struct_buffers, data->buffer);
+-   }
+
+    VkBufferCopy2 region = {
+       .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+diff --git a/src/amd/vulkan/tools/radv_rra.c b/src/amd/vulkan/tools/radv_rra.c
+--- a/src/amd/vulkan/tools/radv_rra.c
++++ b/src/amd/vulkan/tools/radv_rra.c
+@@ -551,8 +551,10 @@
+ void
+ radv_rra_accel_struct_buffer_unref(struct radv_device *device, struct radv_rra_accel_struct_buffer *buffer)
+ {
+-   if (p_atomic_dec_zero(&buffer->ref_cnt))
++   if (p_atomic_dec_zero(&buffer->ref_cnt)) {
+       radv_backed_buffer_finish(device, &buffer->buffer);
++      free(buffer);
++   }
+ }
+
+ void
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -1588,17 +1588,25 @@
+    const struct vk_device_dispatch_table *disp = &device->vk.dispatch_table;
+    VkResult result = VK_SUCCESS;
+
+-   result = ws->ctx_create(ws, RADEON_CTX_PRIORITY_MEDIUM, &device->shader_upload_hw_ctx);
++   /* Device teardown also follows partial initialization. Publish the
++    * hardware context only once both locks and the list are usable. */
++   struct radeon_winsys_ctx *ctx;
++   result = ws->ctx_create(ws, RADEON_CTX_PRIORITY_MEDIUM, &ctx);
+    if (result != VK_SUCCESS)
+       return result;
+-   mtx_init(&device->shader_upload_hw_ctx_mutex, mtx_plain);
+-
+-   mtx_init(&device->shader_dma_submission_list_mutex, mtx_plain);
+-   cnd_init(&device->shader_dma_submission_list_cond);
++   if (mtx_init(&device->shader_upload_hw_ctx_mutex, mtx_plain) != thrd_success)
++      goto fail_ctx;
++   if (mtx_init(&device->shader_dma_submission_list_mutex, mtx_plain) != thrd_success)
++      goto fail_ctx_lock;
++   if (cnd_init(&device->shader_dma_submission_list_cond) != thrd_success)
++      goto fail_list_lock;
+    list_inithead(&device->shader_dma_submissions);
++   device->shader_upload_hw_ctx = ctx;
+
+    for (unsigned i = 0; i < RADV_SHADER_UPLOAD_CS_COUNT; i++) {
+       struct radv_shader_dma_submission *submission = calloc(1, sizeof(struct radv_shader_dma_submission));
++      if (!submission)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+       result = radv_create_cmd_stream(device, AMD_IP_SDMA, false, &submission->cs);
+       if (result != VK_SUCCESS) {
+@@ -1623,12 +1631,20 @@
+       return result;
+
+    return VK_SUCCESS;
++
++fail_list_lock:
++   mtx_destroy(&device->shader_dma_submission_list_mutex);
++fail_ctx_lock:
++   mtx_destroy(&device->shader_upload_hw_ctx_mutex);
++fail_ctx:
++   ws->ctx_destroy(ctx);
++   return VK_ERROR_OUT_OF_HOST_MEMORY;
+ }
+
+ void
+ radv_destroy_shader_upload_queue(struct radv_device *device)
+ {
+-   if (!device->shader_use_invisible_vram)
++   if (!device->shader_upload_hw_ctx)
+       return;
+
+    struct vk_device_dispatch_table *disp = &device->vk.dispatch_table;
+@@ -1650,10 +1666,9 @@
+    cnd_destroy(&device->shader_dma_submission_list_cond);
+    mtx_destroy(&device->shader_dma_submission_list_mutex);
+
+-   if (device->shader_upload_hw_ctx) {
+-      mtx_destroy(&device->shader_upload_hw_ctx_mutex);
+-      ws->ctx_destroy(device->shader_upload_hw_ctx);
+-   }
++   mtx_destroy(&device->shader_upload_hw_ctx_mutex);
++   ws->ctx_destroy(device->shader_upload_hw_ctx);
++   device->shader_upload_hw_ctx = NULL;
+ }
+
+ static bool

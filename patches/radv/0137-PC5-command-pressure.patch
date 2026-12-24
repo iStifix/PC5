@@ -1,0 +1,226 @@
+Subject: [PATCH] radv/ps5: share retired command storage and activate reclamation during tracing
+PC5-Cache-Compatible: yes
+
+Full tracing excluded both the console sampler and the Release-only BO
+pressure path. Update both builds using the existing BO sample. Recycle
+up to sixteen retired 80 KiB CPU chunks until the pressure clears. No
+upfront allocation, capacity reduction, GPU memory aliasing or wait.
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -12,7 +12,7 @@
+ #include <string.h>
+
+ #include "radv_ps5_clock.h"
+-#if defined(__PROSPERO__) && defined(PC5_NO_TELEMETRY)
++#ifdef __PROSPERO__
+ #include <ps5platform/heap.h>
+ #endif
+ #include "util/u_atomic.h"
+@@ -368,16 +368,15 @@
+    simple_mtx_unlock(&queue->reclaim_lock);
+
+    const uint64_t available = radv_ps5_memory_available_bytes();
+-#if defined(__PROSPERO__) && defined(PC5_NO_TELEMETRY)
+-   /* Release has no HUD pressure sampler. Reuse this allocator query
+-    * outside the reclaim lock. Keep the existing hysteresis and the
+-    * segment limit for command storage, including pool recycling. */
++#ifdef __PROSPERO__
++   /* Instrumentation cannot own the pressure policy. The full trace
++    * and silent builds both reach this throttled BO sample. */
+    struct ps5_heap_stats heap;
+    ps5_heap_stats(&heap);
+    if (available <= RADV_PS5_RING_BYTES || heap.segments >= 896)
+-      __atomic_store_n(&radv_ps5_cs_pressure, 1, __ATOMIC_RELAXED);
++      radv_ps5_recording_pressure(1);
+    else if (available >= 4 * RADV_PS5_RING_BYTES && heap.segments < 768)
+-      __atomic_store_n(&radv_ps5_cs_pressure, 0, __ATOMIC_RELAXED);
++      radv_ps5_recording_pressure(0);
+ #endif
+    if (available < RADV_PS5_READY_RESERVE) {
+       radv_ps5_trim_ready(queue, false);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -929,7 +929,7 @@
+  * every part after the first starts with the preamble again. A stream asks for
+  * a split once it holds this many words past the last one. */
+
+-/* The HUD samples pressure. A stream that grew soon after shrinking
++/* The allocator samples pressure. A stream that grew soon after shrinking
+  * needs a longer history of small resets before another trim. */
+ unsigned radv_ps5_cs_pressure;
+ #ifndef PC5_NO_TELEMETRY
+@@ -938,6 +938,86 @@
+ static unsigned radv_ps5_cs_shrink, radv_ps5_cs_reused, radv_ps5_cs_backoff, radv_ps5_cs_limited;
+ static unsigned radv_ps5_cs_create_fail, radv_ps5_cs_grow_fail;
+ #endif
++
++/* PC5_CS_RESERVE_BEGIN
++ * A command stream must retain full packet capacity even if a later
++ * grow fails. Keep a small number of already retired CPU recording
++ * chunks available across pools and threads. These are not AGC ring
++ * segments or BOs. There are no references from a submitted command:
++ * AGC consumes a separate queue copy until marker retirement.
++ *
++ * Populate only from unused tails or completed chunks under pressure.
++ * Each pointer has exactly one owner. A consumer exchanges the current
++ * pointer without dereferencing the earlier relaxed snapshot. There is
++ * no freelist link inside command memory, waiting or ABA-sensitive pop.
++ */
++#define PC5_CS_SPARES 16
++static uint32_t *pc5_cs_spares[PC5_CS_SPARES];
++#ifndef PC5_NO_TELEMETRY
++static unsigned pc5_cs_hits, pc5_cs_puts, pc5_cs_drains;
++#define PC5_CS_NOTE(field) __atomic_fetch_add(&(field), 1u, __ATOMIC_RELAXED)
++#else
++#define PC5_CS_NOTE(field) ((void)0)
++#endif
++
++static inline uint32_t *
++pc5_cs_take(void)
++{
++   for (unsigned i = 0; i < PC5_CS_SPARES; ++i) {
++      if (!__atomic_load_n(&pc5_cs_spares[i], __ATOMIC_RELAXED))
++         continue;
++      uint32_t *p = __atomic_exchange_n(&pc5_cs_spares[i], NULL, __ATOMIC_ACQUIRE);
++      if (p) {
++         PC5_CS_NOTE(pc5_cs_hits);
++         return p;
++      }
++   }
++   return NULL;
++}
++
++static inline void
++pc5_cs_release(uint32_t *words, uint32_t capacity)
++{
++   if (capacity == RADV_PS5_CS_INITIAL_DW && __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_ACQUIRE)) {
++      for (unsigned i = 0; i < PC5_CS_SPARES; ++i) {
++         uint32_t *empty = NULL;
++         if (__atomic_load_n(&pc5_cs_spares[i], __ATOMIC_RELAXED))
++            continue;
++         if (__atomic_compare_exchange_n(&pc5_cs_spares[i], &empty, words, false,
++                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
++            PC5_CS_NOTE(pc5_cs_puts);
++            /* A pressure transition can race publication. A fresh
++             * exchange owns either a returned spare or nothing. */
++            if (!__atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_ACQUIRE)) {
++               uint32_t *released = __atomic_exchange_n(&pc5_cs_spares[i], NULL, __ATOMIC_ACQUIRE);
++               if (released) {
++                  PC5_CS_NOTE(pc5_cs_drains);
++                  free(released);
++               }
++            }
++            return;
++         }
++      }
++   }
++   free(words);
++}
++
++/* Outside queue, VM and allocator locks. Never grow a reserve at boot. */
++void
++radv_ps5_recording_pressure(unsigned active)
++{
++   if (__atomic_exchange_n(&radv_ps5_cs_pressure, active, __ATOMIC_ACQ_REL) == active || active)
++      return;
++   for (unsigned i = 0; i < PC5_CS_SPARES; ++i) {
++      uint32_t *p = __atomic_exchange_n(&pc5_cs_spares[i], NULL, __ATOMIC_ACQUIRE);
++      if (p) {
++         PC5_CS_NOTE(pc5_cs_drains);
++         free(p);
++      }
++   }
++}
++#undef PC5_CS_NOTE
++/* PC5_CS_RESERVE_END */
+
+ /* Only reset can discard the packet boundaries and local barrier links.
+  * Prefer a retired chunk if it already has the required capacity.
+@@ -960,7 +1040,9 @@
+       return false;
+    uint32_t *old = cs->base.buf;
+    cs->base.buf = best->words;
++   const uint32_t old_dw = cs->base.max_dw;
+    cs->base.max_dw = best->max_dw;
++   best->max_dw = old_dw;
+    best->words = old;
+ #ifndef PC5_NO_TELEMETRY
+    __atomic_fetch_add(&radv_ps5_cs_reused, 1, __ATOMIC_RELAXED);
+@@ -1039,7 +1121,10 @@
+    /* A refused doubling predicts little space for the next few chunks.
+     * Still allocate the full packet and keep the standard libc fallback.
+     * Probe normal growth again after eight attempts or pressure relief. */
+-   if (max_dw == required) {
++   if (!cs->base.buf && required == RADV_PS5_CS_INITIAL_DW &&
++       __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED) && (words = pc5_cs_take())) {
++      max_dw = required;
++   } else if (max_dw == required) {
+       /* A mandatory packet has no smaller alternative. The platform's
+        * malloc wrapper already tries the PS5 heap before libc. */
+       words = malloc((size_t)max_dw * sizeof(*words));
+@@ -1072,11 +1157,18 @@
+          words = malloc((size_t)max_dw * sizeof(*words));
+       }
+    }
++   if (!words && cs->base.buf && required == RADV_PS5_CS_INITIAL_DW && (words = pc5_cs_take()))
++      max_dw = required;
+    if (!words) {
++      /* A refusal can arrive between two BO samples. Start recycling
++       * immediately and allow the next reset to release cold storage. */
++      __atomic_store_n(&radv_ps5_cs_pressure, 1, __ATOMIC_RELEASE);
+ #ifndef PC5_NO_TELEMETRY
+       __atomic_fetch_add(growth ? &radv_ps5_cs_grow_fail : &radv_ps5_cs_create_fail, 1, __ATOMIC_RELAXED);
+-      fprintf(stderr, "radv/ps5: cs_failure words=%u required=%u growth=%u requested=%u\n",
+-              max_dw, required, (unsigned)growth, requested);
++      fprintf(stderr, "radv/ps5: cs_failure words=%u required=%u growth=%u requested=%u"
++                      " cs_hits=%u cs_puts=%u cs_drains=%u\n",
++              max_dw, required, (unsigned)growth, requested, __atomic_load_n(&pc5_cs_hits, __ATOMIC_RELAXED),
++              __atomic_load_n(&pc5_cs_puts, __ATOMIC_RELAXED), __atomic_load_n(&pc5_cs_drains, __ATOMIC_RELAXED));
+ #endif
+       return false;
+    }
+@@ -1119,8 +1211,10 @@
+ radv_ps5_cs_free_chunks(struct radv_ps5_cs *cs)
+ {
+    const unsigned count = util_dynarray_num_elements(&cs->chunks, struct radv_ps5_cs_chunk);
+-   for (unsigned i = 0; i < count; i++)
+-      free(util_dynarray_element(&cs->chunks, struct radv_ps5_cs_chunk, i)->words);
++   for (unsigned i = 0; i < count; i++) {
++      struct radv_ps5_cs_chunk *chunk = util_dynarray_element(&cs->chunks, struct radv_ps5_cs_chunk, i);
++      pc5_cs_release(chunk->words, chunk->max_dw);
++   }
+    util_dynarray_clear(&cs->chunks);
+    cs->words_in_chunks = 0;
+ }
+@@ -1131,7 +1225,7 @@
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    radv_ps5_cs_free_chunks(cs);
+    util_dynarray_fini(&cs->chunks);
+-   free(cs->base.buf);
++   pc5_cs_release(cs->base.buf, cs->base.max_dw);
+    free(cs);
+ }
+
+@@ -1567,7 +1661,7 @@
+       pressure = 1;
+    else if (extent >= 4 * RADV_PS5_RING_BYTES && heap.segments < 768)
+       pressure = 0;
+-   __atomic_store_n(&radv_ps5_cs_pressure, pressure, __ATOMIC_RELAXED);
++   radv_ps5_recording_pressure(pressure);
+    if (pressure || heap.libc_fallbacks) {
+       const unsigned shrink = __atomic_load_n(&radv_ps5_cs_shrink, __ATOMIC_RELAXED);
+       const unsigned reused = __atomic_load_n(&radv_ps5_cs_reused, __ATOMIC_RELAXED);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -247,6 +247,7 @@
+ /* Pressure sampled by the BO policy or the hardware report. These byte counts
+  * measure ownership handed back to the winsys, not completed frees. */
+ extern unsigned radv_ps5_cs_pressure;
++void radv_ps5_recording_pressure(unsigned active);
+ #ifndef PC5_NO_TELEMETRY
+ extern uint64_t radv_ps5_upload_retired, radv_ps5_gs_retired;
+ #endif

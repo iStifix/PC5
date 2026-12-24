@@ -150,7 +150,7 @@ static void shrinking(void)
     reset(cs, 16);
     assert(!cs->small_resets && !shrinks && cs->base.buf == old);
     assert(!probes);
-    radv_ps5_cs_pressure = 1;
+    radv_ps5_recording_pressure(1);
     reset(cs, 7);
     cs->base.cdw = cs->base.max_dw;
     reset(cs, 1);
@@ -211,7 +211,7 @@ static void cycles(void)
     grow(cs, 1);
     reset(cs, 9);
     grow(cs, 1);
-    radv_ps5_cs_pressure = 0;
+    radv_ps5_recording_pressure(0);
     reset(cs, 1);
     assert(!cs->trim_shift && !cs->trim_window && !cs->growth_hold);
     radv_ps5_cs_destroy(&cs->base);
@@ -219,7 +219,7 @@ static void cycles(void)
 
 static void refusals(void)
 {
-    radv_ps5_cs_pressure = 1;
+    radv_ps5_recording_pressure(1);
     no_libc = true;
     available = 0;
     size_t refused = calls;
@@ -264,11 +264,12 @@ static void refusals(void)
     assert(calls == before);
     reset(cs, 1);
     radv_ps5_cs_destroy(&cs->base);
+    radv_ps5_recording_pressure(0);
 }
 
 static void required_storage(void)
 {
-    radv_ps5_cs_pressure = 1;
+    radv_ps5_recording_pressure(1);
     no_libc = false;
     refuse_slot = false;
     available = 0;
@@ -277,7 +278,9 @@ static void required_storage(void)
     struct radv_ps5_cs *cs = create();
     assert(cs->base.buf == borrowed && calls == before + 1 && probes == checks);
     radv_ps5_cs_destroy(&cs->base);
+    radv_ps5_recording_pressure(0);
     assert(!borrowed && libc_frees == fallback_frees + 1);
+    radv_ps5_recording_pressure(1);
 
     available = MIN_DW * 4;
     cs = create();
@@ -290,8 +293,62 @@ static void required_storage(void)
     assert(calls == before + 3 && probes == checks && cs->growth_hold == 3);
     assert(cs->base.max_dw == 3 * MIN_DW + 16 && cs->base.buf == borrowed);
     radv_ps5_cs_destroy(&cs->base);
+    radv_ps5_recording_pressure(0);
     assert(!borrowed && libc_frees == fallback_frees + 2 && direct_frees >= native_frees + 1);
     puts("RADV mandatory storage: one PS5 heap attempt each for create, oversized packet and exhaustion");
+}
+
+static void shared_retirement(void)
+{
+    struct radv_ps5_cs *streams[20];
+    available = MAX_DW * 4;
+    no_libc = true;
+    radv_ps5_recording_pressure(1);
+    size_t before = calls;
+    for (unsigned i = 0; i < 20; ++i) {
+        streams[i] = create();
+        streams[i]->base.buf[MIN_DW - 1] = i;
+        streams[i]->base.cdw = MIN_DW;
+    }
+    assert(calls == before + 20 && !pc5_cs_take());
+    before = direct_frees;
+    for (unsigned i = 0; i < 20; ++i)
+        radv_ps5_cs_destroy(&streams[i]->base);
+    assert(direct_frees == before + 20 + 4);
+    available = 0;
+    before = calls;
+    for (unsigned i = 0; i < 16; ++i) {
+        streams[i] = create();
+        assert(!streams[i]->base.cdw && !streams[i]->base.reserved_dw);
+        for (unsigned j = 0; j < i; ++j)
+            assert(streams[i]->base.buf != streams[j]->base.buf);
+        streams[i]->base.buf[MIN_DW - 1] = i;
+    }
+    assert(calls == before && !radv_ps5_cs_create(NULL, IP, false));
+    for (unsigned i = 0; i < 16; ++i) {
+        assert(streams[i]->base.buf[MIN_DW - 1] == i);
+        radv_ps5_cs_destroy(&streams[i]->base);
+    }
+    before = direct_frees;
+    radv_ps5_recording_pressure(0);
+    assert(direct_frees == before + 16 && !pc5_cs_take());
+
+    /* A mandatory packet can still consume retired words when both
+     * growth and the minimal allocation fail. Oversize may never do so. */
+    available = MIN_DW * 4;
+    radv_ps5_recording_pressure(1);
+    struct radv_ps5_cs *a = create(), *b = create();
+    uint32_t *retired = b->base.buf;
+    radv_ps5_cs_destroy(&b->base);
+    available = 0;
+    grow(a, MIN_DW - 16);
+    assert(a->base.buf == retired && a->base.max_dw == MIN_DW);
+    reset(a, 1);
+    radv_ps5_cs_grow(&a->base, MIN_DW + 1);
+    assert(a->status == VK_ERROR_OUT_OF_HOST_MEMORY && a->base.buf == retired);
+    radv_ps5_cs_destroy(&a->base);
+    radv_ps5_recording_pressure(0);
+    assert(!pc5_cs_take());
 }
 
 int main(void)
@@ -300,6 +357,7 @@ int main(void)
     cycles();
     refusals();
     required_storage();
+    shared_retirement();
     puts("RADV recording passed both heap owners, 14739 trim cycles, growth backoff, reuse and rollback");
 }
 """

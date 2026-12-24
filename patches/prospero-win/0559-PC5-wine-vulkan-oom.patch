@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 10:45:00 +0700
+Subject: [PATCH] winevulkan: fail command buffer allocation before publishing incomplete batches
+
+Return host OOM if creation of any PE client fails. Only the initialized
+prefix is ours to release. Clear the entire output range and never send
+a partial array to the Unix side. Leave live command pool links intact.
+
+Handle calloc failure in the Wine patch series. Stage the command buffer
+loop together with the PE-only device field after applying that series.
+---
+diff --git a/tools/stage_vk_batch.py b/tools/stage_vk_batch.py
+--- a/tools/stage_vk_batch.py
++++ b/tools/stage_vk_batch.py
+@@ -28,7 +28,20 @@
+ # This PE-only tail field associates push-template command records with metadata.
+ # Unix unwraps only the unchanged client-object prefix, never this PE list/tail.
+ edit('vulkan_loader.h',lambda s:once(s,'    struct list pool_link;\n};','    struct list pool_link;\n    VkDevice device;\n#ifdef _WIN64\n    struct pw_vk_draw_list *draws;\n#endif\n};'))
+-edit('loader.c',lambda s:once(s,'    for (i = 0; i < allocate_info->commandBufferCount; i++)\n        buffers[i] = vulkan_client_object_create(sizeof(*buffers[i]));','    for (i = 0; i < allocate_info->commandBufferCount; i++)\n    {\n        buffers[i] = vulkan_client_object_create(sizeof(*buffers[i]));\n        if (buffers[i]) buffers[i]->device = device;\n    }'))
++edit('loader.c',lambda s:once(s,
++    '    for (i = 0; i < allocate_info->commandBufferCount; i++)\n        buffers[i] = vulkan_client_object_create(sizeof(*buffers[i]));',
++    """    for (i = 0; i < allocate_info->commandBufferCount; i++)
++    {
++        if (!(buffers[i] = vulkan_client_object_create(sizeof(*buffers[i]))))
++        {
++            /* No Unix objects or pool links exist yet. The caller owns
++             * the uninitialized suffix, which must never be freed. */
++            while (i) free(buffers[--i]);
++            for (i = 0; i < allocate_info->commandBufferCount; ++i) buffers[i] = NULL;
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
++        }
++        buffers[i]->device = device;
++    }"""))
+
+ edit('vulkan.c',lambda s:once(s,'    struct vulkan_instance *instance = vulkan_instance_from_handle(handle);\n    return !!vk_funcs->p_vkGetInstanceProcAddr(instance->host.instance, name);', '    struct vulkan_instance *instance = vulkan_instance_from_handle(handle);\n    if (!strcmp(name, PW_VK_BATCH_NAME)) return PW_VK_BATCH_CAPABILITY;\n    if (!strcmp(name, PW_VK_BATCH_LEGACY_NAME)) return PW_VK_BATCH_LEGACY_CAPABILITY;\n    return !!vk_funcs->p_vkGetInstanceProcAddr(instance->host.instance, name);'))
+ subprocess.run([sys.executable,str(repo/'tools/stage_vk_replay_lifecycle.py'),'--source',a.source],check=True)
+diff --git a/wine/patches/1300-pc5-vulkan-client-oom.patch b/wine/patches/1300-pc5-vulkan-client-oom.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1300-pc5-vulkan-client-oom.patch
+@@ -0,0 +1,21 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Fri, 25 Dec 2026 10:45:00 +0700
++Subject: [PATCH] winevulkan: propagate client allocation failures
++
++All callers check the returned pointer before initializing object fields.
++Avoid writing the loader magic through NULL when calloc runs out of memory.
++---
++diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
++--- a/dlls/winevulkan/loader.c
+++++ b/dlls/winevulkan/loader.c
++@@ -80,8 +80,8 @@
++ static void *vulkan_client_object_create(size_t size)
++ {
++     struct vulkan_client_object *object = calloc(1, size);
++-    object->loader_magic = VULKAN_ICD_MAGIC_VALUE;
+++    if (object) object->loader_magic = VULKAN_ICD_MAGIC_VALUE;
++     return object;
++ }
++
++ PFN_vkVoidFunction WINAPI vkGetInstanceProcAddr(VkInstance instance, const char *name)

@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 11:09:00 +0700
+Subject: [PATCH] Wine: allow one bounded retry for command storage exhaustion
+
+Apply before staging Vulkan replay metadata. The native wrapper uses
+the existing recovery and release exports of ntdll.
+---
+diff --git a/wine/patches/1301-pc5-command-retry.patch b/wine/patches/1301-pc5-command-retry.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1301-pc5-command-retry.patch
+@@ -0,0 +1,105 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Fri, 25 Dec 2026 11:09:00 +0700
++Subject: [PATCH] winevulkan: admit a single ordinary command allocation retry
++
++Use the existing ntdll recovery ticket after a cleaned up command
++stream allocation failure. Never repeat a callback, extension chain,
++partial creation or the whole batch. Preserve the Wine client ABI.
++---
++diff --git a/dlls/winevulkan/vulkan.c b/dlls/winevulkan/vulkan.c
++--- a/dlls/winevulkan/vulkan.c
+++++ b/dlls/winevulkan/vulkan.c
++@@ -307,6 +307,31 @@
++     return NULL;
++ }
++
+++#ifdef __PROSPERO__
+++extern int __wine_ps5_gpu_recover(SIZE_T);
+++extern void __wine_ps5_gpu_retry_done(unsigned int);
+++
+++/* Private tail on the Unix pool only. A command buffer inherits pool
+++ * allocation callbacks. Never retain a pointer into a guest callback. */
+++struct pc5_command_pool
+++{
+++    struct wine_cmd_pool pool;
+++    BOOL ordinary;
+++};
+++
+++static BOOL pc5_command_retryable(const struct wine_cmd_pool *pool, const struct vulkan_instance *instance,
+++        const VkCommandBufferAllocateInfo *info, VkResult result, VkCommandBuffer host)
+++{
+++    /* WOW64's generated allocation conversion drops unknown pNext
+++     * chains, so their absence cannot be verified on that path. */
+++    return (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) &&
+++           !host && !info->pNext && info->sType == VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO &&
+++           (info->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY || info->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) &&
+++           !instance->extensions.has_VK_EXT_debug_report && !instance->extensions.has_VK_EXT_debug_utils &&
+++           ((const struct pc5_command_pool *)pool)->ordinary && !NtCurrentTeb()->WowTebOffset;
+++}
+++#endif
+++
++ VkResult wine_vkAllocateCommandBuffers(VkDevice client_device, const VkCommandBufferAllocateInfo *allocate_info,
++                                        VkCommandBuffer *buffers )
++ {
++@@ -316,13 +341,16 @@
++     struct wine_cmd_pool *pool;
++     VkResult res = VK_SUCCESS;
++     unsigned int i;
+++#ifdef __PROSPERO__
+++    BOOL attempted = FALSE;
+++#endif
++
++     pool = wine_cmd_pool_from_handle(allocate_info->commandPool);
++
++     for (i = 0; i < allocate_info->commandBufferCount; i++)
++     {
++         VkCommandBufferAllocateInfo allocate_info_host;
++-        VkCommandBuffer host_command_buffer, client_command_buffer = buffers[i];
+++        VkCommandBuffer host_command_buffer = VK_NULL_HANDLE, client_command_buffer = buffers[i];
++
++         /* TODO: future extensions (none yet) may require pNext conversion. */
++         allocate_info_host.pNext = allocate_info->pNext;
++@@ -341,7 +369,25 @@
++         }
++
++         res = device->p_vkAllocateCommandBuffers(device->host.device, &allocate_info_host,
++-                                                       &host_command_buffer);
+++                                                 &host_command_buffer);
+++#ifdef __PROSPERO__
+++        /* RADV has unwound this single object and released its locks.
+++         * Earlier successes remain owned by the normal prefix cleanup.
+++         * Bound the entire API call to one admission and one resubmission. */
+++        if (res != VK_SUCCESS && !attempted &&
+++            pc5_command_retryable(pool, instance, &allocate_info_host, res, host_command_buffer))
+++        {
+++            int ticket;
+++            attempted = TRUE;
+++            ticket = __wine_ps5_gpu_recover(128u * 1024u);
+++            if (ticket > 0)
+++            {
+++                res = device->p_vkAllocateCommandBuffers(device->host.device, &allocate_info_host,
+++                                                         &host_command_buffer);
+++                if (ticket > 1) __wine_ps5_gpu_retry_done(ticket);
+++            }
+++        }
+++#endif
++         if (res != VK_SUCCESS)
++         {
++             ERR("Failed to allocate command buffer, res=%d.\n", res);
++@@ -481,8 +527,15 @@
++     if (allocator)
++         FIXME("Support for allocation callbacks not implemented yet\n");
++
+++#ifdef __PROSPERO__
+++    if (!(object = calloc(1, sizeof(struct pc5_command_pool))))
+++        return VK_ERROR_OUT_OF_HOST_MEMORY;
+++    ((struct pc5_command_pool *)object)->ordinary =
+++            !allocator && !info->pNext && info->sType == VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+++#else
++     if (!(object = calloc(1, sizeof(*object))))
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
+++#endif
++
++     res = device->p_vkCreateCommandPool(device->host.device, info, NULL, &host_command_pool);
++     if (res != VK_SUCCESS)
