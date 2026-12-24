@@ -1,0 +1,246 @@
+Subject: [PATCH] radv/ps5: publish contiguous AGC streams and reuse flat submit metadata
+PC5-Cache-Compatible: yes
+
+Visit each command cache line once, with a single Mesa capability check.
+Keep the submit and suspend sequence and its two ordering fences. Carry
+the three immutable input streams of ordinary submissions through ring
+claim without walking each list again. Preserve the general path for
+split streams, checkpoints and clock samples. Debug can read back AGC
+tessellation state if its existing module exports the SDK getters.
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+@@ -29,12 +29,58 @@
+ #endif
+ }
+
++#if defined(__PROSPERO__) && !defined(RADV_PS5_CACHE_EXTERN) && defined(HAVE___BUILTIN_IA32_CLFLUSHOPT)
++#include "util/u_cpu_detect.h"
++
++/* A command range is contiguous and is complete before publication.
++ * Keep the aligned first and partial last line. The 64-byte Zen path
++ * uses the same CPU capability decision as Mesa's generic range flush,
++ * without crossing two library calls or querying the caps twice. */
++static inline __attribute__((always_inline)) void
++radv_ps5_agc_publish(const void *address, size_t bytes)
++{
++   if (!bytes)
++      return;
++   uintptr_t line = (uintptr_t)address & ~(uintptr_t)63;
++   const uintptr_t end = (uintptr_t)address + bytes;
++   if (end - line <= 64) {
++      radv_ps5_cpu_flush(address, bytes);
++      return;
++   }
++   const struct util_cpu_caps_t *cpu = util_get_cpu_caps();
++   if (cpu->cacheline != 64) {
++      radv_ps5_cpu_flush(address, bytes);
++      return;
++   }
++
++   __builtin_ia32_mfence();
++   if (cpu->has_clflushopt) {
++      /* The general Mesa TU targets baseline x86-64. Keep the optional
++       * instructions inside the CPUID branch, with no global ISA change. */
++      size_t lines = (end - line + 63) >> 6;
++      for (; lines >= 4; lines -= 4) {
++         __asm__ volatile("clflushopt (%0)\n\tclflushopt 64(%0)\n\t"
++                          "clflushopt 128(%0)\n\tclflushopt 192(%0)" : : "r"(line) : "memory");
++         line += 256;
++      }
++      for (; lines; --lines, line += 64)
++         __asm__ volatile("clflushopt (%0)" : : "r"(line) : "memory");
++   } else {
++      for (; line < end; line += 64)
++         __builtin_ia32_clflush((const void *)line);
++   }
++   __builtin_ia32_mfence();
++}
++#else
++#define radv_ps5_agc_publish radv_ps5_cpu_flush
++#endif
++
+ /* A constant NULL sample removes all clock reads on ordinary submissions. */
+ static inline __attribute__((always_inline)) int
+ radv_ps5_submit_dcb(uint32_t *words, uint32_t count, struct radv_ps5_agc_sample *sample)
+ {
+    const uint64_t start = sample ? radv_ps5_agc_clock() : 0;
+-   radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
++   radv_ps5_agc_publish(words, (size_t)count * sizeof(uint32_t));
+    struct ps5_agc_submit_description description = {
+       .words = words,
+       .word_count = count,
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -2232,6 +2232,130 @@
+    return at;
+ }
+
++/* PC5_AGC_FLAT_BEGIN */
++struct radv_ps5_agc_flat {
++   const struct radv_ps5_cs *pre, *body, *post;
++};
++
++/* Capture only references to immutable recorded data. The same ring
++ * claim and retirement marker still protect all three sections. */
++static inline bool
++radv_ps5_agc_flat_plan(const struct radv_winsys_submit_info *submit, uint32_t stamp_words,
++                       struct radv_ps5_agc_flat *flat, struct radv_ps5_layout *layout)
++{
++   if (submit->cs_count != 1 || submit->initial_preamble_count > 1 || submit->postamble_count > 1)
++      return false;
++   const struct radv_ps5_cs *body = radv_ps5_cs(submit->cs_array[0]);
++   const struct radv_ps5_cs *pre =
++      submit->initial_preamble_count ? radv_ps5_cs(submit->initial_preamble_cs[0]) : NULL;
++   const struct radv_ps5_cs *post =
++      submit->postamble_count ? radv_ps5_cs(submit->postamble_cs[0]) : NULL;
++   if (body->chunks.size || (pre && pre->chunks.size) || (post && post->chunks.size))
++      return false;
++   const uint32_t overhead = RADV_PS5_COMPLETION_WORDS + stamp_words;
++   const uint32_t prefix = pre ? pre->base.cdw : 0;
++   const uint64_t payload = (uint64_t)prefix + body->base.cdw + (post ? post->base.cdw : 0);
++   if (payload > RADV_PS5_SUBMIT_MAX_DW - overhead)
++      return false;
++   *flat = (struct radv_ps5_agc_flat){pre, body, post};
++   *layout = (struct radv_ps5_layout){
++      .room = RADV_PS5_SUBMIT_MAX_DW - overhead, .preamble = prefix, .parts = 1,
++      .peak = (uint32_t)payload, .words = (uint32_t)payload + overhead, .claim = (uint32_t)payload + overhead,
++   };
++   return true;
++}
++
++static inline uint32_t *
++radv_ps5_agc_flat_copy(uint32_t *at, const struct radv_ps5_cs *cs, uint32_t *value)
++{
++   const struct radv_ps5_cs_chunk tail = {.words = cs->base.buf, .cdw = cs->base.cdw, .barriers = cs->barriers};
++   return radv_ps5_copy_chunk(at, &tail, value);
++}
++
++static inline uint32_t *
++radv_ps5_agc_flat_write(uint32_t *at, const struct radv_ps5_agc_flat *flat, uint32_t *value)
++{
++   if (flat->pre)
++      at = radv_ps5_agc_flat_copy(at, flat->pre, value);
++   at = radv_ps5_agc_flat_copy(at, flat->body, value);
++   if (flat->post)
++      at = radv_ps5_agc_flat_copy(at, flat->post, value);
++   return at;
++}
++/* PC5_AGC_FLAT_END */
++
++#if defined(__PROSPERO__) && PC5_TRACE && PC5_TELEMETRY
++/* PC5_AGC_VERIFY_BEGIN */
++/* The PRX linker turns weak Mesa imports into null pointers. Instead
++ * resolve just the optional getters of the already linked AGC driver.
++ * No module is loaded or unloaded. The caller holds submit_lock.
++ * PC5's SceKernelModuleInfo layout is documented in pw_wine_prx.h. */
++extern int sceKernelGetModuleList(int32_t *modules, size_t size, size_t *count);
++extern int sceKernelGetModuleInfo(int32_t module, void *info);
++extern int sceKernelDlsym(int32_t module, const char *name, void **address);
++
++struct radv_ps5_agc_getters {
++   __typeof__(&sceAgcDriverGetTFRing) tf;
++   __typeof__(&sceAgcDriverGetHsOffchipParam) hs;
++};
++
++static struct radv_ps5_agc_getters
++radv_ps5_agc_getters(void)
++{
++   struct radv_ps5_agc_getters result = {0};
++   int32_t modules[256] = {0};
++   size_t count = 0;
++   if (sceKernelGetModuleList(modules, ARRAY_SIZE(modules), &count) || count > ARRAY_SIZE(modules))
++      return result;
++   for (size_t i = 0; i < count; ++i) {
++      struct {
++         uint64_t size;
++         char name[256];
++         uint8_t rest[0x160 - 8 - 256];
++      } info = {.size = sizeof(info)};
++      _Static_assert(sizeof(info) == 0x160, "PS5 module information ABI");
++      if (sceKernelGetModuleInfo(modules[i], &info) || (info.size && info.size != sizeof(info)))
++         continue;
++      if (memcmp(info.name, "libSceAgcDriver", sizeof("libSceAgcDriver")) &&
++          memcmp(info.name, "libSceAgcDriver.sprx", sizeof("libSceAgcDriver.sprx")) &&
++          memcmp(info.name, "libSceAgcDriver.prx", sizeof("libSceAgcDriver.prx")))
++         continue;
++      void *tf = NULL, *hs = NULL;
++      if (!sceKernelDlsym(modules[i], "sceAgcDriverGetTFRing", &tf))
++         result.tf = (__typeof__(result.tf))tf;
++      if (!sceKernelDlsym(modules[i], "sceAgcDriverGetHsOffchipParam", &hs))
++         result.hs = (__typeof__(result.hs))hs;
++      break;
++   }
++   return result;
++}
++
++static __attribute__((cold, noinline)) void
++radv_ps5_agc_verify(bool tf, uint64_t address, uint32_t size, uint32_t granularity, uint32_t buffering)
++{
++   static bool resolved;
++   static struct radv_ps5_agc_getters read;
++   if (!resolved) {
++      read = radv_ps5_agc_getters();
++      resolved = true;
++   }
++   if (tf && read.tf) {
++      uintptr_t actual = 0;
++      uint32_t bytes = 0;
++      const int rc = read.tf(&actual, &bytes);
++      fprintf(stderr, "radv/ps5: AGC TF readback rc=%d size=%u match=%u\n", rc, bytes,
++              (unsigned)(!rc && actual == address && bytes == size));
++   } else if (!tf && read.hs) {
++      uint16_t actual_granularity = 0, actual_buffering = 0;
++      const int rc = read.hs(&actual_granularity, &actual_buffering);
++      fprintf(stderr, "radv/ps5: AGC HS readback rc=%d granularity=%u buffering=%u match=%u\n", rc,
++              (unsigned)actual_granularity, (unsigned)actual_buffering,
++              (unsigned)(!rc && actual_granularity == (granularity & 3u) && actual_buffering == (buffering & 511u)));
++   }
++}
++/* PC5_AGC_VERIFY_END */
++#endif
++
+ static VkResult
+ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
+                    const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
+@@ -2325,6 +2449,9 @@
+       }
+       queue->tess_factor_ring_va = submit->tess_factor_ring_va;
+       queue->tess_factor_ring_size = submit->tess_factor_ring_size;
++#if defined(__PROSPERO__) && PC5_TRACE && PC5_TELEMETRY
++      radv_ps5_agc_verify(true, queue->tess_factor_ring_va, queue->tess_factor_ring_size, 0, 0);
++#endif
+    }
+    /* The off-chip ring RADV allocated holds as many workgroups as its
+     * OFFCHIP_BUFFERING names; AGC starts with its own. */
+@@ -2345,12 +2472,18 @@
+          return VK_ERROR_DEVICE_LOST;
+       }
+       queue->hs_offchip_param_set = true;
++#if defined(__PROSPERO__) && PC5_TRACE && PC5_TELEMETRY
++      radv_ps5_agc_verify(false, 0, 0, G_03093C_OFFCHIP_GRANULARITY_GFX103(param),
++                           G_03093C_OFFCHIP_BUFFERING_GFX103(param));
++#endif
+    }
+
+    struct radv_ps5_layout layout;
+    const bool stamped = PC5_TELEMETRY && queue->stamps.cpu != NULL;
+    const uint32_t stamp_words = stamped ? RADV_PS5_STAMP_START_WORDS + RADV_PS5_STAMP_END_WORDS : 0;
+-   if (!radv_ps5_plan(submit, stamp_words, &layout)) {
++   struct radv_ps5_agc_flat flat;
++   const bool simple = radv_ps5_agc_flat_plan(submit, stamp_words, &flat, &layout);
++   if (!simple && !radv_ps5_plan(submit, stamp_words, &layout)) {
+       simple_mtx_unlock(&queue->submit_lock);
+ #ifndef PC5_NO_TELEMETRY
+       fprintf(stderr, "radv/ps5: submission exceeds a representable AGC stream or claim\n");
+@@ -2418,6 +2551,8 @@
+       at = radv_ps5_assemble(submit, &layout, words, at, &writer, &value);
+       ps5_sample.seq = seq;
+ #endif
++   } else if (simple) {
++      at = radv_ps5_agc_flat_write(at, &flat, &value);
+    } else {
+       at = radv_ps5_assemble(submit, &layout, words, at, NULL, &value);
+    }

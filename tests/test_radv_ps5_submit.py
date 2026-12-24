@@ -30,7 +30,7 @@ def run_fixtures(targets, report=None):
     header = (vulkan / "radv_cmd_buffer.h").read_text()
     query = (vulkan / "radv_query.c").read_text()
     split = section(command, "void\nradv_split_cmd_stream_if_due(", "/* What the hardware holds")
-    assert split.rindex("return;") < split.index("radv_cp_dma_wait_for_idle(") < split.index("device->ws->cs_split(")
+    assert split.rindex("return;") < split.index("radv_cp_dma_wait_for_idle(") < split.index("PC5_WS(device->ws, cs_split)(")
     reset = section(query, "radv_CmdResetQueryPool(", "radv_ResetQueryPool(")
     assert reset.index("radv_suspend_conditional_rendering") < reset.index("radv_fill_buffer")
     assert reset.rindex("radv_fill_buffer") < reset.index("radv_resume_conditional_rendering")

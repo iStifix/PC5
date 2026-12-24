@@ -1,0 +1,1047 @@
+Subject: [PATCH] radv/ps5: bind the fixed PS5 graphics backend at compile time
+PC5-Cache-Compatible: yes
+
+Resolve winsys calls at link time for console builds. Use typed hidden
+aliases of the same backend functions installed in the winsys table.
+Leave tracing, Vulkan device layers, ownership, CPU/GPU fences and
+dynamic host dispatch intact. Static no-op callbacks reduce to their
+exact PS5 results. This does not alter shaders or the public ABI.
+
+diff --git a/src/amd/vulkan/layers/radv_ctx_roll_layer.c b/src/amd/vulkan/layers/radv_ctx_roll_layer.c
+--- a/src/amd/vulkan/layers/radv_ctx_roll_layer.c
++++ b/src/amd/vulkan/layers/radv_ctx_roll_layer.c
+@@ -42,7 +42,7 @@
+             struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+             fprintf(device->ctx_roll_file, "\n%s:\n", vk_object_base_name(&cmd_buffer->vk.base));
+-            device->ws->cs_dump(cs->b, device->ctx_roll_file, NULL, 0, RADV_CS_DUMP_TYPE_CTX_ROLLS);
++            PC5_WS(device->ws, cs_dump)(cs->b, device->ctx_roll_file, NULL, 0, RADV_CS_DUMP_TYPE_CTX_ROLLS);
+          }
+       }
+    }
+diff --git a/src/amd/vulkan/layers/radv_utrace_layer.c b/src/amd/vulkan/layers/radv_utrace_layer.c
+--- a/src/amd/vulkan/layers/radv_utrace_layer.c
++++ b/src/amd/vulkan/layers/radv_utrace_layer.c
+@@ -119,7 +119,7 @@
+    struct radv_utrace_timestamps_bo *bo = timestamps;
+
+    /* Only wait for the first timestamp. */
+-   if (offset_B == 0 && !device->ws->bo_wait_for_idle(device->ws, bo->bo))
++   if (offset_B == 0 && !PC5_WS(device->ws, bo_wait_for_idle)(device->ws, bo->bo))
+       fprintf(stderr, "radv: bo_wait_for_idle failed\n");
+
+    uint64_t timestamp = *(uint64_t *)((uint8_t *)bo->map + offset_B);
+diff --git a/src/amd/vulkan/radv_android.c b/src/amd/vulkan/radv_android.c
+--- a/src/amd/vulkan/radv_android.c
++++ b/src/amd/vulkan/radv_android.c
+@@ -86,7 +86,7 @@
+       return result;
+
+    struct radeon_bo_metadata md;
+-   device->ws->buffer_get_metadata(device->ws, radv_device_memory_from_handle(memory_h)->bo, &md);
++   PC5_WS(device->ws, buffer_get_metadata)(device->ws, radv_device_memory_from_handle(memory_h)->bo, &md);
+
+    VkImageCreateInfo updated_base_info = *base_info;
+
+@@ -421,7 +421,7 @@
+
+    if (mem->image) {
+       struct radeon_bo_metadata metadata;
+-      device->ws->buffer_get_metadata(device->ws, mem->bo, &metadata);
++      PC5_WS(device->ws, buffer_get_metadata)(device->ws, mem->bo, &metadata);
+
+       struct radv_image_create_info create_info = {.no_metadata_planes = true, .bo_metadata = &metadata};
+
+diff --git a/src/amd/vulkan/radv_buffer.c b/src/amd/vulkan/radv_buffer.c
+--- a/src/amd/vulkan/radv_buffer.c
++++ b/src/amd/vulkan/radv_buffer.c
+@@ -283,7 +283,7 @@
+    if (pdev->info.has_smem_partial_oob_access_bug && !is_internal)
+       flags |= RADEON_FLAG_VM_PAD_1PAGE;
+
+-   result = ws->buffer_create(ws, size, alignment, domain, flags, priority, address, out_bo);
++   result = PC5_WS(ws, buffer_create)(ws, size, alignment, domain, flags, priority, address, out_bo);
+    if (result != VK_SUCCESS)
+       return result;
+
+@@ -306,7 +306,7 @@
+    vk_address_binding_report(&instance->vk, object ? object : &device->vk.base, radv_buffer_get_va(bo), bo->size,
+                              VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+
+-   ws->buffer_destroy(ws, bo);
++   PC5_WS(ws, buffer_destroy)(ws, bo);
+ }
+
+ VkResult
+@@ -318,7 +318,7 @@
+    struct radeon_winsys *ws = device->ws;
+    VkResult result;
+
+-   result = ws->buffer_virtual_bind(ws, parent, offset, size, bo, bo_offset);
++   result = PC5_WS(ws, buffer_virtual_bind)(ws, parent, offset, size, bo, bo_offset);
+    if (result != VK_SUCCESS)
+       return result;
+
+@@ -342,7 +342,7 @@
+    struct radeon_winsys *ws = device->ws;
+    VkResult result;
+
+-   result = ws->buffer_from_fd(ws, fd, priority, &mem->bo, alloc_size);
++   result = PC5_WS(ws, buffer_from_fd)(ws, fd, priority, &mem->bo, alloc_size);
+    if (result != VK_SUCCESS)
+       return result;
+
+@@ -361,7 +361,7 @@
+    struct radeon_winsys *ws = device->ws;
+    VkResult result;
+
+-   result = ws->buffer_from_ptr(ws, host_ptr, alloc_size, priority, &mem->bo);
++   result = PC5_WS(ws, buffer_from_ptr)(ws, host_ptr, alloc_size, priority, &mem->bo);
+    if (result != VK_SUCCESS)
+       return result;
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1507,7 +1507,7 @@
+    struct radeon_winsys_bo *bo = NULL;
+    const enum radeon_bo_flag flags =
+       RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT | RADEON_FLAG_GTT_WC;
+-   const enum radeon_bo_domain domain = device->ws->cs_domain(device->ws);
++   const enum radeon_bo_domain domain = PC5_WS(device->ws, cs_domain)(device->ws);
+    uint64_t new_size = MAX2(min_needed, 16u * 1024);
+
+ #ifdef RADV_PS5
+@@ -1682,7 +1682,7 @@
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+-   device->ws->cs_annotate(cs->b, annotation);
++   PC5_WS(device->ws, cs_annotate)(cs->b, annotation);
+ }
+
+ #define RADV_TASK_SHADER_SENSITIVE_STAGES                                                                              \
+@@ -8183,7 +8183,7 @@
+       } else if (!cmd_buffer->gfx9_fence_bo_tmz) {
+          struct radeon_winsys_bo *fence_bo = NULL;
+
+-         result = radv_bo_create(device, &cmd_buffer->vk.base, 8, 4096, device->ws->cs_domain(device->ws),
++         result = radv_bo_create(device, &cmd_buffer->vk.base, 8, 4096, PC5_WS(device->ws, cs_domain)(device->ws),
+                                  RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT |
+                                     RADEON_FLAG_GTT_WC | RADEON_FLAG_ENCRYPTED,
+                                  RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &fence_bo);
+@@ -8217,7 +8217,7 @@
+          } else if (!cmd_buffer->gfx9_eop_bug_bo_tmz) {
+             struct radeon_winsys_bo *eop_bug_bo = NULL;
+             result =
+-               radv_bo_create(device, &cmd_buffer->vk.base, eop_bug_bo_size, 4096, device->ws->cs_domain(device->ws),
++               radv_bo_create(device, &cmd_buffer->vk.base, eop_bug_bo_size, 4096, PC5_WS(device->ws, cs_domain)(device->ws),
+                               RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT |
+                                  RADEON_FLAG_GTT_WC | RADEON_FLAG_ENCRYPTED,
+                               RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &eop_bug_bo);
+@@ -10555,7 +10555,7 @@
+          /* Execute the secondary compute cmdbuf.
+           * Don't use IB2 packets because they are not supported on compute queues.
+           */
+-         device->ws->cs_execute_secondary(ace_primary->b, ace_secondary->b, false);
++         PC5_WS(device->ws, cs_execute_secondary)(ace_primary->b, ace_secondary->b, false);
+       }
+
+       /* Update pending ACE internal flush bits from the secondary cmdbuf */
+@@ -10573,7 +10573,7 @@
+       struct radv_cmd_stream *primary_cs = primary->cs;
+       struct radv_cmd_stream *secondary_cs = secondary->cs;
+
+-      device->ws->cs_execute_secondary(primary_cs->b, secondary_cs->b, allow_ib2);
++      PC5_WS(device->ws, cs_execute_secondary)(primary_cs->b, secondary_cs->b, allow_ib2);
+
+       primary->state.uses_draw_indirect |= secondary->state.uses_draw_indirect;
+
+@@ -14288,7 +14288,7 @@
+     * As at EndCommandBuffer, carry no asynchronous CP DMA across it.
+     * The helper emits nothing if no copy is outstanding. */
+    radv_cp_dma_wait_for_idle(cmd_buffer);
+-   device->ws->cs_split(cs->b);
++   PC5_WS(device->ws, cs_split)(cs->b);
+
+    /* What the hardware holds is what a command buffer begins with. */
+    ac_init_tracked_regs(&cs->tracked_regs, &pdev->info, false);
+@@ -16189,7 +16189,7 @@
+
+    radeon_check_space(device->ws, cs->b, 64);
+
+-   device->ws->cs_chain_dgc_ib(cs->b, main_ib_va, cmdbuf_size >> 2, main_trailer_va, cmd_buffer->state.cond_render.enabled);
++   PC5_WS(device->ws, cs_chain_dgc_ib)(cs->b, main_ib_va, cmdbuf_size >> 2, main_trailer_va, cmd_buffer->state.cond_render.enabled);
+
+    if (task_shader) {
+       const uint32_t ace_cmdbuf_size = radv_get_indirect_ace_cmdbuf_size(pGeneratedCommandsInfo);
+@@ -16198,7 +16198,7 @@
+       struct radv_cmd_stream *ace_cs = cmd_buffer->gang.cs;
+
+       assert(ace_cs->b);
+-      device->ws->cs_chain_dgc_ib(ace_cs->b, ace_ib_va, ace_cmdbuf_size >> 2, ace_trailer_va,
++      PC5_WS(device->ws, cs_chain_dgc_ib)(ace_cs->b, ace_ib_va, ace_cmdbuf_size >> 2, ace_trailer_va,
+                                   cmd_buffer->state.cond_render.enabled);
+    }
+ }
+diff --git a/src/amd/vulkan/radv_cp_reg_shadowing.c b/src/amd/vulkan/radv_cp_reg_shadowing.c
+--- a/src/amd/vulkan/radv_cp_reg_shadowing.c
++++ b/src/amd/vulkan/radv_cp_reg_shadowing.c
+@@ -42,10 +42,10 @@
+
+    ac_pm4_emit_commands(cs->b, pm4);
+
+-   ws->cs_pad(cs->b, 0);
++   PC5_WS(ws, cs_pad)(cs->b, 0);
+
+    result = radv_bo_create(
+-      device, NULL, cs->b->cdw * 4, 4096, ws->cs_domain(ws),
++      device, NULL, cs->b->cdw * 4, 4096, PC5_WS(ws, cs_domain)(ws),
+       RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY | RADEON_FLAG_GTT_WC,
+       RADV_BO_PRIORITY_CS, 0, true, &queue_state->shadow_regs_ib);
+    if (result != VK_SUCCESS)
+@@ -62,7 +62,7 @@
+    memcpy(map, cs->b->buf, cs->b->cdw * 4);
+    queue_state->shadow_regs_ib_size_dw = cs->b->cdw;
+
+-   ws->buffer_unmap(ws, queue_state->shadow_regs_ib, false);
++   PC5_WS(ws, buffer_unmap)(ws, queue_state->shadow_regs_ib, false);
+
+    ac_pm4_free_state(pm4);
+    radv_destroy_cmd_stream(device, cs);
+@@ -96,7 +96,7 @@
+ {
+    struct radeon_winsys *ws = device->ws;
+
+-   ws->cs_execute_ib(cs->b, queue_state->shadow_regs_ib, 0, queue_state->shadow_regs_ib_size_dw & 0xffff, false);
++   PC5_WS(ws, cs_execute_ib)(cs->b, queue_state->shadow_regs_ib, 0, queue_state->shadow_regs_ib_size_dw & 0xffff, false);
+
+    radv_cs_add_buffer(device->ws, cs->b, queue_state->shadowed_regs);
+    radv_cs_add_buffer(device->ws, cs->b, queue_state->shadow_regs_ib);
+diff --git a/src/amd/vulkan/radv_cs.c b/src/amd/vulkan/radv_cs.c
+--- a/src/amd/vulkan/radv_cs.c
++++ b/src/amd/vulkan/radv_cs.c
+@@ -482,7 +482,7 @@
+
+    radv_init_cmd_stream(device, cs, ip_type);
+
+-   cs->b = ws->cs_create(ws, ip_type, is_secondary);
++   cs->b = PC5_WS(ws, cs_create)(ws, ip_type, is_secondary);
+    if (!cs->b) {
+       free(cs);
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -499,7 +499,7 @@
+
+    radv_init_cmd_stream(device, cs, cs->hw_ip);
+
+-   ws->cs_reset(cs->b);
++   PC5_WS(ws, cs_reset)(cs->b);
+ }
+
+ VkResult
+@@ -507,7 +507,7 @@
+ {
+    struct radeon_winsys *ws = device->ws;
+
+-   return ws->cs_finalize(cs->b);
++   return PC5_WS(ws, cs_finalize)(cs->b);
+ }
+
+ void
+@@ -515,6 +515,6 @@
+ {
+    struct radeon_winsys *ws = device->ws;
+
+-   ws->cs_destroy(cs->b);
++   PC5_WS(ws, cs_destroy)(cs->b);
+    free(cs);
+ }
+diff --git a/src/amd/vulkan/radv_cs.h b/src/amd/vulkan/radv_cs.h
+--- a/src/amd/vulkan/radv_cs.h
++++ b/src/amd/vulkan/radv_cs.h
+@@ -24,7 +24,7 @@
+ {
+    assert(cs->cdw <= cs->reserved_dw);
+    if (cs->max_dw - cs->cdw < needed)
+-      ws->cs_grow(cs, needed);
++      PC5_WS(ws, cs_grow)(cs, needed);
+    cs->reserved_dw = MAX2(cs->reserved_dw, cs->cdw + needed);
+    return cs->cdw + needed;
+ }
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -99,7 +99,7 @@
+
+    radv_rmv_log_border_color_palette_create(device, device->border_color_data.bo);
+
+-   result = device->ws->buffer_make_resident(device->ws, device->border_color_data.bo, true);
++   result = PC5_WS(device->ws, buffer_make_resident)(device->ws, device->border_color_data.bo, true);
+    if (result != VK_SUCCESS)
+       return vk_error(device, result);
+
+@@ -116,7 +116,7 @@
+ {
+    if (device->border_color_data.bo) {
+       radv_rmv_log_border_color_palette_destroy(device, device->border_color_data.bo);
+-      device->ws->buffer_make_resident(device->ws, device->border_color_data.bo, false);
++      PC5_WS(device->ws, buffer_make_resident)(device->ws, device->border_color_data.bo, false);
+       radv_bo_destroy(device, NULL, device->border_color_data.bo);
+
+       mtx_destroy(&device->border_color_data.mutex);
+@@ -890,7 +890,7 @@
+ get_timestamp(struct vk_device *_device, uint64_t *timestamp)
+ {
+    struct radv_device *device = container_of(_device, struct radv_device, vk);
+-   *timestamp = device->ws->query_value(device->ws, RADEON_TIMESTAMP);
++   *timestamp = PC5_WS(device->ws, query_value)(device->ws, RADEON_TIMESTAMP);
+    return VK_SUCCESS;
+ }
+
+@@ -967,10 +967,10 @@
+
+    radv_emit_graphics(device, cs);
+
+-   device->ws->cs_pad(cs->b, 0);
++   PC5_WS(device->ws, cs_pad)(cs->b, 0);
+
+    result = radv_bo_create(
+-      device, NULL, cs->b->cdw * 4, 4096, device->ws->cs_domain(device->ws),
++      device, NULL, cs->b->cdw * 4, 4096, PC5_WS(device->ws, cs_domain)(device->ws),
+       RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY | RADEON_FLAG_GTT_WC,
+       RADV_BO_PRIORITY_CS, 0, true, &device->gfx_init);
+    if (result != VK_SUCCESS)
+@@ -984,7 +984,7 @@
+    }
+    memcpy(map, cs->b->buf, cs->b->cdw * 4);
+
+-   device->ws->buffer_unmap(device->ws, device->gfx_init, false);
++   PC5_WS(device->ws, buffer_unmap)(device->ws, device->gfx_init, false);
+    device->gfx_init_size_dw = cs->b->cdw;
+ fail:
+    radv_destroy_cmd_stream(device, cs);
+@@ -1397,17 +1397,17 @@
+    radv_device_finish_perf_counter(device);
+
+    if (device->zero_bo) {
+-      device->ws->buffer_make_resident(device->ws, device->zero_bo, false);
++      PC5_WS(device->ws, buffer_make_resident)(device->ws, device->zero_bo, false);
+       radv_bo_destroy(device, NULL, device->zero_bo);
+    }
+
+    if (device->ms_publish_ring) {
+-      device->ws->buffer_make_resident(device->ws, device->ms_publish_ring, false);
++      PC5_WS(device->ws, buffer_make_resident)(device->ws, device->ms_publish_ring, false);
+       radv_bo_destroy(device, NULL, device->ms_publish_ring);
+    }
+
+    if (device->task_emu_bo) {
+-      device->ws->buffer_make_resident(device->ws, device->task_emu_bo, false);
++      PC5_WS(device->ws, buffer_make_resident)(device->ws, device->task_emu_bo, false);
+       radv_bo_destroy(device, NULL, device->task_emu_bo);
+    }
+
+@@ -1446,10 +1446,10 @@
+
+    for (unsigned i = 0; i < RADV_NUM_HW_CTX; i++) {
+       if (device->hw_ctx[i])
+-         device->ws->ctx_destroy(device->hw_ctx[i]);
++         PC5_WS(device->ws, ctx_destroy)(device->hw_ctx[i]);
+    }
+    if (device->hw_vcn_enc_ctx)
+-      device->ws->ctx_destroy(device->hw_vcn_enc_ctx);
++      PC5_WS(device->ws, ctx_destroy)(device->hw_vcn_enc_ctx);
+
+    mtx_destroy(&device->overallocation_mutex);
+    simple_mtx_destroy(&device->ctx_roll_mtx);
+@@ -1464,7 +1464,7 @@
+       _mesa_hash_table_u64_destroy(device->capture_replay_arena_vas);
+
+    if (device->ws)
+-      device->ws->destroy(device->ws);
++      PC5_WS(device->ws, destroy)(device->ws);
+
+    vk_device_finish(&device->vk);
+    vk_free(&device->vk.alloc, device);
+@@ -1562,7 +1562,7 @@
+       fprintf(stderr, "radv: Forcing anisotropy filter to %ix\n", 1 << util_logbase2(device->force_aniso));
+    }
+
+-   device->vk.sync = device->ws->get_sync_provider(device->ws);
++   device->vk.sync = PC5_WS(device->ws, get_sync_provider)(device->ws);
+
+    /* Disable unordered submits when SQTT queue events are enabled because queue present events
+     * might be missing otherwise.
+@@ -1602,14 +1602,14 @@
+       if (device->hw_ctx[priority])
+          continue;
+
+-      result = device->ws->ctx_create(device->ws, priority, &device->hw_ctx[priority]);
++      result = PC5_WS(device->ws, ctx_create)(device->ws, priority, &device->hw_ctx[priority]);
+       if (result != VK_SUCCESS)
+          goto fail;
+    }
+
+    /* Use extra context to allow use of both VCN instances for transcoding. */
+    if (video_dec_queue && video_enc_queue && pdev->info.ip[AMD_IP_VCN_ENC].num_instances > 1) {
+-      result = device->ws->ctx_create(device->ws, RADEON_CTX_PRIORITY_MEDIUM, &device->hw_vcn_enc_ctx);
++      result = PC5_WS(device->ws, ctx_create)(device->ws, RADEON_CTX_PRIORITY_MEDIUM, &device->hw_vcn_enc_ctx);
+       if (result != VK_SUCCESS)
+          return result;
+    }
+@@ -1735,7 +1735,7 @@
+       if (result != VK_SUCCESS)
+          goto fail;
+
+-      result = device->ws->buffer_make_resident(device->ws, device->zero_bo, true);
++      result = PC5_WS(device->ws, buffer_make_resident)(device->ws, device->zero_bo, true);
+       if (result != VK_SUCCESS)
+          goto fail;
+    }
+@@ -1751,7 +1751,7 @@
+       if (result != VK_SUCCESS)
+          goto fail;
+
+-      result = device->ws->buffer_make_resident(device->ws, device->ms_publish_ring, true);
++      result = PC5_WS(device->ws, buffer_make_resident)(device->ws, device->ms_publish_ring, true);
+       if (result != VK_SUCCESS)
+          goto fail;
+    }
+@@ -1764,7 +1764,7 @@
+       if (result != VK_SUCCESS)
+          goto fail;
+
+-      result = device->ws->buffer_make_resident(device->ws, device->task_emu_bo, true);
++      result = PC5_WS(device->ws, buffer_make_resident)(device->ws, device->task_emu_bo, true);
+       if (result != VK_SUCCESS)
+          goto fail;
+    }
+@@ -1928,7 +1928,7 @@
+       radv_image_bo_set_metadata(device, image, memory->bo);
+    }
+
+-   bool ret = device->ws->buffer_get_fd(device->ws, memory->bo, pFD);
++   bool ret = PC5_WS(device->ws, buffer_get_fd)(device->ws, memory->bo, pFD);
+    if (ret == false)
+       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    return VK_SUCCESS;
+@@ -1991,7 +1991,7 @@
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: {
+       enum radeon_bo_domain domains;
+       enum radeon_bo_flag flags;
+-      if (!device->ws->buffer_get_flags_from_fd(device->ws, fd, &domains, &flags))
++      if (!PC5_WS(device->ws, buffer_get_flags_from_fd)(device->ws, fd, &domains, &flags))
+          return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+       pMemoryFdProperties->memoryTypeBits = radv_compute_valid_memory_types(pdev, domains, flags);
+@@ -2021,7 +2021,7 @@
+     * below. */
+    for (unsigned i = 0; i < RADV_NUM_HW_CTX; i++)
+       if (device->hw_ctx[i])
+-         return ws->ctx_set_pstate(device->hw_ctx[i], pstate) >= 0;
++         return PC5_WS(ws, ctx_set_pstate)(device->hw_ctx[i], pstate) >= 0;
+
+    return true;
+ }
+diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -163,7 +163,7 @@
+          mtx_unlock(&device->overallocation_mutex);
+       }
+
+-      device->ws->buffer_make_resident(device->ws, mem->bo, false);
++      PC5_WS(device->ws, buffer_make_resident)(device->ws, mem->bo, false);
+       radv_bo_destroy(device, &mem->base, mem->bo);
+       mem->bo = NULL;
+    }
+@@ -285,7 +285,7 @@
+       if (mem->image && mem->image->plane_count == 1 && !vk_format_is_depth_or_stencil(mem->image->vk.format) &&
+           mem->image->vk.samples == 1 && mem->image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+          struct radeon_bo_metadata metadata;
+-         device->ws->buffer_get_metadata(device->ws, mem->bo, &metadata);
++         PC5_WS(device->ws, buffer_get_metadata)(device->ws, mem->bo, &metadata);
+
+          struct radv_image_create_info create_info = {.no_metadata_planes = true, .bo_metadata = &metadata};
+
+@@ -396,7 +396,7 @@
+
+             md.u.gfx12.dcc_write_compress_disable = true;
+
+-            device->ws->buffer_set_metadata(device->ws, mem->bo, &md);
++            PC5_WS(device->ws, buffer_set_metadata)(device->ws, mem->bo, &md);
+          }
+       }
+
+@@ -407,7 +407,7 @@
+    }
+
+    if (!wsi_info) {
+-      result = device->ws->buffer_make_resident(device->ws, mem->bo, true);
++      result = PC5_WS(device->ws, buffer_make_resident)(device->ws, mem->bo, true);
+       if (result != VK_SUCCESS)
+          goto fail;
+    }
+@@ -482,7 +482,7 @@
+    if (mem->user_ptr)
+       *ppData = mem->user_ptr;
+    else
+-      *ppData = device->ws->buffer_map(device->ws, mem->bo, use_fixed_address, fixed_address);
++      *ppData = PC5_WS(device->ws, buffer_map)(device->ws, mem->bo, use_fixed_address, fixed_address);
+
+    if (*ppData) {
+       vk_rmv_log_cpu_map(&device->vk, radv_buffer_get_va(mem->bo), false);
+@@ -501,7 +501,7 @@
+
+    vk_rmv_log_cpu_map(&device->vk, radv_buffer_get_va(mem->bo), true);
+    if (mem->user_ptr == NULL)
+-      device->ws->buffer_unmap(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
++      PC5_WS(device->ws, buffer_unmap)(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
+
+    return VK_SUCCESS;
+ }
+diff --git a/src/amd/vulkan/radv_image.c b/src/amd/vulkan/radv_image.c
+--- a/src/amd/vulkan/radv_image.c
++++ b/src/amd/vulkan/radv_image.c
+@@ -827,7 +827,7 @@
+    ac_surface_compute_umd_metadata(&pdev->info, surface, image->vk.mip_levels, desc, &md.size_metadata, md.metadata,
+                                    instance->debug_flags & RADV_DEBUG_EXTRA_MD);
+
+-   device->ws->buffer_set_metadata(device->ws, bo, &md);
++   PC5_WS(device->ws, buffer_set_metadata)(device->ws, bo, &md);
+ }
+
+ void
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -230,7 +230,7 @@
+       .secure = submission->is_protected,
+    };
+
+-   return device->ws->cs_submit(ctx, &submit, submission->wait_count, submission->waits, submission->signal_count,
++   return PC5_WS(device->ws, cs_submit)(ctx, &submit, submission->wait_count, submission->waits, submission->signal_count,
+                                 submission->signals);
+ }
+
+@@ -437,7 +437,7 @@
+    ptr[7] = task_draw_ring_va;
+    ptr[8] = task_draw_ring_va >> 32;
+
+-   device->ws->buffer_unmap(device->ws, task_rings_bo, false);
++   PC5_WS(device->ws, buffer_unmap)(device->ws, task_rings_bo, false);
+    return VK_SUCCESS;
+ }
+
+@@ -845,7 +845,7 @@
+    if (device->gfx_init) {
+       struct radeon_winsys *ws = device->ws;
+
+-      ws->cs_execute_ib(cs->b, device->gfx_init, 0, device->gfx_init_size_dw & 0xffff, false);
++      PC5_WS(ws, cs_execute_ib)(cs->b, device->gfx_init, 0, device->gfx_init_size_dw & 0xffff, false);
+
+       radv_cs_add_buffer(device->ws, cs->b, device->gfx_init);
+    } else {
+@@ -978,7 +978,7 @@
+       /* Add the GDS BO to our global BO list to prevent the kernel to emit a GDS switch and reset
+        * the state when a compute queue is used.
+        */
+-      result = device->ws->buffer_make_resident(ws, gds_bo, true);
++      result = PC5_WS(device->ws, buffer_make_resident)(ws, gds_bo, true);
+       if (result != VK_SUCCESS)
+          goto fail;
+    }
+@@ -994,7 +994,7 @@
+       /* Add the GDS OA BO to our global BO list to prevent the kernel to emit a GDS switch and
+        * reset the state when a compute queue is used.
+        */
+-      result = device->ws->buffer_make_resident(ws, gds_oa_bo, true);
++      result = PC5_WS(device->ws, buffer_make_resident)(ws, gds_oa_bo, true);
+       if (result != VK_SUCCESS)
+          goto fail;
+    }
+@@ -1029,7 +1029,7 @@
+       radv_fill_shader_rings(device, map, scratch_bo, needs->esgs_ring_size, esgs_ring_bo, needs->gsvs_ring_size,
+                              gsvs_ring_bo, tess_rings_bo, task_rings_bo, mesh_scratch_ring_bo, ge_rings_bo);
+
+-      ws->buffer_unmap(ws, descriptor_bo, false);
++      PC5_WS(ws, buffer_unmap)(ws, descriptor_bo, false);
+    }
+
+    const enum amd_ip_type hw_ip = radv_queue_family_to_ring(pdev, queue->qf);
+@@ -1126,7 +1126,7 @@
+       compute_scratch_bo != queue->compute_scratch_bo && queue->compute_scratch_bo ? queue->compute_scratch_bo :
+       esgs_ring_bo != queue->esgs_ring_bo && queue->esgs_ring_bo ? queue->esgs_ring_bo :
+       gsvs_ring_bo != queue->gsvs_ring_bo ? queue->gsvs_ring_bo : NULL;
+-   if (retiring && !ws->bo_wait_for_idle(ws, retiring)) {
++   if (retiring && !PC5_WS(ws, bo_wait_for_idle)(ws, retiring)) {
+       result = VK_ERROR_DEVICE_LOST;
+       goto fail;
+    }
+@@ -1212,11 +1212,11 @@
+    if (ge_rings_bo && ge_rings_bo != queue->ge_rings_bo)
+       radv_bo_destroy(device, NULL, ge_rings_bo);
+    if (gds_bo && gds_bo != queue->gds_bo) {
+-      ws->buffer_make_resident(ws, queue->gds_bo, false);
++      PC5_WS(ws, buffer_make_resident)(ws, queue->gds_bo, false);
+       radv_bo_destroy(device, NULL, gds_bo);
+    }
+    if (gds_oa_bo && gds_oa_bo != queue->gds_oa_bo) {
+-      ws->buffer_make_resident(ws, queue->gds_oa_bo, false);
++      PC5_WS(ws, buffer_make_resident)(ws, queue->gds_oa_bo, false);
+       radv_bo_destroy(device, NULL, gds_oa_bo);
+    }
+
+@@ -1868,7 +1868,7 @@
+       submit.continue_preamble_count = submit_ace ? num_continue_preambles : num_1q_continue_preambles;
+       submit.postamble_count = submit_ace ? num_postambles : num_1q_postambles;
+
+-      result = device->ws->cs_submit(ctx, &submit, j == 0 ? wait_count : 0, waits,
++      result = PC5_WS(device->ws, cs_submit)(ctx, &submit, j == 0 ? wait_count : 0, waits,
+                                      last_submit ? submission->signal_count : 0, submission->signals);
+
+       if (result != VK_SUCCESS)
+@@ -2001,7 +2001,7 @@
+       .cs_count = 1,
+    };
+
+-   VkResult result = device->ws->cs_submit(ctx, &submit, 0, NULL, 0, NULL);
++   VkResult result = PC5_WS(device->ws, cs_submit)(ctx, &submit, 0, NULL, 0, NULL);
+    if (result != VK_SUCCESS)
+       return false;
+
+@@ -2116,11 +2116,11 @@
+       radv_bo_destroy(device, NULL, queue->ge_rings_bo);
+    }
+    if (queue->gds_bo) {
+-      device->ws->buffer_make_resident(device->ws, queue->gds_bo, false);
++      PC5_WS(device->ws, buffer_make_resident)(device->ws, queue->gds_bo, false);
+       radv_bo_destroy(device, NULL, queue->gds_bo);
+    }
+    if (queue->gds_oa_bo) {
+-      device->ws->buffer_make_resident(device->ws, queue->gds_oa_bo, false);
++      PC5_WS(device->ws, buffer_make_resident)(device->ws, queue->gds_oa_bo, false);
+       radv_bo_destroy(device, NULL, queue->gds_oa_bo);
+    }
+    if (queue->compute_scratch_bo) {
+diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
+--- a/src/amd/vulkan/radv_radeon_winsys.h
++++ b/src/amd/vulkan/radv_radeon_winsys.h
+@@ -340,6 +340,88 @@
+    void (*unreserve_vmid)(struct radeon_winsys *ws);
+ };
+
++/* PC5_FIXED_WINSYS_BEGIN
++ * A console device is constructed exclusively by radv_ps5_winsys_create.
++ * Keep each function type tied to the corresponding table entry.
++ * No second executable wrapper and no exported driver ABI. */
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define PC5_WS_DECL(op) \
++   extern __typeof__(*(((struct radeon_winsys *)0)->op)) pc5_direct_##op __attribute__((visibility("hidden")))
++PC5_WS_DECL(bo_wait_for_idle);
++PC5_WS_DECL(buffer_create);
++PC5_WS_DECL(buffer_destroy);
++PC5_WS_DECL(buffer_from_fd);
++PC5_WS_DECL(buffer_from_ptr);
++PC5_WS_DECL(buffer_get_fd);
++PC5_WS_DECL(buffer_get_flags_from_fd);
++PC5_WS_DECL(buffer_get_metadata);
++PC5_WS_DECL(buffer_map);
++PC5_WS_DECL(buffer_set_metadata);
++PC5_WS_DECL(buffer_unmap);
++PC5_WS_DECL(buffer_virtual_bind);
++PC5_WS_DECL(cs_chain_dgc_ib);
++PC5_WS_DECL(cs_create);
++PC5_WS_DECL(cs_destroy);
++PC5_WS_DECL(cs_dump);
++PC5_WS_DECL(cs_execute_ib);
++PC5_WS_DECL(cs_execute_secondary);
++PC5_WS_DECL(cs_finalize);
++PC5_WS_DECL(cs_grow);
++PC5_WS_DECL(cs_pad);
++PC5_WS_DECL(cs_reset);
++PC5_WS_DECL(cs_split);
++PC5_WS_DECL(cs_submit);
++PC5_WS_DECL(ctx_create);
++PC5_WS_DECL(ctx_destroy);
++PC5_WS_DECL(ctx_set_pstate);
++PC5_WS_DECL(ctx_wait_idle);
++PC5_WS_DECL(destroy);
++PC5_WS_DECL(dump_bo_log);
++PC5_WS_DECL(dump_bo_ranges);
++PC5_WS_DECL(get_fd);
++PC5_WS_DECL(get_sync_provider);
++PC5_WS_DECL(query_gpuvm_fault);
++PC5_WS_DECL(query_value);
++PC5_WS_DECL(read_registers);
++PC5_WS_DECL(reserve_vmid);
++PC5_WS_DECL(unreserve_vmid);
++
++#undef PC5_WS_DECL
++static inline VkResult
++pc5_direct_buffer_make_resident(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, bool resident)
++{
++   /* A bound allocation remains resident through its retirement marker. */
++   (void)ws;
++   (void)bo;
++   (void)resident;
++   return VK_SUCCESS;
++}
++
++static inline enum radeon_bo_domain
++pc5_direct_cs_domain(const struct radeon_winsys *ws)
++{
++   (void)ws;
++   return RADEON_DOMAIN_GTT;
++}
++
++static inline void
++pc5_direct_cs_annotate(struct ac_cmdbuf *cs, const char *marker)
++{
++   (void)cs;
++   (void)marker;
++}
++#ifdef __cplusplus
++}
++#endif
++#define PC5_WS(owner, op) ((void)sizeof(owner), pc5_direct_##op)
++#else
++#define PC5_WS(owner, op) ((owner)->op)
++#endif
++/* PC5_FIXED_WINSYS_END */
++
+ static inline uint64_t
+ radv_buffer_get_va(const struct radeon_winsys_bo *bo)
+ {
+@@ -372,7 +454,7 @@
+ static inline void *
+ radv_buffer_map(struct radeon_winsys *ws, struct radeon_winsys_bo *bo)
+ {
+-   return ws->buffer_map(ws, bo, false, NULL);
++   return PC5_WS(ws, buffer_map)(ws, bo, false, NULL);
+ }
+
+ #endif /* RADV_RADEON_WINSYS_H */
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -1591,7 +1591,7 @@
+    /* Device teardown also follows partial initialization. Publish the
+     * hardware context only once both locks and the list are usable. */
+    struct radeon_winsys_ctx *ctx;
+-   result = ws->ctx_create(ws, RADEON_CTX_PRIORITY_MEDIUM, &ctx);
++   result = PC5_WS(ws, ctx_create)(ws, RADEON_CTX_PRIORITY_MEDIUM, &ctx);
+    if (result != VK_SUCCESS)
+       return result;
+    if (mtx_init(&device->shader_upload_hw_ctx_mutex, mtx_plain) != thrd_success)
+@@ -1637,7 +1637,7 @@
+ fail_ctx_lock:
+    mtx_destroy(&device->shader_upload_hw_ctx_mutex);
+ fail_ctx:
+-   ws->ctx_destroy(ctx);
++   PC5_WS(ws, ctx_destroy)(ctx);
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+ }
+
+@@ -1667,7 +1667,7 @@
+    mtx_destroy(&device->shader_dma_submission_list_mutex);
+
+    mtx_destroy(&device->shader_upload_hw_ctx_mutex);
+-   ws->ctx_destroy(device->shader_upload_hw_ctx);
++   PC5_WS(ws, ctx_destroy)(device->shader_upload_hw_ctx);
+    device->shader_upload_hw_ctx = NULL;
+ }
+
+@@ -2988,7 +2988,7 @@
+       .cs_count = 1,
+    };
+
+-   result = ws->cs_submit(device->shader_upload_hw_ctx, &submit, 0, NULL, 1, &signal_info);
++   result = PC5_WS(ws, cs_submit)(device->shader_upload_hw_ctx, &submit, 0, NULL, 1, &signal_info);
+    if (result != VK_SUCCESS) {
+       mtx_unlock(&device->shader_upload_hw_ctx_mutex);
+       radv_shader_dma_push_submission(device, submission, 0);
+diff --git a/src/amd/vulkan/radv_video.c b/src/amd/vulkan/radv_video.c
+--- a/src/amd/vulkan/radv_video.c
++++ b/src/amd/vulkan/radv_video.c
+@@ -1072,7 +1072,7 @@
+             uint8_t *ptr = radv_buffer_map(device->ws, vid->sessionctx.mem->bo);
+             ptr += vid->sessionctx.offset;
+             vid->dec->init_session_buf(vid->dec, ptr);
+-            device->ws->buffer_unmap(device->ws, vid->sessionctx.mem->bo, false);
++            PC5_WS(device->ws, buffer_unmap)(device->ws, vid->sessionctx.mem->bo, false);
+          }
+          break;
+       case RADV_BIND_ENCODE_CTX:
+diff --git a/src/amd/vulkan/radv_video_enc.c b/src/amd/vulkan/radv_video_enc.c
+--- a/src/amd/vulkan/radv_video_enc.c
++++ b/src/amd/vulkan/radv_video_enc.c
+@@ -3105,7 +3105,7 @@
+       uint8_t *cdfptr = radv_buffer_map(device->ws, vid->default_cdf.mem->bo);
+       cdfptr += vid->default_cdf.offset;
+       memcpy(cdfptr, rvcn_av1_cdf_default_table, VCN_ENC_AV1_DEFAULT_CDF_SIZE);
+-      device->ws->buffer_unmap(device->ws, vid->default_cdf.mem->bo, false);
++      PC5_WS(device->ws, buffer_unmap)(device->ws, vid->default_cdf.mem->bo, false);
+    }
+ }
+
+diff --git a/src/amd/vulkan/radv_wsi.c b/src/amd/vulkan/radv_wsi.c
+--- a/src/amd/vulkan/radv_wsi.c
++++ b/src/amd/vulkan/radv_wsi.c
+@@ -35,7 +35,7 @@
+    VK_FROM_HANDLE(radv_device, device, _device);
+    VK_FROM_HANDLE(radv_device_memory, mem, _mem);
+
+-   device->ws->buffer_make_resident(device->ws, mem->bo, ownership);
++   PC5_WS(device->ws, buffer_make_resident)(device->ws, mem->bo, ownership);
+ }
+
+ static struct vk_queue *
+diff --git a/src/amd/vulkan/tools/radv_debug_hang.c b/src/amd/vulkan/tools/radv_debug_hang.c
+--- a/src/amd/vulkan/tools/radv_debug_hang.c
++++ b/src/amd/vulkan/tools/radv_debug_hang.c
+@@ -205,7 +205,7 @@
+    if (result != VK_SUCCESS)
+       return false;
+
+-   result = ws->buffer_make_resident(ws, device->trace_bo, true);
++   result = PC5_WS(ws, buffer_make_resident)(ws, device->trace_bo, true);
+    if (result != VK_SUCCESS)
+       return false;
+
+@@ -228,7 +228,7 @@
+       radv_finish_address_binding_report(device);
+
+    if (unlikely(device->trace_bo)) {
+-      ws->buffer_make_resident(ws, device->trace_bo, false);
++      PC5_WS(ws, buffer_make_resident)(ws, device->trace_bo, false);
+       radv_bo_destroy(device, NULL, device->trace_bo);
+    }
+ }
+@@ -237,7 +237,7 @@
+ radv_dump_trace(const struct radv_device *device, struct ac_cmdbuf *cs, FILE *f)
+ {
+    fprintf(f, "Trace ID: %x\n", device->trace_data->primary_id);
+-   device->ws->cs_dump(cs, f, (const int *)&device->trace_data->primary_id, 2, RADV_CS_DUMP_TYPE_MAIN_IBS);
++   PC5_WS(device->ws, cs_dump)(cs, f, (const int *)&device->trace_data->primary_id, 2, RADV_CS_DUMP_TYPE_MAIN_IBS);
+ }
+
+ static void
+@@ -247,7 +247,7 @@
+    struct radeon_winsys *ws = device->ws;
+    uint32_t value;
+
+-   if (ws->read_registers(ws, offset, 1, &value))
++   if (PC5_WS(ws, read_registers)(ws, offset, 1, &value))
+       ac_dump_reg(f, pdev->info.gfx_level, pdev->info.family, offset, value, ~0);
+ }
+
+@@ -919,7 +919,7 @@
+    const struct radv_device *device = radv_queue_device(queue);
+    struct radeon_winsys *ws = device->ws;
+
+-   if (!ws->ctx_wait_idle(queue->hw_ctx, ring, queue->vk.index_in_family))
++   if (!PC5_WS(ws, ctx_wait_idle)(queue->hw_ctx, ring, queue->vk.index_in_family))
+       return true;
+
+    return false;
+@@ -933,7 +933,7 @@
+    if (!pdev->info.has_gpuvm_fault_query)
+       return false;
+
+-   return device->ws->query_gpuvm_fault(device->ws, fault_info);
++   return PC5_WS(device->ws, query_gpuvm_fault)(device->ws, fault_info);
+ }
+
+ enum radv_device_fault_chunk {
+@@ -1062,10 +1062,10 @@
+          radv_dump_debug_registers(device, f);
+          break;
+       case RADV_DEVICE_FAULT_CHUNK_BO_RANGES:
+-         device->ws->dump_bo_ranges(device->ws, f);
++         PC5_WS(device->ws, dump_bo_ranges)(device->ws, f);
+          break;
+       case RADV_DEVICE_FAULT_CHUNK_BO_HISTORY:
+-         device->ws->dump_bo_log(device->ws, f);
++         PC5_WS(device->ws, dump_bo_log)(device->ws, f);
+          break;
+       case RADV_DEVICE_FAULT_CHUNK_ADDR_BINDING_REPORT:
+          radv_dump_address_binding_reports(device, f);
+@@ -1079,7 +1079,7 @@
+          break;
+       case RADV_DEVICE_FAULT_CHUNK_GPU_INFO:
+          radv_dump_device_name(device, f);
+-         ac_print_gpu_info(f, &pdev->info, device->ws->get_fd(device->ws));
++         ac_print_gpu_info(f, &pdev->info, PC5_WS(device->ws, get_fd)(device->ws));
+          break;
+       case RADV_DEVICE_FAULT_CHUNK_DMESG:
+          radv_dump_dmesg(f);
+@@ -1134,7 +1134,7 @@
+       return false;
+    }
+
+-   result = ws->buffer_make_resident(ws, device->trap_handler_shader->bo, true);
++   result = PC5_WS(ws, buffer_make_resident)(ws, device->trap_handler_shader->bo, true);
+    if (result != VK_SUCCESS)
+       return false;
+
+@@ -1148,7 +1148,7 @@
+    if (result != VK_SUCCESS)
+       return false;
+
+-   result = ws->buffer_make_resident(ws, device->tma_bo, true);
++   result = PC5_WS(ws, buffer_make_resident)(ws, device->tma_bo, true);
+    if (result != VK_SUCCESS)
+       return false;
+
+@@ -1188,12 +1188,12 @@
+    struct radeon_winsys *ws = device->ws;
+
+    if (unlikely(device->trap_handler_shader)) {
+-      ws->buffer_make_resident(ws, device->trap_handler_shader->bo, false);
++      PC5_WS(ws, buffer_make_resident)(ws, device->trap_handler_shader->bo, false);
+       radv_shader_unref(device, device->trap_handler_shader);
+    }
+
+    if (unlikely(device->tma_bo)) {
+-      ws->buffer_make_resident(ws, device->tma_bo, false);
++      PC5_WS(ws, buffer_make_resident)(ws, device->tma_bo, false);
+       radv_bo_destroy(device, NULL, device->tma_bo);
+    }
+ }
+@@ -1373,7 +1373,7 @@
+    const struct aco_trap_handler_layout *layout = (struct aco_trap_handler_layout *)&device->tma_ptr[4];
+
+    /* Wait for the context to be idle in a finite time. */
+-   ws->ctx_wait_idle(queue->hw_ctx, ring, queue->vk.index_in_family);
++   PC5_WS(ws, ctx_wait_idle)(queue->hw_ctx, ring, queue->vk.index_in_family);
+
+    /* Try to detect if the trap handler has been reached by the hw by
+     * looking at ttmp0 which should be non-zero if a shader exception
+diff --git a/src/amd/vulkan/tools/radv_rmv.c b/src/amd/vulkan/tools/radv_rmv.c
+--- a/src/amd/vulkan/tools/radv_rmv.c
++++ b/src/amd/vulkan/tools/radv_rmv.c
+@@ -651,7 +651,7 @@
+    create_token.is_driver_internal = true;
+    create_token.resource_id = vk_rmv_get_resource_id_locked(&device->vk, upload_resource_identifier);
+    create_token.type = VK_RMV_RESOURCE_TYPE_COMMAND_ALLOCATOR;
+-   create_token.command_buffer.preferred_domain = (enum vk_rmv_kernel_memory_domain)device->ws->cs_domain(device->ws);
++   create_token.command_buffer.preferred_domain = (enum vk_rmv_kernel_memory_domain)PC5_WS(device->ws, cs_domain)(device->ws);
+    create_token.command_buffer.executable_size = executable_size;
+    create_token.command_buffer.app_available_executable_size = executable_size;
+    create_token.command_buffer.embedded_data_size = data_size;
+diff --git a/src/amd/vulkan/tools/radv_sqtt.c b/src/amd/vulkan/tools/radv_sqtt.c
+--- a/src/amd/vulkan/tools/radv_sqtt.c
++++ b/src/amd/vulkan/tools/radv_sqtt.c
+@@ -697,7 +697,7 @@
+    }
+
+    /* Reserve a VMID to allow the KMD to update SPM_VMID accordingly. */
+-   if (device->ws->reserve_vmid(device->ws) < 0) {
++   if (PC5_WS(device->ws, reserve_vmid)(device->ws) < 0) {
+       fprintf(stderr, "radv: Failed to reserve VMID for SQTT tracing.\n");
+       return;
+    }
+@@ -729,7 +729,7 @@
+    /* TODO: Do something better than this whole sync. */
+    device->vk.dispatch_table.QueueWaitIdle(radv_queue_to_handle(queue));
+
+-   device->ws->unreserve_vmid(device->ws);
++   PC5_WS(device->ws, unreserve_vmid)(device->ws);
+
+    if (radv_get_sqtt_trace(queue, &sqtt_trace) && (!device->spm.bo || radv_get_spm_trace(queue, &spm_trace))) {
+       struct ac_rgp_capture_info capture_info = {
+@@ -854,8 +854,8 @@
+    if (!ac_sqtt_add_clock_calibration(&device->sqtt, cpu_timestamp, gpu_timestamp))
+       return false;
+
+-   shader_clock_freq = ws->query_value(ws, RADEON_CURRENT_SCLK);
+-   memory_clock_freq = ws->query_value(ws, RADEON_CURRENT_MCLK);
++   shader_clock_freq = PC5_WS(ws, query_value)(ws, RADEON_CURRENT_SCLK);
++   memory_clock_freq = PC5_WS(ws, query_value)(ws, RADEON_CURRENT_MCLK);
+
+    ac_sqtt_set_gpu_trace_clocks(&device->sqtt, shader_clock_freq, memory_clock_freq);
+    return true;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -1141,3 +1141,24 @@
+    ws->base.dump_bo_ranges = radv_ps5_dump_bo_ranges;
+    ws->base.dump_bo_log = radv_ps5_dump_bo_log;
+ }
++
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++/* Bind the existing implementations in this translation unit. */
++#define PC5_WS_BIND(op, fn) \
++   __asm__(".hidden pc5_direct_" #op); extern __typeof__(fn) pc5_direct_##op __attribute__((alias(#fn), visibility("hidden")))
++PC5_WS_BIND(bo_wait_for_idle, radv_ps5_bo_wait_for_idle);
++PC5_WS_BIND(buffer_create, radv_ps5_buffer_create);
++PC5_WS_BIND(buffer_destroy, radv_ps5_buffer_destroy);
++PC5_WS_BIND(buffer_from_fd, radv_ps5_buffer_from_fd);
++PC5_WS_BIND(buffer_from_ptr, radv_ps5_buffer_from_ptr);
++PC5_WS_BIND(buffer_get_fd, radv_ps5_buffer_get_fd);
++PC5_WS_BIND(buffer_get_flags_from_fd, radv_ps5_buffer_get_flags_from_fd);
++PC5_WS_BIND(buffer_get_metadata, radv_ps5_buffer_get_metadata);
++PC5_WS_BIND(buffer_map, radv_ps5_buffer_map);
++PC5_WS_BIND(buffer_set_metadata, radv_ps5_buffer_set_metadata);
++PC5_WS_BIND(buffer_unmap, radv_ps5_buffer_unmap);
++PC5_WS_BIND(buffer_virtual_bind, radv_ps5_buffer_virtual_bind);
++PC5_WS_BIND(dump_bo_log, radv_ps5_dump_bo_log);
++PC5_WS_BIND(dump_bo_ranges, radv_ps5_dump_bo_ranges);
++#undef PC5_WS_BIND
++#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -2885,3 +2885,22 @@
+    ws->base.cs_split_due = radv_ps5_cs_split_due;
+    ws->base.cs_split = radv_ps5_cs_split;
+ }
++
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++/* Bind the existing implementations in this translation unit. */
++#define PC5_WS_BIND(op, fn) \
++   __asm__(".hidden pc5_direct_" #op); extern __typeof__(fn) pc5_direct_##op __attribute__((alias(#fn), visibility("hidden")))
++PC5_WS_BIND(cs_chain_dgc_ib, radv_ps5_cs_chain_dgc_ib);
++PC5_WS_BIND(cs_create, radv_ps5_cs_create);
++PC5_WS_BIND(cs_destroy, radv_ps5_cs_destroy);
++PC5_WS_BIND(cs_dump, radv_ps5_cs_dump);
++PC5_WS_BIND(cs_execute_ib, radv_ps5_cs_execute_ib);
++PC5_WS_BIND(cs_execute_secondary, radv_ps5_cs_execute_secondary);
++PC5_WS_BIND(cs_finalize, radv_ps5_cs_finalize);
++PC5_WS_BIND(cs_grow, radv_ps5_cs_grow);
++PC5_WS_BIND(cs_pad, radv_ps5_cs_pad);
++PC5_WS_BIND(cs_reset, radv_ps5_cs_reset);
++PC5_WS_BIND(cs_split, radv_ps5_cs_split);
++PC5_WS_BIND(cs_submit, radv_ps5_cs_submit);
++#undef PC5_WS_BIND
++#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -909,3 +909,22 @@
+    *winsys = &ws->base;
+    return VK_SUCCESS;
+ }
++
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++/* Bind the existing implementations in this translation unit. */
++#define PC5_WS_BIND(op, fn) \
++   __asm__(".hidden pc5_direct_" #op); extern __typeof__(fn) pc5_direct_##op __attribute__((alias(#fn), visibility("hidden")))
++PC5_WS_BIND(ctx_create, radv_ps5_ctx_create);
++PC5_WS_BIND(ctx_destroy, radv_ps5_ctx_destroy);
++PC5_WS_BIND(ctx_set_pstate, radv_ps5_ctx_set_pstate);
++PC5_WS_BIND(ctx_wait_idle, radv_ps5_ctx_wait_idle);
++PC5_WS_BIND(destroy, radv_ps5_winsys_destroy);
++PC5_WS_BIND(get_fd, radv_ps5_winsys_get_fd);
++PC5_WS_BIND(get_sync_provider, radv_ps5_winsys_get_sync_provider);
++PC5_WS_BIND(query_gpuvm_fault, radv_ps5_winsys_query_gpuvm_fault);
++PC5_WS_BIND(query_value, radv_ps5_winsys_query_value);
++PC5_WS_BIND(read_registers, radv_ps5_winsys_read_registers);
++PC5_WS_BIND(reserve_vmid, radv_ps5_winsys_reserve_vmid);
++PC5_WS_BIND(unreserve_vmid, radv_ps5_winsys_unreserve_vmid);
++#undef PC5_WS_BIND
++#endif

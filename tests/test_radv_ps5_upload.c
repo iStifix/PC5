@@ -137,6 +137,7 @@ static uint64_t radv_buffer_get_va(struct radeon_winsys_bo *bo)
     assert((cb) && (src) && (dst) && (n) && (flags)); ++copies; \
 } while (0)
 #define malloc(n) (no_record ? NULL : malloc(n))
+#define PC5_WS(owner, op) ((owner)->op)
 #include "upload.inc"
 #undef malloc
 
