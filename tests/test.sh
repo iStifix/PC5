@@ -428,6 +428,7 @@ if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     bash tests/test-native-sections.sh "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_vk_draw.py "$PW/.deps/wine-ps5/source"
     python3 tests/test_wine_present.py "$PW/.deps/wine-ps5/source"
+    python3 -B tests/test_wine_ffx_features.py "$PW/.deps/wine-ps5/source"
 fi
 if [[ -f $PW/.deps/wine-host/source/dlls/kernelbase/debug.c ]]; then
     python3 tests/test_wine_counters.py "$PW/.deps/wine-host/source"

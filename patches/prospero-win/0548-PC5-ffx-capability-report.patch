@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 00:57:00 +0700
+Subject: [PATCH] winevulkan: report requested FFX capabilities for live devices
+
+Keep core push descriptors distinct from the KHR extension and record
+missing capabilities without crowding out eligible devices. Preserve
+the original feature requests and the exported function signature.
+---
+diff --git a/wine/patches/1298-pc5-ffx-capability-report.patch b/wine/patches/1298-pc5-ffx-capability-report.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1298-pc5-ffx-capability-report.patch
+@@ -0,0 +1,91 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Fri, 25 Dec 2026 00:57:00 +0700
++Subject: [PATCH] winevulkan: report requested FFX capabilities for live devices
++
++Keep core push descriptors distinct from the KHR extension and record
++missing capabilities without crowding out eligible devices. Preserve
++the original feature requests and the exported function signature.
++---
++diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
++--- a/dlls/winevulkan/loader.c
+++++ b/dlls/winevulkan/loader.c
++@@ -618,9 +618,10 @@
++     return params.result;
++ }
++
++-/* Device support is not the same as features the application enabled.
++- * Only trust a live device/physical pair created by this PE module.
++- * A full table skips acceleration, without changing vkCreateDevice. */
+++/* Report only requests made by the application on this exact live pair.
+++ * The low three bits keep their original meaning for older providers.
+++ * Bit 3 records the Vulkan 1.4 request separately from the KHR extension.
+++ * Bit 4 distinguishes a matched pair with no features from a lookup miss. */
++ static SRWLOCK pc5_fsr_lock = SRWLOCK_INIT;
++ static struct pc5_fsr_device
++ {
++@@ -629,16 +630,21 @@
++     unsigned int features;
++ } pc5_fsr_devices[64];
++
+++static BOOL pc5_fsr_candidate(unsigned int features)
+++{
+++    return (features & 2) && (features & (1 | 8));
+++}
+++
++ static void pc5_fsr_register(VkDevice device, VkPhysicalDevice physical, const VkDeviceCreateInfo *create)
++ {
++     const VkPhysicalDeviceFeatures *base = create->pEnabledFeatures;
++     const VkBaseInStructure *p;
++     unsigned int i, enabled = 0;
+++    struct pc5_fsr_device *slot = NULL;
++
++     for (i = 0; i < create->enabledExtensionCount; ++i)
++         if (!strcmp(create->ppEnabledExtensionNames[i], VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
++             enabled |= 1;
++-    if (!enabled) return;
++     for (p = create->pNext; p; p = p->pNext)
++     {
++         if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
++@@ -649,16 +655,28 @@
++         else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES &&
++                  ((const VkPhysicalDeviceVulkan12Features *)p)->shaderFloat16)
++             enabled |= 2;
++-    }
++-    if (!(enabled & 2)) return;
+++        else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES &&
+++                 ((const VkPhysicalDeviceVulkan14Features *)p)->pushDescriptor)
+++            enabled |= 8;
+++    }
++     if (base && base->shaderStorageImageExtendedFormats) enabled |= 4;
+++
+++    /* Use free slots first. Only an acceleration candidate may displace
+++     * a diagnostic entry. Never evict a live candidate or allocate here. */
++     AcquireSRWLockExclusive(&pc5_fsr_lock);
++     for (i = 0; i < ARRAY_SIZE(pc5_fsr_devices); ++i)
++-        if (!pc5_fsr_devices[i].device)
+++    {
+++        struct pc5_fsr_device *entry = &pc5_fsr_devices[i];
+++
+++        if (!entry->device)
++         {
++-            pc5_fsr_devices[i] = (struct pc5_fsr_device){device, physical, enabled};
+++            slot = entry;
++             break;
++         }
+++        if (!slot && pc5_fsr_candidate(enabled) && !pc5_fsr_candidate(entry->features))
+++            slot = entry;
+++    }
+++    if (slot) *slot = (struct pc5_fsr_device){device, physical, enabled};
++     ReleaseSRWLockExclusive(&pc5_fsr_lock);
++ }
++
++@@ -669,7 +687,7 @@
++     for (i = 0; i < ARRAY_SIZE(pc5_fsr_devices); ++i)
++         if (device && pc5_fsr_devices[i].device == device && pc5_fsr_devices[i].physical == physical)
++         {
++-            flags = pc5_fsr_devices[i].features;
+++            flags = pc5_fsr_devices[i].features | 16;
++             break;
++         }
++     ReleaseSRWLockShared(&pc5_fsr_lock);
