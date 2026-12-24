@@ -1,0 +1,27 @@
+{
+  "repo": "GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
+  "commit": "01446e6a74888bf349652fcf2cbf5f642d30c2bf",
+  "path": "Kits/FidelityFX/upscalers/fsr4/internal/shaders/fsr4_model_v07_i8_",
+  "source": {
+    "balanced/initializers.bin": "a8e96ddb0c2a5f937011a78381a7975e99cd6e455ce72ef92f2f7dbff742e4c2",
+    "balanced/passes_1080.hlsl": "728a565788fec81790011c2f42eec804e9169cc475a6d1604312630c90403132",
+    "drs/initializers.bin": "00ab0bc1fd12a823bb0fc8cd227b0e2d15718fe2a2082e972c6e0b6e46c77a8c",
+    "drs/passes_1080.hlsl": "50402115616cfeb027a0e6322da4b405ccc79444e8b5d978b2c7ad13aa01595f",
+    "native/initializers.bin": "629d42b1cc57432e9f003599ad0f305fb1d311669a819b4f22ebb8f504dece1e",
+    "native/passes_1080.hlsl": "e9a217349527a584cea67c6277fa092524aa638e8017e808e7a89e172e462157",
+    "performance/initializers.bin": "fe2ad00e9e7fc563bd9ee01ab72c82bb557bf0d8365a085e833749547e089aab",
+    "performance/passes_1080.hlsl": "58d5a7fbbd7408e28d1903095a8a9706e4c2c0dfc1dc977fe68ac9bf68b3207d",
+    "quality/initializers.bin": "6fce93853235bbf8742210fb2bfd8653b70c90c722af17f5a37d1a3390156356",
+    "quality/passes_1080.hlsl": "ab6762596c4439b759557a048d9b13a907baab99c9bab57cd13c416935e99bac",
+    "ultraperf/initializers.bin": "666839fa4dd1232847a81231151f33391c4b8110a5c9808fc8c1cb7b4c5bb61b",
+    "ultraperf/passes_1080.hlsl": "a40663460a93c2a5e17346968c63ee7ca64e1cc3e771636e110ae9e0040dc56d"
+  },
+  "packs": {
+    "balanced": "a76081505f4bb9cd6bc8a7bdca2326c9b889818efaffaa338e05f3b6ff99f2ce",
+    "drs": "a330651347b0d5c63e70ebe81b1b86ddc78ed3fd14e080ad4041eb3d4722b2cf",
+    "native": "b56acab361aed4e0945944ecffbf96d37a61fdd0c4ede76df1787d3ebc73d0ed",
+    "performance": "73cadbe10409ccc9e8381f2777558d5f5966575d2426d77b0ca523d05e952f58",
+    "quality": "d4ee9ec5460c3ff2c1f97adcf79862a267f357c487c95d99e00fb1b0a79fc585",
+    "ultraperf": "53ba0f5bfda18d5aca4a00cbe5fa6f778c49e11f322501c2da8019c2ed3207bc"
+  }
+}
