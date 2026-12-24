@@ -463,6 +463,7 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
     python3 tests/test_radv_ps5_wait.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_submit.py "$amd_work/radv-src"
     python3 -B tests/test_radv_agc.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_descriptor_offsets.py "$amd_work/radv-src"
     python3 -B tests/test_radv_videoout_desktop.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_draw.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_lifetime.py "$amd_work/radv-src"

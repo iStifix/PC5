@@ -1,0 +1,60 @@
+Subject: [PATCH] radv/ps5: reuse live descriptor buffer offsets across repeated binds
+
+Only a change in the resolved GPU address or descriptor source requires
+rebinding a slot. Keep pending invalidations, including those from pipeline
+switches and secondary command buffers. Restore validity after internal
+meta operations so a previous recording's stale slot cannot compare equal.
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/meta/radv_meta.c b/src/amd/vulkan/meta/radv_meta.c
+--- a/src/amd/vulkan/meta/radv_meta.c
++++ b/src/amd/vulkan/meta/radv_meta.c
+@@ -222,6 +222,13 @@
+          radv_set_descriptor_set(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  state->graphics_descriptors.old_descriptor_set0, 0);
+       }
++#ifdef RADV_PS5
++      else {
++         /* The meta binding must not validate a stale address after reset. */
++         descriptors_state->valid &= ~1u;
++         descriptors_state->dirty &= ~1u;
++      }
++#endif
+       descriptors_state->descriptor_buffers[0] = state->graphics_descriptors.old_descriptor_buffer0;
+       descriptors_state->dirty_heaps |= state->graphics_descriptors.old_descriptor_heaps_dirty;
+    }
+@@ -233,6 +240,13 @@
+          radv_set_descriptor_set(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                  state->compute_descriptors.old_descriptor_set0, 0);
+       }
++#ifdef RADV_PS5
++      else {
++         /* The meta binding must not validate a stale address after reset. */
++         descriptors_state->valid &= ~1u;
++         descriptors_state->dirty &= ~1u;
++      }
++#endif
+       descriptors_state->descriptor_buffers[0] = state->compute_descriptors.old_descriptor_buffer0;
+       descriptors_state->dirty_heaps |= state->compute_descriptors.old_descriptor_heaps_dirty;
+    }
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -18647,7 +18647,15 @@
+       const uint64_t offset = pSetDescriptorBufferOffsetsInfo->pOffsets[i];
+       unsigned idx = i + pSetDescriptorBufferOffsetsInfo->firstSet;
+
+-      descriptors_state->descriptor_buffers[idx] = cmd_buffer->descriptor_buffers[buffer_idx] + offset;
++      const uint64_t va = cmd_buffer->descriptor_buffers[buffer_idx] + offset;
++#ifdef RADV_PS5
++      /* Reset clears valid but retains addresses. A regular or push set
++       * also shadows the last buffer VA. Leave pending dirty bits alone. */
++      if ((descriptors_state->valid & (1u << idx)) && !descriptors_state->sets[idx] &&
++          descriptors_state->descriptor_buffers[idx] == va)
++         continue;
++#endif
++      descriptors_state->descriptor_buffers[idx] = va;
+
+       radv_set_descriptor_set(cmd_buffer, bind_point, NULL, idx);
+    }

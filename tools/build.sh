@@ -618,6 +618,7 @@ radv_cache_revision() {
                 25f5017fb3ff8593c1fa1fc972d198b2eef7994071a08ad767bed757b7e59ba8) ;; # 0124, host mapping and clock
                 96f8739bb540274b294f90c88e39356750e49ab4f6524443dc67c488c381048c) ;; # 0125, host deadlines and telemetry
                 c8551af6b7cc4eafb33843867be4f3f155b8a3b9c18875f294d4c716766f099e) ;; # 0126, DCB submission and barrier traversal
+                9203a48ee23fa959c44dbeda9650a356c4e03c2faf3b8d52152b492f919cba93) ;; # 0127, host-side descriptor binding state
                 *) continue ;;
             esac
         fi
