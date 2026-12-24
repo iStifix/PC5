@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 03:48:00 +0700
+Subject: [PATCH] vkd3d: negotiate HDR10 surface support through the Vulkan instance
+
+Enable the optional colour space extension with the existing surface
+extensions. Check both the swap chain format and the current surface
+pair before advertising or selecting HDR10. Keep SDR fallbacks intact.
+---
+diff --git a/libs/d3d12core/main.c b/libs/d3d12core/main.c
+--- a/libs/d3d12core/main.c
++++ b/libs/d3d12core/main.c
+@@ -580,6 +580,7 @@
+     {
+         VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
+         VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
++        VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,
+         VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+ #ifndef _WIN32
+         /* TODO: We need to attempt to dlopen() native DXVK DXGI and handle this more gracefully. */
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -123,6 +123,7 @@
+ {
+     /* EXT instance extensions */
+     bool EXT_debug_utils;
++    bool EXT_swapchain_colorspace;
+
+     /* KHR device extensions */
+     bool KHR_push_descriptor;
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -166,6 +166,7 @@
+     VK_EXTENSION(KHR_SURFACE_MAINTENANCE_1, KHR_surface_maintenance1),
+     VK_EXTENSION(KHR_SWAPCHAIN_MAINTENANCE_1, KHR_swapchain_maintenance1),
+     VK_EXTENSION(EXT_SURFACE_MAINTENANCE_1, EXT_surface_maintenance1),
++    VK_EXTENSION(EXT_SWAPCHAIN_COLOR_SPACE, EXT_swapchain_colorspace),
+     VK_EXTENSION(EXT_SWAPCHAIN_MAINTENANCE_1, EXT_swapchain_maintenance1),
+ };
+
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -1253,13 +1253,23 @@
+     bool ret = false;
+     uint32_t i;
+
++    const bool hdr10 = ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
++
++    if (hdr10 && (!chain->queue->device->vk_info.EXT_swapchain_colorspace ||
++            chain->desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM))
++        return false;
+     vk_color_space = convert_color_space(ColorSpace);
+
+     pthread_mutex_lock(&chain->properties.lock);
+-    dxgi_vk_swap_chain_update_formats_locked(chain, false);
+-    for (i = 0; i < chain->properties.format_count && !ret; i++)
+-        if (chain->properties.formats[i].colorSpace == vk_color_space)
+-            ret = true;
++    /* A display can change after the first SDR swap chain. Require a
++     * complete current WSI response on explicit HDR10 negotiations. */
++    if (dxgi_vk_swap_chain_update_formats_locked(chain, hdr10))
++    {
++        for (i = 0; i < chain->properties.format_count && !ret; i++)
++            if (chain->properties.formats[i].colorSpace == vk_color_space &&
++                    (!hdr10 || chain->properties.formats[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32))
++                ret = true;
++    }
+     pthread_mutex_unlock(&chain->properties.lock);
+     return ret;
+ }
+@@ -1406,12 +1416,14 @@
+     const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
+     VkPhysicalDevice vk_physical_device = chain->queue->device->vk_physical_device;
+     VkResult vr;
++    unsigned int attempt = 0;
+
+     if (chain->properties.format_count != 0 && !force_requery)
+         return true;
+
++retry:
+     if ((vr = VK_CALL(vkGetPhysicalDeviceSurfaceFormatsKHR(vk_physical_device, chain->vk_surface,
+-            &chain->properties.format_count, NULL))) < 0)
++            &chain->properties.format_count, NULL))) != VK_SUCCESS || !chain->properties.format_count)
+     {
+         ERR("Failed to query surface formats.\n");
+         chain->properties.format_count = 0;
+@@ -1427,8 +1439,11 @@
+     }
+
+     if ((vr = VK_CALL(vkGetPhysicalDeviceSurfaceFormatsKHR(vk_physical_device, chain->vk_surface,
+-            &chain->properties.format_count, chain->properties.formats))) < 0)
+-    {
++            &chain->properties.format_count, chain->properties.formats))) != VK_SUCCESS || !chain->properties.format_count)
++    {
++        /* A newly connected display may add a format between the calls. */
++        if (vr == VK_INCOMPLETE && !attempt++)
++            goto retry;
+         ERR("Failed to query surface formats.\n");
+         chain->properties.format_count = 0;
+         return false;
+@@ -1790,7 +1805,11 @@
+     VkFormat vk_format = vkd3d_get_format(chain->queue->device, chain->request.dxgi_format, false)->vk_format;
+     VkColorSpaceKHR vk_color_space = convert_color_space(chain->request.dxgi_color_space_type);
+
++    if (vk_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
++            (!chain->queue->device->vk_info.EXT_swapchain_colorspace ||
++            vk_format != VK_FORMAT_A2B10G10R10_UNORM_PACK32))
++        return false;
+     if (dxgi_vk_swap_chain_find_surface_format(chain, vk_format, vk_color_space, format))
+         return true;
+
+     /* If we're using sRGB swapchains, we can fallback.

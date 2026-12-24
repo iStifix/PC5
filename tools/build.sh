@@ -50,6 +50,8 @@ here=$(realpath -- "$(dirname -- "$0")/..")
 release=$(realpath -m -- "${PC5_RELEASE:-$here/release}")
 B=$(realpath -m -- "${PC5_BUILD_DIR:-$here/.build}")
 export PC5_TRACE=${PC5_TRACE:-0}
+# The retail package never enables instrumentation through the environment.
+export PC5_TELEMETRY=$PC5_TRACE
 case "$PC5_TRACE" in
     0|1) ;;
     *) echo "PC5_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -490,7 +492,7 @@ step_title() {
     /usr/lib/llvm-18/bin/llvm-ar rcs "$tls/libmbedtls-pc5.a" "$tls"/*.o
     sources=$(cd "$PW" && ls native/pc5*.c | tr '\n' ' ')
     (cd "$PW" && PW_TITLE_ID=$TITLE PW_LAPY_DIR=$helper PW_EXTRA_SOURCES="$sources" \
-        PW_EXTRA_CFLAGS="-DPW_PC5=1 -DPC5_TRACE=$PC5_TRACE -DFRIBIDI_LIB_STATIC -I$bidi_source/lib -I$bidi_source/pc5-config -DPC5_VIDEO_FFMPEG=1 -DPC5_FFMPEG_EAGAIN=$video_eagain -I$video_ffmpeg/include -I$PW/wine/ps5 -I$mbedtls/include $config" \
+        PW_EXTRA_CFLAGS="-DPW_PC5=1 -DPC5_TRACE=$PC5_TRACE -DPC5_TELEMETRY=$PC5_TELEMETRY -DFRIBIDI_LIB_STATIC -I$bidi_source/lib -I$bidi_source/pc5-config -DPC5_VIDEO_FFMPEG=1 -DPC5_FFMPEG_EAGAIN=$video_eagain -I$video_ffmpeg/include -I$PW/wine/ps5 -I$mbedtls/include $config" \
         PW_EXTRA_LIBS="$bidi/libfribidi-pc5.a $tls/libmbedtls-pc5.a $B/video_ffmpeg_shim.o $video_ffmpeg/lib/libavformat.a $video_ffmpeg/lib/libavcodec.a $video_ffmpeg/lib/libswscale.a $B/video-avutil.a --wrap=pthread_create --version-script=$B/video-local.map" \
         PS5_NATIVE_FOUNDATION="$foundation" PW_FOUNDATION_READY=1 tools/build_native.sh)
     # The loader for a program a game starts, a process of its own (title/pc5_children.h):
@@ -521,6 +523,13 @@ radv_revision() {
              GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" show ":$hdr"
            } | git -C "$B/PS5_Mesa" hash-object -w --stdin)
     GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" update-index --cacheinfo "100644,$blob,$hdr"
+    if (( $# > 3 )); then
+        hdr=src/util/pc5_telemetry.h
+        blob=$({ printf '#define PC5_TELEMETRY %s\n' "$4"
+                 GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" show ":$hdr"
+               } | git -C "$B/PS5_Mesa" hash-object -w --stdin)
+        GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" update-index --cacheinfo "100644,$blob,$hdr"
+    fi
     tree=$(GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" write-tree)
     GIT_AUTHOR_NAME=PC5 GIT_AUTHOR_EMAIL=pc5@invalid GIT_AUTHOR_DATE=2026-10-25T00:00:00Z \
     GIT_COMMITTER_NAME=PC5 GIT_COMMITTER_EMAIL=pc5@invalid GIT_COMMITTER_DATE=2026-10-25T00:00:00Z \
@@ -623,6 +632,8 @@ radv_cache_revision() {
                 53339eb010e5827337328b4320aeb5d78f78946baa43b2302968349a734c22e6) ;; # 0129, scanout wake
                 3d1166e1f7c5207096b0a07950646c5087765bf02b1e22a4ceb6b231ed8e9910) ;; # 0130, generation image selection
                 6ffe335fd59ec2b830790cc5b7922e8808921022fbd1965fa043c618fa508846) ;; # 0131, image wait metrics
+                cd1f2b2d084357b7fd8f4245cbdc870e97015e45f1f05c80ec71a6f2becea351) ;; # 0132, optional driver diagnostics
+                806fba152f70e655501ada2b43abf99aa088de4a138fbce04352d14b22097b92) ;; # 0133, native scanout colour capabilities
                 *) continue ;;
             esac
         fi
@@ -653,7 +664,7 @@ step_radv() {
     GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" read-tree "$pin"
     GIT_INDEX_FILE=$index git -C "$B/PS5_Mesa" apply --cached "$here"/patches/radv/*.patch
     cp "$index" "$index.cache"
-    rev=$(radv_revision "$pin" "$index" "$PC5_TRACE")
+    rev=$(radv_revision "$pin" "$index" "$PC5_TRACE" "$PC5_TELEMETRY")
     cache=$(radv_cache_revision "$pin" "$index.cache")
     rm -f "$index.cache"
     rm -f "$index"
@@ -749,7 +760,8 @@ step_dxvk() {
     for arch in 64 32; do
         stage "DXVK $arch-bit ($([[ $arch == 64 ]] && echo 1 || echo 2) of 2)"
         rm -rf "$B/dxvk-build.w$arch"
-        (cd "$B/dxvk-source" && "$B/venv/bin/meson" setup --cross-file "build-win$arch.txt" --buildtype release --strip \
+        (cd "$B/dxvk-source" && "$B/venv/bin/meson" setup --cross-file "build-win$arch.txt" \
+            -Dc_args="-DPC5_TELEMETRY=$PC5_TELEMETRY" -Dcpp_args="-DPC5_TELEMETRY=$PC5_TELEMETRY" --buildtype release --strip \
             --prefix "$out" --bindir "x$arch" --libdir "x$arch" -Dbuild_id=false "$B/dxvk-build.w$arch")
         ninja -C "$B/dxvk-build.w$arch" -j"$jobs" install
     done
@@ -801,6 +813,7 @@ step_vkd3d() {
         stage "VKD3D-Proton $([[ $arch == 64 ]] && echo '64-bit (1' || echo '32-bit (2') of 2)"
         rm -rf "$B/vkd3d-build.x$arch"
         (cd "$B/vkd3d-proton-source" && "$B/venv/bin/meson" setup --cross-file "build-win${arch/86/32}.txt" \
+            -Dc_args="-DPC5_TELEMETRY=$PC5_TELEMETRY" -Dcpp_args="-DPC5_TELEMETRY=$PC5_TELEMETRY" \
             --buildtype release --strip --prefix "$stage" --bindir "x$arch" --libdir "x$arch" "$B/vkd3d-build.x$arch")
         ninja -C "$B/vkd3d-build.x$arch" -j"$jobs" install
         find "$stage/x$arch" -type f ! -name '*.dll' -delete
@@ -941,7 +954,7 @@ EOF_SOURCES
     # patch series: a new patch there reaches games installed before it, without remembering
     # to raise DXVK_NAME or VKD3D_NAME (2.1.4's DXVK patch 0006 didn't reach them).
     printf '%s vkd3d-proton-%s patches-%s\n' "$(cat "$B/dxvk/NAME")" "$(cat "$B/vkd3d/NAME")" \
-        "$(printf '%s %s %s' "$(patches_id dxvk)" "$(patches_id vkd3d-proton)" "$(patches_id dxil-spirv)" | sha256sum | cut -c1-12)" > "$app/pc5/dxvk.txt"
+        "$(printf '%s %s %s %s' "$PC5_TELEMETRY" "$(patches_id dxvk)" "$(patches_id vkd3d-proton)" "$(patches_id dxil-spirv)" | sha256sum | cut -c1-12)" > "$app/pc5/dxvk.txt"
     mkdir -p "$app/LICENSES/dxvk" "$app/LICENSES/wine-mono" "$app/LICENSES/openal-soft"
     cp "$B/dxvk/LICENSE" "$app/LICENSES/dxvk/LICENSE"
     cp "$B/dxvk/openal/COPYING" "$app/LICENSES/openal-soft/COPYING"
@@ -1013,11 +1026,13 @@ step_bundle() {
     printf 'The source of PC5 (%s) as built: each folder below is one project at the commit used.\n\n' "$TITLE" \
         > "$stage/PARTS.txt"
     if [[ -d $here/.git ]]; then
-        part PC5 "$here" HEAD "https://github.com/bornaradusin/PC5"
+        part PC5 "$here" HEAD "https://github.com/iStifix/PC5"
     else
         mkdir -p "$stage/PC5"
-        tar -C "$here" --exclude=./.build --exclude=./release -cf - . | tar -x -C "$stage/PC5"
-        printf '%-28s %s\n' "PC5/" "https://github.com/bornaradusin/PC5 (this build's own folder)" >> "$stage/PARTS.txt"
+        tar -C "$here" --exclude=./.build --exclude=./release --exclude=./.pc5-build --exclude=./external \
+            --exclude='*.ngp' --exclude='*.[Dd][Ll][Ll]' --exclude='*.zip' --exclude='__pycache__' \
+            -cf - . | tar -x -C "$stage/PC5"
+        printf '%-28s %s\n' "PC5/" "https://github.com/iStifix/PC5 (this build's own folder)" >> "$stage/PARTS.txt"
     fi
     part prospero-win "$PW" HEAD "prospero-win v0.2.0 with PC5's patch and title/ (git log names them)"
     part wine "$PW/.deps/wine/source" "$(wine_commit)" "$WINE_URL"
@@ -1026,7 +1041,7 @@ step_bundle() {
     part ffmpeg "$PW/.deps/ffmpeg/source" "$(pin "$PW/tools/build_ffmpeg_ps5.sh" FFMPEG_COMMIT)" \
         "$(value "$PW/tools/build_ffmpeg_ps5.sh" FFMPEG_URL) (FFmpeg $(value "$PW/tools/build_ffmpeg_ps5.sh" FFMPEG_VERSION), its LGPL parts built: winedmo.prx and winegstreamer.prx)"
     part ps5-framegen "$B/ps5-framegen" "$(pin "$PW/tools/link_radv_prx.sh" FRAMEGEN_COMMIT)" \
-        "$(value "$PW/tools/link_radv_prx.sh" FRAMEGEN_URL) (its interpolator, in libvulkan.prx for Frame generation)"
+        "$(value "$PW/tools/link_radv_prx.sh" FRAMEGEN_URL) (historical build dependency, superseded by the PC5 LSFG bridge)"
     part PS5_Vulkan "$B/PS5_Vulkan" "$VULKAN_COMMIT" "$VULKAN_URL"
     part PS5_Mesa-radv "$B/PS5_Mesa" "$(pin "$B/PS5_Vulkan/tools/build-radv.sh" mesa_revision)" \
         "$MESA_URL (RADV, built with PC5's patches/radv applied)"
@@ -1100,9 +1115,9 @@ key_of() { # piece
     wineps5) hash=$(printf '%s\n' "$WINE_URL" "$(pwid wine)" "$(pwid tools)" "$(key_of radv)" "$(key_of tools)" \
                     "$(patches_id vulkan-heap)" "$(sha256sum "$here/tools/build-vulkan-heap.sh" | cut -c1-64)" \
                     "$BOILERPLATE_URL" "$(commands step_wineps5 need_sdk need_native_tool)") ;;
-    dxvk) hash=$(printf '%s\n' "$DXVK_URL" "$DXVK_COMMIT" "$DXVK_NAME" "$(patches_id dxvk)" "$OPENAL_URL" "$OPENAL_COMMIT" \
+    dxvk) hash=$(printf '%s\n' "telemetry=$PC5_TELEMETRY" "$DXVK_URL" "$DXVK_COMMIT" "$DXVK_NAME" "$(patches_id dxvk)" "$OPENAL_URL" "$OPENAL_COMMIT" \
                  "$(pwid tools/mesa_zink_requirements.txt)" "$(commands step_dxvk)") ;;
-    vkd3d) hash=$(printf '%s\n' "$VKD3D_SOURCE_URL" "$VKD3D_SOURCE_COMMIT" "$VKD3D_VERSION" "$VKD3D_NAME" \
+    vkd3d) hash=$(printf '%s\n' "telemetry=$PC5_TELEMETRY" "$VKD3D_SOURCE_URL" "$VKD3D_SOURCE_COMMIT" "$VKD3D_VERSION" "$VKD3D_NAME" \
                   "$(patches_id vkd3d-proton)" "$(patches_id dxil-spirv)" "$(pwid tools/mesa_zink_requirements.txt)" "$(commands step_vkd3d)") ;;
     *) echo "build.sh: $1 has no key (pieces with one: $KEYED)" >&2; return 2 ;;
     esac

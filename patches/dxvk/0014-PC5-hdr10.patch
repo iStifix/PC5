@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 03:48:00 +0700
+Subject: [PATCH] dxgi: negotiate HDR10 against an actual WSI surface
+
+Request the optional Vulkan colour space extension on the instance.
+Check the exact HDR10 pair before reporting a PQ-capable output and
+validate it again on the application's surface. Honour explicit opt-outs
+and retain existing compatibility checks.
+---
+diff --git a/src/dxvk/dxvk_extensions.h b/src/dxvk/dxvk_extensions.h
+--- a/src/dxvk/dxvk_extensions.h
++++ b/src/dxvk/dxvk_extensions.h
+@@ -314,7 +314,6 @@
+     DxvkExt extRobustness2                    = { VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,                       DxvkExtMode::Required };
+     DxvkExt extShaderModuleIdentifier         = { VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME,           DxvkExtMode::Optional };
+     DxvkExt extShaderStencilExport            = { VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,              DxvkExtMode::Optional };
+-    DxvkExt extSwapchainColorSpace            = { VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,              DxvkExtMode::Optional };
+     DxvkExt extSwapchainMaintenance1          = { VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,            DxvkExtMode::Optional };
+     DxvkExt extHdrMetadata                    = { VK_EXT_HDR_METADATA_EXTENSION_NAME,                       DxvkExtMode::Optional };
+     DxvkExt extTransformFeedback              = { VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,                 DxvkExtMode::Optional };
+@@ -344,6 +343,7 @@
+    * used by DXVK if supported by the implementation.
+    */
+   struct DxvkInstanceExtensions {
++    DxvkExt extSwapchainColorSpace            = { VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,              DxvkExtMode::Optional };
+     DxvkExt extDebugUtils                   = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME,                      DxvkExtMode::Optional };
+     DxvkExt extSurfaceMaintenance1          = { VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,            DxvkExtMode::Optional };
+     DxvkExt khrGetSurfaceCapabilities2      = { VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,       DxvkExtMode::Optional };
+diff --git a/src/dxvk/dxvk_instance.cpp b/src/dxvk/dxvk_instance.cpp
+--- a/src/dxvk/dxvk_instance.cpp
++++ b/src/dxvk/dxvk_instance.cpp
+@@ -224,6 +224,7 @@
+   std::vector<DxvkExt*> DxvkInstance::getExtensionList(DxvkInstanceExtensions& ext, bool withDebug) {
+     std::vector<DxvkExt*> result = {{
+       &ext.extSurfaceMaintenance1,
++      &ext.extSwapchainColorSpace,
+       &ext.khrGetSurfaceCapabilities2,
+       &ext.khrSurface,
+     }};
+@@ -269,7 +270,7 @@
+
+     for (uint32_t i = 0; i < numAdapters; i++) {
+       if (filter.testAdapter(deviceProperties[i])) {
+-        Rc<DxvkAdapter> adapter = new DxvkAdapter(m_vki, adapters[i]);
++        Rc<DxvkAdapter> adapter = new DxvkAdapter(m_vki, adapters[i], bool(m_extensions.extSwapchainColorSpace));
+
+         if (filter.testCreatedAdapter(adapter->devicePropertiesExt())) {
+           result.push_back(adapter);
+diff --git a/src/dxvk/dxvk_adapter.h b/src/dxvk/dxvk_adapter.h
+--- a/src/dxvk/dxvk_adapter.h
++++ b/src/dxvk/dxvk_adapter.h
+@@ -98,3 +98,4 @@
+       const Rc<vk::InstanceFn>& vki,
+-            VkPhysicalDevice    handle);
++            VkPhysicalDevice    handle,
++            bool                swapchainColorSpace);
+     ~DxvkAdapter();
+diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -21,12 +21,14 @@
+
+   DxvkAdapter::DxvkAdapter(
+     const Rc<vk::InstanceFn>& vki,
+-          VkPhysicalDevice    handle)
++          VkPhysicalDevice    handle,
++          bool                swapchainColorSpace)
+   : m_vki           (vki),
+     m_handle        (handle) {
+     this->queryExtensions();
+     this->queryDeviceInfo();
+     this->queryDeviceFeatures();
++    m_deviceFeatures.extSwapchainColorSpace = swapchainColorSpace;
+     this->queryDeviceQueues();
+
+     m_hasMemoryBudget = m_deviceExtensions.supports(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+@@ -954,9 +956,6 @@
+     if (m_deviceExtensions.supports(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME))
+       m_deviceFeatures.extShaderStencilExport = VK_TRUE;
+
+-    if (m_deviceExtensions.supports(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+-      m_deviceFeatures.extSwapchainColorSpace = VK_TRUE;
+-
+     if (m_deviceExtensions.supports(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+       m_deviceFeatures.extSwapchainMaintenance1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
+       m_deviceFeatures.extSwapchainMaintenance1.pNext = std::exchange(m_deviceFeatures.core.pNext, &m_deviceFeatures.extSwapchainMaintenance1);
+@@ -1071,7 +1070,6 @@
+       &devExtensions.extRobustness2,
+       &devExtensions.extShaderModuleIdentifier,
+       &devExtensions.extShaderStencilExport,
+-      &devExtensions.extSwapchainColorSpace,
+       &devExtensions.extSwapchainMaintenance1,
+       &devExtensions.extTransformFeedback,
+       &devExtensions.extVertexAttributeDivisor,
+@@ -1196,7 +1194,7 @@
+     if (devExtensions.extShaderStencilExport)
+       enabledFeatures.extShaderStencilExport = VK_TRUE;
+
+-    if (devExtensions.extSwapchainColorSpace)
++    if (insExtensions.extSwapchainColorSpace)
+       enabledFeatures.extSwapchainColorSpace = VK_TRUE;
+
+     if (devExtensions.extSwapchainMaintenance1) {
+diff --git a/src/dxgi/dxgi_options.cpp b/src/dxgi/dxgi_options.cpp
+--- a/src/dxgi/dxgi_options.cpp
++++ b/src/dxgi/dxgi_options.cpp
+@@ -117,7 +117,11 @@
+       this->hideIntelGpu = true;
+     }
+
+-    this->enableHDR = config.getOption<bool>("dxgi.enableHDR", env::getEnvVar("DXVK_HDR") == "1");
++    // The PC5 factory validates the actual VideoOut surface before
++    // publishing this preference. Either explicit opt-out wins.
++    const auto hdr = env::getEnvVar("DXVK_HDR");
++    this->enableHDR = env::getEnvVar("PW_PC5_HDR") != "0" && (hdr.empty() || hdr == "1")
++        && config.getOption<bool>("dxgi.enableHDR", true);
+
+     bool enableUe4Workarounds = config.getOption<bool>("dxgi.enableUe4Workarounds", false);
+
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -1,4 +1,5 @@
+ #include <algorithm>
++#include <array>
+
+ #include "dxgi_factory.h"
+ #include "dxgi_surface.h"
+@@ -78,10 +79,54 @@
+   }
+
+
++  // The output descriptor may be queried before the first swap chain.
++  // Use the same WSI path as that chain on the console's single adapter.
++  // No presentation, swap chain or video mode switch during this probe.
++  static bool pc5SupportsHdr10(const Rc<DxvkInstance>& instance) {
++    if (!instance->extensions().extSwapchainColorSpace || instance->adapterCount() != 1)
++      return false;
++
++    auto adapter = instance->enumAdapters(0);
++    auto vki = instance->vki();
++    if (!adapter || !vki->vkGetPhysicalDeviceSurfaceFormatsKHR || !vki->vkDestroySurfaceKHR)
++      return false;
++
++    DxgiSurfaceFactory probe(vki->getLoaderProc(), nullptr);
++    VkSurfaceKHR surface = VK_NULL_HANDLE;
++    if (probe.CreateSurface(instance->handle(), adapter->handle(), &surface) != VK_SUCCESS || !surface)
++      return false;
++
++    // VideoOut enumerates a short fixed list. Fail closed on a partial
++    // reply. A colour space and format in different entries do not match.
++    std::array<VkSurfaceFormatKHR, 32> formats;
++    uint32_t count = formats.size();
++    VkResult status = vki->vkGetPhysicalDeviceSurfaceFormatsKHR(
++      adapter->handle(), surface, &count, formats.data());
++    vki->vkDestroySurfaceKHR(instance->handle(), surface, nullptr);
++
++    if (status != VK_SUCCESS || count > formats.size())
++      return false;
++
++    for (uint32_t i = 0; i < count; ++i) {
++      if (formats[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
++       && formats[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT)
++        return true;
++    }
++    return false;
++  }
++
++
++  static DxgiOptions pc5OutputOptions(const Rc<DxvkInstance>& instance) {
++    DxgiOptions options(instance->config());
++    options.enableHDR = options.enableHDR && pc5SupportsHdr10(instance);
++    return options;
++  }
++
++
+   DxgiFactory::DxgiFactory(UINT Flags)
+   : m_instance        (g_dxvkInstance.acquire(0)),
+     m_interop         (this),
+-    m_options         (m_instance->config()),
++    m_options         (pc5OutputOptions(m_instance)),
+     m_monitorInfo     (this, m_options),
+     m_flags           (Flags),
+     m_monitorFallback (false) {
+diff --git a/src/dxgi/dxgi_output.cpp b/src/dxgi/dxgi_output.cpp
+--- a/src/dxgi/dxgi_output.cpp
++++ b/src/dxgi/dxgi_output.cpp
+@@ -221,17 +221,8 @@
+     pDesc->AttachedToDesktop     = 1;
+     pDesc->Rotation              = DXGI_MODE_ROTATION_UNSPECIFIED;
+     pDesc->Monitor               = m_monitor;
+-    pDesc->BitsPerColor          = 10;
+-    // This should only return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+-    // (HDR) if the user has the HDR setting enabled in Windows.
+-    // Games can still punt into HDR mode by using CheckColorSpaceSupport
+-    // and SetColorSpace1.
+-    //
+-    // We have no way of checking the actual Windows colorspace as the
+-    // only public method for this *is* DXGI which we are re-implementing.
+-    // So we just pick our color space based on the DXVK_HDR env var
+-    // and the punting from SetColorSpace1.
+     pDesc->ColorSpace            = m_monitorInfo->CurrentColorSpace();
++    pDesc->BitsPerColor          = pDesc->ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 10 : 8;
+     pDesc->RedPrimary[0]         = m_metadata.redPrimary[0];
+     pDesc->RedPrimary[1]         = m_metadata.redPrimary[1];
+     pDesc->GreenPrimary[0]       = m_metadata.greenPrimary[0];
+diff --git a/src/dxgi/dxgi_swapchain.cpp b/src/dxgi/dxgi_swapchain.cpp
+--- a/src/dxgi/dxgi_swapchain.cpp
++++ b/src/dxgi/dxgi_swapchain.cpp
+@@ -967,7 +967,8 @@
+
+     // Only expose HDR10 color space if HDR option is enabled
+     if (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+-      return m_factory->GetOptions()->enableHDR && m_presenter->CheckColorSpaceSupport(ColorSpace);
++      return Format == DXGI_FORMAT_R10G10B10A2_UNORM && m_factory->GetOptions()->enableHDR
++          && m_presenter->CheckColorSpaceSupport(ColorSpace);
+
+     return false;
+   }
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -297,3 +297,14 @@
+     std::vector<VkSurfaceFormatKHR> surfaceFormats;
+-    getSupportedFormats(surfaceFormats);
++    if (getSupportedFormats(surfaceFormats) != VK_SUCCESS)
++      return false;
++
++    if (colorspace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
++      if (!m_device->features().extSwapchainColorSpace)
++        return false;
++      for (const auto& f : surfaceFormats) {
++        if (f.colorSpace == colorspace && f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
++          return true;
++      }
++      return false;
++    }
+
+@@ -852,2 +863,4 @@
+     formats.resize(numFormats);
++    if (!numFormats)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+@@ -867,5 +880,10 @@
+
+-    if (status != VK_SUCCESS)
++    if (status == VK_SUCCESS) {
++      if (!numFormats)
++        return VK_ERROR_FORMAT_NOT_SUPPORTED;
++      formats.resize(numFormats);
++    } else {
+       Logger::err(str::format("Presenter: Failed to query surface formats: ", status));
++    }
+
+     return status;

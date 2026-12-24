@@ -28,7 +28,7 @@ static struct {
     unsigned counts[3];
     int target, refuse_alloc, refuse_map, refuse_register, refuse_status, refuse_flip;
     int64_t shown, argument, offset;
-    uint64_t now;
+    uint64_t now, expected_format;
     size_t bytes, flushed;
     uint8_t *mapping, *indices[VIDEOOUT_SETS * VIDEOOUT_BUFFERS];
 } dev;
@@ -88,7 +88,7 @@ int sceVideoOutSetFlipRate(int handle, int rate)
 void sceVideoOutSetBufferAttribute2(void *a, uint64_t format, uint32_t tiling, uint32_t w, uint32_t h,
                                     uint64_t x, uint32_t y, uint64_t z)
 {
-    assert(a && format == PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR && tiling == PS5_VIDEO_OUT_TILING_64KB_R_X);
+    assert(a && format == dev.expected_format && tiling == PS5_VIDEO_OUT_TILING_64KB_R_X);
     assert(!x && !y && !z && ((w == 1920 && h == 1080) || (w == 3840 && h == 2160)));
 }
 int sceVideoOutRegisterBuffers2(int handle, int set, int start, struct ps5_video_out_buffer *buffers,
@@ -139,11 +139,12 @@ static void reset(void)
     memset(&dev, 0, sizeof(dev));
     videoout_output = (struct wsi_videoout_output){ .cpu_set = -1, .opened = true, .handle = HANDLE };
     dev.now = UINT64_C(900000000);
+    dev.expected_format = PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR;
 }
 static VkResult gpu(VkExtent2D extent, uint32_t *set)
 {
     mtx_lock(&videoout_output.lock);
-    VkResult result = videoout_register_locked(extent, set);
+    VkResult result = videoout_register_locked(extent, false, set);
     mtx_unlock(&videoout_output.lock);
     return result;
 }
@@ -224,12 +225,45 @@ static void registration_failure(void)
     assert(!submit(3) && dev.registered == 1 && dev.counts[0] == 2);
     assert(gpu(small, &set) == VK_ERROR_INITIALIZATION_FAILED && dev.allocations == 2);
 }
+static void hdr_registration(void)
+{
+    uint32_t set;
+    reset();
+    assert(gpu(large, &set) == VK_SUCCESS && set == 0);
+    assert(!videoout_output.set[set].hdr && !videoout_output.set[1].hdr);
+    mtx_lock(&videoout_output.lock);
+    dev.expected_format = UINT64_C(0x8100070422000000);
+    assert(videoout_register_locked(large, true, &set) == VK_SUCCESS && set == 2);
+    assert(videoout_output.set[2].hdr && !videoout_output.set[2].cpu);
+    assert(videoout_output.set[2].memory != videoout_output.set[0].memory);
+    assert(videoout_register_locked(large, true, &set) == VK_SUCCESS && set == 2);
+    assert(videoout_register_locked(large, false, &set) == VK_SUCCESS && set == 0);
+    assert(dev.allocations == 3 && dev.registered == 3);
+    mtx_unlock(&videoout_output.lock);
+    assert(!submit(71) && dev.target == 5);
+
+    reset();
+    mtx_lock(&videoout_output.lock);
+    dev.expected_format = UINT64_C(0x8100070422000000);
+    dev.refuse_register = 5;
+    assert(videoout_register_locked(large, true, &set) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(videoout_output.hdr_refused && !videoout_output.refused_count);
+    assert(dev.unmaps == 1 && dev.releases == 1);
+    assert(videoout_register_locked(large, true, &set) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(dev.attempts == 1 && dev.allocations == 1);
+    mtx_unlock(&videoout_output.lock);
+    dev.expected_format = PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR;
+    dev.refuse_register = 0;
+    assert(gpu(large, &set) == VK_SUCCESS && set == 0 && videoout_output.cpu_set == 1);
+}
+
 int main(void)
 {
     queue_and_retirement();
     temporary_shortage(0);
     temporary_shortage(1);
     registration_failure();
+    hdr_registration();
     reset();
     puts("VideoOut: 5+2+5, delayed scanout, CPU/GPU handoff, OOM and registration failure OK");
     return 0;

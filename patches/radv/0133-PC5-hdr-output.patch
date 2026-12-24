@@ -1,0 +1,330 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 01:19:00 +0700
+Subject: [PATCH] wsi/videoout: offer native RGB10 PQ only on a capable active PS5 display
+
+PC5-Cache-Compatible: yes
+
+The existing VideoOut WSI is MIT, copyright 2026 Mihawk. The HDR scanout
+format and title attribute are documented in KrisEnigma's MIT fork:
+https://github.com/KrisEnigma/PS5_Mesa/commit/9dd9eec47b
+https://github.com/KrisEnigma/PS5_Mesa/commit/291d12455a
+
+The read-only device query ABI and observed HDR-on/off capability masks
+come from these public hardware notes (Apache-2.0, punktfunk/client-ps5):
+https://github.com/punktfunk/client-ps5/blob/413268a840d40878c36f766769173884df079319/docs/NOTES.md
+https://github.com/punktfunk/client-ps5/blob/413268a840d40878c36f766769173884df079319/crates/pf-ps5-sys/src/videoout.rs
+
+Independent implementation. No output mode override or console setting
+change. Keep SDR and CPU scanout separate from the ten-bit transfer path.
+A native HDR set uses the measured 4K mode even when the client renders
+smaller images. Use the existing format-preserving WSI blit for those.
+---
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -90,6 +90,13 @@
+ #include <sys/mman.h>
+ #endif
+
++/* The presentation ABI is red in bits 0..9, then green, blue and alpha.
++ * BT.2020 PQ is carried by registration, never by retagging an SDR set. */
++#define VIDEOOUT_HDR10_FORMAT UINT64_C(0x8100070422000000)
++#ifdef __PROSPERO__
++extern int sceVideoOutGetDeviceCapabilityInfo_(int32_t handle, uint64_t *info, size_t bytes);
++#endif
++
+ #define VIDEOOUT_WIDTH 3840
+ #define VIDEOOUT_HEIGHT 2160
+ #define VIDEOOUT_BUFFERS 5
+@@ -276,7 +283,7 @@
+    struct {
+       VkExtent2D extent;
+       /* CPU frames' own set, never a swapchain's (wsi_videoout_show_tiled). */
+-      bool cpu;
++      bool cpu, hdr;
+       uint64_t buffer_bytes;
+       uint8_t *memory;
+    } set[VIDEOOUT_SETS];
+@@ -284,6 +291,9 @@
+    /* Sizes VideoOut refused: asked again, each would only be refused again. */
+    VkExtent2D refused[VIDEOOUT_REFUSED];
+    uint32_t refused_count;
++   /* Native HDR has a single scanout extent. A refusal must not poison
++    * SDR registration of that extent, or vice versa. */
++   bool hdr_refused;
+    /* The argument of the latest flip submitted; each flip's is one more. */
+    int64_t flip_argument;
+    /* When a swapchain last flipped; CPU frames show only once it is idle. */
+@@ -553,19 +563,19 @@
+  * time a swapchain takes that size; a set stays registered for the process,
+  * as a buffer of it may be on screen. Under lock. */
+ static VkResult
+-videoout_register_kind_locked(VkExtent2D extent, bool cpu, uint32_t *set_out)
++videoout_register_kind_locked(VkExtent2D extent, bool cpu, bool hdr, uint32_t *set_out)
+ {
+    struct wsi_videoout_output *out = &videoout_output;
+    for (uint32_t i = 0; i < out->set_count; i++) {
+       if (out->set[i].extent.width == extent.width && out->set[i].extent.height == extent.height &&
+-          out->set[i].cpu == cpu) {
++          out->set[i].cpu == cpu && out->set[i].hdr == hdr) {
+          *set_out = i;
+          return VK_SUCCESS;
+       }
+    }
+-   if (cpu && out->cpu_refused)
++   if ((cpu && out->cpu_refused) || (hdr && (cpu || out->hdr_refused)))
+       return VK_ERROR_INITIALIZATION_FAILED;
+-   for (uint32_t i = 0; !cpu && i < out->refused_count; i++)
++   for (uint32_t i = 0; !cpu && !hdr && i < out->refused_count; i++)
+       if (wsi_videoout_extent_equal(out->refused[i], extent))
+          return VK_ERROR_INITIALIZATION_FAILED;
+    if (out->set_count == VIDEOOUT_SETS) {
+@@ -641,7 +651,8 @@
+    for (uint32_t i = 0; i < count; i++)
+       registered[i] = (struct ps5_video_out_buffer){.data = buffers + i * buffer_bytes};
+    uint8_t attribute[PS5_VIDEO_OUT_ATTRIBUTE_BYTES] = {0};
+-   sceVideoOutSetBufferAttribute2(attribute, PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR,
++   const uint64_t format = hdr ? VIDEOOUT_HDR10_FORMAT : PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR;
++   sceVideoOutSetBufferAttribute2(attribute, format,
+                                   PS5_VIDEO_OUT_TILING_64KB_R_X, extent.width, extent.height, 0, 0, 0);
+    if (result == 0)
+       result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)set, (int32_t)(set * VIDEOOUT_BUFFERS), registered,
+@@ -668,12 +679,19 @@
+       munmap(buffers, bytes);
+ #endif
+       /* A refused CPU pair says nothing about a five-image swapchain. */
+-      if (!cpu && out->refused_count < VIDEOOUT_REFUSED)
++      if (hdr)
++         out->hdr_refused = true;
++      else if (!cpu && out->refused_count < VIDEOOUT_REFUSED)
+          out->refused[out->refused_count++] = extent;
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    out->set[set].extent = extent;
+    out->set[set].cpu = cpu;
++   out->set[set].hdr = hdr;
++#ifndef PC5_NO_TELEMETRY
++   if (hdr)
++      fprintf(stderr, "wsi/videoout: HDR10 PQ scanout %ux%u set=%u\n", extent.width, extent.height, set);
++#endif
+    out->set[set].buffer_bytes = buffer_bytes;
+    out->set[set].memory = buffers;
+    out->set_count++;
+@@ -686,9 +704,9 @@
+ }
+
+ static VkResult
+-videoout_register_locked(VkExtent2D extent, uint32_t *set_out)
+-{
+-   VkResult result = videoout_register_kind_locked(extent, false, set_out);
++videoout_register_locked(VkExtent2D extent, bool hdr, uint32_t *set_out)
++{
++   VkResult result = videoout_register_kind_locked(extent, false, hdr, set_out);
+    struct wsi_videoout_output *out = &videoout_output;
+    /* Reserve the CPU pair only after a successful display allocation.
+     * At first launch a contiguous 20 MiB run normally still exists.
+@@ -697,7 +715,7 @@
+    if (result == VK_SUCCESS && !out->cpu_attempted && out->cpu_set < 0 && out->set_count < VIDEOOUT_SETS) {
+       uint32_t desktop;
+       out->cpu_attempted = true;
+-      if (videoout_register_kind_locked((VkExtent2D){1920, 1080}, true, &desktop) == VK_SUCCESS)
++      if (videoout_register_kind_locked((VkExtent2D){1920, 1080}, true, false, &desktop) == VK_SUCCESS)
+          out->cpu_set = (int32_t)desktop;
+    }
+    return result;
+@@ -880,7 +898,7 @@
+    if (out->cpu_set >= 0 && out->set[out->cpu_set].extent.width == width &&
+        out->set[out->cpu_set].extent.height == height) {
+       set = (uint32_t)out->cpu_set;
+-   } else if (videoout_register_kind_locked((VkExtent2D){width, height}, true, &set) == VK_SUCCESS) {
++   } else if (videoout_register_kind_locked((VkExtent2D){width, height}, true, false, &set) == VK_SUCCESS) {
+       out->cpu_set = (int32_t)set;
+    } else {
+       const int error = out->cpu_refused ? -4 : -2;
+@@ -1196,21 +1214,122 @@
+    return VK_SUCCESS;
+ }
+
+-static const VkFormat videoout_formats[] = {
+-   VK_FORMAT_B8G8R8A8_UNORM,
+-   VK_FORMAT_B8G8R8A8_SRGB,
++/* PC5_HDR_POLICY */
++static const VkSurfaceFormatKHR videoout_formats[] = {
++   {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
++   {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
++   {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+ };
++
++static bool
++videoout_hdr_display_locked(void)
++{
++#ifdef __PROSPERO__
++   const struct wsi_videoout_output *out = &videoout_output;
++   if (out->handle < 0 || out->hdr_refused)
++      return false;
++
++   /* No fourth set and no eviction of buffers still visible to VideoOut. */
++   if (out->set_count == VIDEOOUT_SETS) {
++      bool found = false;
++      for (unsigned i = 0; i < out->set_count; ++i)
++         found |= out->set[i].hdr;
++      if (!found)
++         return false;
++   }
++
++   /* The first word of the 8-byte reply carries BT.2020 PQ. Leave room
++    * for a wider reply but trust only a successful exact-size query. */
++   uint64_t info[4] = {0};
++   return sceVideoOutGetDeviceCapabilityInfo_(out->handle, info, sizeof(info[0])) == 0 &&
++          (info[0] & UINT64_C(0x80)) != 0;
++#else
++   return false;
++#endif
++}
++
++static bool
++videoout_hdr_client(const struct wsi_device *wsi)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdev, wsi->pdevice);
++   const char *enabled = getenv("PW_PC5_HDR");
++   if (!enabled || strcmp(enabled, "1") || !pdev->instance->enabled_extensions.EXT_swapchain_colorspace ||
++       !wsi->GetPhysicalDeviceFormatProperties || !wsi->GetMemoryHostPointerPropertiesEXT)
++      return false;
++
++   /* Both the direct import and the scaled path must support this pair.
++    * Verify the advertised surface usage and the blit's linear filtering. */
++   VkFormatProperties props = {0};
++   const VkFormatFeatureFlags required =
++      VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
++      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
++      VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
++      VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
++   wsi->GetPhysicalDeviceFormatProperties(wsi->pdevice, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &props);
++   return (props.optimalTilingFeatures & required) == required;
++}
++
++static unsigned
++videoout_format_count(const struct wsi_device *wsi)
++{
++   bool available = false;
++   if (videoout_hdr_client(wsi)) {
++      videoout_settle_modes();
++      mtx_lock(&videoout_output.lock);
++      available = videoout_hdr_display_locked();
++      mtx_unlock(&videoout_output.lock);
++   }
++   return available ? ARRAY_SIZE(videoout_formats) : ARRAY_SIZE(videoout_formats) - 1;
++}
++
++static bool
++videoout_format_accepted(const struct wsi_device *wsi, const VkSwapchainCreateInfoKHR *info)
++{
++   if (info->imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
++      return info->imageFormat == VK_FORMAT_B8G8R8A8_UNORM || info->imageFormat == VK_FORMAT_B8G8R8A8_SRGB;
++
++   const VkImageUsageFlags2KHR usage = vk_swapchain_usage_flags(info);
++   return info->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
++          info->imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && info->imageArrayLayers == 1 &&
++          !(info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) && usage &&
++          !(usage & ~(VkImageUsageFlags2KHR)wsi_caps_get_image_usage()) && videoout_hdr_client(wsi);
++}
++
++/* A fourth registered set is forbidden. When a full table already has a
++ * 4K SDR set, reuse it for smaller SDR images. Never downscale to fit a
++ * slot or hand a PQ buffer to the SDR presenter. */
++static VkExtent2D
++videoout_scanout_extent_locked(VkExtent2D source, bool hdr)
++{
++   if (hdr)
++      return videoout_extent;
++
++   const struct wsi_videoout_output *out = &videoout_output;
++   const VkExtent2D target = wsi_videoout_target_extent(source);
++   if (out->set_count < VIDEOOUT_SETS)
++      return target;
++   bool larger = false;
++   for (unsigned i = 0; i < out->set_count; ++i) {
++      if (out->set[i].cpu || out->set[i].hdr)
++         continue;
++      if (wsi_videoout_extent_equal(out->set[i].extent, target))
++         return target;
++      larger |= wsi_videoout_extent_equal(out->set[i].extent, videoout_extent);
++   }
++   return larger ? videoout_extent : target;
++}
++/* PC5_HDR_POLICY_END */
+
+ static VkResult
+ videoout_surface_get_formats(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device, uint32_t *pSurfaceFormatCount,
+                              VkSurfaceFormatKHR *pSurfaceFormats)
+ {
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
+-   for (unsigned i = 0; i < ARRAY_SIZE(videoout_formats); i++) {
++   const unsigned count = videoout_format_count(wsi_device);
++   for (unsigned i = 0; i < count; i++) {
+       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f)
+       {
+-         f->format = videoout_formats[i];
+-         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++         *f = videoout_formats[i];
+       }
+    }
+    return vk_outarray_status(&out);
+@@ -1221,12 +1340,12 @@
+                               uint32_t *pSurfaceFormatCount, VkSurfaceFormat2KHR *pSurfaceFormats)
+ {
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
+-   for (unsigned i = 0; i < ARRAY_SIZE(videoout_formats); i++) {
++   const unsigned count = videoout_format_count(wsi_device);
++   for (unsigned i = 0; i < count; i++) {
+       vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f)
+       {
+          assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+-         f->surfaceFormat.format = videoout_formats[i];
+-         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++         f->surfaceFormat = videoout_formats[i];
+       }
+    }
+    return vk_outarray_status(&out);
+@@ -2024,6 +2143,9 @@
+    struct wsi_videoout_output *out = &videoout_output;
+
+    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
++   if (!videoout_format_accepted(wsi_device, pCreateInfo))
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   const bool hdr = pCreateInfo->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    const VkExtent2D extent = pCreateInfo->imageExtent;
+    if (extent.width == 0 || extent.height == 0 || extent.width > VIDEOOUT_WIDTH || extent.height > VIDEOOUT_HEIGHT ||
+        pCreateInfo->minImageCount > VIDEOOUT_BUFFERS || !wsi_device->GetMemoryHostPointerPropertiesEXT)
+@@ -2036,22 +2158,24 @@
+    if (mode->high_frame_rate && !out->high_mode_offered)
+       return VK_ERROR_INITIALIZATION_FAILED;
+
+-   /* A size VideoOut takes is its framebuffers; any other is blitted into
+-    * framebuffers of the smallest taken size that holds it. */
+-   const VkExtent2D target = wsi_videoout_target_extent(extent);
+-   const bool scaled = !wsi_videoout_extent_equal(target, extent);
+-
+    uint32_t set = 0;
+    const char *why;
+    bool hidden;
+    mtx_lock(&out->lock);
++   /* Recheck on creation, as the HDMI sink can change since enumeration. */
++   if (hdr && !videoout_hdr_display_locked()) {
++      mtx_unlock(&out->lock);
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   }
++   const VkExtent2D target = videoout_scanout_extent_locked(extent, hdr);
++   const bool scaled = !wsi_videoout_extent_equal(target, extent);
+    struct wsi_videoout_swapchain *old =
+       (struct wsi_videoout_swapchain *)wsi_swapchain_from_handle(pCreateInfo->oldSwapchain);
+    const uint64_t age = videoout_surface_age_locked(icd_surface);
+    VkResult result = VK_SUCCESS;
+    /* A newer, smaller window gets a swapchain never shown, and no framebuffers. */
+    if (videoout_display_free_locked(old, age, extent, &why, &hidden))
+-      result = videoout_register_locked(target, &set);
++      result = videoout_register_locked(target, hdr, &set);
+    else if (!hidden)
+       result = VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+    const uint64_t serial = videoout_current_serial;

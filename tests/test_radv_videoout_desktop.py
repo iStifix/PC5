@@ -22,7 +22,7 @@ def main():
     sdk = Path(os.environ.get("PC5_BUILD_DIR", root.parents[3])) / "PS5_PayloadSDK/platform/include"
     if not (sdk / "ps5platform/videoout.h").is_file():
         raise SystemExit("Missing PS5_PayloadSDK/platform/include under PC5_BUILD_DIR")
-    constants = ("BUFFERS", "CPU_BUFFERS", "REFUSED", "SETS", "TILE_PIXELS", "TILE_BYTES",
+    constants = ("BUFFERS", "CPU_BUFFERS", "REFUSED", "SETS", "TILE_PIXELS", "TILE_BYTES", "HDR10_FORMAT",
                  "BUFFER_ALIGNMENT", "CPU_IDLE_NS")
     layout = [line for line in source.splitlines()
               if line.startswith(tuple("#define VIDEOOUT_" + key + " " for key in constants))]

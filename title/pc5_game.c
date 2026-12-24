@@ -70,7 +70,7 @@ static void say(Pc5GameSession *game, const char *format, ...)
 {
     char line[300];
     va_list args;
-    if (!game->ops.log) return;
+    if (!PC5_TELEMETRY || !game->ops.log) return;
     va_start(args, format);
     vsnprintf(line, sizeof(line), format, args);
     va_end(args);
@@ -2422,6 +2422,13 @@ int pc5_game_env(const char *root, const char *prefix, char *names, size_t size)
 
 int pc5_game_env_name_ok(const char *name)
 {
+    if (!PC5_TELEMETRY &&
+        (!strncmp(name, "PW_NATIVE_", 10) || !strncmp(name, "PW_VK_RADV_", 11) ||
+         !strcmp(name, "DXVK_CS_PROFILE") || !strcmp(name, "DXVK_HUD") ||
+         !strncmp(name, "DXVK_LOG_", 9) || !strncmp(name, "VKD3D_LOG_", 10) ||
+         !strcmp(name, "VKD3D_QUEUE_PROFILE") || !strcmp(name, "VKD3D_DEBUG") ||
+         !strcmp(name, "VKD3D_SHADER_DEBUG") || !strcmp(name, "MESA_LOG_FILE")))
+        return 0;
     /* What Wine, prospero-win and PC5 set themselves, and what finds programs and libraries. */
     static const char *const kept[] = { "WINE", "PW_", "LD_", "PS5", "PC5" };
     /* ... except prospero-win's per-frame profile, for finding what slows a game down
@@ -2526,7 +2533,7 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     pc5_copy(game->root, sizeof(game->root), root ? root : "");
     pc5_copy(game->prefix, sizeof(game->prefix), prefix ? prefix : "");
     /* The console's kernel messages with the game's log, from now (pc5_logs.h). */
-    if (root && root[0]) pc5_kmsg_start(root, ops->log);
+    if (PC5_TELEMETRY && root && root[0]) pc5_kmsg_start(root, ops->log);
     game->light_target = bright(game->cover_tint);
     game->trigger_amplitude = 0;
     game->resistance = game->settings.triggers == PC5_TRIGGERS_RESISTANCE || game->settings.triggers == PC5_TRIGGERS_BOTH;
@@ -2739,6 +2746,8 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     /* 120 Hz output: RADV opens the display at 119.88 Hz where the TV takes it (patches/radv 0004),
      * the title tells Wine (WINE_PS5_REFRESH); "0" keeps it at 60 Hz. */
     setenv("PW_PC5_HIGH_REFRESH", game->settings.high_refresh ? "1" : "0", 1);
+    /* Advertise package capability only. VideoOut checks the actual display. */
+    setenv("PW_PC5_HDR", "1", 1);
     /* Programs a game starts: off for every game until a started program no longer takes PC5
      * down with it (2.3.7 on a 9.00 console); its setting is kept but not shown. The title would
      * start them for Wine (pc5_children.h). */
@@ -2866,7 +2875,7 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     {
         char debug[256];
         int issue;
-        if (root && root[0] && prefix && prefix[0] && !pc5_detailed_take(root, prefix, debug, sizeof(debug), &issue))
+        if (PC5_TELEMETRY && root && root[0] && prefix && prefix[0] && !pc5_detailed_take(root, prefix, debug, sizeof(debug), &issue))
             say(game, "PC5 detailed log issue=%d debug=%s", issue, debug[0] ? debug : "-");
     }
     /* The game's own settings it reads from its environment (pc5/env.txt, pc5_game.h). */
@@ -2878,7 +2887,7 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
             say(game, "PC5 could not prepare all graphics cache folders");
         /* A per-frame profile writes so much that the log's usual chunk holds only its last
          * few seconds: larger chunks, so a slow stretch is in what's kept. */
-        if (set && game->ops.log_chunk &&
+        if (PC5_TELEMETRY && set && game->ops.log_chunk &&
             (strstr(names, "PW_NATIVE_PROFILE") || strstr(names, "PW_VK_RADV_PROFILE") || strstr(names, "DXVK_CS_PROFILE"))) {
             game->ops.log_chunk((size_t)16 << 20);
             say(game, "PC5 log chunks of 16 MB for the profile");
@@ -2898,7 +2907,7 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
 
 #ifdef PW_PC5
     /* The heartbeat while the game runs (PC5's screens aren't up): PC5 is open (pc5_play.h). */
-    if (root && root[0] && app && app[0]) {
+    if (PC5_TELEMETRY && root && root[0] && app && app[0]) {
         pc5_net_ps5_init(app, game->ops.log);
         pc5_ping_start(root, pc5_net_random, game_ping_post);
     }
@@ -3216,6 +3225,7 @@ unsigned pc5_game_overlay_lines(const Pc5Settings *settings)
     /* Large: the same lines in glyphs twice the size, two at a time (pw_pc5_hud.h); Extra large:
      * every line at once, the whole overlay shown at twice its size by the display. Only with a
      * line to show. */
+    if (!PC5_TELEMETRY) lines &= PW_PC5_HUD_FPS | PW_PC5_HUD_FRAME_TIME;
     if (!lines || settings->overlay_size == PC5_OVERLAY_NORMAL) return lines;
     return lines | (settings->overlay_size == PC5_OVERLAY_EXTRA_LARGE ? PW_PC5_HUD_DOUBLE : PW_PC5_HUD_LARGE);
 }
