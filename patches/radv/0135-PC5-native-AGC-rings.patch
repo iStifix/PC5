@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:43:00 +0700
+Subject: [PATCH] RADV: configure the two AGC tessellation resources on the submission path
+
+PC5-Cache-Compatible: yes
+
+Use the SDK entry points directly on the console. Keep the ownership
+wait and failure checks in the same order. Retain the non-console
+model for host execution. No changes to generated packets or shaders.
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -2311,7 +2311,11 @@
+          simple_mtx_unlock(&queue->submit_lock);
+          return VK_ERROR_DEVICE_LOST;
+       }
++#ifdef __PROSPERO__
++      const int set = sceAgcDriverSetTFRing((uintptr_t)submit->tess_factor_ring_va, submit->tess_factor_ring_size);
++#else
+       const int set = radv_ps5_set_tess_factor_ring(submit->tess_factor_ring_va, submit->tess_factor_ring_size);
++#endif
+       if (set != 0) {
+          simple_mtx_unlock(&queue->submit_lock);
+ #ifndef PC5_NO_TELEMETRY
+@@ -2326,8 +2330,13 @@
+     * OFFCHIP_BUFFERING names; AGC starts with its own. */
+    if (submit->tess_factor_ring_va && !queue->hs_offchip_param_set) {
+       const uint32_t param = ctx->ws->info.hs_offchip_param;
++#ifdef __PROSPERO__
++      const int set = sceAgcDriverSetHsOffchipParam(G_03093C_OFFCHIP_GRANULARITY_GFX103(param),
++                                                    G_03093C_OFFCHIP_BUFFERING_GFX103(param));
++#else
+       const int set = radv_ps5_set_hs_offchip_param(G_03093C_OFFCHIP_GRANULARITY_GFX103(param),
+                                                     G_03093C_OFFCHIP_BUFFERING_GFX103(param));
++#endif
+       if (set != 0) {
+          simple_mtx_unlock(&queue->submit_lock);
+ #ifndef PC5_NO_TELEMETRY
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -2001,18 +2001,6 @@
+    return radv_ps5_submit_dcb(words, count, NULL);
+ }
+
+-int
+-radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size)
+-{
+-   return sceAgcDriverSetTFRing((uintptr_t)va, size);
+-}
+-
+-int
+-radv_ps5_set_hs_offchip_param(uint32_t granularity, uint32_t buffering)
+-{
+-   return sceAgcDriverSetHsOffchipParam(granularity, buffering);
+-}
+-
+ bool
+ radv_ps5_memory_map_at(const struct radv_ps5_memory *memory, void *address)
+ {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -126,7 +126,9 @@
+ int radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value);
+ /* The tessellation factor ring the GPU uses from the next submission on (AGC
+  * owns its registers); 0 or the system software's error. */
++#ifndef __PROSPERO__
+ int radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size);
++#endif
+
+ /* Maps memory's direct memory a second time for the CPU, at address, replacing
+  * whatever the range held (a placed mapping). */
+@@ -135,7 +137,9 @@
+ void radv_ps5_memory_unmap_at(void *address, uint64_t bytes, bool reserve);
+ /* VGT_HS_OFFCHIP_PARAM's fields for the next submissions (AGC owns it too);
+  * 0 or the system software's error. */
++#ifndef __PROSPERO__
+ int radv_ps5_set_hs_offchip_param(uint32_t granularity, uint32_t buffering);
++#endif
+
+ uint64_t radv_ps5_now_ns(void);
+ /* PC5_NATIVE_TIME_BEGIN */

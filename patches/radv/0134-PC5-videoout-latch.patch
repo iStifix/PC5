@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 05:10:00 +0700
+Subject: [PATCH] wsi/videoout: pace interpolated FIFO against actual scanout
+
+PC5-Cache-Compatible: yes
+
+Preserve every enqueued present and the original fence ownership.
+Use the confirmed display serial on the flip worker, with bounded
+monotonic waits. Decline optional interpolation before recording when
+two older frames are still queued. Ordinary application acquires keep
+their existing semantics.
+---
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -320,6 +320,17 @@
+    thrd_t thread;
+    struct wsi_videoout_present queue[VIDEOOUT_BUFFERS * 2];
+    uint32_t queue_head, queue_count;
++   /* PC5_SCANOUT_STATE */
++   uint64_t latch_hint_ns;
++   int64_t paced_serial;
++   bool latch_late;
++#ifndef PC5_NO_TELEMETRY
++   struct pc5_scanout_sample {
++      uint64_t enqueue_ns, max_enqueue_ns, observed_ns, max_observed_ns;
++      uint64_t blocked_ns, max_blocked_ns;
++      uint32_t submitted, confirmed, delayed, stale, faults, software_peak, native_peak, declined;
++   } scanout;
++#endif
+ };
+
+ static struct wsi_videoout_output videoout_output = {
+@@ -730,6 +741,120 @@
+    return (int64_t)status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT];
+ }
+
++/* PC5_SCANOUT_POLICY
++ * SubmitFlip queues work. Only the returned argument identifies scanout.
++ * A generated frame and its source can share one GPU fence and both be
++ * ready well before the next display interval. Leave at most one in
++ * VideoOut while confirmation is healthy. Never wait on the producer.
++ * The flip thread owns the head until retirement. A condition wait drops
++ * out->lock, while pending and in_flight keep the image and chain alive. */
++static void
++videoout_pace_locked(struct wsi_videoout_output *out)
++{
++   if (!out->paced_serial || out->paced_serial != out->flip_argument)
++      return;
++
++   const uint64_t period = UINT64_C(1000000000000) /
++      (out->high_frame_rate ? VIDEOOUT_HIGH_REFRESH_MILLIHERTZ : VIDEOOUT_REFRESH_MILLIHERTZ);
++   const uint64_t submitted = out->swapchain_flip_ns;
++   const uint64_t limit = period + period / 2;
++   uint64_t start = 0, now = 0;
++   bool failed = false, confirmed = false;
++   for (unsigned step = 0; step < 24; ++step) {
++      uint64_t status[PS5_VIDEO_OUT_FLIP_STATUS_WORDS] = {0};
++      if (sceVideoOutGetFlipStatus(out->handle, status) != 0) {
++         failed = true;
++         break;
++      }
++      const uint64_t shown = status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT];
++      if (shown > (uint64_t)out->paced_serial) {
++         failed = true;
++         break;
++      }
++      now = os_time_get_nano();
++      if (!submitted || now < submitted || now < start) {
++         failed = true;
++         break;
++      }
++      if (!start)
++         start = now;
++#ifndef PC5_NO_TELEMETRY
++      const uint64_t pending = (uint64_t)out->paced_serial - shown;
++      out->scanout.native_peak = MAX2(out->scanout.native_peak, (uint32_t)MIN2(pending, UINT32_MAX));
++#endif
++      if (shown == (uint64_t)out->paced_serial) {
++         /* A late observation alone says nothing about the phase. Only
++          * train on a transition witnessed while waiting for that flip. */
++         if (step)
++            out->latch_hint_ns = now;
++         confirmed = true;
++         break;
++      }
++      /* A stalled output cannot delay every subsequent frame. Return to
++       * pacing as soon as the latest serial has really reached scanout. */
++      if (out->latch_late || now - submitted >= limit || step == 23)
++         break;
++      /* Wake ahead of the predicted edge. Hints only choose a sleep
++       * duration, never ownership. Without one, sample in bounded slices. */
++      const uint64_t phase = now - out->latch_hint_ns;
++      uint64_t delay = period / 12;
++      if (out->latch_hint_ns && phase < period - period / 8)
++         delay = period - period / 8 - phase;
++      const uint64_t wake = now + MIN2(delay, limit - (now - submitted));
++      struct timespec until = {.tv_sec = wake / 1000000000, .tv_nsec = wake % 1000000000};
++      if (u_cnd_monotonic_timedwait(&out->changed, &out->lock, &until) == thrd_error) {
++         failed = true;
++         break;
++      }
++   }
++   out->latch_late = !confirmed;
++   if (!confirmed)
++      out->latch_hint_ns = 0;
++#ifndef PC5_NO_TELEMETRY
++   if (confirmed) {
++      const uint64_t age = now - submitted;
++      ++out->scanout.confirmed;
++      out->scanout.observed_ns += age;
++      out->scanout.max_observed_ns = MAX2(out->scanout.max_observed_ns, age);
++   } else if (failed) {
++      ++out->scanout.faults;
++   } else {
++      ++out->scanout.stale;
++   }
++   if (start && now > start) {
++      const uint64_t delay = now - start;
++      ++out->scanout.delayed;
++      out->scanout.blocked_ns += delay;
++      out->scanout.max_blocked_ns = MAX2(out->scanout.max_blocked_ns, delay);
++   }
++#else
++   (void)failed;
++#endif
++}
++
++#ifdef RADV_PS5
++/* Only LSFG's zero-timeout acquisition can request a new intermediate
++ * picture. Leave the normal acquire machinery and the registered factor
++ * alone. At least two older FIFO entries must still be in software for
++ * this to trigger. One queued frame keeps a full refresh of headroom. */
++static inline bool
++videoout_defer_generation_locked(struct wsi_videoout_output *out, const struct wsi_videoout_swapchain *chain,
++                                 const VkAcquireNextImageInfoKHR *info)
++{
++   if (info->timeout || !info->semaphore || out->queue_count < 2 || videoout_cap_refreshes_locked(out) > 1)
++      return false;
++   const VkSemaphore sem = info->semaphore;
++   if (sem != chain->generation[0][0] && sem != chain->generation[0][1] &&
++       sem != chain->generation[1][0] && sem != chain->generation[1][1])
++      return false;
++#ifndef PC5_NO_TELEMETRY
++   ++out->scanout.declined;
++#endif
++   return true;
++}
++#endif
++/* PC5_SCANOUT_END */
++
+ /* The flip thread: each present's flip once its frame is done, in order. */
+ static int
+ videoout_flip_thread(void *data)
+@@ -777,6 +902,9 @@
+          mtx_unlock(&out->lock);
+          return 0;
+       }
++      const bool paced = chain->generation[0][0] != VK_NULL_HANDLE && videoout_cap_refreshes_locked(out) == 1;
++      if (paced)
++         videoout_pace_locked(out);
+       const int64_t argument = out->flip_argument + 1;
+       const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
+                                                argument);
+@@ -784,7 +912,21 @@
+          out->flip_argument = argument;
+          out->buffer[present.buffer].argument = argument;
+          out->swapchain_flip_ns = os_time_get_nano();
+-#ifndef PC5_NO_TELEMETRY
++         out->paced_serial = paced ? argument : 0;
++         if (!paced) {
++            out->latch_hint_ns = 0;
++            out->latch_late = false;
++         }
++#ifndef PC5_NO_TELEMETRY
++         if (paced) {
++            struct pc5_scanout_sample *const s = &out->scanout;
++            const uint64_t age = out->swapchain_flip_ns > present.enqueued
++               ? out->swapchain_flip_ns - present.enqueued : 0;
++            ++s->submitted;
++            s->enqueue_ns += age;
++            s->max_enqueue_ns = MAX2(s->max_enqueue_ns, age);
++            s->software_peak = MAX2(s->software_peak, out->queue_count);
++         }
+       } else {
+          fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
+                  (unsigned)result);
+@@ -795,6 +937,23 @@
+       out->queue_count--;
+       chain->in_flight--;
+       u_cnd_monotonic_broadcast(&out->changed);
++#ifndef PC5_NO_TELEMETRY
++      /* The reported age ends at the first observation, not at an
++       * inferred scanout timestamp. Never log while holding the mutex. */
++      if (out->scanout.submitted >= 128) {
++         const struct pc5_scanout_sample s = out->scanout;
++         out->scanout = (struct pc5_scanout_sample){0};
++         mtx_unlock(&out->lock);
++         fprintf(stderr, "PC5 scanout submitted=%u confirmed=%u delayed=%u stale=%u errors=%u"
++                 " software_peak=%u native_peak=%u declined=%u queue_us=%" PRIu64 " max_queue_us=%" PRIu64
++                 " observed_us=%" PRIu64 " max_observed_us=%" PRIu64
++                 " wait_us=%" PRIu64 " max_wait_us=%" PRIu64 "\n",
++                 s.submitted, s.confirmed, s.delayed, s.stale, s.faults, s.software_peak, s.native_peak,
++                 s.declined, s.enqueue_ns / 1000, s.max_enqueue_ns / 1000, s.observed_ns / 1000,
++                 s.max_observed_ns / 1000, s.blocked_ns / 1000, s.max_blocked_ns / 1000);
++         mtx_lock(&out->lock);
++      }
++#endif
+       /* The frame rate cap: the next flip no sooner than the frame has been
+        * on screen its refreshes. This one shows at the next vblank; the next
+        * is submitted after the refreshes - 1 after it, so it shows at the one
+@@ -1816,6 +1975,12 @@
+          mtx_unlock(&out->lock);
+          return VK_ERROR_OUT_OF_DATE_KHR;
+       }
++#ifdef RADV_PS5
++      if (videoout_defer_generation_locked(out, chain, info)) {
++         mtx_unlock(&out->lock);
++         return VK_NOT_READY;
++      }
++#endif
+       bool vblank;
+       const uint32_t index = chain->public_count && count > chain->public_count
+          ? videoout_select_buffer_locked(chain->first, count, chain->public_count, &vblank)
+@@ -1945,10 +2110,12 @@
+       return base->image_count;
+    struct wsi_videoout_swapchain *chain = (struct wsi_videoout_swapchain *)base;
+    uint32_t count = videoout_image_count(requested, base->wsi->x11.strict_imageCount);
++   /* At the physical limit there are no private indices, but the
++    * internal semaphores still distinguish optional generated images. */
++   if (generation)
++      memcpy(chain->generation, generation, sizeof(chain->generation));
+    if (count >= base->image_count)
+       return base->image_count;
+    chain->public_count = count;
+-   if (generation)
+-      memcpy(chain->generation, generation, sizeof(chain->generation));
+    return count;
+ }
