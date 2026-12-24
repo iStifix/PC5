@@ -57,6 +57,8 @@ def main() -> int:
     args = parser.parse_args()
 
     with zipfile.ZipFile(args.old) as old, zipfile.ZipFile(args.new) as new:
+        if any(name.lower().endswith(("/lossless.dll", ".ngp")) for name in new.namelist()):
+            sys.exit("make-update: private LSFG builds cannot be published as updates")
         before = {info.filename: info for info in old.infolist() if not info.is_dir()}
         files = [info for info in new.infolist() if not info.is_dir()]
         listed = manifest_of(new, args.new.name)

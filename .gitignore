@@ -1,0 +1,8 @@
+# Local Steam files and private LSFG build products must never enter git.
+[Ll]ossless*.dll
+*.ngp
+**/pc5_lsfg_digest.h
+**/pc5-lsfg/private/
+.build/
+.pc5-build/
+release/
