@@ -1,0 +1,178 @@
+Subject: [PATCH] radv/ps5: specialize the common DCB submission and read links from the recorder
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -817,6 +817,24 @@
+ static struct radv_ps5_agc_totals agc_totals;
+ static unsigned agc_reporting;
+ 
++/* Keep trace sampling and split traversal out of the common path. A
++ * prefix may have reached the device on failure. Do not publish later
++ * parts or retry a command buffer when either native call failed. */
++static __attribute__((cold, noinline)) int
++radv_ps5_submit_parts(uint32_t *words, uint32_t count, unsigned parts, struct radv_ps5_agc_sample *sample)
++{
++   const uint32_t *starts = words + count;
++   uint32_t start = 0;
++   for (unsigned i = 0; i < parts; ++i) {
++      const uint32_t end = i + 1 < parts ? starts[i] : count;
++      const int rc = radv_ps5_submit_dcb(words + start, end - start, sample);
++      if (rc)
++         return rc;
++      start = end;
++   }
++   return 0;
++}
++
+ /* Copy one coherent snapshot. Neither the submitter nor the HUD waits. */
+ static void
+ radv_ps5_account_agc(const struct radv_ps5_agc_sample *sample, unsigned parts, uint32_t words)
+@@ -1399,7 +1417,12 @@
+    words[6] = 0;
+    words[7] = 0;
+    uint64_t clock = 0;
+-   if (radv_ps5_submit(words, 8, NULL, 0) == 0) {
++#ifdef __PROSPERO__
++   const int rc = radv_ps5_submit_dcb(words, 8, NULL);
++#else
++   const int rc = radv_ps5_submit(words, 8, NULL, 0);
++#endif
++   if (!rc) {
+       const uint64_t started = radv_ps5_monotonic_ns();
+       do {
+          radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+@@ -1908,11 +1931,15 @@
+ {
+    if (piece->cdw)
+       memcpy(at, piece->words, (size_t)piece->cdw * sizeof(*at));
++   /* A terminal link is known from the recorder. Read only non-final
++    * deltas from immutable CPU storage, never back from the copied GPU
++    * aperture. A chunk with one pair requires no dependent link load. */
+    uint32_t link = piece->barriers.first;
+    while (link) {
+       assert(link <= piece->cdw && piece->cdw - (link - 1) >= RADV_PS5_BARRIER_DW);
+       uint32_t *pair = at + link - 1;
+-      const uint32_t delta = pair[RADV_PS5_BARRIER_LINK];
++      const uint32_t delta = link == piece->barriers.last ? 0 :
++                             piece->words[link - 1 + RADV_PS5_BARRIER_LINK];
+       assert(!delta || (delta >= RADV_PS5_BARRIER_DW && delta <= piece->cdw - link));
+       *value = radv_ps5_barrier_next(*value);
+       radv_ps5_barrier_bind(pair, *value);
+@@ -2089,7 +2116,8 @@
+          const uint32_t index = link - 1;
+          assert(index >= from && pos - index >= RADV_PS5_BARRIER_DW);
+          uint32_t *pair = at + (index - from);
+-         const uint32_t delta = pair[RADV_PS5_BARRIER_LINK];
++         const uint32_t delta = link == chunk->barriers.last ? 0 :
++                                chunk->words[index + RADV_PS5_BARRIER_LINK];
+          *value = radv_ps5_barrier_next(*value);
+          radv_ps5_barrier_bind(pair, *value);
+          link = delta ? link + delta : 0;
+@@ -2206,17 +2234,25 @@
+    const uint64_t entry_cpu = same_thread ? radv_ps5_thread_clock() : UINT64_MAX;
+ #elif defined(__PROSPERO__)
+    uint64_t hw[5];
+-   hw[0] = radv_ps5_monotonic_ns();
+-#endif
++   if (wait_count)
++      hw[0] = radv_ps5_monotonic_ns();
++#endif
++   /* Zero waits have no pending signal or payload to observe. Keep
++    * depends initialised for the signal-only submit and avoid charging
++    * a pair of back-to-back wall samples as GPU readiness latency. */
+    uint64_t depends = 0;
+-   VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, submit->cs_count ? NULL : &depends);
+-   if (result != VK_SUCCESS)
+-      return result;
++   if (wait_count) {
++      VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, submit->cs_count ? NULL : &depends);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+ 
+ #if PC5_TRACE
+    t[1] = radv_ps5_monotonic_ns();
+ #elif defined(__PROSPERO__)
+    hw[1] = radv_ps5_monotonic_ns();
++   if (!wait_count)
++      hw[0] = hw[1];
+ #endif
+    simple_mtx_lock(&queue->submit_lock);
+ #if PC5_TRACE
+@@ -2232,7 +2268,8 @@
+       /* Nothing for the GPU: the signals follow what was submitted before. */
+       const uint64_t last = queue->submitted_seq;
+       simple_mtx_unlock(&queue->submit_lock);
+-      radv_ps5_sync_signal_seq(signal_count, signals, MAX2(last, depends));
++      if (signal_count)
++         radv_ps5_sync_signal_seq(signal_count, signals, MAX2(last, depends));
+       return VK_SUCCESS;
+    }
+ 
+@@ -2426,9 +2463,8 @@
+    p_atomic_set(&queue->trace[audit].seq, seq);
+ #endif
+    p_atomic_set(&queue->submitted_seq, seq);
+-   const uint32_t *starts = words + count;
++   /* PC5_SUBMIT_DISPATCH */
+    int submitted = 0;
+-   uint32_t start = 0;
+ #ifdef __PROSPERO__
+    /* One in 256 in release, one in 32 under trace. Avoid a fixed frame
+     * position and keep the ordinary platform call free of sample clocks. */
+@@ -2447,16 +2483,24 @@
+ #elif defined(__PROSPERO__)
+    hw[3] = radv_ps5_monotonic_ns();
+ #endif
+-   for (unsigned i = 0; i < parts && submitted == 0; i++) {
++#ifdef __PROSPERO__
++   /* All three cases use the same flush, DCB submission and suspend.
++    * Inline the ordinary one-part path. It has no offset table, marker
++    * argument, indirect platform call or sample-dependent clock reads. */
++   if (__builtin_expect(parts == 1 && !measure_agc, 1)) {
++      submitted = radv_ps5_submit_dcb(words, count, NULL);
++   } else {
++      submitted = radv_ps5_submit_parts(words, count, parts, measure_agc ? &agc : NULL);
++   }
++#else
++   const uint32_t *starts = words + count;
++   uint32_t start = 0;
++   for (unsigned i = 0; i < parts && submitted == 0; ++i) {
+       const uint32_t end = i + 1 < parts ? starts[i] : count;
+-#ifdef __PROSPERO__
+-      if (measure_agc)
+-         submitted = radv_ps5_submit_dcb(words + start, end - start, &agc);
+-      else
+-#endif
+-         submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
++      submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
+       start = end;
+    }
++#endif
+ #if defined(__PROSPERO__) && !PC5_TRACE
+    if (!submitted) {
+       hw[4] = radv_ps5_monotonic_ns();
+@@ -2495,7 +2539,7 @@
+    simple_mtx_unlock(&queue->submit_lock);
+    /* Publish pending work before potentially expensive VM reclamation.
+     * Completion still requires the hardware marker for this sequence. */
+-   if (!submitted && !p_atomic_read(&queue->lost))
++   if (signal_count && !submitted && !p_atomic_read(&queue->lost))
+       radv_ps5_sync_signal_seq(signal_count, signals, seq);
+    radv_ps5_collect_buffers(queue);
+    if (submitted != 0) {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+@@ -30,7 +30,7 @@
+ }
+ 
+ /* A constant NULL sample removes all clock reads on ordinary submissions. */
+-static inline int
++static inline __attribute__((always_inline)) int
+ radv_ps5_submit_dcb(uint32_t *words, uint32_t count, struct radv_ps5_agc_sample *sample)
+ {
+    const uint64_t start = sample ? radv_ps5_agc_clock() : 0;
