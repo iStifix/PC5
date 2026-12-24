@@ -1,0 +1,109 @@
+Subject: [PATCH] radv/ps5: bound acceleration structure query recording on OOM
+PC5-Cache-Compatible: yes
+
+Retain complete packets in the current command chunk. Reserve a bounded
+group when the tail is full and propagate a failed grow before emitting.
+Keep source and destination order and the single initial cache flush.
+
+diff --git a/src/amd/vulkan/radv_query.c b/src/amd/vulkan/radv_query.c
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -27,6 +27,9 @@
+ #include "sid.h"
+ #include "vk_acceleration_structure.h"
+ #include "vk_shader_module.h"
++#ifdef RADV_PS5
++#include "winsys/ps5/radv_ps5_winsys.h"
++#endif
+
+ #define TIMESTAMP_NOT_READY UINT64_MAX
+
+@@ -3011,40 +3014,56 @@
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+    uint64_t pool_va = radv_buffer_get_va(pool->bo);
+-   uint64_t query_va = pool_va + pool->stride * firstQuery;
++   uint64_t query_va = pool_va + (uint64_t)pool->stride * firstQuery;
+
+    radv_cs_add_buffer(device->ws, cs->b, pool->bo);
+
+    radv_emit_cache_flush(cmd_buffer);
+
+-   ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6 * accelerationStructureCount);
+-
+-   for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
+-      VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, pAccelerationStructures[i]);
+-      uint64_t va = vk_acceleration_structure_get_va(accel_struct);
+-
+-      switch (queryType) {
+-      case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+-         va += offsetof(struct radv_accel_struct_header, compacted_size);
+-         break;
+-      case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+-         va += offsetof(struct radv_accel_struct_header, serialization_size);
+-         break;
+-      case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+-         va += offsetof(struct radv_accel_struct_header, instance_count);
+-         break;
+-      case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+-         va += offsetof(struct radv_accel_struct_header, size);
+-         break;
+-      default:
+-         UNREACHABLE("Unhandle accel struct query type.");
+-      }
+-
+-      ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, va, query_va,
+-                           AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
+-
+-      query_va += pool->stride;
+-   }
+-
+-   assert(cs->b->cdw <= cdw_max);
+-}
++   /* Each query emits a complete six-DWORD COPY_DATA packet. */
++   for (uint32_t i = 0; i < accelerationStructureCount;) {
++      uint32_t count = accelerationStructureCount - i;
++#ifdef RADV_PS5
++      /* Use the current tail before growing. Bound a fresh request to
++       * 48 KiB, smaller than the initial recording chunk. A failed grow
++       * keeps the old storage, so reserved_dw alone cannot prove space. */
++      const unsigned room = (cs->b->max_dw - cs->b->cdw) / 6;
++      count = MIN2(count, room ? room : 2048u);
++#endif
++      ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6 * count);
++#ifdef RADV_PS5
++      const VkResult result = radv_ps5_cs(cs->b)->status;
++      if (unlikely(result != VK_SUCCESS)) {
++         vk_command_buffer_set_error(&cmd_buffer->vk, result);
++         return;
++      }
++#endif
++      for (uint32_t end = i + count; i < end; ++i) {
++         VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, pAccelerationStructures[i]);
++         uint64_t va = vk_acceleration_structure_get_va(accel_struct);
++
++         switch (queryType) {
++         case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
++            va += offsetof(struct radv_accel_struct_header, compacted_size);
++            break;
++         case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
++            va += offsetof(struct radv_accel_struct_header, serialization_size);
++            break;
++         case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
++            va += offsetof(struct radv_accel_struct_header, instance_count);
++            break;
++         case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
++            va += offsetof(struct radv_accel_struct_header, size);
++            break;
++         default:
++            UNREACHABLE("Unhandle accel struct query type.");
++         }
++
++         ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, va, query_va,
++                              AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
++
++         query_va += pool->stride;
++      }
++      assert(cs->b->cdw <= cdw_max);
++   }
++}

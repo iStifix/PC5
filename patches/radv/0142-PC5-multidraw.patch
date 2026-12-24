@@ -1,0 +1,99 @@
+Subject: [PATCH] radv/ps5: guard multi-draw growth and size mesh command packets directly
+PC5-Cache-Compatible: yes
+
+Keep direct multi-draw reservations intact with checked size arithmetic.
+Record the unchanged GPU count in indirect mesh packets without reserving
+128 additional DWORDs per potential draw on the CPU. Stop on failed growth
+before entering a variable-length emitter. Avoid wrapping the final task batch.
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -14369,6 +14369,33 @@
+    radv_split_cmd_stream_if_due(cmd_buffer);
+ }
+
++#ifdef RADV_PS5
++/* Only CPU multi-draw expands to one set of packets per draw. A mesh
++ * indirect packet carries the count itself. Emulated task chunks reserve
++ * their own command words when dispatched. Keep the count in the packet
++ * and in the records allocation, never multiply it into a CPU reservation.
++ *
++ * A failed grow discards the recording and retains the old allocation.
++ * Bail out before a multi-draw emitter could overrun the smaller tail. */
++ALWAYS_INLINE static bool
++radv_ps5_reserve_draw(struct radv_cmd_buffer *cmd_buffer, struct radv_cmd_stream *cs, uint32_t count, bool mesh,
++                      unsigned *end)
++{
++   const uint64_t words = mesh ? 4096 : 4096 + 128ull * (count - 1u);
++   /* radv_ps5_cs_grow adds sixteen words before narrowing to uint32_t. */
++   if (unlikely(words > UINT32_MAX - 16u)) {
++      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return false;
++   }
++   *end = radeon_check_space(radv_cmd_buffer_device(cmd_buffer)->ws, cs->b, (unsigned)words);
++   if (count != 1 && unlikely(radv_ps5_cs(cs->b)->status != VK_SUCCESS)) {
++      vk_command_buffer_set_error(&cmd_buffer->vk, radv_ps5_cs(cs->b)->status);
++      return false;
++   }
++   return true;
++}
++#endif
++
+ /* MUST inline this function to avoid massive perf loss in drawoverhead */
+ ALWAYS_INLINE static bool
+ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info, uint32_t drawCount, bool dgc)
+@@ -14380,7 +14407,13 @@
+
+    radv_check_stream_split(cmd_buffer);
+
++#ifdef RADV_PS5
++   unsigned cdw_max;
++   if (!radv_ps5_reserve_draw(cmd_buffer, cs, drawCount, false, &cdw_max))
++      return false;
++#else
+    ASSERTED const unsigned cdw_max = radeon_check_space(device->ws, cs->b, 4096 + 128 * (drawCount - 1));
++#endif
+
+    if (likely(!info->indirect_va)) {
+       /* GFX6-GFX7 treat instance_count==0 as instance_count==1. There is
+@@ -14490,9 +14523,16 @@
+    const VkShaderStageFlags stages =
+       VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT | (task_on_ace ? VK_SHADER_STAGE_TASK_BIT_EXT : 0);
+
++#ifdef RADV_PS5
++   unsigned cdw_max, ace_cdw_max = 0;
++   if (!radv_ps5_reserve_draw(cmd_buffer, cs, drawCount, true, &cdw_max) ||
++       (ace_cs && !radv_ps5_reserve_draw(cmd_buffer, ace_cs, drawCount, true, &ace_cdw_max)))
++      return false;
++#else
+    ASSERTED const unsigned cdw_max = radeon_check_space(device->ws, cs->b, 4096 + 128 * (drawCount - 1));
+    ASSERTED const unsigned ace_cdw_max =
+       !ace_cs ? 0 : radeon_check_space(device->ws, ace_cs->b, 4096 + 128 * (drawCount - 1));
++#endif
+
+    radv_emit_all_graphics_states(cmd_buffer, info);
+
+@@ -15998,7 +16038,12 @@
+       if (view_mask)
+          radv_emit_view_index(pdev, &cmd_buffer->state, cmd_buffer->cs, view);
+
+-      for (uint32_t first_draw = 0; first_draw < info->count; first_draw += batch) {
++      for (uint32_t first_draw = 0; first_draw < info->count;) {
++#ifdef RADV_PS5
++         if (unlikely(vk_command_buffer_has_error(&cmd_buffer->vk) ||
++                      radv_ps5_cs(cmd_buffer->cs->b)->status != VK_SUCCESS))
++            return;
++#endif
+          const uint32_t draws = MIN2(batch, info->count - first_draw);
+          unsigned offset;
+          if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, draws * chunks * 48, 16, &offset, NULL)) {
+@@ -16015,6 +16060,8 @@
+             radv_task_emu_dispatch(cmd_buffer, &emu, block_va, 0, args_va);
+             radv_task_emu_draw_chunk(cmd_buffer, &emu, first_draw + i / chunks, emu.entries, args_va);
+          }
++         /* The final batch may be short even when count is UINT32_MAX. */
++         first_draw += draws;
+       }
+    }
+    radv_task_emu_end(cmd_buffer);

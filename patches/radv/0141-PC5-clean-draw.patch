@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 11:01:00 +0700
+Subject: [PATCH] radv/ps5: skip clean graphics validation before repeated draws
+
+PC5-Cache-Compatible: yes
+
+Separate pending graphics state from mandatory per-draw registers.
+Pass precisely the original dynamic mask to validation. Leave descriptor
+uploads, prefetch, cache flushes and draw packet generation in the caller.
+Keep unknown dirty bits and the late scissor workaround on the full path.
+---
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -13886,13 +13886,13 @@
+       cmd_buffer->state.dirty |= RADV_CMD_DIRTY_PS_EPILOG_SHADER;
+ }
+
+-static void
+-radv_emit_all_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info)
++static bool
++radv_emit_pending_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info,
++                                  uint64_t dynamic_states)
+ {
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+
+-   const uint64_t dynamic_states = cmd_buffer->state.dirty_dynamic & radv_get_needed_dynamic_states(cmd_buffer);
+    if (cmd_buffer->state.dirty & (RADV_CMD_DIRTY_GRAPHICS_PIPELINE | RADV_CMD_DIRTY_GRAPHICS_SHADERS)) {
+       cmd_buffer->state.dirty |= RADV_CMD_DIRTY_OVERRIDE_VRS_STATE;
+    }
+@@ -14114,7 +14114,30 @@
+    }
+
+    radv_emit_shaders_state(cmd_buffer);
+-
++   return late_scissor_emission;
++}
++
++static void
++radv_emit_all_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info)
++{
++   const uint64_t dynamic_states = cmd_buffer->state.dirty_dynamic & radv_get_needed_dynamic_states(cmd_buffer);
++   bool late_scissor_emission = false;
++
++#ifdef RADV_PS5
++   /* Vertex and streamout buffers are consumed by descriptor upload.
++    * Direct indexed draws carry their own index VA. An indirect indexed
++    * draw still needs the pending INDEX_BASE and INDEX_BUFFER_SIZE.
++    * Exclude only known deferred bits so new state takes the full path. */
++   const uint64_t deferred = RADV_CMD_DIRTY_COMPUTE_PIPELINE | RADV_CMD_DIRTY_RAY_TRACING_PIPELINE |
++                             RADV_CMD_DIRTY_VERTEX_BUFFER | RADV_CMD_DIRTY_STREAMOUT_BUFFER |
++                             ((info->indexed && info->indirect_va) ? 0 : RADV_CMD_DIRTY_INDEX_BUFFER);
++   if (dynamic_states || (cmd_buffer->state.dirty & ~deferred) ||
++       radv_device_physical(radv_cmd_buffer_device(cmd_buffer))->info.has_gfx9_scissor_bug)
++#endif
++      late_scissor_emission = radv_emit_pending_graphics_states(cmd_buffer, info, dynamic_states);
++
++   /* Includes index type, the RDNA2 instance packing workaround and
++    * primitive restart. These can change even with a clean pipeline. */
+    radv_emit_draw_registers(cmd_buffer, info);
+
+    if (late_scissor_emission) {
