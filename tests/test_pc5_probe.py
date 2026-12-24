@@ -421,6 +421,45 @@ class Probe(unittest.TestCase):
         current, _ = PROBE["summarize"](6, ID.strip(), {2: rec(2, FLIP)}, 1, state)
         self.assertEqual(current["flip_samples"], 3)
 
+    def test_debug_intervals_and_generated_frames(self):
+        debug = "WINESERVER pw_pc5_hud: second fps=3 frame_us=333333 hud=1 flip_count=3 flip_lost=0"
+        mode = "WINESERVER pc5_lsfg: resolve transfer=PQ10 format=64 in_place=1"
+        first = "WINESERVER pc5_lsfg: real=30 generated=29 shown=59 elapsed_us=1000000 factor=2"
+        second = "WINESERVER pc5_lsfg: real=20 generated=20 shown=40 elapsed_us=1500000 factor=2"
+        r = summarize(debug, FLIP, mode, first, second)
+        self.assertNotIn("fps", r)
+        self.assertEqual(r["flip_samples"], 3)
+        self.assertEqual(r["last_lsfg_resolve"]["transfer"], "PQ10")
+        self.assertEqual(r["lsfg"]["real_fps"], 20)
+        self.assertEqual(r["lsfg"]["shown_fps"], 39.6)
+        self.assertEqual(r["lsfg"]["generated_fps"], 19.6)
+        self.assertNotIn("lsfg", summarize(first.replace("shown=59", "shown=58")))
+        self.assertNotIn("lsfg", summarize(first.replace("1000000", "0")))
+        seen, state = PROBE["summarize"](6, ID.strip(), {1: rec(1, mode), 2: rec(2, first)})
+        self.assertIn("last_lsfg_resolve", seen)
+        seen, _ = PROBE["summarize"](6, ID.strip(), {5: rec(5, second)}, 2, state)
+        self.assertNotIn("last_lsfg_resolve", seen)
+        self.assertEqual(seen["lsfg"]["real"], 20)
+        limited, _ = PROBE["summarize"](6, ID.strip(), {2: rec(2, first), 3: rec(3, second)},
+                                         since=1500000000)
+        self.assertEqual(limited["lsfg"]["shown"], 40)
+
+    def test_scanout_and_cpu_totals(self):
+        scan = ("WINESERVER PC5 scanout submitted=128 confirmed=127 delayed=121 stale=0 errors=0 "
+                "software_peak=2 native_peak=1 declined=3 queue_us=2560 max_queue_us=45 "
+                "observed_us=12700 max_observed_us=120 wait_us=128 max_wait_us=24")
+        cpu = ("WINESERVER pc5_lsfg: cpu samples=30 misses=2 reuse_us=180 submit_us=360 "
+               "extra_us=900 real_us=60 max_reuse_us=12 max_submit_us=50")
+        result = summarize(scan, cpu, scan, cpu, cpu[:-4])
+        self.assertEqual(result["scanout"]["submitted"], 256)
+        self.assertEqual(result["scanout"]["mean_observed_us"], 100)
+        self.assertEqual(result["scanout"]["native_peak"], 1)
+        self.assertEqual(result["lsfg_host"]["samples"], 60)
+        self.assertEqual(result["lsfg_host"]["max_reuse_us"], 12)
+        self.assertEqual(result["lsfg_host"]["mean_extra_us"], 30)
+        self.assertNotIn("lsfg_host", summarize(cpu.replace("misses=2", "misses=35")))
+        self.assertNotIn("scanout", summarize(scan.replace("errors=0", "errors=-1")))
+
     def test_gap_after_complete_flips(self):
         logs = {1: rec(1, HUD.format(1, 3, 1000000000, 3, 0)), 2: rec(2, FLIP),
                 4: rec(4, HUD.format(2, 1, 1000000000, 1, 0)),

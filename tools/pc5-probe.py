@@ -538,6 +538,66 @@ def report_flips(report, pacing, records, last, until):
         report.update(PERF["flip_stats"](flips))
 
 
+# These three producers report window totals, unlike cumulative AGC
+# counters. Never difference them or infer a refresh rate from an FPS label.
+_LSFG = re.compile(rb"\bpc5_lsfg: real=(\d{1,10}) generated=(\d{1,10}) shown=(\d{1,10}) "
+                   rb"elapsed_us=(\d{1,18}) factor=([23])\s*$")
+_RESOLVE = re.compile(rb"\bpc5_lsfg: resolve transfer=(SDR|PQ10) format=(\d{1,5}) in_place=1\s*$")
+_WINDOWS = {
+    b"pc5_lsfg: cpu ": ("lsfg_host", "samples misses reuse_us submit_us extra_us real_us max_reuse_us max_submit_us"),
+    b"PC5 scanout ": ("scanout", "submitted confirmed delayed stale errors software_peak native_peak declined "
+                      "queue_us max_queue_us observed_us max_observed_us wait_us max_wait_us"),
+}
+
+
+def display_window(groups, line, tick, since):
+    """Report presentation calls separately from observed display serials."""
+    if match := _LSFG.search(line):
+        real, extra, shown, us, factor = map(int, match.groups())
+        if (not real or shown != real + extra or extra > real * (factor - 1) or us < 1_000_000 or
+                (since is not None and tick - us * 1000 < since)):
+            return
+        totals = groups.setdefault("lsfg", dict(real=0, generated=0, shown=0, elapsed_us=0, windows=0))
+        for key, value in zip(("real", "generated", "shown", "elapsed_us"), (real, extra, shown, us)):
+            totals[key] += value
+        totals["windows"] += 1
+        return
+    for prefix, (name, fields) in _WINDOWS.items():
+        if prefix not in line:
+            continue
+        values = line.partition(prefix)[2].split()
+        keys = fields.split()
+        if len(values) != len(keys):
+            return
+        row = {}
+        for key, field in zip(keys, values):
+            label, _, value = field.partition(b"=")
+            if label != key.encode() or not value.isdigit() or len(value) > 20:
+                return
+            row[key] = int(value)
+        if not row[keys[0]] or row.get("misses", 0) > row[keys[0]]:
+            return
+        totals = groups.setdefault(name, {})
+        for key, value in row.items():
+            old = totals.get(key, 0)
+            totals[key] = max(old, value) if key.startswith("max_") or key.endswith("_peak") else old + value
+        return
+
+
+def display_means(groups):
+    if totals := groups.get("lsfg"):
+        for name in ("real", "generated", "shown"):
+            totals[name + "_fps"] = round(totals[name] * 1_000_000 / totals["elapsed_us"], 3)
+    for name in ("lsfg_host", "scanout"):
+        if row := groups.get(name):
+            n = row.get("samples", row.get("submitted"))
+            for key, value in list(row.items()):
+                if key.endswith("_us") and not key.startswith("max_"):
+                    denom = row["confirmed"] if key == "observed_us" else n
+                    if denom:
+                        row["mean_" + key] = round(value / denom, 3)
+
+
 def summarize(slot, identity, records, after=0, baseline=None, since=None, until=None):
     cycle, pid, epoch = map(int, IDENTITY.fullmatch(identity).groups())
     seqs = sorted(records)
@@ -580,6 +640,9 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     first_tick = None
     last_tick = base.get("last_tick", 0)
     hud_gaps = 0
+    display = {}
+    mode = base.get("lsfg_mode")
+    debug_stamp = base.get("debug_stamp")
     for n in new:
         line = records[n]
         tick = record_time(line)
@@ -590,6 +653,8 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
         last_tick = tick
         if n != prev + 1:
             vm_pending = vm_previous = None
+            debug_stamp = None
+            mode = None  # a replacement chain may be in the missing records
             gaps += 1
             misses += n - prev - 1
             streak = 0
@@ -597,6 +662,12 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             park = None
             objects = None
         prev = n
+        if b"pc5_lsfg:" in line or b"PC5 scanout " in line:
+            if match := _RESOLVE.search(line):
+                mode = dict(transfer=match[1].decode(), format=int(match[2]), seq=n)
+            elif b"pc5_lsfg: presentation interrupted" in line or b"real frames only" in line:
+                mode = None
+            display_window(display, line, tick, since)
         if b"pw_pc5_hud:" in line or b"direct memory free=" in line:
             for _, _, tag, data in PERF["records"](io.BytesIO(line + b"\n")):
                 if tag == b"direct":
@@ -606,6 +677,20 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                 if tag != b"pw_pc5_hud: second":
                     continue
                 count, ns, hud = data.get("presented", -1), data.get("elapsed_ns", 0), data.get("hud", -1)
+                # Debug includes raw flip samples but lacks the older
+                # presented / elapsed_ns pair. Validate its complete
+                # bursts independently without estimating elapsed time.
+                if ("presented" not in data and "elapsed_ns" not in data and "fps" in data
+                        and "frame_us" in data and hud > last_hud):
+                    if last_hud >= 0 and hud != last_hud + 1:
+                        hud_gaps += hud - last_hud - 1
+                    last_hud = hud
+                    if since is None or (debug_stamp is not None and debug_stamp >= since):
+                        pacing.start(tick, n, data)
+                    else:
+                        pacing.finish()
+                    debug_stamp = tick
+                    continue
                 if (not (0 <= count < 1 << 32 and 0 < ns < 1 << 64 and hud > last_hud)
                         or (since is not None and tick - ns < since)):
                     pacing.header = None
@@ -1010,6 +1095,10 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
                       skipped_queries=sum(t["skipped"] for t in tails))
     if refused:
         report.update(split_refusals=len(refused), refused=refused[-4:])
+    display_means(display)
+    report.update(display)
+    if mode and "lsfg" in display:
+        report["last_lsfg_resolve"] = mode
     if elapsed:
         report.update(hud=samples, missing_hud=hud_gaps, presented=frames, elapsed_s=round(elapsed / NS, 6),
                       fps=round(frames * NS / elapsed, 3), zero_reports=zero,
@@ -1035,7 +1124,7 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
     report["last"] = last
     report["deltas"] = {k: delta(k, v) for k, v in counters.items() if len(v) >= 2}
     state = {k: v[-1] for k, v in counters.items() if v}
-    state.update(vm_pending=vm_pending, vm_previous=vm_previous,
+    state.update(lsfg_mode=mode, debug_stamp=debug_stamp, vm_pending=vm_pending, vm_previous=vm_previous,
                  last_tick=last_tick, last_hud=last_hud, first_failure=first_failure,
                  pending_hw=pending_hw, pacing=pacing, streak=streak, park=park, objects=objects,
                  device_loss=device_loss)
