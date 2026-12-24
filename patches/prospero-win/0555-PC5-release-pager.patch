@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 04:26:00 +0700
+Subject: [PATCH] Wine: omit private pager timing and sample publication in Release
+
+Gate sampling at the call sites. Keep real time for I/O deadlines,
+record provisioning, disk feedback and asynchronous job ownership.
+The command path retains the same lane accounting, invalidations,
+checksums and calls to the platform in both builds.
+---
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -24,7 +24,15 @@
+ static uint64_t private_saves, private_reads, private_writes, private_restores, private_errors;
+ static uint64_t private_read_calls, private_read_bytes, private_read_hits;
+ /* Only the VM owner writes. Telemetry reads without taking that lock. */
+-#define PRIVATE_TICK(counter) __atomic_store_n(&(counter), __atomic_load_n(&(counter), __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED)
++#ifndef PC5_TELEMETRY
++#define PC5_TELEMETRY 1
++#endif
++/* Guard the statistic itself, never the operation yielding a sample.
++ * Some callers update lane ownership or post a write in the condition. */
++#define PRIVATE_TICK(counter) do { \
++    if (PC5_TELEMETRY) \
++        __atomic_store_n(&(counter), __atomic_load_n(&(counter), __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED); \
++} while (0)
+
+ #include "pw_page_codec.h"
+ #include "pw_wine_pager_io.h"
+@@ -271,6 +279,13 @@
+     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+ }
+
++/* These timestamps only feed reports. Keep the operational clock for
++ * deadlines, staging age, disk feedback and AIO health in all builds. */
++static inline uint64_t pc5_sample_stamp(void)
++{
++    return PC5_TELEMETRY ? pc5_io_stamp() : 0;
++}
++
+ static inline void pc5_io_complete(struct pc5_io_timing *time, uint64_t started, uint64_t ended,
+                                    ssize_t transferred, size_t requested)
+ {
+@@ -313,14 +328,16 @@
+     /* A failed batch may still have rewritten a prefix. */
+     if (pc5_window.valid)
+         for (unsigned i = 0; i < count; ++i) pc5_invalidate_read(slot + i);
+-    uint64_t started = pc5_io_stamp();
++    uint64_t started = pc5_sample_stamp();
+     ssize_t written = pc5_pager_pwrite(pc5_swap_fd, page, bytes, (off_t)slot * PC5_CODEC_BYTES);
+-    pc5_io_complete(&private_write_time, started, pc5_io_stamp(), written, bytes);
++    if (PC5_TELEMETRY) pc5_io_complete(&private_write_time, started, pc5_io_stamp(), written, bytes);
+     if (written != (ssize_t)bytes) return -1;
+     if (slot + count > pc5_window.high) pc5_window.high = slot + count;
+     /* Preserve the existing telemetry unit of physical pages written. */
+-    __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
+-                     __ATOMIC_RELAXED);
++    if (PC5_TELEMETRY) {
++        __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
++                         __ATOMIC_RELAXED);
++    }
+     return 0;
+ }
+
+@@ -513,7 +530,7 @@
+     /* A competing demand fault can use the original single-page path.
+      * It cannot stage into the immutable bank or flush the owner's data. */
+     if (pc5_batch.writing) return;
+-    if (!fault_recycling) {
++    if (PC5_TELEMETRY && !fault_recycling) {
+         int saved = errno;
+         pc5_batch_start.saves = PC5_GET(private_saves);
+         pc5_batch_start.calls = PC5_GET(private_write_calls);
+@@ -546,7 +563,7 @@
+     int saved = errno;
+     pc5_batch.active = 0;
+     int status = pc5_batch_flush();
+-    if (!fault_recycling) pc5_batch_complete(pc5_io_stamp());
++    if (PC5_TELEMETRY && !fault_recycling) pc5_batch_complete(pc5_io_stamp());
+     errno = saved;
+     return status;
+ }
+@@ -581,9 +598,9 @@
+ static int pc5_read_run(unsigned first, void *dst, unsigned count)
+ {
+     size_t bytes = (size_t)count * PC5_CODEC_BYTES;
+-    uint64_t started = pc5_io_stamp();
++    uint64_t started = pc5_sample_stamp();
+     ssize_t got = pc5_pager_pread(pc5_swap_fd, dst, bytes, (off_t)first * PC5_CODEC_BYTES);
+-    pc5_io_complete(&private_read_time, started, pc5_io_stamp(), got, bytes);
++    if (PC5_TELEMETRY) pc5_io_complete(&private_read_time, started, pc5_io_stamp(), got, bytes);
+     return got == (ssize_t)bytes ? 0 : -1;
+ }
+
+@@ -886,9 +903,11 @@
+     }
+     pc5_batch.mask = mask | ((uint64_t)prefix << offset);
+     for (unsigned i = pages; i > count; --i) pc5_disk_put(&pc5_store.disk, start + i);
+-    PRIVATE_TICK(pc5_span_count);
+-    __atomic_store_n(&pc5_span_pages, __atomic_load_n(&pc5_span_pages, __ATOMIC_RELAXED) + pages, __ATOMIC_RELAXED);
+-    __atomic_store_n(&private_saves, __atomic_load_n(&private_saves, __ATOMIC_RELAXED) + pages, __ATOMIC_RELAXED);
++    if (PC5_TELEMETRY) {
++        PRIVATE_TICK(pc5_span_count);
++        __atomic_store_n(&pc5_span_pages, __atomic_load_n(&pc5_span_pages, __ATOMIC_RELAXED) + pages, __ATOMIC_RELAXED);
++        __atomic_store_n(&private_saves, __atomic_load_n(&private_saves, __ATOMIC_RELAXED) + pages, __ATOMIC_RELAXED);
++    }
+     errno = saved;
+     return 0;
+ cancel:
+@@ -934,8 +953,11 @@
+ }
+
+ #ifdef PC5_DEFERRED_WRITE
+-#define PC5_DEFER_ADD(field, n) __atomic_store_n(&pc5_defer_stats.field, \
+-    __atomic_load_n(&pc5_defer_stats.field, __ATOMIC_RELAXED) + (n), __ATOMIC_RELAXED)
++#define PC5_DEFER_ADD(field, n) do { \
++    if (PC5_TELEMETRY) \
++        __atomic_store_n(&pc5_defer_stats.field, \
++            __atomic_load_n(&pc5_defer_stats.field, __ATOMIC_RELAXED) + (n), __ATOMIC_RELAXED); \
++} while (0)
+
+ /* A bank with active=1 is still ours, including its retired bits.
+  * A posted bank has active=0 and cannot be modified until retire. */
+@@ -1051,7 +1073,7 @@
+         int failed = pc5_write_run(b->base, b->pages[0], count);
+         uint64_t end = pc5_io_stamp();
+         PRIVATE_TICK(pc5_defer_stats.flushes);
+-        if (start && end >= start) {
++        if (PC5_TELEMETRY && start && end >= start) {
+             PC5_DEFER_ADD(blocked_ns, end - start);
+             if (end - start > __atomic_load_n(&pc5_defer_stats.worst_ns, __ATOMIC_RELAXED))
+                 __atomic_store_n(&pc5_defer_stats.worst_ns, end - start, __ATOMIC_RELAXED);
+@@ -1462,10 +1484,10 @@
+         p->base = reverse ? slot + 1 - span : slot;
+         p->valid = (1u << span) - 1;
+         if (pc5_lane_active++) PRIVATE_TICK(pc5_reads.concurrent);
+-        if (pc5_lane_active > __atomic_load_n(&pc5_reads.peak, __ATOMIC_RELAXED))
++        if (PC5_TELEMETRY && pc5_lane_active > __atomic_load_n(&pc5_reads.peak, __ATOMIC_RELAXED))
+             __atomic_store_n(&pc5_reads.peak, pc5_lane_active, __ATOMIC_RELAXED);
+         PRIVATE_TICK(pc5_reads.issued);
+-#ifdef PC5_SWAP_ASYNC
++#if defined(PC5_SWAP_ASYNC) && PC5_TELEMETRY
+         for (unsigned n = 0; n < PC5_STAGE_BANKS; ++n)
+             if (pc5_banks[n].writing) { PRIVATE_TICK(pc5_reads.overlap_write); break; }
+ #endif
+@@ -1485,13 +1507,13 @@
+     int joined = 1;
+     pthread_mutex_unlock(vm);
+     if (owner) {
+-        start = pc5_io_stamp();
++        start = pc5_sample_stamp();
+         got = pc5_pager_pread(fd, buf, bytes, (off_t)r->base * PC5_CODEC_BYTES);
+-        end = pc5_io_stamp();
++        end = pc5_sample_stamp();
+         int ok = got == (ssize_t)bytes;
+         if (!ok && r->count > 1) {
+             retry = pc5_pager_pread(fd, demanded, PC5_CODEC_BYTES, (off_t)slot * PC5_CODEC_BYTES);
+-            retry_end = pc5_io_stamp();
++            retry_end = pc5_sample_stamp();
+             ok = retry == PC5_CODEC_BYTES;
+         }
+         r->range_ok = got == (ssize_t)bytes;
+@@ -1502,25 +1524,30 @@
+     /* A waiter may still hold an outer recursion level of vm. Release
+      * the private gate before taking vm, even on short or failed I/O. */
+     if (joined) pthread_mutex_unlock(&r->gate);
+-    uint64_t resume = owner ? pc5_io_stamp() : 0;
++    uint64_t resume = owner ? pc5_sample_stamp() : 0;
+     pthread_mutex_lock(vm);
+
+     if (owner) {
+-        uint64_t last = retry_end ? retry_end : end;
+-        uint64_t acquired = pc5_io_stamp();
+-        pc5_io_complete(&private_read_time, start, end, got, bytes);
+-        if (got != (ssize_t)bytes && r->count > 1)
+-            pc5_io_complete(&private_read_time, end, retry_end, retry, PC5_CODEC_BYTES);
+-#define PC5_PLUS(k,v) __atomic_store_n(&(k), __atomic_load_n(&(k), __ATOMIC_RELAXED) + (v), __ATOMIC_RELAXED)
+-        if (acquired >= resume && resume) PC5_PLUS(pc5_reads.reacquire_ns, acquired - resume);
+-        if (last >= start && start) {
+-            uint64_t d = last - start;
+-            PC5_PLUS(pc5_reads.elapsed_ns, d);
+-            if (d >= 5000000) PRIVATE_TICK(pc5_reads.slow);
+-            if (d > __atomic_load_n(&pc5_reads.max_ns, __ATOMIC_RELAXED))
+-                __atomic_store_n(&pc5_reads.max_ns, d, __ATOMIC_RELAXED);
+-        }
+-        if (r->status) PRIVATE_TICK(pc5_reads.invalid);
++#define PC5_PLUS(k,v) do { \
++    if (PC5_TELEMETRY) \
++        __atomic_store_n(&(k), __atomic_load_n(&(k), __ATOMIC_RELAXED) + (v), __ATOMIC_RELAXED); \
++} while (0)
++        if (PC5_TELEMETRY) {
++            uint64_t last = retry_end ? retry_end : end;
++            uint64_t acquired = pc5_sample_stamp();
++            pc5_io_complete(&private_read_time, start, end, got, bytes);
++            if (got != (ssize_t)bytes && r->count > 1)
++                pc5_io_complete(&private_read_time, end, retry_end, retry, PC5_CODEC_BYTES);
++            if (acquired >= resume && resume) PC5_PLUS(pc5_reads.reacquire_ns, acquired - resume);
++            if (last >= start && start) {
++                uint64_t d = last - start;
++                PC5_PLUS(pc5_reads.elapsed_ns, d);
++                if (d >= 5000000) PRIVATE_TICK(pc5_reads.slow);
++                if (d > __atomic_load_n(&pc5_reads.max_ns, __ATOMIC_RELAXED))
++                    __atomic_store_n(&pc5_reads.max_ns, d, __ATOMIC_RELAXED);
++            }
++            if (r->status) PRIVATE_TICK(pc5_reads.invalid);
++        }
+         if (!r->status && !r->retired && !pc5_lane_stop && r->count > 1 && got == (ssize_t)bytes) {
+             /* Writers invalidate this unpublished mask under vm, including
+              * any position that was reassigned while the read was in flight. */
+@@ -1674,7 +1701,7 @@
+             pc5_batch.writing = mask;
+             pc5_queue_seal(pc5_stage);
+             pc5_stage = spare;
+-            pc5_batch_complete(pc5_io_stamp());
++            if (PC5_TELEMETRY) pc5_batch_complete(pc5_io_stamp());
+             errno = saved;
+             return 0;
+         }
+@@ -1703,9 +1730,9 @@
+     unsigned count = mask == UINT64_MAX ? PC5_BATCH_PAGES : (unsigned)__builtin_ctzll(~mask);
+     unsigned base = pc5_batch.base;
+     size_t bytes = (size_t)count * PC5_CODEC_BYTES;
+-    uint64_t prior_ns = __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED);
+-    uint64_t prior_calls = __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED);
+-    uint64_t prior_saves = __atomic_load_n(&private_saves, __ATOMIC_RELAXED);
++    uint64_t prior_ns = PC5_TELEMETRY ? __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) : 0;
++    uint64_t prior_calls = PC5_TELEMETRY ? __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) : 0;
++    uint64_t prior_saves = PC5_TELEMETRY ? __atomic_load_n(&private_saves, __ATOMIC_RELAXED) : 0;
+     pc5_batch.active = 0;
+     pc5_batch.writing = mask;
+
+@@ -1730,11 +1757,13 @@
+             spare = pc5_spare_bank();
+             if (pc5_pairs.queued < PC5_SEALED_BANKS && spare < PC5_STAGE_BANKS) {
+                 pc5_queue_seal(pc5_stage);
+-                pc5_batch_start.write_ns += __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) - prior_ns;
+-                pc5_batch_start.calls += __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) - prior_calls;
+-                pc5_batch_start.saves += __atomic_load_n(&private_saves, __ATOMIC_RELAXED) - prior_saves;
++                if (PC5_TELEMETRY) {
++                    pc5_batch_start.write_ns += __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) - prior_ns;
++                    pc5_batch_start.calls += __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) - prior_calls;
++                    pc5_batch_start.saves += __atomic_load_n(&private_saves, __ATOMIC_RELAXED) - prior_saves;
++                }
+                 pc5_stage = spare;
+-                pc5_batch_complete(pc5_io_stamp());
++                if (PC5_TELEMETRY) pc5_batch_complete(pc5_io_stamp());
+                 errno = saved;
+                 return 0;
+             }
+@@ -1768,12 +1797,14 @@
+         pc5_defer_refresh();
+ #endif
+         if (queued) {
+-            pc5_batch_start.write_ns += __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) - prior_ns;
+-            pc5_batch_start.calls += __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) - prior_calls;
+-            pc5_batch_start.saves += __atomic_load_n(&private_saves, __ATOMIC_RELAXED) - prior_saves;
++            if (PC5_TELEMETRY) {
++                pc5_batch_start.write_ns += __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) - prior_ns;
++                pc5_batch_start.calls += __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) - prior_calls;
++                pc5_batch_start.saves += __atomic_load_n(&private_saves, __ATOMIC_RELAXED) - prior_saves;
++            }
+             ++pc5_aio.submitted;
+             pc5_stage = spare;
+-            pc5_batch_complete(pc5_io_stamp());
++            if (PC5_TELEMETRY) pc5_batch_complete(pc5_io_stamp());
+             errno = saved;
+             return 0;
+         }
+@@ -1781,23 +1812,26 @@
+     if (count >= 2) ++pc5_aio.fallbacks;
+ #endif
+     unlock();
+-    uint64_t start = pc5_io_stamp();
+-    ssize_t written = pc5_pager_pwrite(fd, pc5_batch.pages[0], bytes, (off_t)base * PC5_CODEC_BYTES);
+-    uint64_t end = pc5_io_stamp();
++    uint64_t start = pc5_sample_stamp();
++    ssize_t written = pc5_pager_pwrite(fd, &pc5_batch.pages, bytes, (off_t)base * PC5_CODEC_BYTES);
++    uint64_t end = pc5_sample_stamp();
+     lock();
+-
+-    /* Concurrent single page writes have their own timing. Exclude
+-     * them from this batch and serialize all counter publication. */
+-    pc5_batch_start.write_ns += __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) - prior_ns;
+-    pc5_batch_start.calls += __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) - prior_calls;
+-    pc5_batch_start.saves += __atomic_load_n(&private_saves, __ATOMIC_RELAXED) - prior_saves;
+-    pc5_io_complete(&private_write_time, start, end, written, bytes);
+-    unsigned seq = __atomic_load_n(&private_io_seq, __ATOMIC_RELAXED);
+-    __atomic_store_n(&private_io_seq, seq + 1, __ATOMIC_RELAXED);
+-    __atomic_thread_fence(__ATOMIC_RELEASE);
+-    PRIVATE_TICK(pc5_unlocked_runs);
+-    __atomic_store_n(&pc5_unlocked_pages, __atomic_load_n(&pc5_unlocked_pages, __ATOMIC_RELAXED) + count,
+-                     __ATOMIC_RELAXED);
++    unsigned seq = 0;
++
++    if (PC5_TELEMETRY) {
++        /* Concurrent single page writes have their own timing. Exclude
++         * them from this batch and serialize all counter publication. */
++        pc5_batch_start.write_ns += __atomic_load_n(&private_write_time.ns, __ATOMIC_RELAXED) - prior_ns;
++        pc5_batch_start.calls += __atomic_load_n(&private_write_calls, __ATOMIC_RELAXED) - prior_calls;
++        pc5_batch_start.saves += __atomic_load_n(&private_saves, __ATOMIC_RELAXED) - prior_saves;
++        pc5_io_complete(&private_write_time, start, end, written, bytes);
++        seq = __atomic_load_n(&private_io_seq, __ATOMIC_RELAXED);
++        __atomic_store_n(&private_io_seq, seq + 1, __ATOMIC_RELAXED);
++        __atomic_thread_fence(__ATOMIC_RELEASE);
++        PRIVATE_TICK(pc5_unlocked_runs);
++        __atomic_store_n(&pc5_unlocked_pages, __atomic_load_n(&pc5_unlocked_pages, __ATOMIC_RELAXED) + count,
++                         __ATOMIC_RELAXED);
++    }
+     /* Concurrent sequential readahead could have fetched these slots
+      * during I/O. Never use that speculative data on a later fault. */
+     if (pc5_window.valid)
+@@ -1806,20 +1840,22 @@
+         pc5_disk_put(&pc5_store.disk, base + (unsigned)__builtin_ctzll(retired) + 1);
+         PRIVATE_TICK(pc5_unlocked_reused);
+     }
+-    __atomic_store_n(&private_io_seq, seq + 2, __ATOMIC_RELEASE);
++    if (PC5_TELEMETRY) __atomic_store_n(&private_io_seq, seq + 2, __ATOMIC_RELEASE);
+     pc5_batch.writing = 0;
+     int status = written == (ssize_t)bytes ? 0 : -1;
+     if (!status) {
+         if (base + count > pc5_window.high) pc5_window.high = base + count;
+-        __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
+-                         __ATOMIC_RELAXED);
++        if (PC5_TELEMETRY) {
++            __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
++                             __ATOMIC_RELAXED);
++        }
+         pc5_batch.mask = 0;
+     } else {
+         pc5_batch.failed = !!pc5_batch.mask;
+         PRIVATE_TICK(private_errors);
+     }
+     pc5_close_if_idle();
+-    pc5_batch_complete(end);
++    if (PC5_TELEMETRY) pc5_batch_complete(end);
+     errno = saved;
+     return status;
+ }
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -597,8 +597,10 @@
+         }
+         a->bytes += job->request.nbyte;
+         if (base + count > pc5_window.high) pc5_window.high = base + count;
+-        __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
+-                         __ATOMIC_RELAXED);
++        if (PC5_TELEMETRY) {
++            __atomic_store_n(&private_writes, __atomic_load_n(&private_writes, __ATOMIC_RELAXED) + count,
++                             __ATOMIC_RELAXED);
++        }
+         bank->mask = 0;
+     } else {
+         /* Every live byte remains authoritative in the spare bank. */

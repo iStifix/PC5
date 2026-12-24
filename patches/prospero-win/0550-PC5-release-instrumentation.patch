@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 02:10:00 +0700
+Subject: [PATCH] PC5: compile out Vulkan tracing and VM reports, keep opt-in HUD
+
+---
+diff --git a/wine/ps5/pw_lsfg.cpp b/wine/ps5/pw_lsfg.cpp
+--- a/wine/ps5/pw_lsfg.cpp
++++ b/wine/ps5/pw_lsfg.cpp
+@@ -13,6 +13,12 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#ifndef PC5_TELEMETRY
++#define PC5_TELEMETRY 1
++#endif
++#if !PC5_TELEMETRY
++#define fprintf(...) ((void)(0 ? fprintf(__VA_ARGS__) : 0))
++#endif
+
+ extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance, const char *);
+ extern "C" PFN_vkVoidFunction VKAPI_CALL vk_common_GetDeviceProcAddr(VkDevice, const char *);
+@@ -841,7 +847,7 @@
+
+ void disengage(Context *c)
+ {
+-    if (c->previous) __atomic_fetch_sub(&active, 1, __ATOMIC_RELAXED);
++    if (PC5_TELEMETRY && c->previous) __atomic_fetch_sub(&active, 1, __ATOMIC_RELAXED);
+     c->previous = false;
+ }
+
+@@ -992,14 +998,14 @@
+     real.pWaitSemaphores = &signals[n];
+     rc = orig_QueuePresentKHR(queue, &real);
+     bool ok = success(rc) && (!info->pResults || success(info->pResults[0]));
+-    report(c, shown, ok);
++    if (PC5_TELEMETRY) report(c, shown, ok);
+     if (!ok || !success(extra_error)) {
+         c->unusable = true;
+         disengage(c);
+         if (ok) return failed(c, info, extra_error);
+         return rc;
+     }
+-    if (!c->previous) __atomic_fetch_add(&active, 1, __ATOMIC_RELAXED);
++    if (PC5_TELEMETRY && !c->previous) __atomic_fetch_add(&active, 1, __ATOMIC_RELAXED);
+     c->previous = true;
+     c->state ^= 1;
+     return rc;
+@@ -1009,6 +1015,11 @@
+
+ extern "C" int pw_framegen_counts(uint64_t *frames, uint64_t *generated)
+ {
++    if (!PC5_TELEMETRY) {
++        if (frames) *frames = 0;
++        if (generated) *generated = 0;
++        return 0;
++    }
+     if (frames) *frames = __atomic_load_n(&total_real, __ATOMIC_RELAXED);
+     if (generated) *generated = __atomic_load_n(&total_added, __ATOMIC_RELAXED);
+     return !!__atomic_load_n(&active, __ATOMIC_RELAXED);
+diff --git a/wine/ps5/pw_vulkan_radv.c b/wine/ps5/pw_vulkan_radv.c
+--- a/wine/ps5/pw_vulkan_radv.c
++++ b/wine/ps5/pw_vulkan_radv.c
+@@ -23,6 +23,13 @@
+ #include "pw_vk_radv_profile_wrap.h"
+ #include "pw_pc5_hud.h"
+ #include "pw_pc5_pacing.h"
++#ifndef PC5_TELEMETRY
++#define PC5_TELEMETRY 1
++#endif
++#if !PC5_TELEMETRY
++#define fprintf(...) ((void)(0 ? fprintf(__VA_ARGS__) : 0))
++#define pw_vk_radv_profile_resolve(name, fn) (fn)
++#endif
+ PFN_vkVoidFunction pw_lsfg_resolve(VkInstance, const char *, PFN_vkVoidFunction);
+ #include <time.h>
+
+@@ -469,6 +476,7 @@
+
+     if (result == 0) {
+         pc5_lock();
++#if PC5_TELEMETRY
+ #if !PC5_TRACE
+         if (pc5.hud_lines)
+ #endif
+@@ -494,8 +502,9 @@
+             }
+             pc5.last_flip = now;
+         }
++#endif
+         pc5.shown = buffer_index;
+-        pc5.flips++;
++        if (PC5_TELEMETRY || pc5.hud_lines) pc5.flips++;
+         pc5_unlock();
+     }
+     return result;
+@@ -626,6 +635,7 @@
+             stats.seconds = ++pc5.hud_seconds;
+             show = pc5.hud_lines != 0;
+             second = 1;
++            if (PC5_TELEMETRY) {
+             sample = &pc5.pacing[pc5.writing];
+             pc5.writing ^= 1;
+             pc5_reset_flips(&pc5.pacing[pc5.writing]);
+@@ -633,13 +643,14 @@
+             shown = frames;
+             interval = elapsed;
+ #endif
++            }
+         }
+     }
+     pc5_unlock();
+     /* Query the driver's cumulative counters once per second outside the lock. */
+-    stats.gpu_percent = second ? pc5_gpu_percent(now, second == 2) : -1;
++    stats.gpu_percent = PC5_TELEMETRY && second ? pc5_gpu_percent(now, second == 2) : -1;
+ #ifdef PC5_VULKAN_HEAP
+-    if (second == 1) {
++    if (PC5_TELEMETRY && second == 1) {
+         extern void pc5_heap_report(void);
+         pc5_heap_report();
+     }
+@@ -669,7 +680,7 @@
+ #else
+     /* Report the existing successful-flip delta outside both display locks.
+      * The exact interval keeps rounding out of multi-second rates. */
+-    if (second == 1 && show) {
++    if (PC5_TELEMETRY && second == 1 && show) {
+         fprintf(stderr, "pw_pc5_hud: second fps=%u frame_us=%u gpu=%d cpu=%d busiest_cpu=%d "
+                         "hud=%u presented=%llu elapsed_ns=%llu flip_count=%u flip_lost=%u\n",
+                 stats.fps, (unsigned)stats.frame_us, stats.gpu_percent, stats.cpu_percent,
+diff --git a/tools/link_radv_prx.sh b/tools/link_radv_prx.sh
+--- a/tools/link_radv_prx.sh
++++ b/tools/link_radv_prx.sh
+@@ -54,27 +54,37 @@
+     "$sdk/bin/prospero-lld" --shared -soname "$name.prx" -o "$work/stubs/$name.so" "$work/obj/${name}_stub.o"
+ done
+ "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$install/include" -I"$root/wine/ps5" \
+-    -DPC5_TRACE="${PC5_TRACE:-0}" ${PC5_HEAP_DIR:+-DPC5_VULKAN_HEAP} -c "$root/wine/ps5/pw_vulkan_radv.c" -o "$work/obj/pw_vulkan_radv.o"
++    -DPC5_TELEMETRY="${PC5_TELEMETRY:-1}" -DPC5_TRACE="${PC5_TRACE:-0}" ${PC5_HEAP_DIR:+-DPC5_VULKAN_HEAP} -c "$root/wine/ps5/pw_vulkan_radv.c" -o "$work/obj/pw_vulkan_radv.o"
+ # PC5 changes only the allocator in this module. Supply its definitions
+ # before the SDK archive, keeping heap_wrap, placement and all its callers.
+ heap_objects=()
+ if [[ -n ${PC5_HEAP_DIR:-} ]]; then
+     flags=(-std=c11 -O2 -fPIC -fno-plt -fno-stack-protector -femulated-tls
+            -I"${PC5_PLATFORM_SRC:?}" -Wall -Wextra -Werror)
+-    "$sdk/bin/prospero-clang" "${flags[@]}" -c "$PC5_HEAP_DIR/heap.c" -o "$work/obj/pc5_heap.o"
++    "$sdk/bin/prospero-clang" "${flags[@]}" -DPC5_TELEMETRY="${PC5_TELEMETRY:-1}" -c "$PC5_HEAP_DIR/heap.c" -o "$work/obj/pc5_heap.o"
+     "$sdk/bin/prospero-clang" "${flags[@]}" -w -c "$PC5_HEAP_DIR/mspace.c" -o "$work/obj/pc5_mspace.o"
+     heap_objects=("$work/obj/pc5_heap.o" "$work/obj/pc5_mspace.o")
+ fi
+ # The entry-point profile behind the shim (wine/ps5/pw_vk_radv_profile.h).
++profile=()
++if [[ ${PC5_TELEMETRY:-1} == 1 ]]; then
+ for unit in pw_vk_radv_profile pw_vk_radv_profile_wrap; do
++    profile+=("$work/obj/$unit.o")
+     "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$install/include" -I"$root/wine/ps5" \
+         -c "$root/wine/ps5/$unit.c" -o "$work/obj/$unit.o"
+ done
++else
++    echo '#include "pw_vk_radv_profile_wrap.h"
++void pw_vk_radv_profile_set_frame_hook(pw_vk_radv_frame_hook hook) { (void)hook; }' |
++        "$sdk/bin/prospero-clang" -std=c11 -O2 -fPIC -I"$install/include" -I"$root/wine/ps5" \
++            -x c -c - -o "$work/obj/pc5_no_profile.o"
++    profile+=("$work/obj/pc5_no_profile.o")
++fi
+ # PC5's optional LSFG 4 swapchain path uses the driver's own entry
+ # points. The title supplies a verified pack path at run time.
+ "$sdk/bin/prospero-clang++" -std=c++17 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+     -fPIC -fno-exceptions -fno-rtti -I"$install/include" -I"$root/wine/ps5" -I"$root/native" \
+-    -c "$root/wine/ps5/pw_lsfg.cpp" -o "$work/obj/pw_lsfg.o"
++    -DPC5_TELEMETRY="${PC5_TELEMETRY:-1}" -c "$root/wine/ps5/pw_lsfg.cpp" -o "$work/obj/pw_lsfg.o"
+ python3 "$root/tools/gen_prx_descriptor.py" "$work/obj/libvulkan_desc.c" \
+     vkGetInstanceProcAddr vkGetDeviceProcAddr radv_ps5_recovery_target pw_videoout_set_private_pulse pw_videoout_idle pw_videoout_show_tiled pw_videoout_cursor pw_videoout_cursor_follow pw_videoout_quiesce \
+     pw_vk_radv_profile_set_frame_hook pw_pc5_hud pw_pc5_hud_stats pw_pc5_hud_tick pw_pc5_screen_color \
+@@ -87,7 +97,7 @@
+     --wrap=sceVideoOutOpen --wrap=sceVideoOutSetBufferAttribute2 --wrap=sceVideoOutRegisterBuffers2 \
+     --wrap=sceVideoOutUnregisterBuffers --wrap=sceVideoOutSubmitFlip \
+     --warn-unresolved-symbols -o "$prx/libvulkan.shared.elf" \
+-    "$work/obj/pw_vulkan_radv.o" "$work/obj/pw_vk_radv_profile.o" "$work/obj/pw_vk_radv_profile_wrap.o" \
++    "$work/obj/pw_vulkan_radv.o" "${profile[@]}" \
+     "${heap_objects[@]}" "$work/obj/pw_lsfg.o" "$work/obj/libvulkan_desc.o" \
+     "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so" \
+     "${radv_link_flags[@]}" "${radv_link_inputs[@]}" \
+diff --git a/tools/build_wine_ps5.sh b/tools/build_wine_ps5.sh
+--- a/tools/build_wine_ps5.sh
++++ b/tools/build_wine_ps5.sh
+@@ -298,11 +298,22 @@
+     "$prepared/dlls/winevulkan/pw_vk_batch_pe.c" ||
+     fail "cannot stage Wine profiling mode"
+
++# Only the selected translation units change between modes.
++sed -i "1i#define PC5_TELEMETRY $PC5_TRACE_VALUE" \
++    "$prepared/dlls/ntdll/unix/virtual.c" "$prepared/dlls/ntdll/unix/thread.c" "$prepared/dlls/ntdll/unix/server.c" "$prepared/dlls/ntdll/unix/sync.c" \
++    "$prepared/dlls/ntdll/exception.c" || fail "cannot select PC5 counters"
++if [ "$PC5_TRACE_VALUE" = 0 ]; then
++    sed -i 's/^    report_first_chance( rec );/    if (PC5_TELEMETRY) report_first_chance( rec );/' \
++        "$prepared/dlls/ntdll/exception.c" || fail "cannot select exception reporting"
++fi
++
+ # MessageBox is a Windows PE entry point. Only the console PE build
+ # reports categories, and it never sends dialog text down the sink.
++if [ "$PC5_TRACE_VALUE" = 1 ]; then
+ sed -i '1i#define PC5_NATIVE_NOTICE 1' "$prepared/dlls/user32/msgbox.c" \
+     "$prepared/dlls/user32/user_main.c" "$prepared/dlls/user32/static.c" ||
+     fail "cannot stage PS5 message box notices"
++fi
+
+ # Stage the pointer-free shared-clock ABI used by PE32 and the provider.
+ cp "$root/wine/ps5/time/pw_qpc_clock.h" "$prepared/dlls/ntdll/pw_qpc_clock.h" ||
+@@ -370,7 +381,7 @@
+ # ntdll's anonymous memory comes from direct memory (patch 0600).
+ dmem=""
+ for unit in pw_wine_dmem pw_wine_dmem_ps5; do
+-    "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -DPC5_TRACE="${PC5_TRACE:-0}" \
++    "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -DPC5_TELEMETRY="$PC5_TRACE_VALUE" -DPC5_TRACE="${PC5_TRACE:-0}" \
+         -c "$root/wine/ps5/$unit.c" -o "$work/heap/$unit.o" || fail "cannot compile $unit.c"
+     dmem="$dmem $work/heap/$unit.o"
+ done
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -21,6 +21,12 @@
+ #include <unistd.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
++#ifndef PC5_TELEMETRY
++#define PC5_TELEMETRY 1
++#endif
++#if !PC5_TELEMETRY
++#define fprintf(...) ((void)(0 ? fprintf(__VA_ARGS__) : 0))
++#endif
+
+ extern int sceKernelReserveVirtualRange(void **address, size_t bytes, int flags, size_t alignment);
+ extern int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, int64_t *offset);
+@@ -206,6 +212,7 @@
+  * with its lock held, and stdio may allocate. */
+ static void log_refusal(const char *step, uintptr_t address, size_t bytes, unsigned protection, int status)
+ {
++    if (!PC5_TELEMETRY) return;
+     static uint32_t refusals;
+     const uint32_t count = __atomic_add_fetch(&refusals, 1, __ATOMIC_RELAXED);
+     const int saved_errno = errno;
+@@ -302,6 +309,7 @@
+  * blocks. As often as refusals are logged. */
+ static void split(void *context, size_t bytes, unsigned blocks)
+ {
++    if (!PC5_TELEMETRY) return;
+     static uint32_t splits;
+     const uint32_t count = __atomic_add_fetch(&splits, 1, __ATOMIC_RELAXED);
+     const int saved_errno = errno;
+@@ -588,6 +596,7 @@
+  * logged (prospero-win#250). */
+ static uint64_t slow_start(void)
+ {
++    if (!PC5_TELEMETRY) return 0;
+     static int enabled = -1;
+
+     if (enabled == -1) enabled = getenv("WINE_PS5_WAIT_WATCHDOG") != NULL;
+@@ -952,6 +961,7 @@
+
+ static void zero_note(enum zero_stage stage, uintptr_t address, size_t bytes, int protection, int rc)
+ {
++    if (!PC5_TELEMETRY) return;
+     struct zero_event *event = &zero_events[stage];
+     if (__atomic_fetch_add(&event->count, 1, __ATOMIC_RELAXED)) return;
+     event->address = address;
+@@ -963,6 +973,7 @@
+
+ static void zero_report(void)
+ {
++    if (!PC5_TELEMETRY) return;
+     static const char *const names[ZERO_STAGES] = {
+         "invalid", "region", "overlap", "caller", "table", "allocate", "alias",
+         "alias_compat", "unmap", "fixed", "target", "release", "recovered"
+@@ -1023,6 +1034,7 @@
+ void __wine_ps5_fault_report(void);
+ void __wine_ps5_fault_report(void)
+ {
++    if (!PC5_TELEMETRY) return;
+     pc5_swap_report();
+     zero_report();
+     fprintf(stderr, "wine-ps5: fault_bank reserve_kib=%u drawn_zero=%u drawn_load=%u empty=%u flex_zero=%u\n",
+@@ -1156,7 +1168,7 @@
+     if (state > 0) pw_wine_dmem_stats(&dmem, &dmem_stats);
+     pw_wine_heap_stats(&heap_stats);
+     if (count >= 36) pc5_pager_report(&dmem_stats);
+-    if (count >= 13) {
++    if (PC5_TELEMETRY && count >= 13) {
+         static uint64_t reported;
+         uint64_t saves = CACHE_GET(private_saves), errors = CACHE_GET(private_errors);
+         uint64_t restores = CACHE_GET(private_restores), total = saves + restores + errors;
+@@ -1333,6 +1345,7 @@
+ void __wine_ps5_usage_sample(void);
+ void __wine_ps5_usage_sample(void)
+ {
++    if (!PC5_TELEMETRY) return;
+     int saved = errno;
+     pc5_usage_sample_at(pc5_io_stamp());
+     errno = saved;
+@@ -1346,6 +1359,7 @@
+ void __wine_ps5_usage_report(void);
+ void __wine_ps5_usage_report(void)
+ {
++    if (!PC5_TELEMETRY) return;
+     unsigned ready = 1;
+     if (!__atomic_compare_exchange_n(&pc5_usage_ready, &ready, 2, 0,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -395,6 +395,9 @@
+  * Skip a changing sample and retry from the next title callback. */
+ static void pc5_swap_report(void)
+ {
++#if defined(PC5_TELEMETRY) && !PC5_TELEMETRY
++    return;
++#endif
+     static unsigned char sampling;
+     static uint64_t last, last_reads, last_writes, last_hits, last_batches;
+     if (__atomic_test_and_set(&sampling, __ATOMIC_ACQUIRE)) return;

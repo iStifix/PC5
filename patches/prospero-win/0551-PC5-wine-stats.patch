@@ -1,0 +1,1105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 03:05:00 +0700
+Subject: [PATCH] Wine: retain semantic counters and gate diagnostic work
+
+Preserve Windows memory accounting, loader progress and the control
+signals for paging, pressure, recovery and waits. Compile the optional
+Wine diagnostics out of the normal application path at build time.
+---
+diff --git a/wine/patches/1299-pc5-wine-stats.patch b/wine/patches/1299-pc5-wine-stats.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1299-pc5-wine-stats.patch
+@@ -0,0 +1,1091 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Fri, 25 Dec 2026 03:05:00 +0700
++Subject: [PATCH] ntdll: compile out optional VM, thread and wait diagnostics
++
++Preserve Windows memory accounting, loader progress and the control
++signals for paging, pressure, recovery and waits. Compile the optional
++Wine diagnostics out of the normal application path at build time.
++---
++diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
++--- a/dlls/ntdll/unix/thread.c
+++++ b/dlls/ntdll/unix/thread.c
++@@ -83,7 +83,10 @@
++ WINE_DECLARE_DEBUG_CHANNEL(threadname);
++
++ static LONG nb_threads = 1;
++-#ifdef __PROSPERO__
+++#ifndef PC5_TELEMETRY
+++#define PC5_TELEMETRY 1
+++#endif
+++#if defined(__PROSPERO__) && PC5_TELEMETRY
++ static unsigned int pc5_starts, pc5_create_errors, pc5_attr_errors;
++ static unsigned int pc5_joins, pc5_join_errors, pc5_aborts;
++ static int pc5_join_rc, pc5_abort_status;
++@@ -1383,7 +1386,9 @@
++     pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++ #ifdef __PROSPERO__
++     int rc, stage = 0;
+++#if PC5_TELEMETRY
++     __atomic_fetch_add( &pc5_starts, 1, __ATOMIC_RELAXED );
+++#endif
++     if ((rc = pthread_attr_init( &attr )))
++     {
++         stage = 1;
++@@ -1402,25 +1407,31 @@
++     pthread_attr_setguardsize( &attr, 0 );
++     pthread_attr_setscope( &attr, PTHREAD_SCOPE_SYSTEM ); /* force creating a kernel thread */
++     InterlockedIncrement( &nb_threads );
++-    data->ps5_spawn_us = ps5_slow_log() ? ps5_now_us() : 0;
+++    data->ps5_spawn_us = PC5_TELEMETRY && ps5_slow_log() ? ps5_now_us() : 0;
++ #ifdef __PROSPERO__
++     rc = pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data );
++     if (rc)
++     {
++         stage = 3;
+++#if PC5_TELEMETRY
++         __atomic_fetch_add( &pc5_create_errors, 1, __ATOMIC_RELAXED );
+++#endif
++         InterlockedDecrement( &nb_threads );
++     }
++     pthread_attr_destroy( &attr );
++ attr_failed:
+++#if PC5_TELEMETRY
++     if (stage && stage < 3) __atomic_fetch_add( &pc5_attr_errors, 1, __ATOMIC_RELAXED );
+++#endif
++     pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++     if (stage)
++     {
+++#if PC5_TELEMETRY
++         static unsigned int reported;
++         if (__atomic_fetch_add( &reported, 1, __ATOMIC_RELAXED ) < 16)
++             fprintf( stderr, "wine-ps5: pthread_failure stage=%d rc=%d active=%d\n", stage, rc,
++                      (int)__atomic_load_n( &nb_threads, __ATOMIC_RELAXED ) );
+++#endif
++         status = STATUS_NO_MEMORY;
++     }
++ #else
++@@ -1549,10 +1560,10 @@
++     set_thread_id( data );
++
++     {
++-        ULONGLONG t0 = ps5_slow_log() ? ps5_now_us() : 0;
+++        ULONGLONG t0 = PC5_TELEMETRY && ps5_slow_log() ? ps5_now_us() : 0;
++         status = init_thread_stack( teb, get_zero_bits_limit( zero_bits ), stack_reserve, stack_commit );
++         if (t0 && ps5_now_us() - t0 > 100000)
++-            fprintf( stderr, "wine-ps5: slow thread stack ms=%llu\n", (ps5_now_us() - t0) / 1000 );
+++            fprintf( stderr, "wine-ps5: slow thread stack ms=%llu\n", (unsigned long long)((ps5_now_us() - t0) / 1000) );
++     }
++     if (status)
++         goto done;
++@@ -1613,8 +1624,10 @@
++     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
++ #ifdef __PROSPERO__
++     /* This path can run under SIGQUIT with VM or server locks held. */
+++#if PC5_TELEMETRY
++     __atomic_store_n( &pc5_abort_status, status, __ATOMIC_RELAXED );
++     __atomic_fetch_add( &pc5_aborts, 1, __ATOMIC_RELEASE );
+++#endif
++ #endif
++     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
++     pthread_exit_wrapper( status );
++@@ -1652,12 +1665,16 @@
++             int rc = pthread_join( data->pthread_id, NULL );
++             if (rc)
++             {
+++#if PC5_TELEMETRY
++                 __atomic_store_n( &pc5_join_rc, rc, __ATOMIC_RELAXED );
++                 __atomic_fetch_add( &pc5_join_errors, 1, __ATOMIC_RELEASE );
+++#endif
++             }
++             else
++             {
+++#if PC5_TELEMETRY
++                 __atomic_fetch_add( &pc5_joins, 1, __ATOMIC_RELAXED );
+++#endif
++                 virtual_free_thread_data( data );
++             }
++ #else
++diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
++--- a/dlls/ntdll/unix/sync.c
+++++ b/dlls/ntdll/unix/sync.c
++@@ -26,6 +26,14 @@
++ #endif
++
++ #include "config.h"
+++
+++#ifndef PC5_TELEMETRY
+++#define PC5_TELEMETRY 1
+++#endif
+++#if !PC5_TELEMETRY && PC5_TRACE
+++#undef PC5_TRACE
+++#define PC5_TRACE 0
+++#endif
++
++ #include <assert.h>
++ #include <errno.h>
++@@ -969,6 +977,9 @@
++  * cache lines for writers, with no global counter on the wait path. */
++ enum ps5_wait_kind { PS5_SINGLE, PS5_MULTI, PS5_ALERT, PS5_SERVER, PS5_WAKE, PS5_PRESIGNAL, PS5_COALESCED, PS5_WAIT_KINDS };
++ enum ps5_alert_state { PS5_CLEAR, PS5_PENDING, PS5_SLEEPING };
+++#ifndef PC5_TELEMETRY
+++#define PC5_TELEMETRY 1
+++#endif
++ #if PC5_TRACE
++ static struct __attribute__((aligned(64))) ps5_wait_bucket
++ {
++@@ -1163,7 +1174,7 @@
++         ps5_save_path( kind, start_us, end_us, cpu, cpu_end, note ); \
++     } \
++ } while (0)
++-#else
+++#elif !defined(PC5_TELEMETRY) || PC5_TELEMETRY
++ /* Each covered Wine TID owns its cache line. No clocks, guest pointer
++  * reads, logging, or contended increments on the parking path. Sampling
++  * a stable generation distinguishes one long wait from repeated waits.
++@@ -1234,6 +1245,9 @@
++     unsigned int park_tid = park_data ? park_data->tid : 0; \
++     PS5_TIME_WAIT_NOTE( kind, operation, NULL ); \
++ } while (0)
+++#else
+++/* No TID lookup, parking record or timer around the actual wait. */
+++#define PS5_TIME_WAIT_NOTE(kind, operation, signal_note) do { operation; } while (0)
++ #endif
++ #ifndef PS5_TIME_WAIT
++ #define PS5_TIME_WAIT(kind, operation) PS5_TIME_WAIT_NOTE( kind, operation, NULL )
++@@ -3686,7 +3700,7 @@
++         return status;
++     }
++
++-    if (ps5_slow_log()) ps5_report_sleeper( timeout );
+++    if (PC5_TELEMETRY && ps5_slow_log()) ps5_report_sleeper( timeout );
++     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
++     {
++         for (;;) select( 0, NULL, NULL, NULL, NULL );
++@@ -4814,7 +4828,7 @@
++
++         if (InterlockedCompareExchange( (LONG *)&entry->kq, kq, 0 ))
++             close( kq );
++-        else if (ps5_slow_log())
+++        else if (PC5_TELEMETRY && ps5_slow_log())
++         {
++             /* WINE_PS5_WAIT_WATCHDOG: a kqueue fd number another thread's entry
++              * already holds means that thread's kqueue was closed under it. */
++@@ -4953,7 +4967,7 @@
++             .udata = NULL
++         };
++
++-        if (kevent( entry->kq, &signal_event, 1, NULL, 0, NULL ) == -1 && ps5_slow_log())
+++        if (kevent( entry->kq, &signal_event, 1, NULL, 0, NULL ) == -1 && PC5_TELEMETRY && ps5_slow_log())
++             fprintf( stderr, "wine-ps5: alert tid %04x kq %d failed: errno %d\n", HandleToULong(tid), entry->kq, errno );
++         return STATUS_SUCCESS;
++     }
++diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
++--- a/dlls/ntdll/unix/server.c
+++++ b/dlls/ntdll/unix/server.c
++@@ -24,6 +24,14 @@
++
++ #include "config.h"
++
+++#ifndef PC5_TELEMETRY
+++#define PC5_TELEMETRY 1
+++#endif
+++#if !PC5_TELEMETRY && PC5_TRACE
+++#undef PC5_TRACE
+++#define PC5_TRACE 0
+++#endif
+++
++ #if defined(__PROSPERO__) && !defined(WINE_INPROCESS_SERVER)
++ /* A PS5 title cannot create processes: the server runs in-process. */
++ #define WINE_INPROCESS_SERVER 1
++@@ -286,6 +294,7 @@
++  * Silent otherwise. */
++ int ps5_slow_log(void)
++ {
+++#if PC5_TELEMETRY
++     static int enabled = -1;
++
++     if (enabled == -1)
++@@ -295,6 +304,9 @@
++                               (void *)server_call_unlocked );
++     }
++     return enabled;
+++#else
+++    return 0;
+++#endif
++ }
++
++ ULONGLONG ps5_now_us(void)
++@@ -309,7 +321,7 @@
++ /* the in-process server runs some requests on the calling thread */
++ static int (*call_server_direct)( unsigned int tid, client_ptr_t teb, struct __server_request_info *req );
++ static int (*try_empty_alert)( unsigned int tid, client_ptr_t teb );
++-#ifdef __PROSPERO__
+++#if defined(__PROSPERO__) && PC5_TELEMETRY
++ static int (*ps5_wait_snapshot)( char *, unsigned int );
++
++ void ps5_report_server_objects(void)
++@@ -346,7 +358,9 @@
++     if (tid && tid == bootstrap_tid && !local_io_enabled())
++     {
++         __atomic_store_n( &local_io_ready, 1, __ATOMIC_RELEASE );
+++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
++         fprintf( stderr, "wine-ps5: native file transport ready after loader tid=%04x\n", tid );
+++#endif
++     }
++ }
++
++@@ -622,8 +636,12 @@
++     int value = __atomic_load_n(&spin, __ATOMIC_RELAXED);
++     if (value >= 0) return value;
++     value = pw_sync_spin_parse(getenv("WINE_PS5_SYNC_SPIN_US"));
+++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
++     if (__atomic_exchange_n(&spin, value, __ATOMIC_RELAXED) < 0)
++         fprintf(stderr, "wine-ps5: waits spin up to %u us before blocking\n", value);
+++#else
+++    __atomic_store_n(&spin, value, __ATOMIC_RELAXED);
+++#endif
++     return value;
++ }
++
++@@ -850,7 +868,11 @@
++     struct thread_data *data = get_thread_data();
++     struct __server_request_info * const req = req_ptr;
++     unsigned int ret;
+++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
++     ULONGLONG start = ps5_slow_log() ? ps5_now_us() : 0;
+++#else
+++    const ULONGLONG start = 0;
+++#endif
++
++ #ifdef WINE_INPROCESS_SERVER
++     if (direct && call_server_direct && data->tid)
++@@ -980,7 +1002,7 @@
++     ULONGLONG start;
++
++     pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
++-    if (!ps5_slow_log()) { mutex_lock( mutex ); return; }
+++    if (!PC5_TELEMETRY || !ps5_slow_log()) { mutex_lock( mutex ); return; }
++     start = ps5_now_us();
++     mutex_lock( mutex );
++     if (ps5_now_us() - start > 100000)
++@@ -1454,7 +1476,7 @@
++         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++         if (signaled) break;
++
++-#if defined(__PROSPERO__) && !PC5_TRACE
+++#if defined(__PROSPERO__) && !PC5_TRACE && (!defined(PC5_TELEMETRY) || PC5_TELEMETRY)
++         /* The select was not satisfied inline. The TID is already
++          * available here and APC dispatch is outside this interval. */
++         {
++@@ -2250,7 +2272,7 @@
++
++     if (share) share( pw_cwd_changes_counter() );
++     pw_cwd_listings_enable( enable );
++-    fprintf( stderr, "wine-ps5: directory listings for missed names: %s\n", enable ? "on" : "off" );
+++    if (PC5_TELEMETRY) fprintf( stderr, "wine-ps5: directory listings for missed names: %s\n", enable ? "on" : "off" );
++ }
++ #endif
++
++@@ -2316,7 +2338,7 @@
++     p = getenv( "WINE_PS5_SERVER_DIRECT" );
++     if (!p || strcmp( p, "0" )) call_server_direct = dlsym( module, "pw_wineserver_call_direct" );
++     if (call_server_direct) try_empty_alert = dlsym( module, "pw_wineserver_try_empty_alert" );
++-#ifdef __PROSPERO__
+++#if defined(__PROSPERO__) && PC5_TELEMETRY
++     if (call_server_direct)
++         __atomic_store_n( &ps5_wait_snapshot, (int (*)(char *, unsigned int))dlsym( module, "pw_wineserver_wait_snapshot" ),
++                           __ATOMIC_RELEASE );
++@@ -2341,10 +2363,12 @@
++         if (query && pw_sync_backend_valid(api = query(PW_SYNC_BACKEND_VERSION)))
++             shared_sync_backend = api;
++     }
+++#if PC5_TELEMETRY
++     fprintf(stderr, "wine-ps5: shared event/semaphore backend: %s\n", shared_sync_backend ? "on" : "off");
++     fprintf( stderr, "wine-ps5: shared mutex backend: %s\n", shared_mutex_backend ? "on" : "off" );
++     fprintf( stderr, "wine-ps5: server requests on client threads: %s\n", call_server_direct ? "on" : "off" );
++     fprintf( stderr, "wine-ps5: immediate mutex calls: %s\n", try_server_mutex ? "on" : "off" );
+++#endif
++     TRACE( "connected to the in-process server %s\n", module_path );
++     free( dir );
++     free( module_path );
++@@ -2799,7 +2823,7 @@
++
++     data->pthread_id = pthread_self();
++     pthread_setspecific( thread_data_key, data );
++-    if (data->ps5_spawn_us && ps5_now_us() - data->ps5_spawn_us > 100000)
+++    if (PC5_TELEMETRY && data->ps5_spawn_us && ps5_now_us() - data->ps5_spawn_us > 100000)
++         fprintf( stderr, "wine-ps5: slow thread start ms=%llu\n", (unsigned long long)((ps5_now_us() - data->ps5_spawn_us) / 1000) );
++
++     reply_pipe = init_thread_pipe( data );
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -109,8 +109,16 @@
++        VM_STAT_IMAGE_MPROTECT, VM_STAT_PROGRAM_AT, VM_STAT_WINDOWS, VM_STAT_COUNT };
++ static ULONG64 vm_stats[VM_STAT_COUNT];
++
+++#ifndef PC5_TELEMETRY
+++#define PC5_TELEMETRY 1
+++#endif
+++
++ static inline void vm_stat_add( unsigned int index, ULONG64 value )
++ {
+++    /* Keep PageFaultCount for Windows PSAPI and the loading-screen
+++     * milestones even when the optional mapping counters are disabled. */
+++    if (!PC5_TELEMETRY && index != VM_STAT_FAULTS && index != VM_STAT_IMAGES &&
+++        index != VM_STAT_WINDOWS) return;
++     __atomic_add_fetch( &vm_stats[index], value, __ATOMIC_RELAXED );
++ }
++
++@@ -405,6 +413,7 @@
++     struct fault_top_entry sorted[ARRAY_SIZE(fault_top)];
++     unsigned int i, j, n = 0;
++
+++    if (!PC5_TELEMETRY) return 0;
++     memcpy( sorted, fault_top, sizeof(sorted) );
++     for (i = 1; i < ARRAY_SIZE(sorted); i++)
++         for (j = i; j > 0 && sorted[j - 1].count < sorted[j].count; j--)
++@@ -451,6 +460,7 @@
++ static void ps5_report_page_loss(void)
++ {
++     unsigned int i;
+++    if (!PC5_TELEMETRY) return;
++     for (i = 0; i < ARRAY_SIZE(ps5_page_loss); ++i)
++     {
++         if (!__atomic_load_n( &ps5_page_loss[i].ready, __ATOMIC_ACQUIRE ) ||
++@@ -467,7 +477,7 @@
++     unsigned int i;
++
++ #ifdef __PROSPERO__
++-    if (out && count == 16)
+++    if (PC5_TELEMETRY && out && count == 16)
++     {
++         extern void ps5_report_wait_stats(void);
++         extern void ps5_report_server_objects(void);
++@@ -1031,6 +1041,9 @@
++ #define PS5_RADV_BEGIN ((UINT_PTR)0x4000000000ULL)
++ #define PS5_RADV_END   ((UINT_PTR)0x8000000000ULL)
++ #define PS5_LARGE_THRESHOLD ((SIZE_T)64 << 30)
+++#ifndef PC5_TELEMETRY
+++#define PC5_TELEMETRY 1
+++#endif
++
++ static BOOL ps5_crosses_radv( const void *base, SIZE_T size )
++ {
++@@ -1319,11 +1332,11 @@
++             if (gib && gib < (PS5_HIGH_RESERVE >> 30) && ps5_high_top > (char *)PS5_HIGH_BASE)
++             {
++                 ps5_anywhere_base = (char *)PS5_HIGH_BASE + ((size_t)gib << 30);
++-                fprintf( stderr, "wine-ps5: its first %lu GiB left to the program's own addresses, Wine's "
+++                if (PC5_TELEMETRY) fprintf( stderr, "wine-ps5: its first %lu GiB left to the program's own addresses, Wine's "
++                          "allocations from %p (WINE_PS5_HIGH_FREE_GIB)\n", gib, ps5_anywhere_base );
++             }
++         }
++-        fprintf( stderr, "wine-ps5: address space for programs: %zu GiB at %p, more when needed up to %p "
+++        if (PC5_TELEMETRY) fprintf( stderr, "wine-ps5: address space for programs: %zu GiB at %p, more when needed up to %p "
++                  "(the console's ends at %p)\n", (size_t)(ps5_high_top - (char *)PS5_HIGH_BASE) >> 30,
++                  PS5_HIGH_BASE, (char *)host_addr_space_limit - PS5_HIGH_KEEP, host_addr_space_limit );
++     }
++@@ -2103,7 +2116,9 @@
++ {
++     static VM_COUNTERS_EX cached;
++     static ULONGLONG kept_at;
+++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
++     static unsigned int samples;
+++#endif
++     SIZE_T virtual_size = 0, working_set, pagefile = 0;
++     struct file_view *view;
++     struct timespec now;
++@@ -2147,11 +2162,13 @@
++         cached.WorkingSetSize = working_set;
++         cached.PagefileUsage = cached.PrivateUsage = pagefile;
++         kept_at = now_ms ? now_ms : 1;
+++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
++         if (samples < 8)
++         {
++             samples++;
++             report = TRUE;
++         }
+++#endif
++     }
++     *pvmi = cached;
++     pvmi->PageFaultCount = __atomic_load_n( &vm_stats[VM_STAT_FAULTS], __ATOMIC_RELAXED );
++@@ -3193,7 +3210,7 @@
++         {
++             mmap_add_reserved_area( base, size );
++             if (mmap_is_in_reserved_area( base, size ) != 1) return FALSE;
++-            fprintf( stderr, "wine-ps5: large view reserved bytes=%zu\n", size );
+++            if (PC5_TELEMETRY) fprintf( stderr, "wine-ps5: large view reserved bytes=%zu\n", size );
++             return TRUE;
++         }
++         if (top_down ? at - first < step : last - at < step) return FALSE;
++@@ -3243,7 +3260,7 @@
++             if (ps5_reserve_range( addr, length, NULL, NULL )) continue;
++             mmap_add_reserved_area( addr, length );
++             if (!limited && addr + length > ps5_high_top) ps5_high_top = addr + length;
++-            if (grown++ < 16)
+++            if (PC5_TELEMETRY && grown++ < 16)
++                 fprintf( stderr, "wine-ps5: address space for programs grows by %zu GiB at %p for an allocation "
++                          "of %#zx bytes\n", length >> 30, addr, size );
++             return TRUE;
++@@ -3253,7 +3270,7 @@
++     /* what lies below addr was refused: the next growth starts above it,
++      * unless this was an oversized request that skipped gaps usable by smaller ones */
++     if (!limited && need <= PS5_HIGH_RESERVE) ps5_high_top = addr;
++-    if (!limited && refused++ < 4)
+++    if (PC5_TELEMETRY && !limited && refused++ < 4)
++     {
++         struct reserved_area *area;
++         struct file_view *view;
++@@ -3542,7 +3559,7 @@
++             (flex_avail <= flex_headroom || host_size > flex_avail - flex_headroom))
++         {
++             static int logged;
++-            if (!logged)
+++            if (PC5_TELEMETRY && !logged)
++             {
++                 logged = 1;
++                 fprintf( stderr,
++@@ -3570,7 +3587,7 @@
++         {
++             static unsigned int refused;
++             const int error = errno;
++-            if (refused < 12)
+++            if (PC5_TELEMETRY && refused < 12)
++             {
++                 struct stat st;
++                 int result = fstat( fd, &st );
++@@ -3607,7 +3624,7 @@
++             }
++             {
++                 static int logged;
++-                if (!logged)
+++                if (PC5_TELEMETRY && !logged)
++                 {
++                     logged = 1;
++                     fprintf( stderr, "wine-ps5: file mapping fell back to direct memory (%zu bytes at %p)\n",
++@@ -3649,8 +3666,10 @@
++             if (!got) break;  /* the last partial page is zero-filled */
++             done += (size_t)got;
++         }
+++#if PC5_TELEMETRY
++         if (view->protect & SEC_IMAGE) ps5_image_copy += done;
++         else ps5_file_copy += done;
+++#endif
++     }
++ #else
++     mprotect( map_addr, map_size, PROT_READ | PROT_WRITE );
++@@ -3712,6 +3731,9 @@
++ #define PS5_ZERO_SAVED 0x41
++ #define PS5_ZERO_HOT 0x45
++ #define PS5_ZERO_PINNED 0x47
+++#ifndef PC5_TELEMETRY
+++#define PC5_TELEMETRY 1
+++#endif
++ extern int __wine_ps5_save_closed( void *addr );
++ extern int __wine_ps5_discard_private( void *addr );
++ static UINT_PTR ps5_private_low = ~(UINT_PTR)0, ps5_private_high;
++@@ -3789,13 +3811,13 @@
++         (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)) ||
++         (UINT_PTR)base < 0x100000000ULL || mmap_is_in_reserved_area( base, size ) != 1)
++     {
++-        ps5_rejected += size;
+++        if (PC5_TELEMETRY) ps5_rejected += size;
++         return FALSE;
++     }
++     pages = host_prot_pages( base, size );
++     if (!host_prot_matches( pages, PROT_NONE ))
++     {
++-        ps5_denied += size;
+++        if (PC5_TELEMETRY) ps5_denied += size;
++         return FALSE;
++     }
++     return TRUE;
++@@ -3816,6 +3838,7 @@
++     ps5_mark_regions( (UINT_PTR)base, size );
++     host_prot_store( pages, PS5_ZERO_PENDING );
++     set_page_vprot( base, size, PS5_ZERO_RW );
+++    if (!PC5_TELEMETRY) return;
++     zero_deferred += size;
++     if (size < PS5_PRIVATE_NORMAL)
++     {
++@@ -3843,7 +3866,7 @@
++     if (!ps5_private_size( size ) || !ps5_zero_validate( view, base, size )) return FALSE;
++     if (!__wine_ps5_can_defer( base, size ))
++     {
++-        ps5_denied += size;
+++        if (PC5_TELEMETRY) ps5_denied += size;
++         return FALSE;
++     }
++     ps5_zero_publish( base, size );
++@@ -3915,9 +3938,10 @@
++ static void ps5_report_exchange(void)
++ {
++     extern void __wine_ps5_fault_report(void);
++-    unsigned int zero = __atomic_load_n( &ps5_exchange_zero, __ATOMIC_RELAXED );
++-    unsigned int restore = __atomic_load_n( &ps5_exchange_restore, __ATOMIC_RELAXED );
++-    unsigned int failed = __atomic_load_n( &ps5_exchange_failed, __ATOMIC_RELAXED );
+++    unsigned int zero = PC5_TELEMETRY ? __atomic_load_n( &ps5_exchange_zero, __ATOMIC_RELAXED ) : 0;
+++    unsigned int restore = PC5_TELEMETRY ? __atomic_load_n( &ps5_exchange_restore, __ATOMIC_RELAXED ) : 0;
+++    unsigned int failed = PC5_TELEMETRY ? __atomic_load_n( &ps5_exchange_failed, __ATOMIC_RELAXED ) : 0;
+++    if (!PC5_TELEMETRY) return;
++     pc5_pthread_report();
++     __wine_ps5_fault_report();
++     if (zero || restore || failed)
++@@ -4368,7 +4392,7 @@
++                     ULONG64 now = ps5_uma_now();
++                     if (now < voluntary_start || now - voluntary_start >= 2000000)
++                     {
++-                        ++ps5_age_yields;
+++                        if (PC5_TELEMETRY) ++ps5_age_yields;
++                         break;
++                     }
++                 }
++@@ -4386,7 +4410,7 @@
++             break;
++         }
++         *entry = PS5_ZERO_SAVED;
++-        if (hot) ++ps5_urgent_out;
+++        if (PC5_TELEMETRY && hot) ++ps5_urgent_out;
++         ps5_saved_pages = TRUE;
++         ++taken;
++         /* Charge the probe as well as capture. Test after the first
++@@ -4398,7 +4422,7 @@
++             ULONG64 now = ps5_uma_now();
++             if (now < voluntary_start || now - voluntary_start >= 2000000)
++             {
++-                ++ps5_age_yields;
+++                if (PC5_TELEMETRY) ++ps5_age_yields;
++                 break;
++             }
++         }
++@@ -4412,7 +4436,7 @@
++         if (left > have && left - have <= taken) ps5_cluster_held = left - have;
++     }
++     ps5_out += taken;
++-    ps5_scanned += *examined;
+++    if (PC5_TELEMETRY) ps5_scanned += *examined;
++     /* Stop waits on this gate before process_exiting disables Wine's
++      * mutex wrappers. Never wait for the gate while holding the VM. */
++     if (opened && mode == PS5_CAPTURE_IDLE)
++@@ -4652,10 +4676,10 @@
++     if (target <= ps5_churn.ceiling) return target;
++     if (idle)
++     {
++-        ++ps5_churn.idle;
+++        if (PC5_TELEMETRY) ++ps5_churn.idle;
++         ps5_cold.keep = 0;
++     }
++-    else ++ps5_churn.commit;
+++    else if (PC5_TELEMETRY) ++ps5_churn.commit;
++     return ps5_churn.ceiling;
++ }
++
++@@ -4903,7 +4927,7 @@
++ static BOOL ps5_pressure_due( ULONG64 now )
++ {
++     if (now && now >= ps5_pressure_next) return TRUE;
++-    ++ps5_pressure_skips;
+++    if (PC5_TELEMETRY) ++ps5_pressure_skips;
++     return FALSE;
++ }
++
++@@ -4912,7 +4936,7 @@
++     ULONG64 cost, pause;
++     if (!begin || end < begin) return;
++     cost = end - begin;
++-    ps5_pressure_ns += cost;
+++    if (PC5_TELEMETRY) ps5_pressure_ns += cost;
++     if (cost > 16000000) cost = 16000000;
++     pause = cost * (available < (32u << 20) ? 6 : 11);
++     ps5_pressure_next = end + pause;
++@@ -4979,8 +5003,8 @@
++     {
++         extern void __wine_ps5_fault_drain(void);
++         __wine_ps5_fault_drain();
++-        ps5_report_page_loss();
++-        ps5_report_exchange();
+++        if (PC5_TELEMETRY) ps5_report_page_loss();
+++        if (PC5_TELEMETRY) ps5_report_exchange();
++     }
++ }
++
++@@ -4988,7 +5012,7 @@
++ {
++     static ULONG64 thread_report_at;
++     int report_threads = 0;
++-    ULONG64 start, now, elapsed, errors, available, goal, depth;
+++    ULONG64 start, now, elapsed, errors, available = 0, goal = 0, depth = 0;
++     SIZE_T pool, moved;
++     int saved = errno, log = 0;
++     BOOL rebuild = FALSE;
++@@ -5038,8 +5062,8 @@
++             goto unlock;
++     }
++ #endif
++-    /* Keep snapshots available in Release even when no pages need eviction. */
++-    if (start >= thread_report_at)
+++    /* Collect diagnostic snapshots even when no pages need eviction. */
+++    if (PC5_TELEMETRY && start >= thread_report_at)
++     {
++         thread_report_at = start + 1000000000ULL;
++         report_threads = 1;
++@@ -5117,7 +5141,7 @@
++             SIZE_T cap = pool / (ps5_slow_streak ? 128 : 64);
++             if (burst > cap) burst = cap;
++             if (!ps5_peak_gpu || ps5_idle_target < burst) ps5_idle_target = burst;
++-            ++ps5_small_checks;
+++            if (PC5_TELEMETRY) ++ps5_small_checks;
++             now = ps5_uma_now();
++             if (ps5_idle_available < burst && now >= start && now - start < 1500000 &&
++                 ps5_idle_available < ps5_small_peak + (64u << 20))
++@@ -5126,7 +5150,7 @@
++                 if (clean <= pool - ps5_idle_available)
++                 {
++                     ps5_idle_available += clean;
++-                    ps5_small_clean += clean;
+++                    if (PC5_TELEMETRY) ps5_small_clean += clean;
++                 }
++             }
++         }
++@@ -5153,8 +5177,8 @@
++         if (width > ps5_idle_debt / host_page_size) width = ps5_idle_debt / host_page_size;
++         if (!width) goto unlock;
++         moved = ps5_idle_batch( width, 4096, start ) * host_page_size;
++-        ++ps5_burst.pulses;
++-        ps5_burst.saved += moved;
+++        if (PC5_TELEMETRY) ++ps5_burst.pulses;
+++        if (PC5_TELEMETRY) ps5_burst.saved += moved;
++         ps5_burst.allowance += moved;
++         now = ps5_uma_now();
++         if (now <= start || now - start > 4000000 || moved < width * host_page_size || errors != ps5_fault_errors)
++@@ -5190,10 +5214,10 @@
++             {
++                 captured = ps5_idle_batch( extra, 4096, start ) * host_page_size;
++                 moved += captured;
++-                ps5_burst.saved += captured;
+++                if (PC5_TELEMETRY) ps5_burst.saved += captured;
++                 ps5_burst.allowance += captured;
++ #ifdef __PROSPERO__
++-                supplemental += captured;
+++                if (PC5_TELEMETRY) supplemental += captured;
++ #endif
++                 now = ps5_uma_now();
++                 if (now <= start || now - start >= 2000000 || captured < extra * host_page_size ||
++@@ -5226,8 +5250,8 @@
++                                (ps5_idle_available < (96u << 20) && ps5_idle_debt >= 16 * host_page_size ? 16 : 8),
++                                4096, start ) * host_page_size;
++     ps5_idle_debt -= moved < ps5_idle_debt ? moved : ps5_idle_debt;
++-    ps5_idle_saved += moved;
++-    ++ps5_idle_calls;
+++    if (PC5_TELEMETRY) ps5_idle_saved += moved;
+++    if (PC5_TELEMETRY) ++ps5_idle_calls;
++     if (moved) ps5_idle_misses = 0;
++     else if (++ps5_idle_misses >= 16)
++     {
++@@ -5248,7 +5272,7 @@
++      * physical releases across a competing allocation. */
++     if (ps5_cold.growth >= (64u << 20) && ps5_check_ns > start + 64000000)
++         ps5_check_ns = start + 64000000;
++-    if (elapsed > ps5_idle_worst) ps5_idle_worst = elapsed;
+++    if (PC5_TELEMETRY && elapsed > ps5_idle_worst) ps5_idle_worst = elapsed;
++     if (elapsed > 4000000)
++         __atomic_store_n( &ps5_deadline_ns, now + (elapsed > 12000000 ? 64000000 : 32000000),
++                           __ATOMIC_RELAXED );
++@@ -5257,7 +5281,7 @@
++         ps5_backoff_ns = start + 1000000000;
++         ps5_burst.hold = ps5_backoff_ns;
++     }
++-    if (start >= ps5_idle_report)
+++    if (PC5_TELEMETRY && start >= ps5_idle_report)
++     {
++         ps5_idle_report = start + 5000000000ULL;
++         log = 1;
++@@ -5334,7 +5358,7 @@
++                  (unsigned long long)(mixed >> 10), (unsigned long long)(kept >> 10) );
++ #endif
++     if (report_threads && !log) pc5_pthread_report();
++-    if (log)
+++    if (PC5_TELEMETRY && log)
++     {
++         ps5_report_exchange();
++         if (small_kib)
++@@ -5387,7 +5411,7 @@
++     if (!ps5_goal) return;
++     --ps5_next_check;
++     taken = ps5_age_batch( 8, 4096, &scanned, start );
++-    ps5_commit_saved += taken * host_page_size;
+++    if (PC5_TELEMETRY) ps5_commit_saved += taken * host_page_size;
++     ps5_pressure_charge( start, ps5_uma_now(), ps5_commit_available );
++     ps5_idle_debt -= ps5_idle_debt < taken * host_page_size ? ps5_idle_debt : taken * host_page_size;
++     if (!taken && ++ps5_bad_passes >= 8)
++@@ -5460,7 +5484,7 @@
++         SIZE_T need = (bytes - free_bytes + bytes / 8 + host_page_size - 1) / host_page_size + PS5_CLUSTER;
++         keep -= need < 3072 ? (unsigned int)need : 3072;
++     }
++-    if (probes < 64)
+++    if (PC5_TELEMETRY && probes < 64)
++     {
++         ++probes;
++         report = TRUE;
++@@ -5504,7 +5528,7 @@
++          * releases and the real post-refusal recovery remain available. */
++         if (free_bytes - bytes >= PS5_CLUSTER * host_page_size && ps5_churn_active( ps5_gpu_seen ))
++         {
++-            ++ps5_churn.budget;
+++            if (PC5_TELEMETRY) ++ps5_churn.budget;
++             goto done;
++         }
++         budget_ns = 8000000;
++@@ -5558,7 +5582,7 @@
++             goal + consumed - reclaimed >= 2 * PS5_CLUSTER * host_page_size)
++         {
++             n = ps5_capture_batch( 2 * PS5_CLUSTER, keep, &count, FALSE, 0, PS5_CAPTURE_GPU );
++-            if (adaptive && n > PS5_CLUSTER) ++ps5_burst.wide;
+++            if (PC5_TELEMETRY && adaptive && n > PS5_CLUSTER) ++ps5_burst.wide;
++         }
++         else
++             n = ps5_capture_batch( PS5_CLUSTER, keep, &count, urgent, 0, PS5_CAPTURE_GPU );
++@@ -5596,7 +5620,7 @@
++     if (reclaimed) ps5_pressure_next = ps5_uma_now() + 32000000;
++ done:
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++-    if (report)
+++    if (PC5_TELEMETRY && report)
++     {
++         ULONG64 t0 = (ULONG64)begin.tv_sec * 1000000000 + begin.tv_nsec, t1 = ps5_uma_now();
++         fprintf( stderr, "wine-ps5: UMA probe bytes=%zu available=%zu largest=%zu query_us=%llu total_us=%llu saved_kib=%zu hot_out=%llu clean_kib=%zu cpu_kib=%llu queries=%u walk_flags=%u\n",
++@@ -5606,7 +5630,7 @@
++                  (size_t)(reclaimed >> 10), (unsigned long long)hot_before,
++                  (size_t)(clean >> 10), (unsigned long long)(consumed >> 10), queries, walk_flags );
++     }
++-    if (reclaimed || (scanned && free_bytes < bytes))
+++    if (PC5_TELEMETRY && (reclaimed || (scanned && free_bytes < bytes)))
++         fprintf( stderr, "wine-ps5: UMA request_kib=%zu available_kib=%zu target_kib=%zu scanned=%zu saved_kib=%zu hot_out=%llu\n",
++                  (size_t)(bytes >> 10), (size_t)(free_bytes >> 10), (size_t)(target >> 10),
++                  (size_t)scanned, (size_t)(reclaimed >> 10), (unsigned long long)hot_before );
++@@ -5729,7 +5753,7 @@
++     paired_base = __wine_ps5_fault_draws();
++     first_single = ps5_paired_single;
++     first_miss = ps5_pair_misses;
++-    first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED );
+++    first_exchange = PC5_TELEMETRY ? __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) : 0;
++     measured = start + joined;
++     hot = ps5_urgent_out;
++     errors = ps5_fault_errors;
++@@ -5980,6 +6004,7 @@
++     cohort = ps5_cohort;
++     /* The first 64 reports can be spent on small buffers before the
++      * largest transition. Keep a separate, finite sample of large calls. */
+++    if (PC5_TELEMETRY)
++     {
++         static unsigned int large_reports;
++         unsigned int *seen = large ? &large_reports : &reports;
++@@ -5995,9 +6020,9 @@
++     }
++     first_zero = zero_filled - first_zero;
++     first_in = ps5_in - first_in;
++-    first_exchange = __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) - first_exchange;
+++    first_exchange = PC5_TELEMETRY ? __atomic_load_n( &ps5_exchange_pages, __ATOMIC_RELAXED ) - first_exchange : 0;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++-    if (reports_left)
+++    if (PC5_TELEMETRY && reports_left)
++         fprintf( stderr, "wine-ps5: UMA recover bytes=%zu before=%zu clean=%zu private=%zu hot=%llu after=%zu largest=%zu scanned=%u retry=%d us=%llu checks=%u valid=%u extensions=%u wide=%u limit_us=%llu dips=%u stop=%u peak=%zu goal=%zu cpu_zero=%llu cpu_restore=%llu exchange_pages=%u joined_us=%llu paired=%llu singles=%llu missed=%llu guard=%u retained=%u contended=%u waiters=%u demand=%zu cohort=%llu reserved=%zu walk_first=%u walk_last=%u queries=%u rebound=%u handoff=%u\n",
++                  (size_t)bytes, (size_t)before, (size_t)clean, (size_t)moved, (unsigned long long)hot,
++                  (size_t)after, (size_t)extent, scanned, !!retry,
++@@ -6011,10 +6036,10 @@
++                  first_flags, last_flags, walk_calls, rebounded, handoff );
++     goto done;
++ unlock:
++-    reports_left = skips < 16;
+++    reports_left = PC5_TELEMETRY && skips < 16;
++     if (reports_left) ++skips;
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++-    if (reports_left)
+++    if (PC5_TELEMETRY && reports_left)
++         fprintf( stderr, "wine-ps5: UMA skip bytes=%zu reason=%u\n", (size_t)bytes, blocked );
++ done:
++     errno = saved;
++@@ -6148,7 +6173,7 @@
++              * even if another wave of mandatory faults arrives at once. */
++             if (now < start || now - start >= 4000000 || errors != ps5_fault_errors)
++                 ps5_exchange_pause = start + 250000000;
++-            if (taken > 1)
+++            if (PC5_TELEMETRY && taken > 1)
++             {
++                 ps5_fault_count( &ps5_exchange_groups, 1 );
++                 ps5_fault_count( &ps5_exchange_extra, taken - 1 );
++@@ -6167,12 +6192,15 @@
++     __wine_ps5_fault_recycle( 0 );
++     if (taken)
++     {
++-        ps5_fault_count( &ps5_exchange_pages, taken );
+++        if (PC5_TELEMETRY) ps5_fault_count( &ps5_exchange_pages, taken );
++         rc = ps5_zero_fill( page, host_page_size );
++         if (!rc && start && errors == ps5_fault_errors) ps5_exchange_last = start;
++     }
++ done:
++-    if (rc) ps5_fault_count( &ps5_exchange_failed, 1 );
+++    if (rc)
+++    {
+++        if (PC5_TELEMETRY) ps5_fault_count( &ps5_exchange_failed, 1 );
+++    }
++     else if (restoring) ps5_fault_count( &ps5_exchange_restore, 1 );
++     else ps5_fault_count( &ps5_exchange_zero, 1 );
++     return rc;
++@@ -6211,6 +6239,7 @@
++         if (end < start || errors != ps5_fault_errors) ps5_single_cost = 2000000;
++         else ps5_single_cost += end - start;
++     }
+++    if (!PC5_TELEMETRY) return;
++     if (taken && __wine_ps5_fault_credits()) ++ps5_paired_single;
++     else ++ps5_pair_misses;
++ }
++@@ -6244,9 +6273,11 @@
++         {
++             UINT_PTR end = va + (zero_filled - before);
++             ps5_stream_next[((end >> 21) ^ (end >> 31)) & 1023] = end;
+++#if PC5_TELEMETRY
++             ps5_fault_backed += zero_filled - before;
++             if (stream) ++ps5_stream_faults;
++             else ++ps5_single_faults;
+++#endif
++         }
++     }
++     else
++@@ -6331,7 +6362,7 @@
++                     if (entry[i] == PS5_ZERO_READY || entry[i] == PS5_ZERO_HOT)
++                     {
++                         entry[i] = PS5_ZERO_PINNED;
++-                        ++ps5_pins;
+++                        if (PC5_TELEMETRY) ++ps5_pins;
++                     }
++             }
++             range.first += count;
++@@ -6398,7 +6429,7 @@
++         if (!ps5_uniform_page( page, VPROT_COMMITTED ) ||
++             !host_prot_matches( host_prot_pages( page, host_page_size ), PROT_NONE )) continue;
++         if (__wine_ps5_save_closed( page )) break;
++-        ps5_closed_saved += host_page_size;
+++        if (PC5_TELEMETRY) ps5_closed_saved += host_page_size;
++         ps5_saved_pages = TRUE;
++     }
++ }
++@@ -6467,7 +6498,9 @@
++         else if (++stalled == 8) break;
++     }
++     ps5_exclude_first = ps5_exclude_end = 0;
+++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
++     ps5_commit_saved += moved;
+++#endif
++     if ((!moved && !clean) || ps5_fault_errors != errors ||
++         __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return FALSE;
++     /* A bounded physical walk can undercount fragmented space. The
++@@ -6501,7 +6534,7 @@
++     static unsigned int reports[ARRAY_SIZE(names)];
++     int saved = errno;
++
++-    if (reports[reason] >= 3) return;
+++    if (!PC5_TELEMETRY || reports[reason] >= 3) return;
++     ++reports[reason];
++     fprintf( stderr, "wine-ps5: commit_edges code=%u reason=%s bytes=%llu offset=%u vprot=%u shared=%u\n",
++              (unsigned int)reason, names[reason], (unsigned long long)r->size,
++@@ -6579,7 +6612,7 @@
++     reason = PS5_EDGE_DMEM;
++     if (!__wine_ps5_can_defer( gap_low, gap_high - gap_low ))
++     {
++-        ps5_denied += r->size;
+++        if (PC5_TELEMETRY) ps5_denied += r->size;
++         goto refused;
++     }
++
++@@ -6681,7 +6714,7 @@
++             fresh += r->size;
++             if (!__wine_ps5_can_defer_total( r->base, r->size, fresh ))
++             {
++-                ps5_denied += r->size;
+++                if (PC5_TELEMETRY) ps5_denied += r->size;
++                 return FALSE;
++             }
++             continue;
++@@ -6709,8 +6742,8 @@
++     for (i = 0; i < count; ++i)
++         if (!(runs[i].vprot & VPROT_COMMITTED))
++             ps5_zero_publish( runs[i].base, runs[i].size );
++-    ps5_mixed_bytes += fresh;
++-    ps5_kept_bytes += kept;
+++    if (PC5_TELEMETRY) ps5_mixed_bytes += fresh;
+++    if (PC5_TELEMETRY) ps5_kept_bytes += kept;
++     return TRUE;
++ }
++
++@@ -6775,7 +6808,7 @@
++     }
++     ps5_zero_publish( first, last - first );
++     *status = STATUS_SUCCESS;
++-    if (reports < 8)
+++    if (PC5_TELEMETRY && reports < 8)
++     {
++         int saved = errno;
++         ++reports;
++@@ -6831,8 +6864,8 @@
++             if (!(runs[i].vprot & VPROT_COMMITTED)) fresh += runs[i].size;
++         if (fresh)
++         {
++-            ps5_private_fresh += fresh;
++-            if (fresh < PS5_PRIVATE_MIN) ps5_private_tiny += fresh;
+++            if (PC5_TELEMETRY) ps5_private_fresh += fresh;
+++            if (PC5_TELEMETRY && fresh < PS5_PRIVATE_MIN) ps5_private_tiny += fresh;
++             __wine_ps5_file_commit_pressure( fresh );
++             ps5_private_commit_pressure( fresh );
++         }
++@@ -6903,7 +6936,7 @@
++     }
++ #ifdef __PROSPERO__
++ report_commit:
++-    if (retry || status == STATUS_COMMITMENT_LIMIT)
+++    if (PC5_TELEMETRY && (retry || status == STATUS_COMMITMENT_LIMIT))
++     {
++         static unsigned int reports[2];
++         unsigned int slot = !!status;
++@@ -7861,12 +7894,16 @@
++                                      struct pe_image_info *image_info, USHORT machine,
++                                      int shared_fd, BOOL removable )
++ {
+++#if PC5_TELEMETRY
++     const ULONG64 mmaps = __atomic_load_n( &vm_stats[VM_STAT_MMAP], __ATOMIC_RELAXED );
++     const ULONG64 protects = __atomic_load_n( &vm_stats[VM_STAT_MPROTECT], __ATOMIC_RELAXED );
+++#endif
++     NTSTATUS status = map_image_into_view_impl( view, nt_name, fd, image_info, machine,
++                                                 shared_fd, removable );
+++#if PC5_TELEMETRY
++     const ULONG64 image_mmaps = __atomic_load_n( &vm_stats[VM_STAT_MMAP], __ATOMIC_RELAXED ) - mmaps;
++     const ULONG64 image_protects = __atomic_load_n( &vm_stats[VM_STAT_MPROTECT], __ATOMIC_RELAXED ) - protects;
+++#endif
++
++     vm_stat_add( VM_STAT_IMAGES, 1 );
++     /* The first program (not a DLL) mapped: the game's, the images before it Wine's own start. */
++@@ -7874,10 +7911,12 @@
++         !__atomic_load_n( &vm_stats[VM_STAT_PROGRAM_AT], __ATOMIC_RELAXED ))
++         __atomic_store_n( &vm_stats[VM_STAT_PROGRAM_AT],
++                           __atomic_load_n( &vm_stats[VM_STAT_IMAGES], __ATOMIC_RELAXED ), __ATOMIC_RELAXED );
+++#if PC5_TELEMETRY
++     vm_stat_add( VM_STAT_IMAGE_MMAP, image_mmaps );
++     vm_stat_add( VM_STAT_IMAGE_MPROTECT, image_protects );
++     TRACE_(module)( "mapped %s: status %#x, %s host mmap, %s mprotect\n", debugstr_us(nt_name),
++                     (int)status, wine_dbgstr_longlong( image_mmaps ), wine_dbgstr_longlong( image_protects ) );
+++#endif
++     return status;
++ }
++
++@@ -8244,7 +8283,7 @@
++         mmap_is_in_reserved_area( view->base, size ) == 1)
++     {
++         view->file_cache = __wine_ps5_file_begin( view->base, size, offset.QuadPart, unix_handle, data_path );
++-        if (view->file_cache) ps5_file_paged += size;
+++        if (PC5_TELEMETRY && view->file_cache) ps5_file_paged += size;
++     }
++     if (growing)
++     {
++@@ -8267,7 +8306,7 @@
++                 }
++             }
++             set_page_vprot_bits( view->base, ROUND_SIZE( 0, initial, page_mask ), VPROT_COMMITTED, 0 );
++-            if (reported++ < 8)
+++            if (PC5_TELEMETRY && reported++ < 8)
++                 fprintf( stderr, "wine-ps5: growing shared file view bytes=%zu initial=%zu writable=%d\n",
++                          (size_t)size, (size_t)initial, protect == PAGE_READWRITE );
++         }
++@@ -9679,7 +9718,7 @@
++     BYTE vprot;
++
++ #ifdef __PROSPERO__
++-    uint64_t request = err == EXCEPTION_READ_FAULT ? __wine_ps5_fault_clock() : 0;
+++    uint64_t request = PC5_TELEMETRY && err == EXCEPTION_READ_FAULT ? __wine_ps5_fault_clock() : 0;
++     uint64_t acquired;
++ #endif
++     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
++@@ -9741,7 +9780,7 @@
++             }
++             ret = read_rc || ps5_fault_fill( page, min( (SIZE_T)0x40000, (SIZE_T)((char *)view->base + view->size - page) ) )
++                   ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
++-            if (ret && ps5_lost_pages < ARRAY_SIZE(ps5_page_loss))
+++            if (PC5_TELEMETRY && ret && ps5_lost_pages < ARRAY_SIZE(ps5_page_loss))
++             {
++                 unsigned int i = ps5_lost_pages++;
++                 ps5_page_loss[i].page = (ULONG_PTR)page;
++@@ -9805,7 +9844,7 @@
++                 if (fault == -ENOMEM) cause = STATUS_NO_MEMORY;
++                 ret = fault ? STATUS_IN_PAGE_ERROR : STATUS_SUCCESS;
++             }
++-            if (ret == STATUS_IN_PAGE_ERROR && ps5_lost_pages < ARRAY_SIZE(ps5_page_loss))
+++            if (PC5_TELEMETRY && ret == STATUS_IN_PAGE_ERROR && ps5_lost_pages < ARRAY_SIZE(ps5_page_loss))
++             {
++                 unsigned int i = ps5_lost_pages++;
++                 ps5_page_loss[i].page = (ULONG_PTR)page;
++@@ -9939,7 +9978,7 @@
++             mprotect_range( data->subpage_step[i], host_page_size, 0, 0 );
++         data->subpage_step_count = 0;
++     }
++-    fault_top_note( addr, err, get_page_vprot( addr ), vprot, ret, rec->ExceptionAddress );
+++    if (PC5_TELEMETRY) fault_top_note( addr, err, get_page_vprot( addr ), vprot, ret, rec->ExceptionAddress );
++     mutex_unlock( &virtual_mutex );
++     rec->ExceptionCode = ret;
++     return ret;
++@@ -10433,7 +10472,7 @@
++     const char *value = getenv( "PW_LARGE_ADDRESS_AWARE" );
++     BOOL on = !value || strcmp( value, "0" );
++
++-    if (!(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
+++    if (PC5_TELEMETRY && !(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
++         fprintf( stderr, "wine-ps5: a 32-bit program without the large-address flag: %s\n",
++                  on ? "4 GiB of address space, as one with it (PW_LARGE_ADDRESS_AWARE=0 keeps 2 GiB)"
++                     : "2 GiB of address space (PW_LARGE_ADDRESS_AWARE=0)" );
++@@ -10485,7 +10524,7 @@
++             /* reserve space for top-down allocations; some apps break if the entire high 2G is available */
++             reserve_area( (void *)0xfff00000, (void *)0xffff0000 );
++ #ifdef __PROSPERO__
++-            fprintf( stderr, "wine-ps5: 32-bit address space 4 GiB, %zu MiB of it reserved above 2 GiB\n",
+++            if (PC5_TELEMETRY) fprintf( stderr, "wine-ps5: 32-bit address space 4 GiB, %zu MiB of it reserved above 2 GiB\n",
++                      ps5_reserved_mib( (char *)0x80000000, (char *)0x100000000 ) );
++ #endif
++         }
++@@ -10677,8 +10716,8 @@
++     if ((type & MEM_COMMIT) && !(type & MEM_RESET) && !(protect & PAGE_NOACCESS) &&
++         ((type & MEM_RESERVE) || !base))
++     {
++-        ps5_private_new += size;
++-        if (size < PS5_PRIVATE_MIN) ps5_private_tiny += size;
+++        if (PC5_TELEMETRY) ps5_private_new += size;
+++        if (PC5_TELEMETRY && size < PS5_PRIVATE_MIN) ps5_private_tiny += size;
++         __wine_ps5_file_commit_pressure( size );
++         ps5_private_commit_pressure( size );
++     }
++@@ -10786,7 +10825,7 @@
++         *size_ptr = size;
++     }
++ #ifdef __PROSPERO__
++-    else if (status == STATUS_NO_MEMORY || status == STATUS_COMMITMENT_LIMIT)
+++    else if (PC5_TELEMETRY && (status == STATUS_NO_MEMORY || status == STATUS_COMMITMENT_LIMIT))
++     {
++         ps5_vm_status( FALSE, status, size, FALSE );
++         if (status == STATUS_NO_MEMORY && is_wow64()) ps5_log_wow_views( limit_high, size );
++@@ -10898,7 +10937,7 @@
++             if (!status)
++             {
++                 static LONG logged;
++-                if (!InterlockedExchange( &logged, 1 ))
+++                if (PC5_TELEMETRY && !InterlockedExchange( &logged, 1 ))
++                     fprintf( stderr, "wine-ps5: a reservation at %p +%#lx is above the console's address space (%p), "
++                              "placed at %p (WINE_PS5_HIGH_RESERVE_ELSEWHERE; later ones aren't logged)\n", base,
++                              (unsigned long)size, host_addr_space_limit, moved );
++@@ -11242,7 +11281,7 @@
++ #endif
++     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++ #ifdef __PROSPERO__
++-    if (no_backing || (NTSTATUS)status == STATUS_NO_MEMORY || (NTSTATUS)status == STATUS_COMMITMENT_LIMIT)
+++    if (PC5_TELEMETRY && (no_backing || (NTSTATUS)status == STATUS_NO_MEMORY || (NTSTATUS)status == STATUS_COMMITMENT_LIMIT))
++         ps5_vm_status( TRUE, status, size, no_backing );
++ #endif
++

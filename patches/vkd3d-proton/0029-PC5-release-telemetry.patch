@@ -1,0 +1,733 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 01:19:00 +0700
+Subject: [PATCH] vkd3d: remove Release telemetry from memory, PSO and descriptor paths
+
+Build out resource statistics and log transports as well as reporting.
+Retain rebar budgets, pressure sampling for scratch reclamation, queue
+scheduling clocks, descriptor encoding, functional caches and HRESULTs.
+Keep diagnostics enabled for standalone builds and fixture extraction.
+---
+diff --git a/include/private/vkd3d_debug.h b/include/private/vkd3d_debug.h
+--- a/include/private/vkd3d_debug.h
++++ b/include/private/vkd3d_debug.h
+@@ -18,6 +18,10 @@
+
+ #ifndef __VKD3D_DEBUG_H
+ #define __VKD3D_DEBUG_H
++
++#ifndef PC5_TELEMETRY
++#define PC5_TELEMETRY 1
++#endif
+
+ #include "vkd3d_common.h"
+
+@@ -79,6 +83,7 @@
+ const char *debugstr_a(const char *str);
+ const char *debugstr_w(const WCHAR *wstr);
+
++#if PC5_TELEMETRY
+ #define VKD3D_DBG_LOG(level) \
+         do { \
+         const enum vkd3d_dbg_channel vkd3d_dbg_channel = VKD3D_DBG_CHANNEL; \
+@@ -97,6 +102,17 @@
+ #define VKD3D_DBG_PRINTF(...) \
+         VKD3D_DBG_DISABLE_DEBUG_FILE(); \
+         vkd3d_dbg_printf(vkd3d_dbg_channel, vkd3d_dbg_level, __FUNCTION__, __VA_ARGS__); } while (0)
++#else
++/* Retain the compiler's format checks and references to diagnostic
++ * locals without evaluating any logging arguments. */
++#define VKD3D_SILENT(...) do { if (0) vkd3d_dbg_printf(VKD3D_DBG_CHANNEL, \
++        VKD3D_DBG_LEVEL_NONE, __FUNCTION__, __VA_ARGS__); } while (0)
++#define VKD3D_DBG_LOG(level) VKD3D_SILENT
++#define VKD3D_DBG_LOG_ONCE(first_time_level, level) VKD3D_SILENT
++#ifndef TRACE_ON
++#define TRACE_ON() false
++#endif
++#endif
+
+ #ifndef TRACE
+ #define TRACE VKD3D_DBG_LOG(TRACE)
+diff --git a/libs/vkd3d-common/debug.c b/libs/vkd3d-common/debug.c
+--- a/libs/vkd3d-common/debug.c
++++ b/libs/vkd3d-common/debug.c
+@@ -35,6 +35,7 @@
+
+ #define VKD3D_DEBUG_BUFFER_COUNT 8
+
++#if PC5_TELEMETRY
+ static const char *debug_level_names[] =
+ {
+     /* VKD3D_DBG_LEVEL_UNKNOWN */ NULL,
+@@ -262,6 +263,16 @@
+     }
+     va_end(args);
+ }
++#else
++void vkd3d_dbg_disable_debug_file(void) {}
++void vkd3d_dbg_flush(void) {}
++void vkd3d_dbg_printf(enum vkd3d_dbg_channel channel, enum vkd3d_dbg_level level,
++        const char *function, const char *fmt, ...) {}
++enum vkd3d_dbg_level vkd3d_dbg_get_level(enum vkd3d_dbg_channel channel)
++{
++    return VKD3D_DBG_LEVEL_NONE;
++}
++#endif
+
+ static char *get_buffer(void)
+ {
+diff --git a/libs/vkd3d-common/profiling.c b/libs/vkd3d-common/profiling.c
+--- a/libs/vkd3d-common/profiling.c
++++ b/libs/vkd3d-common/profiling.c
+@@ -127,6 +127,7 @@
+ {
+     char path[VKD3D_PATH_MAX];
+
++    if (!PC5_TELEMETRY) return;
+     vkd3d_get_env_var("VKD3D_PROFILE_PATH", path, sizeof(path));
+     if (strlen(path) > 0)
+         vkd3d_init_profiling_path(path);
+diff --git a/libs/vkd3d/pc5_api.h b/libs/vkd3d/pc5_api.h
+--- a/libs/vkd3d/pc5_api.h
++++ b/libs/vkd3d/pc5_api.h
+@@ -2,6 +2,7 @@
+ #ifndef VKD3D_PC5_API_H
+ #define VKD3D_PC5_API_H
+
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+ struct pc5_api_args
+ {
+     const D3D12_RESOURCE_DESC1 *resource;
+@@ -32,5 +33,11 @@
+         vkd3d_pc5_api_failure(__func__, #stage, pc5_hr, &(const struct pc5_api_args){__VA_ARGS__}); \
+     return pc5_hr; \
+ } while (0)
++#else
++/* The expression can create or return a COM object. Evaluate it
++ * exactly once and never evaluate the diagnostic arguments. */
++#define PC5_API_RETURN(value, stage, ...) do { return (value); } while (0)
++#define PC5_OOM_RETURN(value, stage, ...) do { return (value); } while (0)
++#endif
+
+ #endif
+diff --git a/libs/vkd3d/utils.c b/libs/vkd3d/utils.c
+--- a/libs/vkd3d/utils.c
++++ b/libs/vkd3d/utils.c
+@@ -1459,12 +1459,13 @@
+ }
+
+ /* A speculative PSO failure must not consume the OOM or device-loss quota. */
+-static bool pc5_api_reserve(uint32_t *reports)
++__attribute__((unused)) static bool pc5_api_reserve(uint32_t *reports)
+ {
+     return vkd3d_atomic_uint32_load_explicit(reports, vkd3d_memory_order_relaxed) < 8 &&
+             vkd3d_atomic_uint32_increment(reports, vkd3d_memory_order_relaxed) <= 8;
+ }
+
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+ bool vkd3d_pc5_terminal_oom(void)
+ {
+     static uint32_t reports;
+@@ -1516,11 +1517,14 @@
+     if (pc5_api_reserve(reports))
+         INFO("PC5 vk_failure vr=%d\n", (int)vr);
+ }
++#endif
+
+ HRESULT hresult_from_vk_result(VkResult vr)
+ {
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     if (vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || vr == VK_ERROR_DEVICE_LOST)
+         pc5_api_vk_failure(vr);
++#endif
+
+     /* Wine tends to dispatch Vulkan calls to their own syscall stack.
+      * Crashes are captured and return this magic VkResult.
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -825,13 +825,17 @@
+ {
+     VkDeviceMemory vk_memory;
+     uint32_t vk_memory_type;
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     uint32_t pc5_import;
++#endif
+     VkDeviceSize size;
+ };
+
+ #define VKD3D_PC5_LARGE_BYTES (128ull << 20)
++#if PC5_TELEMETRY
+ void vkd3d_pc5_large_memory(const char *kind, VkDeviceSize bytes, VkDeviceMemory memory,
+         uint32_t type, uint32_t flags, int32_t status);
++#endif
+
+ struct vkd3d_memory_allocation
+ {
+@@ -874,7 +878,9 @@
+     size_t free_ranges_size;
+     size_t free_ranges_count;
+     size_t live_slices;
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     VkDeviceSize pc5_slice_bytes;
++#endif
+     VkDeviceSize largest_free_bound;
+ };
+
+@@ -2448,7 +2454,10 @@
+     /* PC5 disk cache banks. The worker alone owns the detached bank,
+      * and the mutex protects producers writing to the other one. */
+     struct vkd3d_pipeline_library_disk_cache_item items[2][512];
+-    unsigned int items_count, bank, peak, dropped;
++    unsigned int items_count, bank;
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
++    unsigned int peak, dropped;
++#endif
+     bool worker_failed;
+
+     char read_path[VKD3D_PATH_MAX];
+@@ -4422,7 +4431,9 @@
+
+ struct vkd3d_memory_info
+ {
++#if PC5_TELEMETRY
+     struct vkd3d_pc5_memory_stats pc5;
++#endif
+     /* Includes normal system memory, but also resizable BAR memory.
+      * Only types which have HOST_VISIBLE_BIT can be in this domain.
+      * For images, we only include memory types which are LINEAR tiled. */
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -1259,7 +1259,9 @@
+     {"single_queue", VKD3D_CONFIG_FLAG_SINGLE_QUEUE},
+     {"descriptor_qa_checks", VKD3D_CONFIG_FLAG_DESCRIPTOR_QA_CHECKS},
+     {"no_upload_hvv", VKD3D_CONFIG_FLAG_NO_UPLOAD_HVV},
++#if PC5_TELEMETRY
+     {"log_memory_budget", VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET},
++#endif
+     {"force_host_cached", VKD3D_CONFIG_FLAG_FORCE_HOST_CACHED},
+     {"no_invariant_position", VKD3D_CONFIG_FLAG_FORCE_NO_INVARIANT_POSITION},
+     {"global_pipeline_cache", VKD3D_CONFIG_FLAG_GLOBAL_PIPELINE_CACHE},
+@@ -1300,7 +1302,9 @@
+     {"no_gpu_upload_heap", VKD3D_CONFIG_FLAG_NO_GPU_UPLOAD_HEAP},
+     {"one_time_submit", VKD3D_CONFIG_FLAG_ONE_TIME_SUBMIT},
+     {"skip_null_sparse_tiles", VKD3D_CONFIG_FLAG_SKIP_NULL_SPARSE_TILES},
++#if PC5_TELEMETRY
+     {"queue_profile_extra", VKD3D_CONFIG_FLAG_QUEUE_PROFILE_EXTRA},
++#endif
+     {"damage_not_zeroed_allocations", VKD3D_CONFIG_FLAG_DAMAGE_NOT_ZEROED_ALLOCATIONS},
+     {"defer_resource_destruction", VKD3D_CONFIG_FLAG_DEFER_RESOURCE_DESTRUCTION},
+     {"prefer_thin_uav_tiling", VKD3D_CONFIG_FLAG_PREFER_THIN_UAV_TILING},
+diff --git a/libs/vkd3d/queue_timeline.c b/libs/vkd3d/queue_timeline.c
+--- a/libs/vkd3d/queue_timeline.c
++++ b/libs/vkd3d/queue_timeline.c
+@@ -30,7 +30,7 @@
+     char env[VKD3D_PATH_MAX];
+     unsigned int i;
+
+-    if (!vkd3d_get_env_var("VKD3D_QUEUE_PROFILE", env, sizeof(env)))
++    if (!PC5_TELEMETRY || !vkd3d_get_env_var("VKD3D_QUEUE_PROFILE", env, sizeof(env)))
+         return S_OK;
+
+     trace->file = fopen(env, "w");
+diff --git a/libs/vkd3d/timestamp_profiler.c b/libs/vkd3d/timestamp_profiler.c
+--- a/libs/vkd3d/timestamp_profiler.c
++++ b/libs/vkd3d/timestamp_profiler.c
+@@ -278,7 +278,7 @@
+     FILE *file;
+     size_t i;
+
+-    if (!vkd3d_get_env_var("VKD3D_TIMESTAMP_PROFILE", env, sizeof(env)))
++    if (!PC5_TELEMETRY || !vkd3d_get_env_var("VKD3D_TIMESTAMP_PROFILE", env, sizeof(env)))
+         return;
+
+     INFO("Flushing timestamp profile to \"%s\"\n", env);
+@@ -760,7 +760,7 @@
+     char env[VKD3D_PATH_MAX];
+     unsigned int i;
+
+-    if (!vkd3d_get_env_var("VKD3D_TIMESTAMP_PROFILE", env, sizeof(env)))
++    if (!PC5_TELEMETRY || !vkd3d_get_env_var("VKD3D_TIMESTAMP_PROFILE", env, sizeof(env)))
+         return NULL;
+
+     INFO("Writing timestamp profile to \"%s\".\n", env);
+diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
+--- a/libs/vkd3d/cache.c
++++ b/libs/vkd3d/cache.c
+@@ -2866,7 +2866,9 @@
+         struct vkd3d_pipeline_library_disk_cache *cache,
+         struct d3d12_pipeline_state *state)
+ {
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     unsigned int dropped, peak, queued;
++#endif
+
+     /* Only internal disk serialization is optional. Compile and return
+      * the real PSO even if producers outrun this device's disk worker.
+@@ -2875,18 +2877,24 @@
+     if (cache->worker_failed || !cache->thread_active ||
+             cache->items_count == ARRAY_SIZE(cache->items[0]))
+     {
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+         dropped = ++cache->dropped;
+         peak = cache->peak;
+         queued = cache->items_count;
++#endif
+         pthread_mutex_unlock(&cache->lock);
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+         if (dropped && !(dropped & (dropped - 1)))
+             INFO("PC5 pso_cache queued=%u peak=%u dropped=%u\n", queued, peak, dropped);
++#endif
+         return S_FALSE;
+     }
+     d3d12_pipeline_state_inc_ref(state);
+     cache->items[cache->bank][cache->items_count++].state = state;
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     if (cache->peak < cache->items_count)
+         cache->peak = cache->items_count;
++#endif
+     if (cache->items_count == 1)
+         condvar_reltime_signal(&cache->cond);
+     pthread_mutex_unlock(&cache->lock);
+@@ -3182,17 +3190,17 @@
+     uint64_t end_ts;
+     HRESULT hr;
+
+-    begin_ts = vkd3d_get_current_time_ns();
++    begin_ts = PC5_TELEMETRY ? vkd3d_get_current_time_ns() : 0;
+
+     /* Fairly complex operation. Ideally, Steam handles this.
+      * After this operation, only read_path should remain, and write_path (and temporary merge path) is deleted. */
+     vkd3d_pipeline_library_disk_cache_merge(cache, cache->read_path, cache->write_path);
+
+-    end_ts = vkd3d_get_current_time_ns();
++    end_ts = PC5_TELEMETRY ? vkd3d_get_current_time_ns() : 0;
+
+     INFO("Merging pipeline libraries took %.3f ms.\n", 1e-6 * (double)(end_ts - begin_ts));
+
+-    begin_ts = vkd3d_get_current_time_ns();
++    begin_ts = PC5_TELEMETRY ? vkd3d_get_current_time_ns() : 0;
+
+     if (!vkd3d_file_map_read_only(cache->read_path, &cache->mapped_file))
+     {
+@@ -3200,13 +3208,13 @@
+     }
+     else
+     {
+-        end_ts = vkd3d_get_current_time_ns();
++        end_ts = PC5_TELEMETRY ? vkd3d_get_current_time_ns() : 0;
+         INFO("Mapping read-only cache took %.3f ms.\n", 1e-6 * (double)(end_ts - begin_ts));
+
+-        begin_ts = vkd3d_get_current_time_ns();
++        begin_ts = PC5_TELEMETRY ? vkd3d_get_current_time_ns() : 0;
+         hr = d3d12_pipeline_library_read_blob_stream_format(cache->library, cache->library->device,
+                 cache->mapped_file.mapped, cache->mapped_file.mapped_size);
+-        end_ts = vkd3d_get_current_time_ns();
++        end_ts = PC5_TELEMETRY ? vkd3d_get_current_time_ns() : 0;
+         INFO("Parsing stream archive took %.3f ms.\n", 1e-6 * (double)(end_ts - begin_ts));
+
+         if (hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH)
+@@ -3371,8 +3379,10 @@
+         pthread_mutex_destroy(&cache->lock);
+     }
+
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     if (cache->peak || cache->dropped)
+         INFO("PC5 pso_cache queued=%u peak=%u dropped=%u\n", cache->items_count, cache->peak, cache->dropped);
++#endif
+
+     if (cache->library)
+     {
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -814,6 +814,7 @@
+     }
+ }
+
++#if PC5_TELEMETRY
+ /* No table of borrowed objects. A handle may be reused after a free.
+  * Keep an independent failure quota if loading exhausts normal samples. */
+ void vkd3d_pc5_large_memory(const char *kind, VkDeviceSize bytes, VkDeviceMemory memory,
+@@ -938,6 +939,7 @@
+ #undef PC5_LOAD
+ }
+ /* PC5 memory accounting ends. */
++#endif
+
+ void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_device_memory_allocation *allocation)
+ {
+@@ -951,11 +953,15 @@
+         return;
+     }
+
++#if PC5_TELEMETRY
+     if (allocation->size >= VKD3D_PC5_LARGE_BYTES)
+         vkd3d_pc5_large_memory("free", allocation->size, allocation->vk_memory,
+                 allocation->vk_memory_type, 0, 0);
++#endif
+     VK_CALL(vkFreeMemory(device->vk_device, allocation->vk_memory, NULL));
++#if PC5_TELEMETRY
+     vkd3d_pc5_charge(&device->memory_info, allocation, false);
++#endif
+     rebar_budget = !!(device->memory_info.rebar_budget_mask & (1u << allocation->vk_memory_type));
+
+     if (rebar_budget || (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET))
+@@ -1179,9 +1185,11 @@
+     if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_LOG_MEMORY_BUDGET)
+         vkd3d_report_memory_budget(device);
+
++#if PC5_TELEMETRY
+     if (size >= VKD3D_PC5_LARGE_BYTES)
+         vkd3d_pc5_large_memory("alloc", size, vr == VK_SUCCESS ? allocation->vk_memory : VK_NULL_HANDLE,
+                 allocate_info.memoryTypeIndex, type_flags, vr);
++#endif
+
+     if (vr == VK_ERROR_DEVICE_LOST)
+         return DXGI_ERROR_DEVICE_REMOVED;
+@@ -1190,8 +1198,10 @@
+
+     allocation->vk_memory_type = allocate_info.memoryTypeIndex;
+     allocation->size = size;
++#if PC5_TELEMETRY
+     allocation->pc5_import = vkd3d_pc5_import(allocate_info.pNext);
+     vkd3d_pc5_charge(memory_info, allocation, true);
++#endif
+     return S_OK;
+ }
+
+@@ -1400,8 +1410,10 @@
+     if (allocation->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER)
+         VK_CALL(vkDestroyBuffer(device->vk_device, allocation->resource.vk_buffer, NULL));
+
++#if PC5_TELEMETRY
+     if (allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH)
+         __atomic_fetch_sub(&device->memory_info.pc5.scratch, allocation->device_allocation.size, __ATOMIC_RELAXED);
++#endif
+     vkd3d_free_device_memory(device, &allocation->device_allocation);
+ }
+
+@@ -1462,8 +1474,10 @@
+         if (count < ARRAY_SIZE(batch))
+             break;
+     }
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     if (released)
+         vkd3d_pc5_large_memory("scratch_return", released, VK_NULL_HANDLE, 0, 0, 0);
++#endif
+     return released;
+ }
+
+@@ -1648,6 +1662,7 @@
+     pthread_mutex_unlock(&device->mutex);
+     for (i = 0; i < count; ++i)
+         vkd3d_free_memory(device, &device->memory_allocator, &batch[i]);
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     if (count)
+     {
+         static uint32_t reports;
+@@ -1656,6 +1671,7 @@
+             INFO("PC5 scratch growth=%"PRIu64" available=%"PRIu64" returned=%"PRIu64" count=%u\n",
+                     bytes, available, released, count);
+     }
++#endif
+ }
+
+ static bool vkd3d_is_imported_allocation(const struct vkd3d_allocate_memory_info *info)
+@@ -1868,8 +1884,10 @@
+         return hr;
+     }
+
++#if PC5_TELEMETRY
+     if (allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH)
+         __atomic_fetch_add(&device->memory_info.pc5.scratch, allocation->device_allocation.size, __ATOMIC_RELAXED);
++#endif
+
+     /* Map memory if the allocation was requested to be host-visible,
+      * but do not map if the allocation was meant to be device-local
+@@ -2033,7 +2051,9 @@
+         pick_range = &chunk->free_ranges[pick_index];
+     }
+     ++chunk->live_slices;
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     chunk->pc5_slice_bytes += size;
++#endif
+
+     /* Adjust offsets and addresses of the base allocation */
+     vkd3d_memory_allocation_slice(allocation, &chunk->allocation,
+@@ -2098,7 +2118,9 @@
+
+     assert(chunk->live_slices);
+     --chunk->live_slices;
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     chunk->pc5_slice_bytes -= allocation->resource.size;
++#endif
+     index = vkd3d_memory_chunk_find_range(chunk, allocation->offset);
+
+     adjacent_l = false;
+@@ -2591,11 +2613,14 @@
+     else
+         hr = vkd3d_memory_allocation_init(allocation, device, allocator, info);
+
++#if PC5_TELEMETRY
+     if (FAILED(hr) || !suballocate)
+         vkd3d_pc5_memory_report(device, FAILED(hr));
++#endif
+
+     if (FAILED(hr))
+     {
++#if PC5_TELEMETRY
+         static uint32_t reports;
+         if (vkd3d_atomic_uint32_load_explicit(&reports, vkd3d_memory_order_relaxed) < 16 &&
+                 vkd3d_atomic_uint32_increment(&reports, vkd3d_memory_order_relaxed) <= 16)
+@@ -2603,6 +2628,7 @@
+                     info->memory_requirements.size, info->memory_requirements.alignment,
+                     info->memory_requirements.memoryTypeBits, (unsigned int)info->heap_flags,
+                     (unsigned int)suballocate, (unsigned int)hr);
++#endif
+         return hr;
+     }
+
+diff --git a/libs/vkd3d/heap.c b/libs/vkd3d/heap.c
+--- a/libs/vkd3d/heap.c
++++ b/libs/vkd3d/heap.c
+@@ -86,8 +86,10 @@
+     pthread_mutex_destroy(&heap->placement_lock);
+ #endif
+
++#if PC5_TELEMETRY
+     if (heap->allocation.device_allocation.vk_memory && !heap->allocation.device_allocation.pc5_import)
+         __atomic_fetch_sub(&heap->device->memory_info.pc5.heaps, heap->allocation.resource.size, __ATOMIC_RELAXED);
++#endif
+     vkd3d_free_memory(heap->device, &heap->device->memory_allocator, &heap->allocation);
+     vkd3d_private_store_destroy(&heap->private_store);
+     vkd3d_free(heap);
+@@ -377,10 +379,12 @@
+         vkd3d_convert_to_vk_prio(heap->priority.d3d12priority) : 0.f;
+
+     hr = vkd3d_allocate_heap_memory(device, &device->memory_allocator, &alloc_info, &heap->allocation);
++#if PC5_TELEMETRY
+     if (desc->SizeInBytes >= VKD3D_PC5_LARGE_BYTES)
+         vkd3d_pc5_large_memory("heap", desc->SizeInBytes,
+                 SUCCEEDED(hr) ? heap->allocation.device_allocation.vk_memory : VK_NULL_HANDLE,
+                 desc->Properties.Type, desc->Flags, hr);
++#endif
+     if (FAILED(hr))
+     {
+         vkd3d_private_store_destroy(&heap->private_store);
+@@ -401,8 +405,10 @@
+     pthread_mutex_init(&heap->placement_lock, NULL);
+ #endif
+
++#if PC5_TELEMETRY
+     if (heap->allocation.device_allocation.vk_memory && !heap->allocation.device_allocation.pc5_import)
+         __atomic_fetch_add(&device->memory_info.pc5.heaps, heap->allocation.resource.size, __ATOMIC_RELAXED);
++#endif
+     d3d12_device_add_ref(heap->device);
+     return S_OK;
+ }
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -2058,6 +2058,7 @@
+     }
+ }
+
++#if PC5_TELEMETRY
+ /* PC5 logical uses. A placed resource borrows its heap range and
+  * contributes only an independently allocated optimal image mirror.
+  * A committed CPU texture owns both a staging range and that mirror. */
+@@ -2093,6 +2094,7 @@
+     else
+         __atomic_fetch_add(&stats->buffers, primary, __ATOMIC_RELAXED);
+ }
++#endif
+
+ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12_device *device);
+
+@@ -3887,7 +3889,9 @@
+         VK_CALL(vkDestroyBuffer(device->vk_device, resource->res.vk_buffer, NULL));
+
+     d3d12_resource_close_export_kmt(resource, device);
++#if PC5_TELEMETRY
+     vkd3d_pc5_resource_use(resource, false);
++#endif
+
+     if ((resource->flags & VKD3D_RESOURCE_ALLOCATION) && resource->mem.device_allocation.vk_memory)
+         vkd3d_free_memory(device, &device->memory_allocator, &resource->mem);
+@@ -4361,10 +4365,12 @@
+         }
+
+         hr = vkd3d_allocate_memory(device, &device->memory_allocator, &allocate_info, allocation);
++#if PC5_TELEMETRY
+         if (allocate_info.memory_requirements.size >= VKD3D_PC5_LARGE_BYTES)
+             vkd3d_pc5_large_memory("committed_image", allocate_info.memory_requirements.size,
+                     SUCCEEDED(hr) ? allocation->device_allocation.vk_memory : VK_NULL_HANDLE,
+                     allocate_info.heap_properties.Type, desc->Flags, hr);
++#endif
+         if (FAILED(hr))
+             goto fail;
+
+@@ -4433,10 +4439,12 @@
+         }
+
+         hr = vkd3d_allocate_heap_memory(device, &device->memory_allocator, &allocate_info, &object->mem);
++#if PC5_TELEMETRY
+         if (allocate_info.heap_desc.SizeInBytes >= VKD3D_PC5_LARGE_BYTES)
+             vkd3d_pc5_large_memory("committed_buffer", allocate_info.heap_desc.SizeInBytes,
+                     SUCCEEDED(hr) ? object->mem.device_allocation.vk_memory : VK_NULL_HANDLE,
+                     heap_properties->Type, desc->Flags, hr);
++#endif
+         if (FAILED(hr))
+             goto fail;
+
+@@ -4452,8 +4460,10 @@
+     vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
+             VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_COMMITTED_RESOURCE_ALLOCATION, object->res.cookie.index);
+
++#if PC5_TELEMETRY
+     if (object->mem.device_allocation.vk_memory && !object->mem.device_allocation.pc5_import)
+         vkd3d_pc5_resource_use(object, true);
++#endif
+     *resource = object;
+     return S_OK;
+
+@@ -4692,8 +4702,10 @@
+         vkd3d_breadcrumb_tracer_register_placed_resource(heap, object, heap_offset, required_size);
+ #endif
+
++#if PC5_TELEMETRY
+     if (object->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY)
+         vkd3d_pc5_resource_use(object, true);
++#endif
+     *resource = object;
+     return S_OK;
+
+@@ -8384,12 +8396,14 @@
+
+ /* Report the first set's geometry and the entire allocation once per heap.
+  * Keep failures observable after the success sample is exhausted. */
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+ static uint32_t vkd3d_pc5_descriptor_reports[2];
+
+ /* Sum owned descriptor buffers once per VkDeviceMemory. Offsets for
+  * aliased sets and host-only tables do not contribute. This is requested
+  * allocation size in this module, not additional physical usage. */
+ static uint64_t vkd3d_pc5_descriptor_live __attribute__((aligned(8)));
++#endif
+
+ static void vkd3d_pc5_release_descriptor_buffer(struct d3d12_descriptor_heap *heap, bool counted)
+ {
+@@ -8400,14 +8414,17 @@
+         VK_CALL(vkDestroyBuffer(device->vk_device, heap->descriptor_buffer.vk_buffer, NULL));
+     if (heap->descriptor_buffer.device_allocation.vk_memory)
+     {
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+         if (counted)
+             __atomic_fetch_sub(&vkd3d_pc5_descriptor_live,
+                     heap->descriptor_buffer.device_allocation.size, __ATOMIC_RELAXED);
++#endif
+         vkd3d_free_device_memory(device, &heap->descriptor_buffer.device_allocation);
+     }
+     memset(&heap->descriptor_buffer, 0, sizeof(heap->descriptor_buffer));
+ }
+
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+ static uint64_t vkd3d_pc5_descriptor_begin(uint64_t bytes)
+ {
+     if (bytes < (16ull << 20) ||
+@@ -8437,6 +8454,7 @@
+             (unsigned int)status, end > start ? (end - start) / 1000 : 0,
+             __atomic_load_n(&vkd3d_pc5_descriptor_live, __ATOMIC_RELAXED));
+ }
++#endif
+
+ static HRESULT d3d12_descriptor_heap_create_descriptor_buffer(struct d3d12_descriptor_heap *descriptor_heap)
+ {
+@@ -8449,8 +8467,10 @@
+     VkDeviceSize total_alloc_size = 0;
+     VkDeviceSize descriptor_count;
+     unsigned int i, set_count;
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     uint64_t start = 0;
+     const char *stage;
++#endif
+     VkBufferUsageFlags2KHR usage;
+     VkDeviceSize alloc_size;
+     VkResult vr;
+@@ -8560,7 +8580,9 @@
+         else
+             usage |= VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+         stage = "create";
++#endif
+         if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device, usage, total_alloc_size,
+                 "descriptor-buffer", &descriptor_heap->descriptor_buffer.vk_buffer)))
+         {
+@@ -8568,7 +8590,9 @@
+             goto report;
+         }
+
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+         stage = "allocate";
++#endif
+         property_flags = device->memory_info.descriptor_heap_memory_properties;
+
+         if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, descriptor_heap->descriptor_buffer.vk_buffer,
+@@ -8586,7 +8610,9 @@
+         descriptor_heap->descriptor_buffer.va =
+                 vkd3d_get_buffer_device_address(device, descriptor_heap->descriptor_buffer.vk_buffer);
+
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+         stage = "map";
++#endif
+         if ((vr = VK_CALL(vkMapMemory(device->vk_device,
+                 descriptor_heap->descriptor_buffer.device_allocation.vk_memory,
+                 0, VK_WHOLE_SIZE, 0, (void**)&descriptor_heap->descriptor_buffer.host_allocation))))
+@@ -8597,8 +8623,10 @@
+             hr = hresult_from_vk_result(vr);
+             goto report;
+         }
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+         __atomic_fetch_add(&vkd3d_pc5_descriptor_live,
+                 descriptor_heap->descriptor_buffer.device_allocation.size, __ATOMIC_RELAXED);
++#endif
+     }
+     else
+     {
+@@ -8608,13 +8636,17 @@
+         if (!descriptor_heap->descriptor_buffer.host_allocation)
+         {
+             ERR("Failed to allocate host descriptor buffer.\n");
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+             stage = "host";
++#endif
+             hr = E_OUTOFMEMORY;
+             goto report;
+         }
+     }
+
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     start = vkd3d_pc5_descriptor_begin(total_alloc_size);
++#endif
+     /* Clear all descriptors with NULL descriptors. Ideally we'd just use memset(),
+      * but NULL descriptors might not be all zero in memory sadly. */
+     for (i = 0; i < set_count; i++)
+@@ -8634,11 +8666,15 @@
+     }
+
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     stage = "fill";
++#endif
+     hr = S_OK;
+ report:
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     if (start || FAILED(hr))
+         vkd3d_pc5_descriptor_report(&descriptor_heap->desc, descriptor_count, total_alloc_size, set_count,
+                 set_count ? src_null_payload_sizes[0] : 0, set_count ? src_null_payload_offsets[0] : 0,
+                 hr, stage, start);
++#endif
+     return hr;
+ }

@@ -1,0 +1,18 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 02:10:00 +0700
+Subject: [PATCH] PC5: keep the DMEM thread report in diagnostic builds only
+
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1119,7 +1119,7 @@
+     }
+ #ifdef __PROSPERO__
+     extern void pc5_pthread_report(void);
+-    pc5_pthread_report();
++    if (PC5_TELEMETRY) pc5_pthread_report();
+ #endif
+     pc5_swap_report();
+ #ifdef __PROSPERO__

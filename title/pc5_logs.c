@@ -1268,6 +1268,7 @@ static int kmsg_append(const char *path, const void *data, size_t size)
 
 int pc5_kmsg_record(const char *logs, int session, int fresh, const Pc5Buf *now, const char *note)
 {
+    if (!PC5_TELEMETRY) return -1;
     char log[PC5_PATH], earlier[PC5_PATH], at_path[PC5_PATH];
     Pc5Buf at = { 0 };
     int failed = 0;
@@ -1346,6 +1347,7 @@ static void *kmsg_main(void *arg)
 
 void pc5_kmsg_start(const char *root, void (*log)(const char *line))
 {
+    if (!PC5_TELEMETRY) return;
     static int started;
     KmsgRun *run;
     pthread_t thread;
@@ -1531,6 +1533,7 @@ static void keep_newest(const char *logs, const char *profile)
 
 int pc5_logs_newest(const char *root, const char *profile, char *out, size_t size)
 {
+    if (!PC5_TELEMETRY) return -1;
     char logs[PC5_PATH], when[17], best[17] = "", name[PC5_PATH] = "";
     DIR *dir;
     struct dirent *entry;
@@ -1561,6 +1564,10 @@ void pc5_logs_on_session(Pc5LogsSession call, void *context)
 
 int pc5_logs_tidy(const char *root, int keep_all, int64_t now, int offset_s, Pc5LogIssue *newest)
 {
+    if (!PC5_TELEMETRY) {
+        if (newest) memset(newest, 0, sizeof(*newest));
+        return 0;
+    }
     char logs[PC5_PATH], path[PC5_PATH], marker[PC5_PATH];
     char played[SESSIONS][PC5_ID];
     int current, issues = 0, games = 0;

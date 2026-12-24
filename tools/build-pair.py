@@ -17,8 +17,13 @@ MANIFEST = "pc5/manifest.txt"
 DRIVER = "win/wine/lib/wine/x86_64-unix/libvulkan.prx"
 STEPS = "title radv tools hostwine wineps5 dxvk vkd3d zink package app".split()
 MARKERS = {
-    "eboot.bin": (b"WINE_PS5_TRACE_STARTUP", b"PC5 file cache views=", b"PW_WINE64 alive tick=", b"PC5 pager open_us="),
-    DRIVER: (b"radv/ps5: checkpoints enabled", b"backing_us=", b"radv/ps5: phases deps_us="),
+    "eboot.bin": (b"WINE_PS5_TRACE_STARTUP", b"PC5 file cache views=", b"PW_WINE64 alive tick=",
+                  b"PC5 pager open_us=", b"PW_REPORT/1", b"session-%u.start.log"),
+    DRIVER: (b"radv/ps5: checkpoints enabled", b"backing_us=", b"radv/ps5: phases deps_us=",
+             b"pc5_lsfg: real=", b"pw_pc5_hud: second fps=", b"PC5 acquire extent="),
+    "pc5/pc5_fsr4.dll": (b"PC5 FFX FSR4 model=",),
+    "win/wine/lib/wine/x86_64-unix/ntdll.prx": (b"wine-ps5: residency ", b"wine-ps5: swap_aio enabled="),
+    "pc5/prefix/drive_c/windows/system32/d3d12core.dll": (b"PC5 vk_live ",),
 }
 
 
@@ -56,6 +61,10 @@ def verify(path, mode):
                     raise ValueError(f"Bad digest or size for {name}")
             if name in MARKERS:
                 data = archive.read(info)
+                if name == DRIVER and b"pw_pc5_hud_tick" not in data:
+                    raise ValueError(f"{mode} is missing the optional FPS overlay")
+                if mode == "Release" and name == "eboot.bin" and b"/v1/ping" in data:
+                    raise ValueError("Release includes session heartbeat")
                 for marker in MARKERS[name]:
                     if (marker in data) != (mode == "Debug"):
                         raise ValueError(f"{mode} trace mismatch in {name}: {marker!r}")

@@ -29,14 +29,14 @@ class BuildPair(unittest.TestCase):
         self.personal = self.out / "PPSA11018-my-copy.zip"
         self.personal.write_bytes(b"keep")
 
-    def package(self, mode, trace=None, bad=False):
+    def package(self, mode, trace=None, bad=False, hud=True):
         trace = (mode == "Debug") if trace is None else trace
         with zipfile.ZipFile(self.stage / f"{pair.TITLE}-{mode}.zip", "w") as z:
             manifest = ""
             for name, markers in pair.MARKERS.items():
                 data = b" ".join(markers) if trace else b"optimized"
-                if name == pair.DRIVER:
-                    data += b" pw_pc5_hud: second fps=%u"
+                if name == pair.DRIVER and hud:
+                    data += b" pw_pc5_hud_tick"
                 info = zipfile.ZipInfo(f"{pair.TITLE}/{name}")
                 info.external_attr = 0o100755 << 16
                 z.writestr(info, data)
@@ -49,6 +49,12 @@ class BuildPair(unittest.TestCase):
         for mode in pair.MODES:
             for suffix in (".zip", ".zip.sha256"):
                 self.assertEqual((self.out / f"{pair.TITLE}-{mode}{suffix}").read_bytes(), b"previous")
+
+    def test_hud_required_even_without_traces(self):
+        self.package("Release", hud=False)
+        with self.assertRaisesRegex(ValueError, "FPS overlay"):
+            pair.publish(self.out, self.stage)
+        self.unchanged()
 
     def test_modes(self):
         for mode in pair.MODES:

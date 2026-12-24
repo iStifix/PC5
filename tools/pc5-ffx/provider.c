@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef PC5_TELEMETRY
+#define PC5_TELEMETRY 1
+#endif
+
 enum { MAX_FRAMES = PC5_FSR4_MAX_IN_FLIGHT, UNSUPPORTED = -1 };
 struct FrameEnd { VkEvent event; uint64_t serial; };
 struct Context {
@@ -49,6 +53,7 @@ static void lock_table(void) { AcquireSRWLockExclusive(&mutex); }
 static void unlock_table(void) { ReleaseSRWLockExclusive(&mutex); }
 static void note(const char *s)
 {
+    if (!PC5_TELEMETRY) return;
     DWORD n;
     HANDLE file = GetStdHandle(STD_ERROR_HANDLE);
     if (file && file != INVALID_HANDLE_VALUE) WriteFile(file, s, (DWORD)strlen(s), &n, NULL);
@@ -65,7 +70,7 @@ extern unsigned pc5_test_features(VkDevice, VkPhysicalDevice, VkInstance *);
 
 static void report_once(unsigned event, const char *reason, uint64_t detail, uint64_t value)
 {
-    if (__atomic_load_n(&notices[event],__ATOMIC_RELAXED) ||
+    if (!PC5_TELEMETRY || __atomic_load_n(&notices[event],__ATOMIC_RELAXED) ||
         __atomic_exchange_n(&notices[event],1,__ATOMIC_RELAXED)) return;
     char buf[160];
     snprintf(buf,sizeof(buf),"PC5 FFX FSR4 event=%s detail=%llu value=%llu\n",reason,
@@ -106,6 +111,7 @@ uint32_t pc5FfxStats(Pc5FfxStats *out, uint32_t bytes)
 
 static void add(uint64_t *counter, uint64_t amount)
 {
+    if (!PC5_TELEMETRY) return;
     lock_table();
     *counter += amount;
     unlock_table();
@@ -217,9 +223,11 @@ static void release(struct Context *c)
     for (unsigned i = 0; i < MAX_FRAMES; ++i)
         if (c->frames[i].event) c->destroy_event(c->create.device,c->frames[i].event,NULL);
     if (c->engine) {
-        lock_table();
-        totals.gpu_bytes -= c->accounted;
-        unlock_table();
+        if (PC5_TELEMETRY) {
+            lock_table();
+            totals.gpu_bytes -= c->accounted;
+            unlock_table();
+        }
         pc5_fsr4_destroy(c->engine);
     }
 #ifdef _WIN32
@@ -246,7 +254,7 @@ uint32_t ffxCreateContext(void **ctx, Pc5Header *desc, const Pc5Alloc *allocator
     lock_table();
     c->next = contexts;
     contexts = c;
-    ++totals.candidates;
+    if (PC5_TELEMETRY) ++totals.candidates;
     int first = totals.candidates == 1;
     unlock_table();
     if (first) note("PC5 FFX FSR4 compatible device, awaiting upscale inputs\n");
@@ -552,6 +560,11 @@ static int try_record(struct Context *c, const Pc5Dispatch *d)
         report_once(NOTICE_FALLBACK,"record_failed",(uint32_t)rc,frame.output.format);
         return UNSUPPORTED;
     }
+    /* This context is exclusively owned until ffxDispatch clears busy. */
+    if (!PC5_TELEMETRY) {
+        c->recorded = 1;
+        return 0;
+    }
     /* One sample per model, after a completed recording. Avoid formatting
      * floats or writing to the log in the normal frame loop. */
     const unsigned model = pc5_fsr4_recorded_model(c->engine);
@@ -594,7 +607,7 @@ uint32_t ffxDispatch(void **ctx, const Pc5Header *desc)
     if (!c || (c->original_only && !c->recorded)) {
         unsigned owner = c != NULL;
         if (c) c->attempted = 1;
-        ++totals.delegated;
+        if (PC5_TELEMETRY) ++totals.delegated;
         unlock_table();
         report_once(owner ? NOTICE_OWNER : NOTICE_NO_CONTEXT,
                     owner ? "owner_dispatch" : "no_context",desc->type,0);
@@ -630,7 +643,7 @@ uint32_t ffxDispatch(void **ctx, const Pc5Header *desc)
         while (*slot != c) slot = &(*slot)->next;
         *slot = c->next;
     }
-    ++totals.delegated;
+    if (PC5_TELEMETRY) ++totals.delegated;
     unlock_table();
     if (!original_only) note("PC5 FFX FSR4 delegating remaining frames to original provider\n");
     if (!reset) {

@@ -559,6 +559,7 @@ int pc5_play_public_log(const char *root, const char *text, size_t length, const
 int pc5_play_note(const char *root, const char *text, size_t length, const Pc5LogIssue *issue,
                   int (*random)(void *data, size_t size))
 {
+    if (!PC5_TELEMETRY) return 1;
     Pc5PlayResult result;
     Pc5PlayGame game;
     Pc5Buf report = { 0 };
@@ -660,6 +661,7 @@ int pc5_play_account_set(const char *root, const char *login)
 
 int pc5_play_send(const char *root, const char *url, Pc5PlayPost post, void *context)
 {
+    if (!PC5_TELEMETRY) return 0;
     char **names, dir[PC5_PATH], path[PC5_PATH];
     int count = waiting(root, &names), sent = 0;
 
@@ -1701,6 +1703,7 @@ static int full_log_note(const char *root, const char *text, size_t length, cons
 
 int pc5_play_send_dir(const char *root, const char *folder, const char *url, Pc5PlayPost post, void *context)
 {
+    if (!PC5_TELEMETRY) return 0;
     char dir[PC5_PATH], path[PC5_PATH];
     DIR *d;
     struct dirent *entry;
@@ -1772,6 +1775,7 @@ static void *ping_worker(void *arg)
 
 void pc5_ping_start(const char *root, int (*random)(void *data, size_t size), Pc5PlayPost post)
 {
+    if (!PC5_TELEMETRY) return;
     pthread_t thread;
     if (!root || !root[0] || !post) return;
     atomic_store(&ping.stop, 0);

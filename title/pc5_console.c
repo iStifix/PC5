@@ -635,7 +635,7 @@ void pc5_console_run(const Pc5Console *config)
         plain_log(line);
     }
 
-    watch_for_crashes(config->root);
+    if (PC5_TELEMETRY) watch_for_crashes(config->root);
     {
         const Pc5SteamNet steam_net = { NULL, pc5_net_get, pc5_net_request, pc5_net_download, steam_ws_open, steam_ws_send,
                                         steam_ws_recv, steam_ws_close, pc5_net_random, plain_log };
@@ -717,20 +717,22 @@ void pc5_console_run(const Pc5Console *config)
         if (pc5_ui_update(ui, &input, now)) {
             const PwPresentView view = { (const uint8_t *)frame, 1920, 1080, 1920 * 4, (uint32_t)frame_bytes };
             Pc5Canvas canvas = { frame, 1920, 1080, 1920, 0, 0 };
-            uint64_t before = now_ms();
+            uint64_t before = PC5_TELEMETRY ? now_ms() : 0;
             pc5_ui_draw(ui, &canvas);
             int status = video_status == PW_OK ? pw_videoout_ps5_present(&video, &view) : video_status;
-            draw_ms += now_ms() - before;
-            drawn++;
-            if (status != PW_OK && drawn < 5) {
+            if (PC5_TELEMETRY) {
+                draw_ms += now_ms() - before;
+                drawn++;
+            }
+            if (PC5_TELEMETRY && status != PW_OK && drawn < 5) {
                 snprintf(line, sizeof(line), "PC5 present=%s", pw_result_name(status));
                 plain_log(line);
             }
         } else {
             usleep(12000);
         }
-        frames++;
-        if (now - last_report >= 30000 && drawn) {
+        if (PC5_TELEMETRY) frames++;
+        if (PC5_TELEMETRY && now - last_report >= 30000 && drawn) {
             snprintf(line, sizeof(line), "PC5 frames=%llu drawn=%llu draw_ms_avg=%.1f screen=%s",
                      (unsigned long long)frames, (unsigned long long)drawn, (double)draw_ms / (double)drawn,
                      pc5_ui_screen(ui));

@@ -11,6 +11,11 @@
 #include <stdint.h>
 
 #define PC5_VERSION "2.7.2"
+/* Host fixtures exercise the full diagnostic UI. Console builds set the
+ * mode explicitly so preferences cannot enable sampling in Release. */
+#ifndef PC5_TELEMETRY
+#define PC5_TELEMETRY 1
+#endif
 #ifndef PC5_TITLE_ID
 #define PC5_TITLE_ID "PPSA11018"
 #endif

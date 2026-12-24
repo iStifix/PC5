@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "util/pc5_telemetry.h"
 #include "disk_cache.h"
 #include "disk_cache_os.h"
 #include "mesa_cache_db_multipart.h"
@@ -513,7 +514,9 @@ static void test_disk_jobs(void)
     size_t size = 0;
     key_for(key, 1);
     assert(!disk_cache_get(&disk, key, &size));
+#if PC5_TELEMETRY
     disk_cache_ps5_enable_stats();
+#endif
     assert(!disk_cache_get(&disk, key, &size));
     disk_cache_put_nocopy(&disk, key, malloc(32), 32, NULL);
     thrd_t thread;
@@ -578,8 +581,10 @@ static void test_disk_jobs(void)
         assert(result && size == sizeof(data) && !memcmp(result, data, size));
         free(result);
     }
+#if PC5_TELEMETRY
     disk_cache_ps5_report();
     disk_cache_ps5_report();
+#endif
     mesa_cache_db_multipart_close(&disk.cache_db);
 }
 

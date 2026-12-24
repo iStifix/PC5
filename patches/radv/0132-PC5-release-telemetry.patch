@@ -1,0 +1,1743 @@
+Subject: [PATCH] RADV: compile PC5 recording and presentation diagnostics out of Release
+PC5-Cache-Compatible: yes
+
+Drop optional timestamps, samples, counters, report quotas and log
+formatting at compile time. The application GPU clock, progress marker,
+AGC flush and suspend, allocator deadlines, mapped ownership accounting
+and Vulkan callbacks remain active. Fold command storage pressure into
+the existing allocator check when there is no HUD sampler.
+
+diff --git a/src/util/pc5_telemetry.h b/src/util/pc5_telemetry.h
+new file mode 100644
+--- /dev/null
++++ b/src/util/pc5_telemetry.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef PC5_TELEMETRY_H
++#define PC5_TELEMETRY_H
++
++/* The PC5 builder injects the choice in this header for all three
++ * Mesa libraries. Standalone builds and extracted host fixtures retain
++ * diagnostics. The trace level controls detail within that mode. */
++#ifndef PC5_TELEMETRY
++#define PC5_TELEMETRY 1
++#endif
++#if !PC5_TELEMETRY
++#define PC5_NO_TELEMETRY 1
++#endif
++#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -6,6 +6,12 @@
+
+ #ifndef RADV_PS5_WINSYS_H
+ #define RADV_PS5_WINSYS_H
++#include "util/pc5_telemetry.h"
++
++#if !PC5_TELEMETRY
++#undef PC5_TRACE
++#define PC5_TRACE 0
++#endif
+
+ #include "radv_ps5_platform.h"
+ #include "radv_ps5_barrier.h"
+@@ -79,6 +85,7 @@
+    /* A failed hardware queue cannot be reset by creating another VkDevice.
+     * This flag never substitutes for a completion marker. */
+    uint32_t lost;
++#ifndef PC5_NO_TELEMETRY
+    struct {
+       uint64_t seq;
+       uint32_t words, parts, streams, waits;
+@@ -93,6 +100,7 @@
+       bool idle_at_claim;
+ #endif
+    } trace[RADV_PS5_MAX_IN_FLIGHT];
++#endif
+
+    /* The tessellation factor ring AGC holds, and whether it holds RADV's
+     * off-chip parameter (submit_lock). */
+@@ -236,10 +244,12 @@
+ #endif
+ };
+
+-/* Pressure sampled by the existing hardware report. These byte counts
++/* Pressure sampled by the BO policy or the hardware report. These byte counts
+  * measure ownership handed back to the winsys, not completed frees. */
+ extern unsigned radv_ps5_cs_pressure;
++#ifndef PC5_NO_TELEMETRY
+ extern uint64_t radv_ps5_upload_retired, radv_ps5_gs_retired;
++#endif
+
+ #if PC5_TRACE
+ void radv_ps5_record_begin(struct ac_cmdbuf *base);
+@@ -314,12 +324,14 @@
+ extern struct radv_ps5_rt_counts radv_ps5_rt;
+ extern uint64_t radv_ps5_buffer_transfers;
+ #endif
+-#if defined(__PROSPERO__) && !PC5_TRACE
++#if defined(__PROSPERO__) && !PC5_TRACE && PC5_TELEMETRY
+ void radv_ps5_bo_report(uint64_t ns);
+ #endif
++#ifndef PC5_NO_TELEMETRY
+ void radv_ps5_buffer_times(uint64_t *backing_us, uint64_t *clear_us);
+ bool radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
+                             uint64_t *other, uint64_t *submits);
++#endif
+ void radv_ps5_collect_buffers(struct radv_ps5_queue *queue);
+ void radv_ps5_trim_buffers(struct radv_ps5_queue *queue);
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -55,7 +55,7 @@
+    *queue->marker = 0;
+    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
+    /* Without it the GPU's time is not measured, and nothing else changes. */
+-   if (radv_ps5_memory_alloc((uint64_t)RADV_PS5_STAMP_SLOTS * 16, RADV_PS5_PAGE_BYTES, true, &queue->stamps)) {
++   if (PC5_TELEMETRY && radv_ps5_memory_alloc((uint64_t)RADV_PS5_STAMP_SLOTS * 16, RADV_PS5_PAGE_BYTES, true, &queue->stamps)) {
+       memset(queue->stamps.cpu, 0, (size_t)queue->stamps.bytes);
+       radv_ps5_cpu_flush(queue->stamps.cpu, (size_t)queue->stamps.bytes);
+    } else {
+@@ -118,6 +118,10 @@
+ static void
+ radv_ps5_trace_report(struct radv_ps5_queue *queue, uint64_t seq)
+ {
++#ifdef PC5_NO_TELEMETRY
++   (void)queue;
++   (void)seq;
++#else
+    struct radv_ps5_trace_slot *slot = &queue->checkpoints->slots[seq % RADV_PS5_TRACE_SLOTS];
+    if (p_atomic_cmpxchg(&slot->busy, 0, 1))
+       return;
+@@ -181,6 +185,7 @@
+       }
+    }
+    p_atomic_set(&slot->busy, 0);
++#endif
+ }
+
+ uint64_t
+@@ -266,6 +271,13 @@
+ static void
+ radv_ps5_report_wait(struct radv_ps5_queue *queue, uint64_t seq, uint64_t completed, uint64_t elapsed, bool lost)
+ {
++#ifdef PC5_NO_TELEMETRY
++   (void)queue;
++   (void)seq;
++   (void)completed;
++   (void)elapsed;
++   (void)lost;
++#else
+    const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
+    int started = -1, ended = -1;
+    if (queue->stamps.cpu && p_atomic_read(&queue->completed_seq) == completed) {
+@@ -292,6 +304,7 @@
+                    " submitted=%" PRIu64 " next_started=%d next_ended=%d driver_MiB=%" PRIu64 "\n",
+            lost ? "lost" : "stall", elapsed / UINT64_C(1000000), seq, completed, submitted, started, ended,
+            p_atomic_read(&radv_ps5_allocated_bytes) >> 20);
++#endif
+ }
+
+ bool
+@@ -311,10 +324,12 @@
+          radv_ps5_report_wait(queue, seq, completed, elapsed, true);
+       return true;
+    }
++#ifndef PC5_NO_TELEMETRY
+    if (!progress->warned && elapsed >= UINT64_C(1000000000)) {
+       progress->warned = true;
+       radv_ps5_report_wait(queue, seq, completed, elapsed, false);
+    }
++#endif
+    return false;
+ }
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -20,8 +20,10 @@
+ #include <ps5platform/heap.h>
+ #endif
+
++#ifndef PC5_NO_TELEMETRY
+ struct radv_ps5_latency radv_ps5_latency;
+ const bool radv_ps5_latency_enabled = PC5_TRACE;
++#endif
+
+ #if PC5_TRACE
+ #include <pthread.h>
+@@ -814,8 +816,10 @@
+    uint64_t batches, parts, words, flush_ns, submit_ns, suspend_ns, invalid;
+ };
+
++#ifndef PC5_NO_TELEMETRY
+ static struct radv_ps5_agc_totals agc_totals;
+ static unsigned agc_reporting;
++#endif
+
+ /* Keep trace sampling and split traversal out of the common path. A
+  * prefix may have reached the device on failure. Do not publish later
+@@ -835,6 +839,7 @@
+    return 0;
+ }
+
++#ifndef PC5_NO_TELEMETRY
+ /* Copy one coherent snapshot. Neither the submitter nor the HUD waits. */
+ static void
+ radv_ps5_account_agc(const struct radv_ps5_agc_sample *sample, unsigned parts, uint32_t words)
+@@ -853,10 +858,12 @@
+    }
+    __atomic_store_n(&agc_reporting, 0, __ATOMIC_RELEASE);
+ }
++#endif
+
+ static void
+ radv_ps5_report_agc(void)
+ {
++#ifndef PC5_NO_TELEMETRY
+    if (__atomic_exchange_n(&agc_reporting, 1, __ATOMIC_ACQUIRE))
+       return;
+    const struct radv_ps5_agc_totals s = agc_totals;
+@@ -866,6 +873,7 @@
+            (unsigned long long)s.batches, (unsigned long long)s.parts, (unsigned long long)s.words,
+            (unsigned long long)s.flush_ns, (unsigned long long)s.submit_ns,
+            (unsigned long long)s.suspend_ns, (unsigned long long)s.invalid);
++#endif
+ }
+ #endif
+
+@@ -924,10 +932,12 @@
+ /* The HUD samples pressure. A stream that grew soon after shrinking
+  * needs a longer history of small resets before another trim. */
+ unsigned radv_ps5_cs_pressure;
++#ifndef PC5_NO_TELEMETRY
+ uint64_t radv_ps5_upload_retired, radv_ps5_gs_retired;
+ static unsigned radv_ps5_cs_trims, radv_ps5_cs_retries;
+ static unsigned radv_ps5_cs_shrink, radv_ps5_cs_reused, radv_ps5_cs_backoff, radv_ps5_cs_limited;
+ static unsigned radv_ps5_cs_create_fail, radv_ps5_cs_grow_fail;
++#endif
+
+ /* Only reset can discard the packet boundaries and local barrier links.
+  * Prefer a retired chunk if it already has the required capacity.
+@@ -952,7 +962,9 @@
+    cs->base.buf = best->words;
+    cs->base.max_dw = best->max_dw;
+    best->words = old;
++#ifndef PC5_NO_TELEMETRY
+    __atomic_fetch_add(&radv_ps5_cs_reused, 1, __ATOMIC_RELAXED);
++#endif
+    return true;
+ }
+
+@@ -981,7 +993,9 @@
+    cs->base.buf = next;
+    cs->base.max_dw = RADV_PS5_CS_INITIAL_DW;
+    cs->trim_window = 32;
++#ifndef PC5_NO_TELEMETRY
+    __atomic_fetch_add(owned ? &radv_ps5_cs_shrink : &radv_ps5_cs_trims, 1, __ATOMIC_RELAXED);
++#endif
+ }
+
+ static inline void
+@@ -1017,8 +1031,10 @@
+ static bool
+ radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw, uint32_t required)
+ {
++#ifndef PC5_NO_TELEMETRY
+    const bool growth = cs->base.buf != NULL;
+    const uint32_t requested = max_dw;
++#endif
+    uint32_t *words;
+    /* A refused doubling predicts little space for the next few chunks.
+     * Still allocate the full packet and keep the standard libc fallback.
+@@ -1030,7 +1046,9 @@
+    } else if (cs->growth_hold && __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
+       --cs->growth_hold;
+       max_dw = required;
++#ifndef PC5_NO_TELEMETRY
+       __atomic_fetch_add(&radv_ps5_cs_limited, 1, __ATOMIC_RELAXED);
++#endif
+       words = malloc((size_t)max_dw * sizeof(*words));
+    } else {
+ #ifdef __PROSPERO__
+@@ -1048,21 +1066,27 @@
+       if (!words) {
+          max_dw = required;
+          cs->growth_hold = 8;
++#ifndef PC5_NO_TELEMETRY
+          __atomic_fetch_add(&radv_ps5_cs_retries, 1, __ATOMIC_RELAXED);
++#endif
+          words = malloc((size_t)max_dw * sizeof(*words));
+       }
+    }
+    if (!words) {
++#ifndef PC5_NO_TELEMETRY
+       __atomic_fetch_add(growth ? &radv_ps5_cs_grow_fail : &radv_ps5_cs_create_fail, 1, __ATOMIC_RELAXED);
+       fprintf(stderr, "radv/ps5: cs_failure words=%u required=%u growth=%u requested=%u\n",
+               max_dw, required, (unsigned)growth, requested);
++#endif
+       return false;
+    }
+    if (cs->trim_window && max_dw > cs->base.max_dw) {
+       cs->trim_window = 0;
+       if (cs->trim_shift < 4) {
+          ++cs->trim_shift;
++#ifndef PC5_NO_TELEMETRY
+          __atomic_fetch_add(&radv_ps5_cs_backoff, 1, __ATOMIC_RELAXED);
++#endif
+       }
+    }
+    cs->base.buf = words;
+@@ -1321,7 +1345,9 @@
+    /* A GPU-generated command buffer runs as an INDIRECT_BUFFER, which the
+     * console faults; the physical device does not report device-generated
+     * commands (radeon_info.has_gpu_written_ibs). */
++#ifndef PC5_NO_TELEMETRY
+    fprintf(stderr, "radv/ps5: an indirect buffer was recorded; the console cannot run one\n");
++#endif
+    radv_ps5_cs(cs)->status = VK_ERROR_FEATURE_NOT_PRESENT;
+ }
+
+@@ -1440,7 +1466,7 @@
+    return clock;
+ }
+
+-#if defined(__PROSPERO__) && !PC5_TRACE
++#if defined(__PROSPERO__) && !PC5_TRACE && !defined(PC5_NO_TELEMETRY)
+ /* PC5 HW begin */
+ /* There is one physical graphics queue. Writers already hold submit_lock.
+  * Pair relaxed scalar accesses with a generation, so the title loop can
+@@ -1661,7 +1687,7 @@
+    const uint64_t start = slot[0], end = slot[1];
+ #if PC5_TRACE
+    radv_ps5_finish_cuts(seq, start, end, queue->stamp_last_end);
+-#elif defined(__PROSPERO__)
++#elif defined(__PROSPERO__) && !defined(PC5_NO_TELEMETRY)
+    radv_ps5_hw_stamp(start, end, queue->stamp_last_end);
+ #endif
+    if (!start || !end || end < start)
+@@ -1684,12 +1710,16 @@
+       return;
+    const uint64_t known = p_atomic_read(&queue->completed_seq);
+    const uint64_t completed = known == p_atomic_read(&queue->submitted_seq) ? known : radv_ps5_queue_poll(queue);
++#ifndef PC5_NO_TELEMETRY
+    uint64_t last_line = UINT64_MAX;
++#endif
+    while (queue->in_flight_count) {
+       struct radv_ps5_in_flight *const oldest = &queue->in_flight[queue->in_flight_first];
+       if (oldest->seq > completed)
+          break;
++#ifndef PC5_NO_TELEMETRY
+       radv_ps5_stamp_count(queue, oldest->seq, &last_line);
++#endif
+       if (!oldest->end)
+          radv_ps5_memory_free(&queue->dedicated[queue->in_flight_first]);
+       queue->in_flight_first = (queue->in_flight_first + 1) % RADV_PS5_MAX_IN_FLIGHT;
+@@ -2232,7 +2262,7 @@
+    const bool same_thread = latest && latest->ready_thread == (uintptr_t)pthread_self();
+    t[0] = radv_ps5_monotonic_ns();
+    const uint64_t entry_cpu = same_thread ? radv_ps5_thread_clock() : UINT64_MAX;
+-#elif defined(__PROSPERO__)
++#elif defined(__PROSPERO__) && !defined(PC5_NO_TELEMETRY)
+    uint64_t hw[5];
+    if (wait_count)
+       hw[0] = radv_ps5_monotonic_ns();
+@@ -2249,7 +2279,7 @@
+
+ #if PC5_TRACE
+    t[1] = radv_ps5_monotonic_ns();
+-#elif defined(__PROSPERO__)
++#elif defined(__PROSPERO__) && !defined(PC5_NO_TELEMETRY)
+    hw[1] = radv_ps5_monotonic_ns();
+    if (!wait_count)
+       hw[0] = hw[1];
+@@ -2257,7 +2287,7 @@
+    simple_mtx_lock(&queue->submit_lock);
+ #if PC5_TRACE
+    t[2] = radv_ps5_monotonic_ns();
+-#elif defined(__PROSPERO__)
++#elif defined(__PROSPERO__) && !defined(PC5_NO_TELEMETRY)
+    hw[2] = radv_ps5_monotonic_ns();
+ #endif
+    if (p_atomic_read(&queue->lost)) {
+@@ -2284,7 +2314,9 @@
+       const int set = radv_ps5_set_tess_factor_ring(submit->tess_factor_ring_va, submit->tess_factor_ring_size);
+       if (set != 0) {
+          simple_mtx_unlock(&queue->submit_lock);
++#ifndef PC5_NO_TELEMETRY
+          fprintf(stderr, "radv/ps5: sceAgcDriverSetTFRing failed: 0x%08x\n", (unsigned)set);
++#endif
+          return VK_ERROR_DEVICE_LOST;
+       }
+       queue->tess_factor_ring_va = submit->tess_factor_ring_va;
+@@ -2298,18 +2330,22 @@
+                                                     G_03093C_OFFCHIP_BUFFERING_GFX103(param));
+       if (set != 0) {
+          simple_mtx_unlock(&queue->submit_lock);
++#ifndef PC5_NO_TELEMETRY
+          fprintf(stderr, "radv/ps5: sceAgcDriverSetHsOffchipParam failed: 0x%08x\n", (unsigned)set);
++#endif
+          return VK_ERROR_DEVICE_LOST;
+       }
+       queue->hs_offchip_param_set = true;
+    }
+
+    struct radv_ps5_layout layout;
+-   const bool stamped = queue->stamps.cpu != NULL;
++   const bool stamped = PC5_TELEMETRY && queue->stamps.cpu != NULL;
+    const uint32_t stamp_words = stamped ? RADV_PS5_STAMP_START_WORDS + RADV_PS5_STAMP_END_WORDS : 0;
+    if (!radv_ps5_plan(submit, stamp_words, &layout)) {
+       simple_mtx_unlock(&queue->submit_lock);
++#ifndef PC5_NO_TELEMETRY
+       fprintf(stderr, "radv/ps5: submission exceeds a representable AGC stream or claim\n");
++#endif
+       return VK_ERROR_DEVICE_LOST;
+    }
+    const uint64_t seq = queue->submitted_seq + 1;
+@@ -2317,7 +2353,7 @@
+    t[PS5_TRACE_PLAN] = radv_ps5_monotonic_ns();
+ #endif
+    struct radv_ps5_trace_slot *points =
+-      queue->checkpoints ? radv_ps5_trace_plan(queue, submit, &layout, seq) : NULL;
++      PC5_TELEMETRY && queue->checkpoints ? radv_ps5_trace_plan(queue, submit, &layout, seq) : NULL;
+ #if PC5_TRACE
+    _Static_assert(PS5_CUT_OFFSET + PS5_CUTS * sizeof(uint64_t) <= RADV_PS5_PAGE_BYTES, "sample page");
+    const bool sample = stamped && !queue->checkpoints && radv_ps5_plan_cuts(queue, submit, &layout);
+@@ -2466,7 +2502,11 @@
+    /* PC5_SUBMIT_DISPATCH */
+    int submitted = 0;
+ #ifdef __PROSPERO__
+-   /* One in 256 in release, one in 32 under trace. Avoid a fixed frame
++#ifdef PC5_NO_TELEMETRY
++   const bool measure_agc = false;
++   struct radv_ps5_agc_sample agc;
++#else
++   /* One in 256 in basic mode, one in 32 under trace. Avoid a fixed frame
+     * position and keep the ordinary platform call free of sample clocks. */
+ #if PC5_TRACE
+    const unsigned shift = 27;
+@@ -2478,9 +2518,10 @@
+    if (measure_agc)
+       agc = (struct radv_ps5_agc_sample){0};
+ #endif
++#endif
+ #if PC5_TRACE
+    t[PS5_AGC] = radv_ps5_monotonic_ns();
+-#elif defined(__PROSPERO__)
++#elif defined(__PROSPERO__) && !defined(PC5_NO_TELEMETRY)
+    hw[3] = radv_ps5_monotonic_ns();
+ #endif
+ #ifdef __PROSPERO__
+@@ -2501,7 +2542,7 @@
+       start = end;
+    }
+ #endif
+-#if defined(__PROSPERO__) && !PC5_TRACE
++#if defined(__PROSPERO__) && !PC5_TRACE && !defined(PC5_NO_TELEMETRY)
+    if (!submitted) {
+       hw[4] = radv_ps5_monotonic_ns();
+       radv_ps5_hw_submit(count, parts, hw);
+@@ -2543,7 +2584,9 @@
+       radv_ps5_sync_signal_seq(signal_count, signals, seq);
+    radv_ps5_collect_buffers(queue);
+    if (submitted != 0) {
++#ifndef PC5_NO_TELEMETRY
+       fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
++#endif
+       return VK_ERROR_DEVICE_LOST;
+    }
+    if (p_atomic_read(&queue->lost))
+@@ -2554,13 +2597,17 @@
+ bool
+ radv_ps5_gpu_busy_ns(uint64_t *ns)
+ {
++#if !PC5_TELEMETRY
++   (void)ns;
++   return false;
++#else
+    struct radv_ps5_queue *const queue = radv_ps5_queue_peek();
+ #if PC5_TRACE
+    if (queue) {
+       radv_ps5_report_phases();
+       radv_ps5_report_rt();
+    }
+-#elif defined(__PROSPERO__)
++#elif defined(__PROSPERO__) && !defined(PC5_NO_TELEMETRY)
+    if (queue && queue->stamps.cpu)
+       radv_ps5_hw_report(queue);
+ #endif
+@@ -2577,6 +2624,7 @@
+    const uint64_t ticks = p_atomic_read(&queue->busy_ticks);
+    *ns = ticks * 10;
+    return true;
++#endif
+ }
+
+ void
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -12,6 +12,9 @@
+ #include <string.h>
+
+ #include "radv_ps5_clock.h"
++#if defined(__PROSPERO__) && defined(PC5_NO_TELEMETRY)
++#include <ps5platform/heap.h>
++#endif
+ #include "util/u_atomic.h"
+
+ /* A buffer is a direct-memory range, mapped for the CPU and the GPU at
+@@ -57,7 +60,7 @@
+    radv_ps5_cpu_flush(cpu, size);
+ }
+
+-#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++#if (defined(__PROSPERO__) && !PC5_TRACE && !defined(PC5_NO_TELEMETRY)) || defined(PC5_TEST_BO_USAGE)
+ /* All charges are multiples of 16 KiB. One atomic word for direct and
+  * flexible backing (32 bits each), one for three disjoint live classes
+  * (21 bits each, 32 GiB per class, exceeding the whole console). The
+@@ -135,7 +138,7 @@
+ radv_ps5_charge_backing(const struct radv_ps5_memory *m)
+ {
+    p_atomic_add(&radv_ps5_allocated_bytes, m->bytes);
+-#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++#if (defined(__PROSPERO__) && !PC5_TRACE && !defined(PC5_NO_TELEMETRY)) || defined(PC5_TEST_BO_USAGE)
+    __atomic_fetch_add(&radv_ps5_backing_pages, radv_ps5_backing_units(m), __ATOMIC_RELAXED);
+ #endif
+ }
+@@ -144,11 +147,11 @@
+ radv_ps5_discharge_backing(struct radv_ps5_memory *m)
+ {
+    const uint64_t bytes = m->bytes;
+-#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++#if (defined(__PROSPERO__) && !PC5_TRACE && !defined(PC5_NO_TELEMETRY)) || defined(PC5_TEST_BO_USAGE)
+    const uint64_t units = radv_ps5_backing_units(m);
+ #endif
+    radv_ps5_memory_free(m);
+-#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++#if (defined(__PROSPERO__) && !PC5_TRACE && !defined(PC5_NO_TELEMETRY)) || defined(PC5_TEST_BO_USAGE)
+    __atomic_fetch_sub(&radv_ps5_backing_pages, units, __ATOMIC_RELAXED);
+ #endif
+    p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bytes);
+@@ -156,12 +159,14 @@
+
+ static uint64_t backing_ns, clearing_ns;
+
++#ifndef PC5_NO_TELEMETRY
+ void
+ radv_ps5_buffer_times(uint64_t *backing_us, uint64_t *clear_us)
+ {
+    *backing_us = p_atomic_read(&backing_ns) / 1000;
+    *clear_us = p_atomic_read(&clearing_ns) / 1000;
+ }
++#endif
+
+ /* Memory reports (VK_EXT_device_memory_report) name a buffer by an id that is
+  * never 0 and never reused. */
+@@ -169,6 +174,7 @@
+
+ /* One snapshot per HUD sample. Each counter is monotone, but adjacent
+  * counters may straddle a creation or submission. No polling or waiting. */
++#ifndef PC5_NO_TELEMETRY
+ bool
+ radv_ps5_buffer_counts(uint64_t *created, uint64_t *pages, uint64_t *maps, uint64_t *fallbacks,
+                        uint64_t *other, uint64_t *submits)
+@@ -184,6 +190,7 @@
+    *submits = p_atomic_read(&queue->submitted_seq);
+    return true;
+ }
++#endif
+
+ /* Lifetime rule from Mihawk PS5_Mesa f5610fe27090. Keep the original BO
+  * as its own FIFO node. The submit path already samples the hardware
+@@ -361,6 +368,17 @@
+    simple_mtx_unlock(&queue->reclaim_lock);
+
+    const uint64_t available = radv_ps5_memory_available_bytes();
++#if defined(__PROSPERO__) && defined(PC5_NO_TELEMETRY)
++   /* Release has no HUD pressure sampler. Reuse this allocator query
++    * outside the reclaim lock. Keep the existing hysteresis and the
++    * segment limit for command storage, including pool recycling. */
++   struct ps5_heap_stats heap;
++   ps5_heap_stats(&heap);
++   if (available <= RADV_PS5_RING_BYTES || heap.segments >= 896)
++      __atomic_store_n(&radv_ps5_cs_pressure, 1, __ATOMIC_RELAXED);
++   else if (available >= 4 * RADV_PS5_RING_BYTES && heap.segments < 768)
++      __atomic_store_n(&radv_ps5_cs_pressure, 0, __ATOMIC_RELAXED);
++#endif
+    if (available < RADV_PS5_READY_RESERVE) {
+       radv_ps5_trim_ready(queue, false);
+       return;
+@@ -393,12 +411,16 @@
+       if (publish) {
+          queue->upload_reserve = slab;
+          queue->upload_draining = false;
++#ifndef PC5_NO_TELEMETRY
+          queue->upload_hits = 0;
++#endif
+       }
+       simple_mtx_unlock(&queue->reclaim_lock);
++#ifndef PC5_NO_TELEMETRY
+       if (publish)
+          fprintf(stderr, "radv/ps5: upload_reserve pages=64 used=0 hits=0\n");
+-      else if (slab)
++#endif
++      if (!publish && slab)
+          radv_ps5_free_slab(slab);
+       return;
+    }
+@@ -425,8 +447,10 @@
+    }
+    const unsigned page = __builtin_ctzll(slab->available);
+    slab->available &= slab->available - 1;
++#ifndef PC5_NO_TELEMETRY
+    const uint64_t left = slab->available;
+    const uint64_t hits = ++queue->upload_hits;
++#endif
+    simple_mtx_unlock(&queue->reclaim_lock);
+    const int64_t offset = page * RADV_PS5_PAGE_BYTES;
+    struct radv_ps5_bo *bo = &slab->pages[page];
+@@ -436,9 +460,11 @@
+    bo->memory.cpu = (uint8_t *)slab->backing.cpu + offset;
+    bo->memory.physical = slab->backing.physical + offset;
+    bo->memory.bytes = RADV_PS5_PAGE_BYTES;
++#ifndef PC5_NO_TELEMETRY
+    if (hits <= 4 || !(hits & (hits - 1)))
+       fprintf(stderr, "radv/ps5: upload_reserve pages=64 used=%u hits=%" PRIu64 "\n",
+               64u - (unsigned)__builtin_popcountll(left), hits);
++#endif
+    return bo;
+ }
+
+@@ -541,14 +567,18 @@
+          queue->ready_bytes -= span;
+          if (bin)
+             queue->ready_large_bytes -= span;
++#ifndef PC5_NO_TELEMETRY
+          queue->ready_reused_bytes += span;
+          queue->ready_hits++;
++#endif
+          break;
+       }
+       link = &(*link)->reclaim_next;
+    }
++#ifndef PC5_NO_TELEMETRY
+    if (!bo)
+       queue->ready_misses++;
++#endif
+    simple_mtx_unlock(&queue->reclaim_lock);
+    if (bo) {
+       const struct radv_ps5_memory memory = bo->memory;
+@@ -747,6 +777,7 @@
+ radv_ps5_bo_failure(const char *stage, VkResult result, uint64_t bytes, unsigned alignment,
+                     unsigned domain, unsigned flags, unsigned priority, unsigned reclaim)
+ {
++#ifndef PC5_NO_TELEMETRY
+    static unsigned reports[4];
+    const unsigned kind = result == VK_ERROR_OUT_OF_HOST_MEMORY ? 0 :
+                          (flags & RADEON_FLAG_VIRTUAL) ? 1 : (flags & RADEON_FLAG_32BIT) ? 2 : 3;
+@@ -757,6 +788,7 @@
+               stage, (unsigned long long)bytes, alignment, domain, flags, priority, reclaim,
+               (unsigned long long)p_atomic_read(&radv_ps5_allocated_bytes),
+               (unsigned long long)radv_ps5_memory_available_bytes(), (int)result);
++#endif
+    return result;
+ }
+
+@@ -885,7 +917,7 @@
+
+    if (!reused)
+       radv_ps5_charge_backing(&bo->memory);
+-#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++#if (defined(__PROSPERO__) && !PC5_TRACE && !defined(PC5_NO_TELEMETRY)) || defined(PC5_TEST_BO_USAGE)
+    radv_ps5_live_change(bo, true);
+ #endif
+    if (domain & RADEON_DOMAIN_VRAM)
+@@ -913,7 +945,7 @@
+       free(bo);
+       return;
+    }
+-#if (defined(__PROSPERO__) && !PC5_TRACE) || defined(PC5_TEST_BO_USAGE)
++#if (defined(__PROSPERO__) && !PC5_TRACE && !defined(PC5_NO_TELEMETRY)) || defined(PC5_TEST_BO_USAGE)
+    radv_ps5_live_change(bo, false);
+ #endif
+    if (bo->base.initial_domain & RADEON_DOMAIN_VRAM)
+@@ -1048,6 +1080,7 @@
+    uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
+    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
+                         : radv_ps5_vrange_unbind(at, size);
++#ifndef PC5_NO_TELEMETRY
+    if (!done) {
+       const struct radv_ps5_memory *const src = bo ? &radv_ps5_bo(bo)->memory : NULL;
+       fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed dst=%" PRIu64 " src=%" PRIu64
+@@ -1055,6 +1088,7 @@
+               bo ? "bind" : "unbind", size, (void *)at, parent->obj_id, bo ? bo->obj_id : UINT64_C(0),
+               bo_offset, src ? src->bytes : UINT64_C(0), src ? src->block_count : 0, (unsigned)(src && src->physical >= 0));
+    }
++#endif
+    return done ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ }
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1358,7 +1358,9 @@
+    if (u->ps5_upload_reserved || (large && radv_ps5_storage_cold(&u->ps5_upload_idle,
+                                        u->offset <= RADV_PS5_PAGE_BYTES && list_is_empty(&u->list)))) {
+       u->ps5_upload_reserved = false;
++#ifndef PC5_NO_TELEMETRY
+       const uint64_t size = u->size;
++#endif
+       radv_rmv_log_command_buffer_bo_destroy(device, u->upload_bo);
+       radv_bo_destroy(device, &cmd_buffer->vk.base, u->upload_bo);
+       u->upload_bo = NULL;
+@@ -1373,13 +1375,19 @@
+          cmd_buffer->gfx9_fence_va = 0;
+       if (!cmd_buffer->gfx9_eop_bug_bo_tmz)
+          cmd_buffer->gfx9_eop_bug_va = 0;
++#ifndef PC5_NO_TELEMETRY
+       __atomic_fetch_add(&radv_ps5_upload_retired, size, __ATOMIC_RELAXED);
++#endif
+    }
+    if (cmd_buffer->gs_compute_heap && radv_ps5_storage_cold(&u->ps5_gs_idle, !u->ps5_gs_used)) {
++#ifndef PC5_NO_TELEMETRY
+       const uint64_t size = cmd_buffer->gs_compute_heap->size;
++#endif
+       radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gs_compute_heap);
+       cmd_buffer->gs_compute_heap = NULL;
++#ifndef PC5_NO_TELEMETRY
+       __atomic_fetch_add(&radv_ps5_gs_retired, size, __ATOMIC_RELAXED);
++#endif
+    }
+    u->ps5_gs_used = false;
+ }
+@@ -1525,12 +1533,14 @@
+       bo = NULL;
+       result = radv_bo_create(device, &cmd_buffer->vk.base, required, 4096, domain, flags,
+                               RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &bo);
++#ifndef PC5_NO_TELEMETRY
+       static unsigned reports[2];
+       const unsigned failed = result != VK_SUCCESS;
+       if (__atomic_load_n(&reports[failed], __ATOMIC_RELAXED) < 8 &&
+           __atomic_fetch_add(&reports[failed], 1, __ATOMIC_RELAXED) < 8)
+          fprintf(stderr, "radv/ps5: upload growth=%llu requested=%llu retry=%llu result=%d\n",
+                  (unsigned long long)new_size, (unsigned long long)min_needed, (unsigned long long)required, (int)result);
++#endif
+       new_size = required;
+    }
+ #endif
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -1254,7 +1254,9 @@
+ }
+
+ #ifdef RADV_PS5
++#ifndef PC5_NO_TELEMETRY
+ uint64_t radv_ps5_shader_fit, radv_ps5_shader_fit_bytes, radv_ps5_shader_grow;
++#endif
+
+ /* Search the one bin skipped by ceil(log2(size)) only on a would-be
+  * arena growth. No replay placement changes. Bound work under the
+@@ -1275,8 +1277,10 @@
+             return NULL;
+          alloc->freelist.prev = NULL;
+          alloc->freelist.next = ptr;
++#ifndef PC5_NO_TELEMETRY
+          __atomic_fetch_add(&radv_ps5_shader_fit, 1, __ATOMIC_RELAXED);
+          __atomic_fetch_add(&radv_ps5_shader_fit_bytes, size, __ATOMIC_RELAXED);
++#endif
+          return alloc;
+       }
+       if (!--remaining)
+@@ -1375,7 +1379,9 @@
+       goto fail;
+    }
+ #ifdef RADV_PS5
++#ifndef PC5_NO_TELEMETRY
+    __atomic_fetch_add(&radv_ps5_shader_grow, 1, __ATOMIC_RELAXED);
++#endif
+ #endif
+    alloc->freelist.prev = NULL;
+    alloc->freelist.next = ptr;
+diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -26,6 +26,7 @@
+
+ #ifdef __PROSPERO__
+ #include "winsys/ps5/radv_ps5_platform.h"
++#include "util/pc5_telemetry.h"
+
+ uint64_t radv_ps5_flex_capacity(void);
+ uint64_t radv_ps5_recovery_target(VkDevice handle, const VkMemoryAllocateInfo *info);
+@@ -93,6 +94,7 @@
+ }
+ #endif
+
++#ifndef PC5_NO_TELEMETRY
+ /* Separate limits leave room for allocation failures after loading.
+  * Sample only rare large requests or errors, outside allocator locks. */
+ static void
+@@ -116,6 +118,7 @@
+            dedicated && dedicated->image ? "image" : dedicated && dedicated->buffer ? "buffer" : "memory",
+            (unsigned)internal, driver, extent, (int)result);
+ }
++#endif
+ #endif
+
+ static void
+@@ -412,7 +415,7 @@
+    *pMem = radv_device_memory_to_handle(mem);
+    radv_rmv_log_heap_create(device, *pMem, is_internal, flags_info ? flags_info->flags : 0);
+
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+    if (pAllocateInfo->allocationSize >= (UINT64_C(128) << 20))
+       radv_ps5_log_allocation(device, pAllocateInfo, result, dedicate_info, flags, is_internal);
+ #endif
+@@ -422,7 +425,7 @@
+
+ fail:
+    radv_free_memory(device, pAllocator, mem);
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+    radv_ps5_log_allocation(device, pAllocateInfo, result, dedicate_info, flags, is_internal);
+ #endif
+    /* A failed allocation has no live object or BO. Describe the original
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -50,8 +50,9 @@
+
+ #include "disk_cache.h"
+ #include "disk_cache_os.h"
+-
+-#ifdef RADV_PS5
++#include "util/pc5_telemetry.h"
++
++#if defined(RADV_PS5) && PC5_TELEMETRY
+ #include "util/os_time.h"
+
+ /* Process totals include both the driver and built-in shader databases.
+@@ -489,7 +490,7 @@
+    } else if (dc_job->cache->type == DISK_CACHE_SINGLE_FILE) {
+       disk_cache_write_item_to_disk_foz(dc_job);
+    } else if (dc_job->cache->type == DISK_CACHE_DATABASE) {
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && PC5_TELEMETRY
+       enum mesa_db_write_result result = disk_cache_db_write_item_to_disk(dc_job);
+       if (unlikely(p_atomic_read_relaxed(&ps5_stats_enabled)))
+          p_atomic_inc(result == MESA_DB_WRITE_OK ? &ps5_writes :
+@@ -658,7 +659,7 @@
+          buf = disk_cache_load_item_foz(cache, key, size);
+       } else if (cache->type == DISK_CACHE_DATABASE) {
+          buf = disk_cache_db_load_item(cache, key, size);
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && PC5_TELEMETRY
+          if (unlikely(p_atomic_read_relaxed(&ps5_stats_enabled)))
+             p_atomic_inc(buf ? &ps5_hits : &ps5_misses);
+ #endif
+diff --git a/src/vulkan/runtime/vk_sync_timeline.c b/src/vulkan/runtime/vk_sync_timeline.c
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -31,6 +31,7 @@
+ #include "vk_alloc.h"
+ #include "vk_device.h"
+ #include "vk_log.h"
++#include "util/pc5_telemetry.h"
+
+ #ifdef __PROSPERO__
+ #include <errno.h>
+@@ -42,6 +43,7 @@
+ /* The kernel pthread object pool is finite. Only block if a producer
+  * has not submitted the point yet. The state is kept alive by the
+  * caller, just as for the original condition variable. */
++#ifndef PC5_NO_TELEMETRY
+ static uint32_t ps5_timeline_created, ps5_timeline_freed, ps5_timeline_errors;
+
+ void vk_ps5_timeline_report(void);
+@@ -54,6 +56,7 @@
+            __atomic_load_n(&ps5_timeline_freed, __ATOMIC_RELAXED),
+            __atomic_load_n(&ps5_timeline_errors, __ATOMIC_RELAXED));
+ }
++#endif
+
+ /* PC5 timeline begin */
+ static inline int
+@@ -71,7 +74,9 @@
+    } while (rc == EINTR);
+    if (!rc)
+       return thrd_success;
++#ifndef PC5_NO_TELEMETRY
+    __atomic_fetch_add(&ps5_timeline_errors, 1, __ATOMIC_RELAXED);
++#endif
+    return thrd_error;
+ }
+
+@@ -91,7 +96,9 @@
+       return thrd_success;
+    if (rc == ETIMEDOUT)
+       return thrd_timedout;
++#ifndef PC5_NO_TELEMETRY
+    __atomic_fetch_add(&ps5_timeline_errors, 1, __ATOMIC_RELAXED);
++#endif
+    return thrd_error;
+ }
+ /* PC5 timeline end */
+@@ -158,7 +165,9 @@
+ #ifdef __PROSPERO__
+    assert(!state->sleepers);
+    simple_mtx_destroy(&state->mutex);
++#ifndef PC5_NO_TELEMETRY
+    __atomic_fetch_add(&ps5_timeline_freed, 1, __ATOMIC_RELAXED);
++#endif
+ #else
+    u_cnd_monotonic_destroy(&state->cond);
+    mtx_destroy(&state->mutex);
+@@ -188,7 +197,9 @@
+
+ #ifdef __PROSPERO__
+    simple_mtx_init(&state->mutex, mtx_plain);
++#ifndef PC5_NO_TELEMETRY
+    __atomic_fetch_add(&ps5_timeline_created, 1, __ATOMIC_RELAXED);
++#endif
+ #else
+    ret = mtx_init(&state->mutex, mtx_plain);
+    if (ret != thrd_success) {
+diff --git a/src/vulkan/runtime/vk_command_pool.c b/src/vulkan/runtime/vk_command_pool.c
+--- a/src/vulkan/runtime/vk_command_pool.c
++++ b/src/vulkan/runtime/vk_command_pool.c
+@@ -29,6 +29,7 @@
+ #include "vk_common_entrypoints.h"
+ #include "vk_device.h"
+ #include "vk_log.h"
++#include "util/pc5_telemetry.h"
+
+ static bool
+ should_recycle_command_buffers(struct vk_device *device)
+@@ -139,7 +140,9 @@
+
+ #if defined(RADV_PS5) && defined(__PROSPERO__)
+ extern unsigned radv_ps5_cs_pressure;
++#ifndef PC5_NO_TELEMETRY
+ uint64_t vk_ps5_cmd_drop, vk_ps5_cmd_trim;
++#endif
+
+ /* Command pool access is externally synchronized. Never walk live
+  * handles for reclamation. A bulk free can add hundreds of cold objects
+@@ -147,7 +150,9 @@
+ static __attribute__((noinline)) void
+ vk_ps5_pool_room(struct vk_command_pool *pool, unsigned room[2])
+ {
++#ifndef PC5_NO_TELEMETRY
+    unsigned trimmed = 0;
++#endif
+    for (unsigned level = 0; level < 2; ++level) {
+       struct list_head *head = &pool->free_command_buffers[level];
+       struct list_head *link = head->next;
+@@ -164,11 +169,15 @@
+          if (link == &old->pool_link)
+             link = head;
+          old->ops->destroy(old);
++#ifndef PC5_NO_TELEMETRY
+          ++trimmed;
+-      }
+-   }
++#endif
++      }
++   }
++#ifndef PC5_NO_TELEMETRY
+    if (trimmed)
+       __atomic_fetch_add(&vk_ps5_cmd_trim, trimmed, __ATOMIC_RELAXED);
++#endif
+ }
+ #endif
+
+@@ -292,7 +301,10 @@
+ #if defined(RADV_PS5) && defined(__PROSPERO__)
+    if (commandBufferCount && pool->recycle_command_buffers &&
+        __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED)) {
+-      unsigned room[2], dropped = 0;
++      unsigned room[2];
++#ifndef PC5_NO_TELEMETRY
++      unsigned dropped = 0;
++#endif
+       vk_ps5_pool_room(pool, room);
+       for (uint32_t i = 0; i < commandBufferCount; ++i) {
+          VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, pCommandBuffers[i]);
+@@ -306,11 +318,15 @@
+             /* The regular non-recycling path finishes the command
+              * buffer and releases its BOs through normal retirement. */
+             cmd_buffer->ops->destroy(cmd_buffer);
++#ifndef PC5_NO_TELEMETRY
+             ++dropped;
++#endif
+          }
+       }
++#ifndef PC5_NO_TELEMETRY
+       if (dropped)
+          __atomic_fetch_add(&vk_ps5_cmd_drop, dropped, __ATOMIC_RELAXED);
++#endif
+       return;
+    }
+ #endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_batch.h b/src/amd/vulkan/winsys/ps5/radv_ps5_batch.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_batch.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_batch.h
+@@ -140,8 +140,10 @@
+       if (!stage && !held)
+          __atomic_fetch_or(&radv_ps5_batch_units, units, __ATOMIC_RELEASE);
+ report:
++#ifndef PC5_NO_TELEMETRY
+       fprintf(stderr, "radv/ps5: batch_probe unit=%zu count=%u processed=%d rc=%d stage=%u held=%u enabled=%u\n",
+               bytes, RADV_PS5_GROUP, processed, rc, stage, held, !stage && !held);
++#endif
+       if (held || changed) break;
+    }
+ }
+@@ -167,19 +169,27 @@
+    if (n > 1) {
+       uint8_t *target = base + done;
+       void *at = target;
++#ifndef PC5_NO_TELEMETRY
+       uint64_t begin = radv_ps5_now_ns();
++#endif
+       *rc = sceKernelReserveVirtualRange(&at, span, 0, RADV_PS5_PAGE_BYTES);
+       if (!*rc && at == target) {
+          bool changed = false;
+          int answer, processed;
++#ifndef PC5_NO_TELEMETRY
+          ++stats->calls;
++#endif
+          bool mapped = radv_ps5_map_items(target, owners, n, size, &answer, &processed, &changed);
++#ifndef PC5_NO_TELEMETRY
+          uint64_t end = radv_ps5_now_ns();
+          if (begin && end >= begin) stats->ns += end - begin;
++#endif
+          if (mapped) {
+             for (unsigned i = 0; i < n; ++i)
+                dest[i] = (struct radv_ps5_block){.physical = owners[i], .end = done + (i + 1) * size};
++#ifndef PC5_NO_TELEMETRY
+             stats->mapped += n;
++#endif
+             return n;
+          }
+          /* processed does not identify a prefix. The whole span was
+@@ -191,14 +201,18 @@
+             return 0;
+          }
+       } else {
++#ifndef PC5_NO_TELEMETRY
+          ++stats->misplaced;
++#endif
+          if (!*rc && at && sceKernelMunmap(at, span)) {
+             ++stats->held;
+             *rc = -1;
+             goto discard;
+          }
+       }
++#ifndef PC5_NO_TELEMETRY
+       ++stats->fallback;
++#endif
+    }
+
+    /* Only flags=0 here. Even a competing allocation of this address
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -20,6 +20,7 @@
+ #include "util/macros.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_math.h"
++#include "util/pc5_telemetry.h"
+
+ #if defined(__PROSPERO__)
+ #include "radv_ps5_agc.h"
+@@ -257,9 +258,11 @@
+    setenv("MESA_DISK_CACHE_DATABASE", "1", 0);
+
+    radv_ps5_agc_result = sceAgcInit(PS5_AGC_INIT_VERSION);
++#ifndef PC5_NO_TELEMETRY
+    if (radv_ps5_agc_result != 0)
+       fprintf(stderr, "radv/ps5: sceAgcInit(%u) failed: 0x%08x\n", PS5_AGC_INIT_VERSION,
+               (unsigned)radv_ps5_agc_result);
++#endif
+    radv_ps5_ready = radv_ps5_agc_result == 0 &&
+                     radv_ps5_granules_init(&radv_ps5_region, RADV_PS5_REGION_BASE, RADV_PS5_REGION_BYTES,
+                                            RADV_PS5_LARGE_BYTES);
+@@ -389,7 +392,9 @@
+          if (*uncertain) {
+             radv_ps5_flex_bytes += bytes;
+             *fit = 0;
++#ifndef PC5_NO_TELEMETRY
+             fprintf(stderr, "radv/ps5: flexible mapping uncertain bytes=%" PRIu64 "\n", bytes);
++#endif
+          }
+       }
+    }
+@@ -408,8 +413,10 @@
+    bool clean = true;
+ #if defined(__PROSPERO__) || defined(PC5_TEST_VA_DROP)
+    unsigned units = count >= RADV_PS5_GROUP ? __atomic_load_n(&radv_ps5_batch_units, __ATOMIC_RELAXED) : 0;
++#ifndef PC5_NO_TELEMETRY
+    unsigned runs = 0, calls = 0;
+    const uint64_t begin = units && count >= 512 ? radv_ps5_now_ns() : 0;
++#endif
+ #endif
+    for (uint32_t i = 0; i < count;) {
+       uint32_t end = i + 1;
+@@ -434,10 +441,14 @@
+             scatter = true;
+             end = j;
+             bytes = blocks[end - 1].end - at;
++#ifndef PC5_NO_TELEMETRY
+             ++runs;
+-         }
+-      }
++#endif
++         }
++      }
++#ifndef PC5_NO_TELEMETRY
+       ++calls;
++#endif
+ #endif
+       const bool mapped = sceKernelMunmap(base + at, bytes) != 0;
+       if (mapped && blocks[i].physical < 0) {
+@@ -454,11 +465,15 @@
+          clean = false;
+          at = blocks[end - 1].end;
+          i = end;
++#ifndef PC5_NO_TELEMETRY
+          fprintf(stderr, "radv/ps5: direct unmap uncertain bytes=%" PRIu64 " retained=%u\n",
+                  bytes, RADV_PS5_GROUP);
++#endif
+          continue;
+       }
++#ifndef PC5_NO_TELEMETRY
+       if (mapped) calls += end - i;
++#endif
+ #endif
+       for (; i < end; ++i) {
+          const struct radv_ps5_block *block = &blocks[i];
+@@ -466,8 +481,13 @@
+          if (mapped && sceKernelMunmap(base + at, length)) {
+             clean = false;
+          } else if (block->physical >= 0) {
+-            if (sceKernelReleaseDirectMemory(block->physical, length))
++            const int released = sceKernelReleaseDirectMemory(block->physical, length);
++#ifndef PC5_NO_TELEMETRY
++            if (released)
+                fprintf(stderr, "radv/ps5: direct release failed bytes=%" PRIu64 "\n", length);
++#else
++            (void)released;
++#endif
+          } else {
+             simple_mtx_lock(&radv_ps5_flex_lock);
+             radv_ps5_flex_bytes -= length;
+@@ -477,6 +497,7 @@
+       }
+    }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_VA_DROP)
++#ifndef PC5_NO_TELEMETRY
+    if (begin && runs) {
+       static unsigned reports;
+       const uint64_t finish = radv_ps5_now_ns();
+@@ -485,8 +506,11 @@
+                  count, runs, calls, (finish - begin) / 1000, (unsigned)clean);
+    }
+ #endif
++#endif
++#ifndef PC5_NO_TELEMETRY
+    if (!clean)
+       fprintf(stderr, "radv/ps5: split unmap failed, retaining affected backing and VA reservation\n");
++#endif
+    return clean;
+ }
+
+@@ -687,7 +711,9 @@
+ #if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
+    struct radv_ps5_batch_stats group = {0};
+ #endif
++#ifndef PC5_NO_TELEMETRY
+    uint64_t elapsed_us = 0;
++#endif
+    enum {
+       SPLIT_QUERY = 1, SPLIT_ALLOC, SPLIT_MAP, SPLIT_METADATA, SPLIT_TIMEOUT, SPLIT_RESERVE, SPLIT_LIMIT
+    };
+@@ -765,8 +791,10 @@
+          map_failed = true;
+          if (rc || (address && !sceKernelMunmap(address, size)))
+             sceKernelReleaseDirectMemory(physical, size);
++#ifndef PC5_NO_TELEMETRY
+          else
+             fprintf(stderr, "radv/ps5: failed to unmap misplaced prefix, retaining backing\n");
++#endif
+          break;
+       }
+       blocks[count++] = (struct radv_ps5_block){.physical = physical, .end = done + size};
+@@ -1076,8 +1104,10 @@
+             last_request = size;
+             if (last_rc || (address && !sceKernelMunmap(address, size)))
+                sceKernelReleaseDirectMemory(physical, size);
++#ifndef PC5_NO_TELEMETRY
+             else
+                fprintf(stderr, "radv/ps5: failed to unmap misplaced tail, retaining backing\n");
++#endif
+             map_failed = true;
+             break;
+          }
+@@ -1131,6 +1161,7 @@
+       stage = SPLIT_RESERVE;
+ #endif
+ #if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
++#ifndef PC5_NO_TELEMETRY
+    if (group.calls || group.misplaced || group.held) {
+       static unsigned map_reports;
+       if (group.held || group.fallback || bytes >= (UINT64_C(128) << 20) ||
+@@ -1140,7 +1171,10 @@
+                  bytes, group.calls, group.mapped, group.fallback, group.misplaced, group.held, group.ns, count);
+    }
+ #endif
++#endif
++#ifndef PC5_NO_TELEMETRY
+    const uint64_t small = done - prefix;
++#endif
+    if (flexible) {
+       blocks[count++] = (struct radv_ps5_block){.physical = -1, .end = done + tail};
+       done += tail;
+@@ -1157,6 +1191,7 @@
+    }
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PAGE_EXTENTS)
+    const unsigned failed = done != bytes || blocks == prefix_blocks || headroom_failed || (large && timed_out);
++#ifndef PC5_NO_TELEMETRY
+    elapsed_us = radv_ps5_sample_us(recovery_ns);
+    if (large || plan || split_start || cursor.native || cursor.skipped) {
+       static unsigned reports[2];
+@@ -1170,10 +1205,25 @@
+                  elapsed_us, prefix ? alignment : first_align, plan, planned_fit, bytes - tail, flexible ? tail : 0,
+                  (uint64_t)RADV_PS5_PAGE_RESERVE, races, reprobes, shrinks, stale, progress.limit_ns / 1000, batched, misses);
+    }
++#endif
+    if (failed) {
+ #else
+    if (done != bytes || blocks == prefix_blocks) {
+ #endif
++#ifdef PC5_NO_TELEMETRY
++      /* Allocation decisions still use the real return codes, budgets,
++       * ownership flags and retry caps. Discard diagnostic context. */
++      (void)metadata_failed;
++      (void)stage;
++      (void)last_align;
++      (void)last_extent;
++      (void)last_request;
++      (void)first_extent;
++      (void)stale;
++      (void)races;
++      (void)shrinks;
++      (void)batched;
++#else
+       if (bytes >= (UINT64_C(1) << 20))
+          fprintf(stderr, "radv/ps5: split refused bytes=%" PRIu64 " direct=%" PRIu64
+                          " blocks=%u map_failed=%d align=%" PRIu64 " first=%zu rc=%#x metadata=%d small=%" PRIu64
+@@ -1185,6 +1235,7 @@
+                  small, timed_out, capacity, (unsigned)require_direct, flexible ? tail : 0,
+                  stage, last_align, last_extent, last_request, last_skip, races, reprobes, shrinks, stale,
+                  progress.limit_ns / 1000, elapsed_us, batched, misses);
++#endif
+       bool clean = radv_ps5_blocks_give(base, blocks, count) && !flex_uncertain;
+ #if defined(__PROSPERO__) || defined(PC5_TEST_BATCH_MAP)
+       if (group.held) clean = false;
+@@ -1204,9 +1255,11 @@
+       .blocks = blocks,
+       .block_count = count,
+    };
++#ifndef PC5_NO_TELEMETRY
+    fprintf(stderr, "radv/ps5: %" PRIu64 " bytes of device memory taken in %u blocks flex_bytes=%" PRIu64
+                    " small=%" PRIu64 " require_direct=%u budget_us=%" PRIu64 " elapsed_us=%" PRIu64 " batched=%u misses=%u\n",
+            bytes, (unsigned)count, tail, small, (unsigned)require_direct, progress.limit_ns / 1000, elapsed_us, batched, misses);
++#endif
+    return true;
+ }
+
+@@ -1314,7 +1367,9 @@
+    uint64_t align_phys = 0;
+    struct radv_ps5_extent_cursor cursor = {0};
+    bool reserve_failed = false;
++#ifndef PC5_NO_TELEMETRY
+    static unsigned reports[4];
++#endif
+    void *reserved = NULL;
+    const uint64_t cap_ns = UINT64_C(500000000), slice_ns = UINT64_C(50000000);
+    uint64_t budget_ns = UINT64_C(125000000), sample_ns = 0, sample_bytes = 0;
+@@ -1513,6 +1568,13 @@
+ report:
+    {
+       const unsigned failed = done != bytes || reserve_failed;
++#ifdef PC5_NO_TELEMETRY
++      (void)last;
++      (void)stage;
++      (void)groups;
++      (void)mapped;
++      (void)held;
++#else
+       const unsigned bucket = failed + 2 * (bytes >= RADV_PS5_LARGE_BYTES);
+       if (__atomic_load_n(&reports[bucket], __ATOMIC_RELAXED) < 32 &&
+           __atomic_fetch_add(&reports[bucket], 1, __ATOMIC_RELAXED) < 32)
+@@ -1523,6 +1585,7 @@
+                  stage, bytes, done, count, alignment, align_phys, pool, extent, last,
+                  (unsigned)rc, (unsigned)unmap, radv_ps5_sample_us(start_ns),
+                  (unsigned)cursor.native, cursor.skipped, groups, mapped, held, reprobes, budget_ns / 1000);
++#endif
+       return !failed;
+    }
+ }
+@@ -1700,8 +1763,12 @@
+    if (!rc && address == at)
+       return true;
+    const int32_t cleanup = !rc && address ? sceKernelMunmap(address, bytes) : 0;
++#ifdef PC5_NO_TELEMETRY
++   (void)cleanup;
++#else
+    fprintf(stderr, "radv/ps5: map fixed at=%p bytes=%" PRIu64 " rc=%#x misplaced=%u cleanup=%#x\n",
+            (void *)at, bytes, (unsigned)rc, (unsigned)!rc, (unsigned)cleanup);
++#endif
+    return false;
+ }
+
+@@ -1754,8 +1821,10 @@
+       if (b->physical < 0 || b->end <= end || b->end > memory->bytes ||
+           ((b->end | (uint64_t)b->physical) % RADV_PS5_PAGE_BYTES) ||
+           b->end - end > (uint64_t)(INT64_MAX - b->physical)) {
++#ifndef PC5_NO_TELEMETRY
+          fprintf(stderr, "radv/ps5: sparse source block=%u flexible=%u offset=%" PRIu64 " bytes=%" PRIu64 "\n",
+                  i, (unsigned)(b->physical < 0), offset, bytes);
++#endif
+          return false;
+       }
+       end = b->end;
+@@ -1770,19 +1839,25 @@
+          /* The submission must still fail. Drop only aliases installed by
+           * this bind. Ownership of every source allocation stays with its BO. */
+          const int32_t cleanup = done ? sceKernelMunmap(at, done) : 0;
++#ifdef PC5_NO_TELEMETRY
++         (void)cleanup;
++#else
+          fprintf(stderr, "radv/ps5: sparse partial mapped=%" PRIu64 " block=%u cleanup=%#x\n",
+                  done, i - 1, (unsigned)cleanup);
++#endif
+          return false;
+       }
+       done += piece;
+       in_block = 0;
+    } while (done < bytes);
+
++#ifndef PC5_NO_TELEMETRY
+    static unsigned reports;
+    if (__atomic_load_n(&reports, __ATOMIC_RELAXED) < 4 &&
+        __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 4)
+       fprintf(stderr, "radv/ps5: sparse split mapped bytes=%" PRIu64 " offset=%" PRIu64 " blocks=%u pieces=%u\n",
+               bytes, offset, count, i - first);
++#endif
+    return true;
+ }
+
+@@ -1884,10 +1959,14 @@
+    if (memory->window_replay) {
+       /* Back to a reservation, for the next capture or replay. */
+       void *at = memory->cpu;
+-      if (sceKernelReserveVirtualRange(&at, memory->bytes, PS5_KERNEL_MAP_FIXED, RADV_PS5_PAGE_BYTES) != 0 ||
+-          at != memory->cpu)
++      const int reserved = sceKernelReserveVirtualRange(&at, memory->bytes, PS5_KERNEL_MAP_FIXED, RADV_PS5_PAGE_BYTES);
++#ifndef PC5_NO_TELEMETRY
++      if (reserved != 0 || at != memory->cpu)
+          fprintf(stderr, "radv/ps5: the window's replay range at %p could not be reserved again\n",
+                  (void *)memory->cpu);
++#else
++      (void)reserved;
++#endif
+       radv_ps5_granules_give(&radv_ps5_window_replay, memory->granule, memory->granules);
+       sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
+       *memory = (struct radv_ps5_memory){.physical = -1};
+@@ -1901,9 +1980,13 @@
+       return;
+    }
+    const int32_t unmapped = sceKernelMunmap(memory->cpu, memory->bytes);
++#ifdef PC5_NO_TELEMETRY
++   (void)unmapped;
++#else
+    if (unmapped != 0)
+       fprintf(stderr, "radv/ps5: sceKernelMunmap(%p, %" PRIu64 ") failed: 0x%08x\n", (void *)memory->cpu,
+               memory->bytes, (unsigned)unmapped);
++#endif
+    radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
+    if (memory->physical >= 0)
+       sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
+@@ -1963,7 +2046,9 @@
+       void *at = address;
+       if (sceKernelReserveVirtualRange(&at, bytes, PS5_KERNEL_MAP_FIXED, PS5_KERNEL_PAGE_SIZE) == 0 && at == address)
+          return;
++#ifndef PC5_NO_TELEMETRY
+       fprintf(stderr, "radv/ps5: a placed mapping at %p could not be left reserved\n", address);
++#endif
+    }
+    sceKernelMunmap(address, bytes);
+ }
+@@ -1983,7 +2068,9 @@
+    void *const window = mmap((void *)(uintptr_t)RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES, PROT_NONE,
+                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (window != (void *)(uintptr_t)RADV_PS5_WINDOW_BASE) {
++#ifndef PC5_NO_TELEMETRY
+       fprintf(stderr, "radv/ps5: the host model could not reserve the address window: %s\n", strerror(errno));
++#endif
+       if (window != MAP_FAILED)
+          munmap(window, RADV_PS5_WINDOW_BYTES);
+       return;
+@@ -2293,12 +2380,14 @@
+       extent = bytes;
+       backing = driver;
+       measured = total;
++#ifndef PC5_NO_TELEMETRY
+       static unsigned reports;
+       if (bytes < (UINT64_C(64) << 20) && reports < 12) {
+          ++reports;
+          fprintf(stderr, "radv/ps5: budget extent=%zu measured=%" PRIu64 " calls=%u us=%" PRIu64 "\n",
+                  bytes, total, calls, radv_ps5_sample_us(now));
+       }
++#endif
+    }
+    __atomic_clear(&busy, __ATOMIC_RELEASE);
+    return total;
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -67,6 +67,7 @@
+ #include "util/macros.h"
+ #include "util/os_time.h"
+ #include "util/u_math.h"
++#include "util/pc5_telemetry.h"
+ #include "vk_device.h"
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
+@@ -74,7 +75,7 @@
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
+
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+ #include "amd/vulkan/winsys/ps5/radv_ps5_latency.h"
+ #include "util/u_atomic.h"
+ #endif
+@@ -254,7 +255,9 @@
+    struct wsi_videoout_swapchain *chain;
+    uint32_t buffer;
+    VkFence fence;
++#ifndef PC5_NO_TELEMETRY
+    uint64_t enqueued;
++#endif
+ };
+
+ /* VideoOut, its framebuffers and what each holds, under lock. */
+@@ -346,7 +349,7 @@
+     * image and blit arrays. Public enumeration and acquire agree. */
+    uint32_t public_count;
+    VkSemaphore generation[2][2];
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+    struct pc5_acquire_window {
+       uint64_t wait_ns, peak_ns;
+       uint32_t calls, waits, retraces, sleeps, private_hits, borrowed;
+@@ -485,7 +488,9 @@
+    out->opened = true;
+    out->handle = sceVideoOutOpen(PS5_VIDEO_OUT_USER_SYSTEM, 0, 0, NULL);
+    if (out->handle < 0) {
++#ifndef PC5_NO_TELEMETRY
+       fprintf(stderr, "wsi/videoout: sceVideoOutOpen failed: 0x%08x\n", (unsigned)out->handle);
++#endif
+       return false;
+    }
+    if (videoout_title_declares_high_frame_rate()) {
+@@ -501,18 +506,24 @@
+          if (period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS) {
+             sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_RESTORE, NULL, NULL, NULL);
+             out->high_frame_rate = false;
++#ifndef PC5_NO_TELEMETRY
+             fprintf(stderr,
+                     "wsi/videoout: 119.88 Hz accepted, but a vblank comes every %.3f ms; 59.94 Hz restored\n",
+                     (double)period / 1e6);
+          } else {
+             fprintf(stderr, "wsi/videoout: presenting at 119.88 Hz (a vblank every %.3f ms)\n", (double)period / 1e6);
++#endif
+          }
++#ifndef PC5_NO_TELEMETRY
+       } else {
+          fprintf(stderr, "wsi/videoout: 119.88 Hz %s (%d); presenting at 59.94 Hz\n",
+                  supported > 0 ? "refused" : "not supported", configured);
+-      }
++#endif
++      }
++#ifndef PC5_NO_TELEMETRY
+    } else {
+       fprintf(stderr, "wsi/videoout: 120 Hz output not asked for; presenting at 59.94 Hz\n");
++#endif
+    }
+    return true;
+ }
+@@ -560,11 +571,15 @@
+    if (out->set_count == VIDEOOUT_SETS) {
+       if (cpu) {
+          out->cpu_refused = true;
++#ifndef PC5_NO_TELEMETRY
+          fprintf(stderr, "wsi/videoout: desktop stage=sets count=%u\n", out->set_count);
++#endif
+          return VK_ERROR_INITIALIZATION_FAILED;
+       }
++#ifndef PC5_NO_TELEMETRY
+       fprintf(stderr, "wsi/videoout: no set left for a %ux%u swapchain (%u sizes registered)\n", extent.width,
+               extent.height, out->set_count);
++#endif
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!videoout_open_locked())
+@@ -580,11 +595,13 @@
+    const int alloc_rc = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes,
+                                                       VIDEOOUT_BUFFER_ALIGNMENT, PS5_KERNEL_DIRECT_TYPE_CPU, &physical);
+    if (alloc_rc) {
++#ifndef PC5_NO_TELEMETRY
+       static unsigned reports;
+       if (cpu && reports < 4) {
+          ++reports;
+          fprintf(stderr, "wsi/videoout: desktop stage=allocate bytes=%zu rc=%#x\n", bytes, (unsigned)alloc_rc);
+       }
++#endif
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    void *address = NULL;
+@@ -598,11 +615,13 @@
+       const bool detached = map_rc || !sceKernelMunmap(address, bytes);
+       if ((!detached || sceKernelReleaseDirectMemory(physical, bytes)) && cpu)
+          out->cpu_refused = true;
++#ifndef PC5_NO_TELEMETRY
+       static unsigned reports;
+       if (cpu && reports < 4) {
+          ++reports;
+          fprintf(stderr, "wsi/videoout: desktop stage=map bytes=%zu rc=%#x\n", bytes, (unsigned)map_rc);
+       }
++#endif
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    buffers = address;
+@@ -630,11 +649,13 @@
+    if (result != 0) {
+       if (cpu) {
+          out->cpu_refused = true;
++#ifndef PC5_NO_TELEMETRY
+          fprintf(stderr, "wsi/videoout: desktop stage=register set=%u buffers=%u rc=%#x\n",
+                  set, count, (unsigned)result);
+       } else {
+          fprintf(stderr, "wsi/videoout: the %ux%u framebuffers (set %u) were not registered: 0x%08x\n", extent.width,
+                  extent.height, set, (unsigned)result);
++#endif
+       }
+       /* Nothing was registered, so nothing can flip these buffers: their
+        * memory goes back. Kept, each refusal leaked a set's worth, and a
+@@ -656,8 +677,10 @@
+    out->set[set].buffer_bytes = buffer_bytes;
+    out->set[set].memory = buffers;
+    out->set_count++;
++#ifndef PC5_NO_TELEMETRY
+    if (cpu)
+       fprintf(stderr, "wsi/videoout: desktop stage=registered set=%u buffers=%u bytes=%zu\n", set, count, bytes);
++#endif
+    *set_out = set;
+    return VK_SUCCESS;
+ }
+@@ -703,10 +726,13 @@
+
+       struct wsi_videoout_swapchain *chain = present.chain;
+       const struct wsi_device *wsi = chain->base.wsi;
++#ifndef PC5_NO_TELEMETRY
+       const uint64_t begin = os_time_get_nano();
++#endif
+       const VkResult ready = wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
++#ifndef PC5_NO_TELEMETRY
+       const uint64_t finished = os_time_get_nano();
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+       if (radv_ps5_latency_enabled)
+          p_atomic_add(&radv_ps5_latency.flip_ns, finished - begin);
+ #endif
+@@ -718,6 +744,7 @@
+             last_report = finished;
+          }
+       }
++#endif
+       mtx_lock(&out->lock);
+       if (ready != VK_SUCCESS) {
+          /* No flip without a completed fence. Stop all further acquires
+@@ -739,9 +766,11 @@
+          out->flip_argument = argument;
+          out->buffer[present.buffer].argument = argument;
+          out->swapchain_flip_ns = os_time_get_nano();
++#ifndef PC5_NO_TELEMETRY
+       } else {
+          fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
+                  (unsigned)result);
++#endif
+       }
+       out->buffer[present.buffer].pending = false;
+       out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
+@@ -1238,8 +1267,10 @@
+    VkMemoryRequirements reqs;
+    wsi->GetImageMemoryRequirements(wsi_chain->device, vk_image, &reqs);
+    if (reqs.size > buffer_bytes || reqs.alignment > VIDEOOUT_BUFFER_ALIGNMENT) {
++#ifndef PC5_NO_TELEMETRY
+       fprintf(stderr, "wsi/videoout: a %" PRIu64 "-byte image does not fit a %" PRIu64 "-byte framebuffer\n",
+               (uint64_t)reqs.size, buffer_bytes);
++#endif
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+@@ -1650,7 +1681,7 @@
+       return info->timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
+    }
+
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+    /* Per-swapchain totals use the existing VideoOut mutex. Clock reads
+     * are restricted to blocking waits, never a successful first probe. */
+    uint64_t waiting = 0;
+@@ -1672,7 +1703,7 @@
+          : videoout_free_buffer_locked(chain->first, count, &vblank);
+       if (index != UINT32_MAX) {
+          out->buffer[index].held = true;
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+          struct pc5_acquire_window sample;
+          bool report = false;
+          if (chain->public_count && count > chain->public_count) {
+@@ -1699,7 +1730,7 @@
+          }
+ #endif
+          mtx_unlock(&out->lock);
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+          if (report)
+             fprintf(stderr, "PC5 acquire extent=%ux%u calls=%u waits=%u wait_us=%" PRIu64
+                     " max_us=%" PRIu64 " vblanks=%u sleeps=%u private=%u borrowed=%u\n",
+@@ -1719,7 +1750,7 @@
+          mtx_unlock(&out->lock);
+          return VK_TIMEOUT;
+       }
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+       if (!waiting)
+          waiting = check_time;
+       if (vblank)
+@@ -1751,11 +1782,11 @@
+ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkAcquireNextImageInfoKHR *info,
+                                       uint32_t *image_index)
+ {
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+    const uint64_t start = radv_ps5_latency_enabled ? os_time_get_nano() : 0;
+ #endif
+    const VkResult result = videoout_swapchain_acquire_next_image_impl(wsi_chain, info, image_index);
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+    if (radv_ps5_latency_enabled) {
+       p_atomic_add(&radv_ps5_latency.acquire_ns, os_time_get_nano() - start);
+       p_atomic_inc(&radv_ps5_latency.acquire_calls);
+@@ -1858,7 +1889,9 @@
+       .chain = chain,
+       .buffer = buffer,
+       .fence = chain->base.fences[image_index],
++#ifndef PC5_NO_TELEMETRY
+       .enqueued = os_time_get_nano(),
++#endif
+    };
+    out->queue_count++;
+    out->buffer[buffer].pending = true;
+@@ -1874,11 +1907,11 @@
+ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image_index, uint64_t present_id,
+                                  const VkPresentRegionKHR *damage)
+ {
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+    const uint64_t start = radv_ps5_latency_enabled ? os_time_get_nano() : 0;
+ #endif
+    const VkResult result = videoout_swapchain_queue_present_impl(wsi_chain, image_index, present_id, damage);
+-#ifdef RADV_PS5
++#if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+    if (radv_ps5_latency_enabled) {
+       p_atomic_add(&radv_ps5_latency.present_ns, os_time_get_nano() - start);
+       p_atomic_inc(&radv_ps5_latency.present_calls);
+@@ -1928,7 +1961,9 @@
+
+ /* The window of age whose picture was last refused for being smaller than the
+  * owner's: the log says it once, not at each try. */
++#ifndef PC5_NO_TELEMETRY
+ static uint64_t videoout_refused_age;
++#endif
+
+ /* Whether a new swapchain replacing old, on a window of age, extent in size,
+  * may take the display (wsi_common_videoout_takeover.h); *why names a window
+@@ -1958,21 +1993,25 @@
+       return true;
+    case WSI_VIDEOOUT_HIDDEN:
+       *hidden = true;
++#ifndef PC5_NO_TELEMETRY
+       if (age != videoout_refused_age) {
+          videoout_refused_age = age;
+          fprintf(stderr, "wsi/videoout: a newer, smaller window's %ux%u swapchain is never shown; a %ux%u one keeps the display\n",
+                  extent.width, extent.height, current->extent.width, current->extent.height);
+       }
++#endif
+       return false;
+    case WSI_VIDEOOUT_REFUSED:
+       break;
+    }
++#ifndef PC5_NO_TELEMETRY
+    if (wsi_videoout_window_sized(extent.width, extent.height) && age != videoout_refused_age &&
+        (extent.width < current->extent.width || extent.height < current->extent.height)) {
+       videoout_refused_age = age;
+       fprintf(stderr, "wsi/videoout: a smaller window's %ux%u swapchain leaves the display with a %ux%u one\n",
+               extent.width, extent.height, current->extent.width, current->extent.height);
+    }
++#endif
+    return false;
+ }
+
+@@ -2064,12 +2103,14 @@
+    chain->rect = !scaled ? (VkRect2D){.extent = extent}
+                  : fill  ? (VkRect2D){.extent = target}
+                          : wsi_videoout_fit_rect(extent, target);
++#ifndef PC5_NO_TELEMETRY
+    if (scaled && !hidden)
+       fprintf(stderr,
+               "wsi/videoout: a %ux%u swapchain presents %s to %ux%u at (%d, %d) of %ux%u framebuffers (set %u)\n",
+               extent.width, extent.height, fill ? "stretched" : "scaled", chain->rect.extent.width,
+               chain->rect.extent.height, chain->rect.offset.x,
+               chain->rect.offset.y, target.width, target.height, set);
++#endif
+
+    for (uint32_t i = 0; i < num_images; i++) {
+       result = wsi_create_image(&chain->base, &chain->base.image_info, &chain->images[i]);
+@@ -2106,6 +2147,7 @@
+       return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+    }
+    if (out->current) {
++#ifndef PC5_NO_TELEMETRY
+       if (why)
+          fprintf(stderr, "wsi/videoout: %s %ux%u swapchain takes the display from a %ux%u one%s\n", why, extent.width,
+                  extent.height, out->current->extent.width, out->current->extent.height,
+@@ -2114,6 +2156,7 @@
+                                                                                             : "");
+       else if (out->current != old)
+          fprintf(stderr, "wsi/videoout: a swapchain that never presented gives the display to a new one\n");
++#endif
+       out->current->retired = true;
+    }
+    chain->inside = why && !strcmp(why, "a newer, smaller window's");

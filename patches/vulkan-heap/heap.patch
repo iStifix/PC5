@@ -4,7 +4,7 @@
     int64_t direct_start;
 +   bool quarantined;
  };
-@@ -59,6 +60,38 @@
+@@ -59,6 +60,45 @@
  static size_t mapped_bytes, peak_bytes;
  static unsigned long long libc_fallbacks;
  
@@ -16,13 +16,20 @@
 +static unsigned long long pc5_batch_refused, pc5_batch_quarantine;
 +static unsigned long long pc5_early, pc5_peer, pc5_exact, pc5_split, pc5_parts, pc5_aborted, pc5_lost;
 +#define PC5_READ(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
++#if defined(PC5_TELEMETRY) && !PC5_TELEMETRY
++#define PC5_ADD(v, n) ((void)sizeof(v), (void)sizeof(n))
++#else
 +#define PC5_ADD(v, n) __atomic_fetch_add(&(v), (n), __ATOMIC_RELAXED)
++#endif
 +
 +/* Sample outside the allocator and GPU locks, never from a failed malloc. */
 +void pc5_heap_report(void);
 +void
 +pc5_heap_report(void)
 +{
++#if defined(PC5_TELEMETRY) && !PC5_TELEMETRY
++   return;
++#endif
 +   static unsigned long long last;
 +   const unsigned long long peer = PC5_READ(pc5_peer), exact = PC5_READ(pc5_exact);
 +   const unsigned long long aborted = PC5_READ(pc5_aborted), lost = PC5_READ(pc5_lost);

@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 01:19:00 +0700
+Subject: [PATCH] vkd3d: compile out timeline callbacks in Release
+
+Give all timeline hooks typed inline no-ops when recording is disabled.
+Keep the existing inactive cookie ABI and preserve argument evaluation.
+---
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -5349,6 +5349,7 @@
+     return cookie.index != 0;
+ }
+
++#if PC5_TELEMETRY
+ HRESULT vkd3d_queue_timeline_trace_init(struct vkd3d_queue_timeline_trace *trace,
+         struct d3d12_device *device);
+ void vkd3d_queue_timeline_trace_cleanup(struct vkd3d_queue_timeline_trace *trace);
+@@ -5413,6 +5414,71 @@
+         struct vkd3d_queue_timeline_trace_cookie cookie);
+ void vkd3d_queue_timeline_trace_complete_pso_compile(struct vkd3d_queue_timeline_trace *trace,
+         struct vkd3d_queue_timeline_trace_cookie cookie, uint64_t pso_hash, const char *completion_kind);
++#else
++/* Match the inactive timeline contract without calls or trace state
++ * checks on command recording, submission, allocation and waits. */
++static inline HRESULT vkd3d_queue_timeline_trace_init(struct vkd3d_queue_timeline_trace *trace,
++        struct d3d12_device *device) { return S_OK; }
++static inline void vkd3d_queue_timeline_trace_cleanup(struct vkd3d_queue_timeline_trace *trace) {}
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_event_signal(struct vkd3d_queue_timeline_trace *trace,
++        vkd3d_native_sync_handle handle, d3d12_fence_iface *fence, uint64_t value) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_signal(struct vkd3d_queue_timeline_trace *trace,
++        d3d12_fence_iface *fence, uint64_t value) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline void vkd3d_queue_timeline_trace_cpu_signal(struct vkd3d_queue_timeline_trace *trace,
++        d3d12_fence_iface *fence, uint64_t value) {}
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_wait(struct vkd3d_queue_timeline_trace *trace,
++        d3d12_fence_iface *fence, uint64_t value) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_swapchain_blit(struct vkd3d_queue_timeline_trace *trace,
++        uint64_t present_id) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_present_wait(struct vkd3d_queue_timeline_trace *trace,
++        uint64_t present_id) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_present_block(struct vkd3d_queue_timeline_trace *trace,
++        uint64_t present_id) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_low_latency_sleep(struct vkd3d_queue_timeline_trace *trace,
++        uint64_t present_id) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_pso_compile(struct vkd3d_queue_timeline_trace *trace) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_sparse(struct vkd3d_queue_timeline_trace *trace, uint32_t num_tiles) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_execute(struct vkd3d_queue_timeline_trace *trace,
++        ID3D12CommandList * const *command_lists, unsigned int count) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_command_list(struct vkd3d_queue_timeline_trace *trace) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline void vkd3d_queue_timeline_trace_register_instantaneous(struct vkd3d_queue_timeline_trace *trace,
++        enum vkd3d_queue_timeline_trace_state_type type, uint64_t value) {}
++static inline struct vkd3d_queue_timeline_trace_cookie
++vkd3d_queue_timeline_trace_register_generic_region(struct vkd3d_queue_timeline_trace *trace, const char *tag) { return (struct vkd3d_queue_timeline_trace_cookie){0}; }
++static inline void vkd3d_queue_timeline_trace_complete_event_signal(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_fence_worker *worker,
++        struct vkd3d_queue_timeline_trace_cookie cookie) {}
++static inline void vkd3d_queue_timeline_trace_complete_execute(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_fence_worker *worker,
++        struct vkd3d_queue_timeline_trace_cookie cookie) {}
++static inline void vkd3d_queue_timeline_trace_complete_present_wait(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie) {}
++static inline void vkd3d_queue_timeline_trace_complete_present_block(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie) {}
++static inline void vkd3d_queue_timeline_trace_complete_low_latency_sleep(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie) {}
++static inline void vkd3d_queue_timeline_trace_close_command_list(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie) {}
++static inline void vkd3d_queue_timeline_trace_begin_execute(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie) {}
++static inline void vkd3d_queue_timeline_trace_begin_execute_overhead(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie) {}
++static inline void vkd3d_queue_timeline_trace_end_execute_overhead(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie) {}
++static inline void vkd3d_queue_timeline_trace_complete_pso_compile(struct vkd3d_queue_timeline_trace *trace,
++        struct vkd3d_queue_timeline_trace_cookie cookie, uint64_t pso_hash, const char *completion_kind) {}
++#endif
+
+ struct vkd3d_address_binding_report_buffer_info
+ {
+diff --git a/libs/vkd3d/queue_timeline.c b/libs/vkd3d/queue_timeline.c
+--- a/libs/vkd3d/queue_timeline.c
++++ b/libs/vkd3d/queue_timeline.c
+@@ -23,6 +23,7 @@
+ #include <assert.h>
+ #include <stdio.h>
+
++#if PC5_TELEMETRY
+ #define NUM_ENTRIES (256 * 1024)
+
+ HRESULT vkd3d_queue_timeline_trace_init(struct vkd3d_queue_timeline_trace *trace, struct d3d12_device *device)
+@@ -716,3 +717,4 @@
+     state = &trace->state[cookie.index];
+     state->overhead_end_offset = vkd3d_get_current_time_ns() - state->start_ts;
+ }
++#endif

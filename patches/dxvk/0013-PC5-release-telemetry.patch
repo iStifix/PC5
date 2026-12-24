@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 01:19:00 +0700
+Subject: [PATCH] dxvk: remove Release texture telemetry and Wine/file logging
+
+Retain allocation, sharing and budget logic in both configurations.
+Avoid per-texture statistics, statistics locks and error-path memory
+reports in Release. No device or logging environment changes.
+---
+diff --git a/src/util/log/log.h b/src/util/log/log.h
+--- a/src/util/log/log.h
++++ b/src/util/log/log.h
+@@ -1,2 +1,6 @@
+ #pragma once
++
++#ifndef PC5_TELEMETRY
++#define PC5_TELEMETRY 1
++#endif
+
+@@ -30,2 +34,16 @@
+    */
++#if !PC5_TELEMETRY
++  class Logger {
++  public:
++    constexpr Logger(const char*) { }
++    static constexpr LogLevel logLevel() { return LogLevel::None; }
++    template<typename T> static void trace(const T&) { }
++    template<typename T> static void debug(const T&) { }
++    template<typename T> static void info(const T&) { }
++    template<typename T> static void warn(const T&) { }
++    template<typename T> static void err(const T&) { }
++    template<typename T> static void log(LogLevel, const T&) { }
++  private:
++    static Logger s_instance;
++#else
+   class Logger {
+@@ -70,2 +88,3 @@
+
++#endif
+   };
+diff --git a/src/util/log/log.cpp b/src/util/log/log.cpp
+--- a/src/util/log/log.cpp
++++ b/src/util/log/log.cpp
+@@ -6,2 +6,3 @@
+
++#if PC5_TELEMETRY
+ namespace dxvk {
+@@ -163 +164,2 @@
+ }
++#endif
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -604,3 +604,5 @@
+     HANDLE                        m_localShared = nullptr;
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     uint64_t                      m_pc5Bytes = 0;  /* PC5 (#916): counted in the textures alive */
++#endif
+
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -19,2 +19,3 @@
+   namespace pc5_textures {
++#if !defined(PC5_TELEMETRY) || PC5_TELEMETRY
+     struct Kind { UINT width, height, levels, layers; DXGI_FORMAT format; };
+@@ -74,2 +75,3 @@
+     }
++#endif
+   }
+@@ -351,2 +353,3 @@
+     } else if (!vkImage) {
++#if PC5_TELEMETRY
+       try {
+@@ -359,2 +362,5 @@
+       pc5_textures::add(m_desc, m_pc5Bytes, 1);
++#else
++      m_image = m_device->GetDXVKDevice()->createImage(imageInfo, memoryProperties);
++#endif
+     } else
+@@ -378,4 +384,6 @@
+   D3D11CommonTexture::~D3D11CommonTexture() {
++#if PC5_TELEMETRY
+     if (m_pc5Bytes)
+       pc5_textures::add(m_desc, m_pc5Bytes, -1);
++#endif
+     local_share::remove(m_localShared);
+diff --git a/src/d3d11/d3d11_local_share.cpp b/src/d3d11/d3d11_local_share.cpp
+--- a/src/d3d11/d3d11_local_share.cpp
++++ b/src/d3d11/d3d11_local_share.cpp
+@@ -24,2 +24,3 @@
+     uint32_t                         next = 0;
++#if PC5_TELEMETRY
+     /* Counts for the log: a game whose memory grows while it shares
+@@ -30,4 +31,6 @@
+     size_t                           reported = 0;
++#endif
+   };
+
++#if PC5_TELEMETRY
+   /* Lock held. The list's size each time it reaches a new multiple of 16
+@@ -47,2 +50,3 @@
+   }
++#endif
+
+@@ -101,2 +105,3 @@
+     shared.images.push_back({ handle, device, *image, *metadata });
++#if PC5_TELEMETRY
+     shared.bytes += (*image)->getMemoryInfo().size;
+@@ -104,2 +109,3 @@
+     LocalShareReport(shared);
++#endif
+     return handle;
+@@ -154,4 +160,6 @@
+           images.erase(i);
++#if PC5_TELEMETRY
+           list().bytes -= std::min(list().bytes, image->getMemoryInfo().size);
+           list().removed += 1;
++#endif
+           break;
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1627,2 +1627,3 @@
+
++#if PC5_TELEMETRY
+       Logger::debug(str::format("Mapped memory region 0x", std::hex,
+@@ -1630,2 +1631,3 @@
+         reinterpret_cast<uintptr_t>(memory.mapPtr) + memory.size - 1u));
++#endif
+     } else {
+@@ -1637,2 +1639,3 @@
+
++#if PC5_TELEMETRY
+       Logger::debug(str::format("Unmapped memory region 0x", std::hex,
+@@ -1640,2 +1643,3 @@
+         reinterpret_cast<uintptr_t>(memory.mapPtr) + memory.size - 1u));
++#endif
+
+@@ -2106,2 +2110,3 @@
+
++#if PC5_TELEMETRY
+   void DxvkMemoryAllocator::logMemoryError(const VkMemoryRequirements& req) const {
+@@ -2151,6 +2156,10 @@
+
+     Logger::err(sstr.str());
+   }
++#else
++  void DxvkMemoryAllocator::logMemoryError(const VkMemoryRequirements&) const { }
++  void DxvkMemoryAllocator::logMemoryStats() const { }
++#endif
+
+
+   uint32_t DxvkMemoryAllocator::getMemoryTypeMask(

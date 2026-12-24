@@ -16,7 +16,7 @@ for file in "$vkd"/include/vkd3d_*.idl; do
     [[ $name != vkd3d_unknown.idl ]] || continue
     x86_64-w64-mingw32-widl -h -o "$idl/${name%.idl}.h" "$file"
 done
-flags=(-std=c11 -O2 -Wall -Wextra -Werror -fno-strict-aliasing -I"$fsr"
+flags=(-std=c11 -DPC5_TELEMETRY="${PC5_TELEMETRY:-1}" -O2 -Wall -Wextra -Werror -fno-strict-aliasing -I"$fsr"
        -I"$B/pc5-fsr4/generated" -I"$vkd/khronos/Vulkan-Headers/include")
 cc=x86_64-w64-mingw32-gcc
 "$cc" "${flags[@]}" -I"$vkd/include" -I"$idl" -c "$src/provider.c" -o "$dst/provider.o"

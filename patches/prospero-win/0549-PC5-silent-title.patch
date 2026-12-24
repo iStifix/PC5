@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 02:10:00 +0700
+Subject: [PATCH] PC5: omit title logging, capture workers and periodic sampling in Release
+
+---
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -23,7 +23,11 @@
+ #include "ps5log/ps5log.h"
+ #include "pw_diagnostics.h"
+ #undef PS5LOG_LOG
+-#define PS5LOG_LOG(...) pw_diagnostics_log(__VA_ARGS__)
++#ifndef PC5_TELEMETRY
++#define PC5_TELEMETRY 1
++#endif
++/* Type-check in either build. A disabled log evaluates no arguments. */
++#define PS5LOG_LOG(...) do { if (PC5_TELEMETRY) pw_diagnostics_log(__VA_ARGS__); } while (0)
+ #ifndef PW_BUILD_ID
+ #define PW_BUILD_ID "unknown"
+ #endif
+@@ -218,7 +222,7 @@
+ #if PC5_TRACE
+ #define PW_WINE64_DEBUG "err+all,+loaddll,+process"
+ #else
+-#define PW_WINE64_DEBUG "-all,err+all"
++#define PW_WINE64_DEBUG "-all"
+ #endif
+ #endif
+ #ifndef PW_WINE64_SECONDS
+@@ -827,13 +831,15 @@
+ {
+     int peak = 0;
+     (void)context;
+-    audio_grains++;
+-    for (size_t i = 0; i < (size_t)audio_channels * PW_WINE_AUDIO_GRAIN; i++) {
+-        int level = frames[i] < 0 ? -(int)frames[i] : frames[i];
+-        if (level > peak) peak = level;
+-    }
+-    if (peak) audio_audible++;
+-    if (peak > audio_peak) audio_peak = peak;
++    if (PC5_TELEMETRY) {
++        audio_grains++;
++        for (size_t i = 0; i < (size_t)audio_channels * PW_WINE_AUDIO_GRAIN; i++) {
++            int level = frames[i] < 0 ? -(int)frames[i] : frames[i];
++            if (level > peak) peak = level;
++        }
++        if (peak) audio_audible++;
++        if (peak > audio_peak) audio_peak = peak;
++    }
+     return audio_ops.output(audio_port, frames) < 0 ? -1 : 0;
+ }
+
+@@ -1253,7 +1259,7 @@
+ #ifdef PW_PC5
+     pc5_children_stop("wine-exit");
+ #endif
+-    if (held_input) {
++    if (PC5_TELEMETRY && held_input) {
+         char held[256];
+         pw_wine_held_names(held_input, held_buttons, held_touch, held, sizeof(held));
+         PS5LOG_LOG("PW_WINE64 keys held at exit: %s (taps=%llu)", held, held_taps);
+@@ -1463,7 +1469,7 @@
+     pw_diagnostics_status(log_status, sizeof(log_status));
+     scene.status = log_status;
+     for (uint64_t tick = 1; chosen < 0; tick++) {
+-        pw_diagnostics_tick(now_ns());
++        if (PC5_TELEMETRY) pw_diagnostics_tick(now_ns());
+         if (tick % PW_WINE64_TICKS_PER_S == 0 && !report_help) {
+             pw_diagnostics_status(log_status, sizeof(log_status)); dirty = 1;
+         }
+@@ -1874,7 +1880,7 @@
+     int vulkan = __atomic_load_n(&display_closed, __ATOMIC_ACQUIRE);
+
+     if (!pc5_game_on) return;
+-    if (vulkan) pc5_vulkan_find(ntdll, ms);
++    if (vulkan && (PC5_TELEMETRY || pc5_game.settings.light_bar == PC5_LIGHT_SCREEN || pc5_game_overlay_lines(&pc5_game.settings))) pc5_vulkan_find(ntdll, ms);
+     if (pad_ok) {
+         uint32_t screen = 0;
+         if (pc5_game.settings.light_bar == PC5_LIGHT_SCREEN && ms - pc5_light_at >= 100) {
+@@ -1895,9 +1901,9 @@
+             pc5_vulkan.hud((int)lines, (int)pc5_game.settings.fps_corner);
+             pc5_vulkan.hud_set = 1;
+         }
+-        if (lines && pc5_vulkan.hud_stats && pc5_game_overlay_sample(&pc5_game, ms, &stats))
++        if (PC5_TELEMETRY && lines && pc5_vulkan.hud_stats && pc5_game_overlay_sample(&pc5_game, ms, &stats))
+             pc5_vulkan.hud_stats(&stats);
+-        if (pc5_vulkan.hud_tick) pc5_vulkan.hud_tick();
++        if ((PC5_TELEMETRY || lines) && pc5_vulkan.hud_tick) pc5_vulkan.hud_tick();
+     } else if (video_ok) {
+         pc5_game_hud(&pc5_game, video->handle, shown, ms);
+     }
+@@ -1910,6 +1916,7 @@
+     uint32_t samples[32 * 32];
+
+     /* Ten times a second for the light bar; once a second otherwise, for the play line's picture. */
++    if (!PC5_TELEMETRY && pc5_game.settings.light_bar != PC5_LIGHT_SCREEN) return;
+     if (!pc5_game_on || ms - pc5_gdi_at < (pc5_game.settings.light_bar == PC5_LIGHT_SCREEN ? 100u : 1000u) ||
+         !view->width || !view->height)
+         return;
+@@ -2239,15 +2246,17 @@
+     uint64_t close_requested = 0, combo_ticks = 0, started = now_ns();
+
+     find_title_id();   /* while /app0 is still visible */
+-    ps5log_config_defaults(&log_config);
+-    if (ps5log_load_config(ps5log_default_conf_paths, ps5log_default_conf_path_count,
+-                           &log_config, NULL) == 0)
+-        ps5log_init(&log_config, title_id, PW_APP_NAME, now_ns());
++    if (PC5_TELEMETRY) {
++        ps5log_config_defaults(&log_config);
++        if (ps5log_load_config(ps5log_default_conf_paths, ps5log_default_conf_path_count,
++                               &log_config, NULL) == 0)
++            ps5log_init(&log_config, title_id, PW_APP_NAME, now_ns());
++    }
+     PS5LOG_LOG("PW_WINE64 title id=%s from=%s built=%s", title_id, title_id_from, PW_TITLE_ID);
+     pw_hid_ps5_preload(hid_log);   /* before the /data grant changes the title's credentials */
+     if (open_library() != 0) {
+         PS5LOG_LOG("PW_WINE64 startup blocked reason=data-helper-incomplete");
+-        ps5log_close("data-helper-incomplete");
++        if (PC5_TELEMETRY) ps5log_close("data-helper-incomplete");
+         return 1;
+     }
+ #ifdef PW_PC5
+@@ -2260,7 +2269,7 @@
+     pc5_tile_runtime();   /* a tile's Wine and PC5's files: PC5's folder */
+     pc5_tile_mode();   /* a tile that is an app of its own: its game, without PC5's screens */
+ #endif
+-    (void)pw_diagnostics_open(library_root, PW_BUILD_ID,
++    if (PC5_TELEMETRY) (void)pw_diagnostics_open(library_root, PW_BUILD_ID,
+                               launch.app ? launch.app->id : "launcher", launch.cycle);
+     PS5LOG_LOG("PW_WINE64 args argc=%d mode=%s profile=%s cycle=%u refused=%u tile=%s exit_after=%u", argc,
+                launch.mode == PW_WINE_LAUNCH_GAME ? "game" : "launcher",
+@@ -2431,13 +2440,13 @@
+             PS5LOG_LOG("PW_WINE64 cpu=%s prefix_cpu=%d", cpu_count ? "native" : "translator", installed);
+         }
+         /* [debug] winedebug: this game's channels in place of the title's. */
+-        if (game->winedebug[0]) {
++        if (PC5_TELEMETRY && game->winedebug[0]) {
+             extra[0].value = game->winedebug;
+             PS5LOG_LOG("PW_WINE64 winedebug=%s", game->winedebug);
+         }
+         /* [debug] env: diagnostics variables; the parser refuses any the
+          * title sets itself, so these only add (src/pw_game_profile.h). */
+-        {
++        if (PC5_TELEMETRY) {
+             PwGameEnv debug_env[PW_GAME_DEBUG_ENV_MAX];
+             size_t debug_count = pw_game_debug_env(game, debug_env);
+             char names[PW_GAME_DEBUG_ENV_MAX * PW_GAME_DEBUG_ENV_NAME] = "";
+@@ -2495,10 +2504,13 @@
+     {
+         static PwFdForward forward_stderr = { -1, "WINESERVER" }, forward_stdout = { -1, "STDOUT" };
+         for (int fd = 0; fd <= 2; fd++) hold_fd(fd);
+-        status = capture_fd(2, &forward_stderr);
+-        if (status != 0) { PS5LOG_LOG("PW_WINE64 fd2_capture=failed status=%d", status); hold_fd(2); }
+-        status = capture_fd(1, &forward_stdout);
+-        if (status != 0) { PS5LOG_LOG("PW_WINE64 fd1_capture=failed status=%d", status); hold_fd(1); }
++        /* Keep fd 0..2 reserved even without log forwarding. */
++        if (PC5_TELEMETRY) {
++            status = capture_fd(2, &forward_stderr);
++            if (status != 0) { PS5LOG_LOG("PW_WINE64 fd2_capture=failed status=%d", status); hold_fd(2); }
++            status = capture_fd(1, &forward_stdout);
++            if (status != 0) { PS5LOG_LOG("PW_WINE64 fd1_capture=failed status=%d", status); hold_fd(1); }
++        }
+     }
+
+     status = pw_wine_start_load(&start, &config, &ops);
+@@ -2506,15 +2518,17 @@
+                "adopted=%d stats=%d", status, start.stage, (unsigned)start.module,
+                start.segment_count, start.module_start_result, start.adopted != NULL,
+                start.virtual_stats != NULL);
+-    install_early_fault_report(&start);
++    if (PC5_TELEMETRY) install_early_fault_report(&start);
+     if (status == PW_OK)
+         wine_dlsym_fn = (void *(*)(void *, const char *))(uintptr_t)pw_prx_lookup(start.descriptor, "dlsym");
+     atexit(on_exit_report);
+     if (status == PW_OK) {
+-        void (*set_sink)(void (*)(const char *, size_t)) = (void (*)(void (*)(const char *, size_t)))
+-            (uintptr_t)pw_prx_lookup(start.descriptor, "__wine_ps5_set_output_sink");
+-        PS5LOG_LOG("PW_WINE64 output_sink=%d", set_sink != NULL);
+-        if (set_sink) set_sink(wine_output_sink);
++        if (PC5_TELEMETRY) {
++            void (*set_sink)(void (*)(const char *, size_t)) = (void (*)(void (*)(const char *, size_t)))
++                (uintptr_t)pw_prx_lookup(start.descriptor, "__wine_ps5_set_output_sink");
++            PS5LOG_LOG("PW_WINE64 output_sink=%d", set_sink != NULL);
++            if (set_sink) set_sink(wine_output_sink);
++        }
+         void (*set_present)(PwWinePresentSink, void *) = (void (*)(PwWinePresentSink, void *))
+             (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_set_present_sink");
+         post_input = (int (*)(const PwWineInput *))
+@@ -2690,7 +2704,7 @@
+ #endif
+     for (uint64_t tick = 1; status == PW_OK; tick++) {
+         uint64_t now = now_ns();
+-        pw_diagnostics_tick(now);
++        if (PC5_TELEMETRY) pw_diagnostics_tick(now);
+         PwPresentView view;
+         PwWineInput events[2 * PW_GAME_BUTTON_COUNT + 2 * PW_GAME_TOUCH_COUNT + 2];
+         int presented = 0;
+@@ -2777,7 +2791,7 @@
+             pad.core.pressed_edges &= ~pc5_hidden;
+             pad.core.released_edges &= ~pc5_hidden;
+         }
+-        if (pad_read) pc5_play_pad(&pad);
++        if (PC5_TELEMETRY && pad_read) pc5_play_pad(&pad);
+ #endif
+         /* XInput controller 0: the DualSense, and in a script build the
+          * macro's controller added to it, every frame, so a scripted press
+@@ -2828,7 +2842,7 @@
+             }
+             /* A button tapped within one read has both edges: its key goes down, then up (a key
+              * released first and then pressed stayed down until the button was pressed again). */
+-            held_taps += pw_wine_taps(pad_pressed, pad_released, pad.core.previous_buttons);
++            if (PC5_TELEMETRY) held_taps += pw_wine_taps(pad_pressed, pad_released, pad.core.previous_buttons);
+             size_t count = pw_wine_game_inputs_held(&game_input, pad_pressed | stick_pressed,
+                                                     pad_released | stick_released,
+                                                     pad.core.previous_buttons | sticks, events,
+@@ -2836,7 +2850,7 @@
+             count += pw_wine_touch_inputs(&game_input, touch_now & ~touch_held, touch_held & ~touch_now, &events[count],
+                                           sizeof(events) / sizeof(events[0]) - 2 - count);
+             touch_held = touch_now;
+-            if (game_input.mode == PW_GAME_INPUT_KEYBOARD) {
++            if (PC5_TELEMETRY && game_input.mode == PW_GAME_INPUT_KEYBOARD) {
+                 held_buttons = pad.core.previous_buttons | sticks;
+                 held_touch = touch_held;
+                 held_input = &game_input;
+diff --git a/native/pw_diagnostics.c b/native/pw_diagnostics.c
+--- a/native/pw_diagnostics.c
++++ b/native/pw_diagnostics.c
+@@ -1,6 +1,24 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ #define _POSIX_C_SOURCE 200809L
+ #include "pw_diagnostics.h"
++#if defined(PC5_TELEMETRY) && !PC5_TELEMETRY
++/* Preserve interfaces for lifecycle code, with no buffers or I/O. */
++int pw_diagnostics_open(const char *root, const char *build, const char *profile, uint32_t cycle)
++{
++    (void)root; (void)build; (void)profile; (void)cycle;
++    return 0;
++}
++void pw_diagnostics_log(const char *format, ...) { (void)format; }
++void pw_diagnostics_tick(uint64_t now) { (void)now; }
++void pw_diagnostics_close(const char *reason) { (void)reason; }
++void pw_diagnostics_resume(void) {}
++void pw_diagnostics_status(char *buffer, size_t size) { if (size) *buffer = 0; }
++void pw_diagnostics_set_chunk(size_t size) { (void)size; }
++void pw_diagnostics_emergency(int sig, uintptr_t addr, uint64_t pc, int segment, uint64_t offset)
++{
++    (void)sig; (void)addr; (void)pc; (void)segment; (void)offset;
++}
++#else
+ #include "ps5log/ps5log.h"
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -725,3 +743,4 @@
+     if (size > ((size_t)64 << 20)) size = (size_t)64 << 20;
+     __atomic_store_n(&chunk, size, __ATOMIC_RELAXED);
+ }
++#endif
