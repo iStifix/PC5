@@ -244,6 +244,9 @@ int main(int argc, char **argv)
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ic.pApplicationInfo = &app;
+    const char *instance_extensions[] = {"VK_KHR_surface"};
+    ic.enabledExtensionCount = 1;
+    ic.ppEnabledExtensionNames = instance_extensions;
     assert(INST(CreateInstance)(&ic, nullptr, &instance) == VK_SUCCESS);
     gdp = INST(GetDeviceProcAddr);
     VkPhysicalDevice physical = VK_NULL_HANDLE;
