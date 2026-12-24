@@ -307,7 +307,7 @@ cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-san
     -Ititle tests/test-native-title-io.c -o "$out/test-native-title-io"
 "$out/test-native-title-io"
 cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -DPC5_HEAP_ONLY -DPC5_TEST_TITLE_IO -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=close \
+    -DPC5_TEST_TITLE_IO -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=close \
     -Ititle tests/test-native-title-files.c title/pc5_base.c -o "$out/test-native-title-files"
 "$out/test-native-title-files"
 cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \

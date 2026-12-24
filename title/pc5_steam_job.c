@@ -526,10 +526,10 @@ static void kept_drop(const char *kept)
     char lists[PC5_PATH], path[PC5_PATH];
     DIR *d;
     struct dirent *e;
-    if (!pc5_format(path, sizeof(path), "%s/plan.txt", kept)) unlink(path);   /* first: it vouches for the lists */
+    if (!pc5_format(path, sizeof(path), "%s/plan.txt", kept)) pc5_path_unlink(path);   /* first: it vouches for the lists */
     if (!pc5_format(lists, sizeof(lists), "%s/lists", kept) && (d = opendir(lists))) {
         while ((e = readdir(d)))
-            if (e->d_name[0] != '.' && !pc5_format(path, sizeof(path), "%s/%s", lists, e->d_name)) unlink(path);
+            if (e->d_name[0] != '.' && !pc5_format(path, sizeof(path), "%s/%s", lists, e->d_name)) pc5_path_unlink(path);
         closedir(d);
         rmdir(lists);
     }
@@ -822,17 +822,17 @@ static int open_file(const char *dir, const SteamFile *f, char *error, size_t si
     }
     /* Most directories already exist. Avoid walking back up the entire path with
      * mkdir/stat for each of a game's many thousands of small files. */
-    int fd = open(path, O_WRONLY | O_CREAT, 0666);
+    int fd = pc5_fd_open(path, O_WRONLY | O_CREAT, 0666);
     if (fd < 0 && (errno == ENOENT || errno == ENOTDIR)) {
         if (steam_parent_dirs(path)) {
             snprintf(error, size, "The console couldn't make a folder: %s.", strerror(errno));
             return -1;
         }
-        fd = open(path, O_WRONLY | O_CREAT, 0666);
+        fd = pc5_fd_open(path, O_WRONLY | O_CREAT, 0666);
     }
     if (fd < 0 || ftruncate(fd, (off_t)f->size)) {
         snprintf(error, size, "The console couldn't make %s: %s.", f->path, strerror(errno));
-        if (fd >= 0) close(fd);
+        if (fd >= 0) pc5_fd_close(fd);
         return -1;
     }
     return fd;
@@ -881,14 +881,14 @@ static int fetch_one(Download *d, const Want *want, int *server, uint8_t *buffer
     }
     size_t written = 0;
     while (written < c->original) {
-        ssize_t n = pwrite(fd, buffer + written, c->original - written, (off_t)(c->offset + written));
+        ssize_t n = pc5_fd_pwrite(fd, buffer + written, c->original - written, (off_t)(c->offset + written));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         written += (size_t)n;
     }
     if (f->chunks == 1) {
         int saved = errno;
-        if (close(fd) && written == c->original) {
+        if (pc5_fd_close(fd) && written == c->original) {
             snprintf(error, size, "The console couldn't write %s: %s.", f->path, strerror(errno));
             return -1;
         }
@@ -914,7 +914,7 @@ static int fetch_one(Download *d, const Want *want, int *server, uint8_t *buffer
     int whole = !--d->left[want->file];
     pthread_mutex_unlock(&d->lock);
     /* every chunk of it is written, so no other fetcher has it */
-    if (whole && f->chunks > 1) close(atomic_exchange(&d->fds[want->file], -1));
+    if (whole && f->chunks > 1) pc5_fd_close(atomic_exchange(&d->fds[want->file], -1));
     pthread_mutex_lock(&d->job->lock);
     d->job->done += c->compressed;
     d->job->files_done += (uint32_t)whole;
@@ -1039,9 +1039,9 @@ static int already_applied(const Pc5SteamJob *job, const Plan *plan, const Steam
     char path[PC5_PATH];
     struct stat st;
     if (pc5_join(path, sizeof(path), job->folder, file->path)) return 0;
-    int fd = open(path, O_RDONLY);
+    int fd = pc5_fd_open(path, O_RDONLY, 0);
     if (fd < 0) return 0;
-    int valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == file->size;
+    int valid = !pc5_fd_stat(fd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == file->size;
     uint8_t *buffer = NULL;
     size_t cap = 0;
     for (uint32_t k = 0; valid && k < file->chunks; k++) {
@@ -1066,7 +1066,7 @@ static int already_applied(const Pc5SteamJob *job, const Plan *plan, const Steam
         }
     }
     pc5_free(buffer);
-    close(fd);
+    pc5_fd_close(fd);
     return valid;
 }
 
@@ -1175,7 +1175,7 @@ static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, con
                 if (lineset_has(&written, line)) {
                     if (resume < 0) {
                         struct stat st;
-                        int missing = stat(there, &st);
+                        int missing = pc5_path_stat(there, &st);
                         resume = !missing && S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size;
                         /* An interrupted apply may already have moved this file. */
                         if (missing && todo && k == 0 && errno == ENOENT && already_applied(job, plan, f))
@@ -1197,7 +1197,7 @@ static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, con
         if (!f->chunks) {
             int fd = open_file(dir, f, error, size);
             if (fd < 0) goto out;
-            close(fd);
+            pc5_fd_close(fd);
         }
     }
     entry_progress(job, count, job->update ? 2 : 1, count);
@@ -1223,7 +1223,7 @@ static int download(Pc5SteamJob *job, const Plan *plan, const uint8_t *todo, con
     uint64_t took = steam_now_ms() - began;
     pc5_net_close_idle();   /* none of the fetchers' connections stay open behind them */
     for (uint32_t i = 0; i < plan->manifest.file_count; i++)
-        if (atomic_load(&d.fds[i]) >= 0) close(atomic_load(&d.fds[i]));
+        if (atomic_load(&d.fds[i]) >= 0) pc5_fd_close(atomic_load(&d.fds[i]));
     if (d.bytes) {
         char got[32], rate[32];
         pc5_size_text(d.bytes, got, sizeof(got));
@@ -1333,7 +1333,7 @@ static void *install_main(void *arg)
     }
     if (write_record(job->folder, plan)) { fail(job, "The console couldn't write the game's record."); goto out; }
     write_launch(job->folder, plan);
-    unlink(journal);
+    pc5_path_unlink(journal);
     if (!kept_dir(job, kept, sizeof(kept))) kept_drop(kept);
     steam_say("PC5 Steam downloaded app %u", job->appid);
     set_phase(job, PC5_STEAM_DONE);
@@ -1414,7 +1414,7 @@ static void *compare_files(void *arg)
                 steam_hex(f->sha, 20, hex);
                 if (!pc5_format(line, sizeof(line), "%s\t%llu\t%s", hex, (unsigned long long)f->size, f->path) &&
                     lineset_has(c->records, line) && !pc5_join(path, sizeof(path), job->folder, f->path) &&
-                    !stat(path, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size) continue;
+                    !pc5_path_stat(path, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size) continue;
             }
             c->todo[i] = 1;
             changed++;
@@ -1468,10 +1468,10 @@ static int apply_update(const Pc5SteamJob *job, const Plan *plan, const uint8_t 
         if (errno == ENOENT && !steam_parent_dirs(to) && !rename(from, to)) continue;
         int why = errno;
         /* moved already by an update cut short before */
-        if (why == ENOENT && !stat(to, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size &&
+        if (why == ENOENT && !pc5_path_stat(to, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == f->size &&
             already_applied(job, plan, f)) continue;
         steam_say("PC5 Steam update: %s not moved: %s", f->path, strerror(why));
-        if (why == ENOENT) unlink(journal);   /* neither staged nor in place: fetched again next time */
+        if (why == ENOENT) pc5_path_unlink(journal);   /* neither staged nor in place: fetched again next time */
         snprintf(error, size, "%s", "The console couldn't put an updated file in place. Update again to finish it.");
         return -1;
     }
@@ -1529,7 +1529,7 @@ static void *update_main(void *arg)
     set_phase(job, PC5_STEAM_APPLYING);
     if (apply_update(job, plan, todo, staging, journal, error, sizeof(error))) { fail(job, error); goto out; }
     if (write_record(job->folder, plan)) { fail(job, "The console couldn't write the game's record."); goto out; }
-    unlink(journal);
+    pc5_path_unlink(journal);
     if (!kept_dir(job, plan_dir, sizeof(plan_dir))) kept_drop(plan_dir);
     set_phase(job, PC5_STEAM_DONE);
 out:

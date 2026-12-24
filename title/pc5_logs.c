@@ -893,23 +893,23 @@ typedef struct Collect {
 /* The last max bytes of a file (all of it when it is smaller); *cut when the start was left out. */
 static int read_end(const char *path, uint64_t size, size_t max, Pc5Buf *out, int *cut)
 {
-    int fd = open(path, O_RDONLY);
+    int fd = pc5_fd_open(path, O_RDONLY, 0);
     size_t want = size > max ? max : (size_t)size;
     *cut = size > max;
     if (fd < 0) return -1;
     if (size > INT64_MAX || pc5_buf_reserve(out, want)) {
-        close(fd);
+        pc5_fd_close(fd);
         return -1;
     }
     while (out->len < want) {
         ssize_t n = pc5_fd_pread(fd, out->data + out->len, want - out->len,
                                  (off_t)(size - want + out->len));
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { close(fd); return -1; }
+        if (n < 0) { pc5_fd_close(fd); return -1; }
         if (n <= 0) break;
         out->len += (size_t)n;
     }
-    close(fd);
+    pc5_fd_close(fd);
     return 0;
 }
 
@@ -918,7 +918,7 @@ static int read_end(const char *path, uint64_t size, size_t max, Pc5Buf *out, in
 static int read_ends(const char *path, uint64_t size, size_t max, size_t head, Pc5Buf *out)
 {
     char gap[96], amount[32];
-    int fd = open(path, O_RDONLY), failed = 0;
+    int fd = pc5_fd_open(path, O_RDONLY, 0), failed = 0;
     if (fd < 0) return -1;
     pc5_size_text(size - max, amount, sizeof(amount));
     snprintf(gap, sizeof(gap), "\n[... PC5 left out %s here: the log's start and end are kept ...]\n", amount);
@@ -937,7 +937,7 @@ static int read_ends(const char *path, uint64_t size, size_t max, size_t head, P
             got += (size_t)n;
         }
     }
-    close(fd);
+    pc5_fd_close(fd);
     return failed ? -1 : 0;
 }
 
@@ -1053,7 +1053,7 @@ static void walk(Collect *c, const char *dir, const char *rel, int depth)
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         c->entries++;
         if (pc5_join(full, sizeof(full), dir, entry->d_name) ||
-            pc5_format(inner, sizeof(inner), "%s%s%s", rel, rel[0] ? "/" : "", entry->d_name) || stat(full, &st))
+            pc5_format(inner, sizeof(inner), "%s%s%s", rel, rel[0] ? "/" : "", entry->d_name) || pc5_path_stat(full, &st))
             continue;
         if (S_ISDIR(st.st_mode)) {
             if (depth < GAME_DEPTH_MAX) walk(c, full, inner, depth + 1);
@@ -1277,8 +1277,8 @@ int pc5_kmsg_record(const char *logs, int session, int fresh, const Pc5Buf *now,
         kmsg_path(logs, session, "kernel.at", at_path, sizeof(at_path)))
         return -1;
     if (fresh) {
-        unlink(log);
-        unlink(earlier);
+        pc5_path_unlink(log);
+        pc5_path_unlink(earlier);
         static const char head[] = "PC5: the console's kernel messages while this session ran (kern.msgbuf, read every 3 s)\n";
         failed = kmsg_append(log, head, sizeof(head) - 1);
     } else {
@@ -1288,8 +1288,8 @@ int pc5_kmsg_record(const char *logs, int session, int fresh, const Pc5Buf *now,
         pc5_buf_free(&at);
         if (from < now->len) {
             struct stat st;
-            if (!stat(log, &st) && (uint64_t)st.st_size > KMSG_MAX) {
-                unlink(earlier);
+            if (!pc5_path_stat(log, &st) && (uint64_t)st.st_size > KMSG_MAX) {
+                pc5_path_unlink(earlier);
                 rename(log, earlier);
             }
             if (note) failed |= kmsg_append(log, note, strlen(note)) || kmsg_append(log, "\n", 1);
@@ -1337,7 +1337,7 @@ static void *kmsg_main(void *arg)
             fresh = 0;
         }
         struct timespec wait = { KMSG_EVERY_MS / 1000, (KMSG_EVERY_MS % 1000) * 1000000L };
-        nanosleep(&wait, NULL);
+        if (pc5_sleep_once(&wait) && errno != EINTR) break;
     }
     pc5_buf_free(&now);
     pc5_free(run);
@@ -1382,7 +1382,7 @@ static void kmsg_remove(const char *logs, int session)
     static const char *const parts[] = { "kernel.log", "kernel-earlier.log", "kernel.at" };
     char path[PC5_PATH];
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
-        if (!kmsg_path(logs, session, parts[i], path, sizeof(path))) unlink(path);
+        if (!kmsg_path(logs, session, parts[i], path, sizeof(path))) pc5_path_unlink(path);
 }
 
 /* The session's parts as plain files, kind-<when>_<profile>.log, -earlier.log, -crash.log
@@ -1430,7 +1430,7 @@ static int keep(const char *root, const char *logs, int session, const char *kin
             char from[PC5_PATH], name[PC5_PATH + 16];
             Pc5Buf data = { 0 };
             struct stat st;
-            if (part_path(logs, session, PARTS[i][0], from, sizeof(from)) || stat(from, &st)) continue;
+            if (part_path(logs, session, PARTS[i][0], from, sizeof(from)) || pc5_path_stat(from, &st)) continue;
             failed = pc5_read_file(from, &data, 64u << 20);
             if (!failed) pc5_logs_scrub_ids(data.data, data.len);   /* a report is public: no home network's addresses */
             failed = failed || pc5_format(name, sizeof(name), "%s%s.log", base, PARTS[i][1]) ||
@@ -1445,7 +1445,7 @@ static int keep(const char *root, const char *logs, int session, const char *kin
             char from[PC5_PATH], name[PC5_PATH + 24];
             Pc5Buf data = { 0 };
             struct stat st;
-            if (kmsg_path(logs, session, parts[i][0], from, sizeof(from)) || stat(from, &st)) continue;
+            if (kmsg_path(logs, session, parts[i][0], from, sizeof(from)) || pc5_path_stat(from, &st)) continue;
             if (pc5_read_file(from, &data, 4u << 20)) continue;
             pc5_logs_scrub_ids(data.data, data.len);
             kmsg_scrub(data.data, data.len);
@@ -1472,7 +1472,7 @@ static int keep(const char *root, const char *logs, int session, const char *kin
         if (!failed && !pc5_zip_close(&zip)) {
             for (int i = 0; i < PART_COUNT; i++) {
                 char from[PC5_PATH];
-                if (!part_path(logs, session, PARTS[i][0], from, sizeof(from))) unlink(from);
+                if (!part_path(logs, session, PARTS[i][0], from, sizeof(from))) pc5_path_unlink(from);
             }
             kmsg_remove(logs, session);
             pc5_copy(issue->file, sizeof(issue->file), zip_path);
@@ -1522,7 +1522,7 @@ static void keep_newest(const char *logs, const char *profile)
             if (!pass) {
                 if (strcmp(when, newest) > 0) memcpy(newest, when, sizeof(newest));
             } else if (strcmp(when, newest) < 0 && !pc5_join(path, sizeof(path), logs, entry->d_name)) {
-                unlink(path);
+                pc5_path_unlink(path);
             }
         }
         closedir(dir);
@@ -1587,7 +1587,7 @@ int pc5_logs_tidy(const char *root, int keep_all, int64_t now, int offset_s, Pc5
         /* PC5's own crash (pc5_console.c leaves crash-<session>.txt behind). */
         if (!pc5_format(marker, sizeof(marker), "%s/pc5/crash-%d.txt", root, session) && pc5_exists(marker)) {
             if (!issue.problem) issue.problem = PC5_LOG_CRASHED;
-            unlink(marker);
+            pc5_path_unlink(marker);
         }
         if (session_call && game) session_call(session_context, (const char *)text.data, text.len, &issue);
         pc5_buf_free(&text);
@@ -1603,7 +1603,7 @@ int pc5_logs_tidy(const char *root, int keep_all, int64_t now, int offset_s, Pc5
                 pc5_copy(played[games++], PC5_ID, issue.profile);
         } else {
             for (int i = 0; i < PART_COUNT; i++)
-                if (!part_path(logs, session, PARTS[i][0], path, sizeof(path))) unlink(path);
+                if (!part_path(logs, session, PARTS[i][0], path, sizeof(path))) pc5_path_unlink(path);
             kmsg_remove(logs, session);
         }
         pc5_buf_free(&notes);
@@ -1619,9 +1619,9 @@ int pc5_logs_tidy(const char *root, int keep_all, int64_t now, int offset_s, Pc5
             int running = 0;
             for (int i = 0; i < PART_COUNT; i++) running |= now_parts[i][0] && !strcmp(entry->d_name, now_parts[i]);
             if ((!pc5_ends_with_ci(entry->d_name, ".log") && !pc5_ends_with_ci(entry->d_name, ".zip")) || running ||
-                pc5_join(path, sizeof(path), logs, entry->d_name) || stat(path, &st) || !S_ISREG(st.st_mode))
+                pc5_join(path, sizeof(path), logs, entry->d_name) || pc5_path_stat(path, &st) || !S_ISREG(st.st_mode))
                 continue;
-            if ((int64_t)st.st_mtime < now - (int64_t)PC5_LOG_DAYS * 86400) unlink(path);
+            if ((int64_t)st.st_mtime < now - (int64_t)PC5_LOG_DAYS * 86400) pc5_path_unlink(path);
         }
         closedir(dir);
     }

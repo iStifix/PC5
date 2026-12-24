@@ -107,10 +107,10 @@ static uint32_t cover_tint(const char *root, const char *prefix)
     int fd;
 
     if (!prefix[0] || pc5_format(path, sizeof(path), "%s/prefixes/%s/pc5/cover.bin", root, prefix) ||
-        (fd = open(path, O_RDONLY)) < 0)
+        (fd = pc5_fd_open(path, O_RDONLY, 0)) < 0)
         return 0;
     int got = (int)read_header(fd, head, sizeof(head));
-    close(fd);
+    pc5_fd_close(fd);
     if (got != 16 || memcmp(head, "PC5", 3)) return 0;
     return ((uint32_t)head[12] | (uint32_t)head[13] << 8 | (uint32_t)head[14] << 16) & 0xffffffu;
 }
@@ -238,7 +238,7 @@ static void prune_stale_wine_builtins(const char *root, const char *prefix, cons
                 pc5_format(full, sizeof(full), "%s/%s", sysdir, e->d_name))
                 continue;
             if (!pc5_is_file(own) || pc5_is_file(tpl)) continue;
-            if (is_wine_builtin_dll(full)) unlink(full);
+            if (is_wine_builtin_dll(full)) pc5_path_unlink(full);
         }
         closedir(d);
     }
@@ -281,7 +281,7 @@ int pc5_prefix_system(const char *root, const char *prefix, const char *app)
         *slash = '/';
         /* Written beside and renamed into place: a cut-short copy leaves nothing half there. */
         if (!folder_made || copy_file(from, part) || rename(part, to)) {
-            unlink(part);
+            pc5_path_unlink(part);
             failed = 1;
             continue;
         }
@@ -322,7 +322,7 @@ int pc5_prefix_dxvk(const char *root, const char *prefix, const char *app)
             if (!pc5_is_file(to)) continue;   /* a Windows without this one: nothing to replace */
             /* Written beside the old one and renamed over it: a cut-short copy leaves the old DLL. */
             if (copy_file(from, part) || rename(part, to)) {
-                unlink(part);
+                pc5_path_unlink(part);
                 return -1;
             }
         }
@@ -419,7 +419,7 @@ static int dx9_cab_begin(void *context, const char *name, uint32_t size)
         return -1;
     if (pc5_is_file(out->to)) return 0;
     if (pc5_mkdirs(out->dst_dir)) return -1;
-    out->fd = open(out->part, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    out->fd = pc5_fd_open(out->part, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     return out->fd < 0 ? -1 : 1;
 }
 
@@ -440,10 +440,10 @@ static int dx9_cab_write(void *context, const void *data, size_t size)
 static int dx9_cab_end(void *context)
 {
     Dx9CabOut *out = context;
-    int ok = out->fd >= 0 && !close(out->fd);
+    int ok = out->fd >= 0 && !pc5_fd_close(out->fd);
     out->fd = -1;
     if (!ok || rename(out->part, out->to)) {
-        unlink(out->part);
+        pc5_path_unlink(out->part);
         return -1;
     }
     out->extracted++;
@@ -489,9 +489,9 @@ static int dx9_extract_cabs(const char *root, const char *cab_dir, int *failed)
             *failed = 1;
             continue;
         }
-        int fd = open(cab_path, O_RDONLY);
-        if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) {
-            if (fd >= 0) close(fd);
+        int fd = pc5_fd_open(cab_path, O_RDONLY, 0);
+        if (fd < 0 || pc5_fd_stat(fd, &st) || !S_ISREG(st.st_mode)) {
+            if (fd >= 0) pc5_fd_close(fd);
             else *failed = 1;
             continue;
         }
@@ -501,10 +501,10 @@ static int dx9_extract_cabs(const char *root, const char *cab_dir, int *failed)
         Pc5CabOut cb = { &out, dx9_cab_begin, dx9_cab_write, dx9_cab_end };
         if (pc5_cab_extract(&cab, &cb, why, sizeof(why)) < 0) *failed = 1;
         if (out.fd >= 0) {
-            close(out.fd);
-            unlink(out.part);
+            pc5_fd_close(out.fd);
+            pc5_path_unlink(out.part);
         }
-        close(fd);
+        pc5_fd_close(fd);
         extracted += out.extracted;
     }
     closedir(dir);
@@ -564,7 +564,7 @@ static int dx9_package_begin(void *context, const char *name, uint32_t size)
     if (pc5_format(out->to, sizeof(out->to), "%s/%s", out->dst_dir, base) ||
         pc5_format(out->part, sizeof(out->part), "%s.pc5-part", out->to) || pc5_mkdirs(out->dst_dir))
         return -1;
-    out->fd = open(out->part, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    out->fd = pc5_fd_open(out->part, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     return out->fd < 0 ? -1 : 1;
 }
 
@@ -599,14 +599,14 @@ static int dx9_extract_packages(const char *root, const char *cab_dir, int *fail
         int fd;
 
         if (!pc5_ends_with_ci(entry->d_name, ".exe") || pc5_format(path, sizeof(path), "%s/%s", cab_dir, entry->d_name) ||
-            stat(path, &st) || !S_ISREG(st.st_mode) ||
+            pc5_path_stat(path, &st) || !S_ISREG(st.st_mode) ||
             pc5_format(note, sizeof(note), "%s\t%lld\n", entry->d_name, (long long)st.st_size))
             continue;
         /* read before: its line at the notes' start or after a line's end */
         const char *seen = noted.len ? strstr((const char *)noted.data, note) : NULL;
         while (seen && seen != (const char *)noted.data && seen[-1] != '\n') seen = strstr(seen + 1, note);
         if (seen) continue;
-        if ((fd = open(path, O_RDONLY)) < 0) {
+        if ((fd = pc5_fd_open(path, O_RDONLY, 0)) < 0) {
             *failed = 1;
             continue;
         }
@@ -617,20 +617,20 @@ static int dx9_extract_packages(const char *root, const char *cab_dir, int *fail
             Pc5CabOut cb = { &out, dx9_package_begin, dx9_cab_write, dx9_cab_end };
             if (pc5_cab_extract(&cab, &cb, why, sizeof(why)) < 0) *failed = 1;
             if (out.fd >= 0) {
-                close(out.fd);
-                unlink(out.part);
+                pc5_fd_close(out.fd);
+                pc5_path_unlink(out.part);
             }
             extracted += dx9_extract_cabs(root, temp, failed);
             DIR *made = opendir(temp);
             struct dirent *file;
             while (made && (file = readdir(made))) {
                 char gone[PC5_PATH];
-                if (file->d_name[0] != '.' && !pc5_format(gone, sizeof(gone), "%s/%s", temp, file->d_name)) unlink(gone);
+                if (file->d_name[0] != '.' && !pc5_format(gone, sizeof(gone), "%s/%s", temp, file->d_name)) pc5_path_unlink(gone);
             }
             if (made) closedir(made);
             rmdir(temp);
         }
-        close(fd);
+        pc5_fd_close(fd);
         if (append_text(notes, note)) *failed = 1;
     }
     closedir(dir);
@@ -724,10 +724,10 @@ int pc5_prefix_dx9(const char *root, const char *prefix)
                 failed = 1;
                 continue;
             }
-            if (stat(from, &st_from) || !S_ISREG(st_from.st_mode)) continue;
-            if (stat(to, &st_to) || st_to.st_size != st_from.st_size) {
+            if (pc5_path_stat(from, &st_from) || !S_ISREG(st_from.st_mode)) continue;
+            if (pc5_path_stat(to, &st_to) || st_to.st_size != st_from.st_size) {
                 if (pc5_mkdirs(dst_dir) || copy_file(from, part) || rename(part, to)) {
-                    unlink(part);
+                    pc5_path_unlink(part);
                     failed = 1;
                     continue;
                 }
@@ -814,7 +814,7 @@ int pc5_prefix_xact(const char *root, const char *prefix, const char *program, c
             char from[PC5_PATH], to[PC5_PATH], part[PC5_PATH], needle[80], reg[160];
             struct stat st_from, st_to;
 
-            if (!dll_in(src_dir, stem, from, sizeof(from)) || stat(from, &st_from) || !S_ISREG(st_from.st_mode)) {
+            if (!dll_in(src_dir, stem, from, sizeof(from)) || pc5_path_stat(from, &st_from) || !S_ISREG(st_from.st_mode)) {
                 size_t used = strlen(missing);
                 if (missing_size > used)
                     snprintf(missing + used, missing_size - used, "%s%s.dll", used ? ", " : "", stem);
@@ -825,9 +825,9 @@ int pc5_prefix_xact(const char *root, const char *prefix, const char *program, c
                 failed = 1;
                 continue;
             }
-            if (stat(to, &st_to) || st_to.st_size != st_from.st_size) {
+            if (pc5_path_stat(to, &st_to) || st_to.st_size != st_from.st_size) {
                 if (pc5_mkdirs(dst_dir) || copy_file(from, part) || rename(part, to)) {
-                    unlink(part);
+                    pc5_path_unlink(part);
                     failed = 1;
                     continue;
                 }
@@ -1188,7 +1188,7 @@ static int heap_limit_file(const char *path)
     if (failed) goto out;
     char part[PC5_PATH + 16];
     if (pc5_format(part, sizeof(part), "%s.pc5-part", path) || pc5_write_file(part, out.data, out.len) || rename(part, path)) {
-        unlink(part);
+        pc5_path_unlink(part);
         result = -1;
         goto out;
     }
@@ -1314,7 +1314,7 @@ int pc5_dotnet_config(const char *program, char *version, size_t size)
                    version))
         return -1;
     if (pc5_write_file(part, text, strlen(text)) || rename(part, config)) {
-        unlink(part);
+        pc5_path_unlink(part);
         return -1;
     }
     return 1;
@@ -1374,7 +1374,7 @@ int pc5_prefix_dotnet(const char *root, const char *prefix, const char *app)
                 pc5_format(source, sizeof(source), "%s/pc5/prefix/%s", app, line)) { failed = 1; break; }
             if (line[n - 1] == '/') { failed = pc5_mkdirs(to) != 0; continue; }
             if (pc5_format(part, sizeof(part), "%s.pc5-part", to) || copy_file(source, part) || rename(part, to)) {
-                unlink(part);
+                pc5_path_unlink(part);
                 failed = 1;
             }
         }
@@ -1464,12 +1464,12 @@ static int web_blocks_cut_short(const char *dir)
         char block[PC5_PATH];
         unsigned char magic[4];
         struct stat st;
-        if (pc5_format(block, sizeof(block), "%s/data_%d", dir, i) || stat(block, &st) || !S_ISREG(st.st_mode)) continue;
+        if (pc5_format(block, sizeof(block), "%s/data_%d", dir, i) || pc5_path_stat(block, &st) || !S_ISREG(st.st_mode)) continue;
         if (st.st_size < 8192) return 1;
-        int fd = open(block, O_RDONLY);
+        int fd = pc5_fd_open(block, O_RDONLY, 0);
         if (fd < 0) continue;
         ssize_t got = read_header(fd, magic, sizeof(magic));
-        close(fd);
+        pc5_fd_close(fd);
         if (got < 0) continue;
         if (got != 4 || magic[0] != 0xc3 || magic[1] != 0xca || magic[2] != 0x04 || magic[3] != 0xc1) return 1;
     }
@@ -1485,13 +1485,13 @@ static int web_cache_cut_short(const char *dir)
     unsigned char magic[4];
     struct stat st;
 
-    if (pc5_format(index, sizeof(index), "%s/index", dir) || stat(index, &st) || !S_ISREG(st.st_mode)) return 0;
+    if (pc5_format(index, sizeof(index), "%s/index", dir) || pc5_path_stat(index, &st) || !S_ISREG(st.st_mode)) return 0;
     if (web_blocks_cut_short(dir)) return 1;
     if (st.st_size < 4) return 1;
-    int fd = open(index, O_RDONLY);
+    int fd = pc5_fd_open(index, O_RDONLY, 0);
     if (fd < 0) return 0;
     ssize_t got = read_header(fd, magic, sizeof(magic));
-    close(fd);
+    pc5_fd_close(fd);
     /* Only the block-file cache needs data_N. Inspect the index once. */
     if (got != 4 || rd32(magic) != 0xc103cac3u) return 0;
     return st.st_size < 368 + 4 * 0x10000 ||
@@ -1508,7 +1508,7 @@ static int remove_files(const char *dir)
 
     if (!d) return -1;
     while ((e = readdir(d)))
-        if (!pc5_format(file, sizeof(file), "%s/%s", dir, e->d_name) && pc5_is_file(file) && unlink(file)) failed = -1;
+        if (!pc5_format(file, sizeof(file), "%s/%s", dir, e->d_name) && pc5_is_file(file) && pc5_path_unlink(file)) failed = -1;
     closedir(d);
     return failed;
 }
@@ -1528,7 +1528,7 @@ static int web_app_folder(const char *app)
     if (!pc5_format(path, sizeof(path), "%s/GPUCache", app) && pc5_is_dir(path)) chromium = 1;
     while ((e = readdir(d))) {
         struct stat st;
-        if (e->d_name[0] == '.' || pc5_format(path, sizeof(path), "%s/%s", app, e->d_name) || stat(path, &st)) continue;
+        if (e->d_name[0] == '.' || pc5_format(path, sizeof(path), "%s/%s", app, e->d_name) || pc5_path_stat(path, &st)) continue;
         if (S_ISDIR(st.st_mode)) {
             if (web_cache_cut_short(path)) changed += remove_files(path) ? 0 : 1;
             DIR *inner = opendir(path);
@@ -2232,7 +2232,7 @@ const char *pc5_prefix_infinity_aliases_why(void)
 static uint64_t now_ms(void)
 {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    if (pc5_clock_monotonic(&t)) return 0;
     return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
 }
 
@@ -2298,7 +2298,8 @@ int pc5_runtime_begin(Pc5Runtime *runtime, const char *root, const char *app, co
 
 int pc5_runtime_step(Pc5Runtime *runtime, int budget_ms)
 {
-    uint64_t until = now_ms() + (uint64_t)(budget_ms > 0 ? budget_ms : 1);
+    uint64_t start_ms = now_ms();
+    uint64_t budget = (uint64_t)(budget_ms > 0 ? budget_ms : 1);
     char from[PC5_PATH], to[PC5_PATH], part[PC5_PATH];
 
     while (runtime->at < runtime->list.len) {
@@ -2329,13 +2330,14 @@ int pc5_runtime_step(Pc5Runtime *runtime, int budget_ms)
                 return -1;
             }
             if (pc5_mkdirs(folder) || copy_file(from, part) || rename(part, to)) {
-                unlink(part);
+                pc5_path_unlink(part);
                 snprintf(runtime->error, sizeof(runtime->error), N_("PC5 can't copy the .NET runtime: is the console full?"));
                 return -1;
             }
         }
         runtime->done++;
-        if (now_ms() >= until) return 0;
+        uint64_t current_ms = now_ms();
+        if (!start_ms || current_ms < start_ms || current_ms - start_ms >= budget) return 0;
     }
     if (pc5_format(to, sizeof(to), "%s/.complete", runtime->to) || pc5_write_file(to, "", 0)) {
         snprintf(runtime->error, sizeof(runtime->error), N_("PC5 can't finish the .NET runtime's copy."));
@@ -2728,7 +2730,7 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     char handoff[PC5_PATH], handoff_dir[PC5_PATH];
     if (prefix && prefix[0] && strcmp(prefix, "default") &&
         !pc5_handoff_env(root, prefix, handoff, sizeof(handoff), handoff_dir, sizeof(handoff_dir))) {
-        unlink(handoff);   /* one left from before was never taken */
+        pc5_path_unlink(handoff);   /* one left from before was never taken */
         setenv("PW_HANDOFF", handoff, 1);
         setenv("PW_HANDOFF_DIR", handoff_dir, 1);
     } else {
@@ -2751,7 +2753,7 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
                 setenv("PW_HANDOFF_PARENT", p, 1);
                 say(game, "PC5 hand-off parent=%s", p);
             }
-            unlink(parent_file);
+            pc5_path_unlink(parent_file);
         }
         pc5_buf_free(&parent_buf);
     }

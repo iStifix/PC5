@@ -49,7 +49,7 @@ void *pc5_alloc(size_t size)
 #ifndef PC5_HEAP_ONLY   /* the host tests keep everything on the heap, where the sanitizers see it */
     if (size + PC5_HEADER >= PC5_MAPPED_FROM) {
         size_t page = 16384, length = (size + PC5_HEADER + page - 1) / page * page;
-        void *pages = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        void *pages = pc5_map_pages(length);
         if (pages == MAP_FAILED) return NULL;
         block = pages;
         block->mapped = length;
@@ -70,7 +70,7 @@ void pc5_free(void *pointer)
 
     if (!pointer) return;
     block = (Pc5Block *)((uint8_t *)pointer - PC5_HEADER);
-    if (block->mapped) munmap(block, block->mapped);
+    if (block->mapped) pc5_unmap_pages(block, block->mapped);
     else free(block);
 }
 
@@ -181,13 +181,13 @@ int pc5_join(char *out, size_t size, const char *a, const char *b)
 int pc5_is_dir(const char *path)
 {
     struct stat st;
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    return pc5_path_stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 int pc5_is_file(const char *path)
 {
     struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    return pc5_path_stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 int pc5_exists(const char *path)
@@ -217,14 +217,14 @@ int pc5_mkdirs(const char *path)
 int pc5_read_file(const char *path, Pc5Buf *out, size_t max)
 {
     struct stat st;
-    int fd = open(path, O_RDONLY);
+    int fd = pc5_fd_open(path, O_RDONLY, 0);
     ssize_t got;
 
     out->len = 0;
     if (fd < 0) return -1;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > max ||
+    if (pc5_fd_stat(fd, &st) || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > max ||
         pc5_buf_reserve(out, (size_t)st.st_size)) {
-        close(fd);
+        pc5_fd_close(fd);
         return -1;
     }
     /* Allow the reserved terminator byte to detect growth. A file of
@@ -241,7 +241,7 @@ int pc5_read_file(const char *path, Pc5Buf *out, size_t max)
         if (out->len == out->cap && pc5_buf_reserve(out, 0)) { got = -1; break; }
     }
     int saved = got < 0 ? errno : 0;
-    close(fd);
+    pc5_fd_close(fd);
     if (got < 0) { errno = saved; return -1; }
     out->data[out->len] = 0;
     return 0;
@@ -254,7 +254,7 @@ int pc5_write_file(const char *path, const void *data, size_t size)
     int fd, ok = 1;
 
     if (pc5_format(part, sizeof(part), "%s.part", path)) return -1;
-    if ((fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666)) < 0) return -1;
+    if ((fd = pc5_fd_open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666)) < 0) return -1;
     for (size_t done = 0; ok && done < size;) {
         ssize_t put = pc5_fd_write(fd, at + done, size - done);
         if (put < 0 && errno == EINTR) continue;
@@ -264,10 +264,10 @@ int pc5_write_file(const char *path, const void *data, size_t size)
     }
     if (ok && pc5_fd_sync(fd)) ok = 0;
     int saved = ok ? 0 : errno;
-    if (close(fd) && ok) { saved = errno; ok = 0; }
+    if (pc5_fd_close(fd) && ok) { saved = errno; ok = 0; }
     if (!ok || rename(part, path)) {
         if (ok) saved = errno;
-        unlink(part);
+        pc5_path_unlink(part);
         errno = saved;
         return -1;
     }
@@ -287,12 +287,12 @@ int _fstatfs(int fd, struct statfs *buf);
 int pc5_volume_stats(const char *path, Pc5VolumeStats *stats)
 {
     union { struct statfs st; uint64_t room[512]; } answer;
-    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    int fd = pc5_fd_open(path, O_RDONLY | O_DIRECTORY, 0);
 
     if (fd < 0) return -1;
     memset(&answer, 0, sizeof(answer));
     int status = _fstatfs(fd, &answer.st);
-    close(fd);
+    pc5_fd_close(fd);
     if (status || !answer.st.f_bsize || answer.st.f_bavail < 0) return -1;
     *stats = (Pc5VolumeStats){ answer.st.f_type, answer.st.f_bsize, answer.st.f_blocks,
                               answer.st.f_bfree, (uint64_t)answer.st.f_bavail };

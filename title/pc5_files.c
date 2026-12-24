@@ -60,7 +60,7 @@ int pc5_files_list(const char *path, Pc5FileList *list)
         Pc5FileItem *item = &list->items[list->count++];
         memset(item, 0, sizeof(*item));
         pc5_copy(item->name, sizeof(item->name), entry->d_name);
-        if (!stat(full, &st) || !lstat(full, &st)) {
+        if (!pc5_path_stat(full, &st) || !lstat(full, &st)) {
             item->dir = S_ISDIR(st.st_mode);
             item->size = item->dir ? 0 : (uint64_t)st.st_size;
         }
@@ -239,7 +239,7 @@ static int plan_tree(Pc5FilesJob *job, const char *src, const char *dst, int dep
     int exists = !lstat(dst, &there);
 
     if (depth > DEPTH) return fail(job, N_("%s has folders too deep to copy."), base_name(src));
-    if (stat(src, &st) && lstat(src, &st)) return fail(job, N_("PC5 can't read %s: %s."), base_name(src), strerror(errno));
+    if (pc5_path_stat(src, &st) && lstat(src, &st)) return fail(job, N_("PC5 can't read %s: %s."), base_name(src), strerror(errno));
     if (!S_ISDIR(st.st_mode)) {
         if (exists && S_ISDIR(there.st_mode) && add_task(job, T_REMOVE, dst, NULL, 0, 0)) goto memory;
         if (add_task(job, T_COPY, src, dst, (uint64_t)st.st_size, (uint32_t)(st.st_mode & 0777))) goto memory;
@@ -285,7 +285,7 @@ int pc5_files_begin(Pc5FilesJob *job, Pc5FilesOp op, const char *const *sources,
             if (add_task(job, T_REMOVE, sources[i], NULL, 0, 0)) return fail(job, N_("PC5 ran out of memory."));
         return 0;
     }
-    if (stat(dest, &dest_st) || !S_ISDIR(dest_st.st_mode))
+    if (pc5_path_stat(dest, &dest_st) || !S_ISDIR(dest_st.st_mode))
         return fail(job, N_("The folder to paste into isn't there any more."));
     if (!(removals = pc5_alloc(sizeof(*removals) * (size_t)count))) return fail(job, N_("PC5 ran out of memory."));
     for (int i = 0; i < count; i++) {
@@ -360,12 +360,12 @@ memory:
 
 static void close_copy(Pc5FilesJob *job, int keep)
 {
-    if (job->in >= 0) close(job->in);
-    if (job->out >= 0) close(job->out);
+    if (job->in >= 0) pc5_fd_close(job->in);
+    if (job->out >= 0) pc5_fd_close(job->out);
     if (job->out >= 0 && !keep && job->task_at < job->task_count) {
         char part[PC5_PATH + 16];
         snprintf(part, sizeof(part), "%s" PART, name_at(job, job->tasks[job->task_at].dst));
-        unlink(part);
+        pc5_path_unlink(part);
     }
     job->in = job->out = -1;
 }
@@ -378,9 +378,9 @@ static int copy_some(Pc5FilesJob *job, const Pc5FilesTask *t, uint64_t until)
 
     snprintf(part, sizeof(part), "%s" PART, dst);
     if (job->in < 0) {
-        if ((job->in = open(src, O_RDONLY)) < 0)
+        if ((job->in = pc5_fd_open(src, O_RDONLY, 0)) < 0)
             return fail(job, N_("PC5 can't read %s: %s."), base_name(src), strerror(errno));
-        if ((job->out = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666)) < 0) {
+        if ((job->out = pc5_fd_open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666)) < 0) {
             int saved = errno;
             close_copy(job, 0);
             return fail(job, N_("PC5 can't write %s: %s."), base_name(dst), strerror(saved));
@@ -415,19 +415,19 @@ static int copy_some(Pc5FilesJob *job, const Pc5FilesTask *t, uint64_t until)
         if (pc5_now_ms() >= until) return 1;
     } while (1);
     (void)fchmod(job->out, (mode_t)(t->mode | 0600));
-    if (close(job->out)) {
+    if (pc5_fd_close(job->out)) {
         int saved = errno;
         job->out = -1;
         close_copy(job, 0);
-        unlink(part);
+        pc5_path_unlink(part);
         return fail(job, N_("PC5 can't write %s: %s."), base_name(dst), strerror(saved));
     }
     job->out = -1;
-    close(job->in);
+    pc5_fd_close(job->in);
     job->in = -1;
     if (rename(part, dst)) {
         int saved = errno;
-        unlink(part);
+        pc5_path_unlink(part);
         return fail(job, N_("PC5 can't put %s in place: %s."), base_name(dst), strerror(saved));
     }
     /* the bytes counted as read: a file whose size changed since the plan keeps the total right */

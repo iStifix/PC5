@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* PC5: how a game's session went, and the report about it (pc5_play.h). */
 #include "pc5_play.h"
+#include "pc5_native_io.h"
 #include "pc5_identity.h"
 #include "pc5_library.h"
 #include "pc5_pe.h"
@@ -385,21 +386,22 @@ int pc5_play_exe_build(const char *path, uint64_t *size, char hex[65])
     uint8_t digest[32];
     uint8_t *chunk;
     size_t done = 0;
-    int fd = open(path, O_RDONLY);
+    int fd = pc5_fd_open(path, O_RDONLY, 0);
 
     *size = 0;
     hex[0] = 0;
     if (fd < 0) return -1;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !(chunk = malloc(CHUNK))) {
-        close(fd);
+    if (pc5_fd_stat(fd, &st) || !S_ISREG(st.st_mode) || !(chunk = malloc(CHUNK))) {
+        pc5_fd_close(fd);
         return -1;
     }
     pc5_sha256_init(&sha);
     while (done < HEAD) {
-        ssize_t got = read(fd, chunk, CHUNK);
+        ssize_t got = pc5_fd_read(fd, chunk, CHUNK);
+        if (got < 0 && errno == EINTR) continue;
         if (got < 0) {
             free(chunk);
-            close(fd);
+            pc5_fd_close(fd);
             return -1;
         }
         if (!got) break;
@@ -408,7 +410,7 @@ int pc5_play_exe_build(const char *path, uint64_t *size, char hex[65])
         done += (size_t)got;
     }
     free(chunk);
-    close(fd);
+    pc5_fd_close(fd);
     pc5_sha256_final(&sha, digest);
     for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
     *size = (uint64_t)st.st_size;
@@ -471,7 +473,7 @@ void pc5_play_forget(const char *root)
     char **names, dir[PC5_PATH], path[PC5_PATH];
     int count = waiting(root, &names);
     for (int i = 0; i < count; i++)
-        if (!results_dir(root, dir, sizeof(dir)) && !pc5_join(path, sizeof(path), dir, names[i])) unlink(path);
+        if (!results_dir(root, dir, sizeof(dir)) && !pc5_join(path, sizeof(path), dir, names[i])) pc5_path_unlink(path);
     free_names(names, count);
 }
 
@@ -587,7 +589,7 @@ int pc5_play_note(const char *root, const char *text, size_t length, const Pc5Lo
     /* At most PC5_PLAY_QUEUE wait: the oldest go. */
     count = waiting(root, &names);
     for (int i = 0; i + PC5_PLAY_QUEUE < count; i++)
-        if (!pc5_join(path, sizeof(path), dir, names[i])) unlink(path);
+        if (!pc5_join(path, sizeof(path), dir, names[i])) pc5_path_unlink(path);
     free_names(names, count);
     return 0;
 }
@@ -649,7 +651,7 @@ int pc5_play_account_set(const char *root, const char *login)
 {
     char path[PC5_PATH];
     if (pc5_format(path, sizeof(path), "%s/pc5/github-account.txt", root)) return -1;
-    if (!login || !login[0]) return unlink(path) && pc5_exists(path) ? -1 : 0;
+    if (!login || !login[0]) return pc5_path_unlink(path) && pc5_exists(path) ? -1 : 0;
     if (pc5_format(path, sizeof(path), "%s/pc5", root) || pc5_mkdirs(path) ||
         pc5_format(path, sizeof(path), "%s/pc5/github-account.txt", root))
         return -1;
@@ -670,16 +672,16 @@ int pc5_play_send(const char *root, const char *url, Pc5PlayPost post, void *con
         int status = 0;
         if (pc5_join(path, sizeof(path), dir, names[i]) || pc5_read_file(path, &body, 4u << 20)) {
             pc5_buf_free(&body);
-            unlink(path);   /* unreadable or too big: it would never go */
+            pc5_path_unlink(path);   /* unreadable or too big: it would never go */
             continue;
         }
         if (post(context, url, body.data, body.len, &status)) status = 0;
         pc5_buf_free(&body);
         if (status >= 200 && status < 300) {
-            unlink(path);
+            pc5_path_unlink(path);
             sent++;
         } else if (status >= 400 && status < 500 && status != 429) {
-            unlink(path);
+            pc5_path_unlink(path);
         } else {
             break;
         }
@@ -765,7 +767,7 @@ int pc5_github_token_save(const char *root, const Pc5GithubToken *token)
 void pc5_github_forget(const char *root)
 {
     char path[PC5_PATH];
-    if (!pc5_file(root, "github-token.txt", path, sizeof(path))) unlink(path);
+    if (!pc5_file(root, "github-token.txt", path, sizeof(path))) pc5_path_unlink(path);
     (void)pc5_play_account_set(root, "");
 }
 
@@ -843,7 +845,7 @@ int pc5_github_linked_told(const char *root)
 void pc5_github_linked_clear(const char *root)
 {
     char path[PC5_PATH];
-    if (!pc5_file(root, "github-linked.txt", path, sizeof(path))) unlink(path);
+    if (!pc5_file(root, "github-linked.txt", path, sizeof(path))) pc5_path_unlink(path);
 }
 
 static int hex_digit(int c)
@@ -1316,7 +1318,7 @@ int pc5_detailed_take(const char *root, const char *profile, char *debug, size_t
 {
     char path[PC5_PATH];
     int rc = pc5_detailed_peek(root, profile, debug, size, issue);
-    if (!detailed_file(root, profile, path, sizeof(path))) unlink(path);   /* once, valid or not */
+    if (!detailed_file(root, profile, path, sizeof(path))) pc5_path_unlink(path);   /* once, valid or not */
     return rc;
 }
 
@@ -1722,13 +1724,13 @@ int pc5_play_send_dir(const char *root, const char *folder, const char *url, Pc5
         int status = 0;
         if (pc5_join(path, sizeof(path), dir, names[i]) || pc5_read_file(path, &body, 4u << 20)) {
             pc5_buf_free(&body);
-            unlink(path);
+            pc5_path_unlink(path);
             continue;
         }
         if (post(context, url, body.data, body.len, &status)) status = 0;
         pc5_buf_free(&body);
         if ((status >= 200 && status < 300) || (status >= 400 && status < 500 && status != 429)) {
-            unlink(path);   /* taken, or refused for good (not wanted any more) */
+            pc5_path_unlink(path);   /* taken, or refused for good (not wanted any more) */
             sent += status < 300;
         } else {
             break;

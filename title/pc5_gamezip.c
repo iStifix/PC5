@@ -177,7 +177,7 @@ typedef struct Zip {
 
 static void zip_close(Zip *z)
 {
-    if (z->fd >= 0) close(z->fd);
+    if (z->fd >= 0) pc5_fd_close(z->fd);
     pc5_free(z->entries);
     pc5_free(z->names);
     memset(z, 0, sizeof(*z));
@@ -263,7 +263,7 @@ static int zip_open(const char *path, Zip *z, char *error, size_t esize)
     memset(z, 0, sizeof(*z));
     z->fd = -1;
     if (error && esize) error[0] = 0;
-    if ((z->fd = open(path, O_RDONLY)) < 0 || fstat(z->fd, &st)) {
+    if ((z->fd = pc5_fd_open(path, O_RDONLY, 0)) < 0 || pc5_fd_stat(z->fd, &st)) {
         fail(error, esize, N_("PC5 can't open the zip."));
         goto out;
     }
@@ -403,11 +403,11 @@ int pc5_gamezip_is_zip(const char *path)
     struct stat st;
     if (!ends_with_ci(path, ".zip")) return 0;
     memset(&z, 0, sizeof(z));
-    if ((z.fd = open(path, O_RDONLY)) < 0) return 0;
-    int ok = !fstat(z.fd, &st) && S_ISREG(st.st_mode);
+    if ((z.fd = pc5_fd_open(path, O_RDONLY, 0)) < 0) return 0;
+    int ok = !pc5_fd_stat(z.fd, &st) && S_ISREG(st.st_mode);
     if (ok) z.file_size = (uint64_t)st.st_size;
     ok = ok && !find_directory(&z, &at, &size, &count, NULL, 0) && count;
-    close(z.fd);
+    pc5_fd_close(z.fd);
     return ok;
 }
 
@@ -739,7 +739,7 @@ int pc5_gamezip_unpack(const char *path, const char *dest, Pc5InnoProgress *prog
         if (read_at(z.fd, local, sizeof(local), e->local) || le32(local) != 0x04034b50u) goto damaged;
         uint64_t data_at = e->local + 30 + le16(local + 26) + le16(local + 28);
         if (data_at > z.directory_at || e->packed > z.directory_at - data_at) goto damaged;
-        if ((fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0666)) < 0) goto write_failed;
+        if ((fd = pc5_fd_open(target, O_WRONLY | O_CREAT | O_TRUNC, 0666)) < 0) goto write_failed;
         o.fd = fd;
         o.total = o.flushed = 0;
         o.limit = e->size;
@@ -777,7 +777,7 @@ int pc5_gamezip_unpack(const char *path, const char *dest, Pc5InnoProgress *prog
             }
         }
         if (o.total != e->size || o.crc != e->crc) goto damaged;
-        if (close(fd)) { fd = -1; goto write_failed; }
+        if (pc5_fd_close(fd)) { fd = -1; goto write_failed; }
         fd = -1;
         if (progress) progress->files_done++;
     }
@@ -790,7 +790,7 @@ damaged:
 write_failed:
     if (error && size && !error[0]) snprintf(error, size, N_("Files can't be written on the drive (%s)."), strerror(errno));
 out:
-    if (fd >= 0) close(fd);
+    if (fd >= 0) pc5_fd_close(fd);
     pc5_free(in.buffer);
     pc5_free(o.window);
     pc5_free(huff);
