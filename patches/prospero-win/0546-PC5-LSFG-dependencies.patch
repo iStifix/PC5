@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 00:16:00 +0700
+Subject: [PATCH] PC5: schedule LSFG by physical texture and scope compute barriers
+
+Preserve all RAW, WAR and WAW dependencies across the two history
+states. Publish each layer's writes together so RADV can make its
+normal image-specific cache decisions. Keep inter-batch dependencies,
+all dispatches, semaphores and queue ownership unchanged.
+
+---
+diff --git a/wine/ps5/pw_lsfg.cpp b/wine/ps5/pw_lsfg.cpp
+--- a/wine/ps5/pw_lsfg.cpp
++++ b/wine/ps5/pw_lsfg.cpp
+@@ -53,11 +53,13 @@
+ };
+ struct Dispatch {
+     VkDescriptorSet set;
+-    uint32_t shader, x, y;
++    uint32_t x, y;
++    uint16_t writes[17];
++    uint8_t shader, count;
+     bool barrier;
+ };
+ struct Batch {
+-    Dispatch ops[MaxPasses];
++    Dispatch *ops;
+     unsigned count;
+     VkCommandBuffer cmd;
+ };
+@@ -86,7 +88,10 @@
+     VkDescriptorPool descriptors;
+     Stage stages[32];
+     Batch real[2], added[2][2];
+-    unsigned barriers;
++    /* Each generated phase contains exactly one pass in the verified
++     * pack. Reserve the full pass limit only for the two real frames. */
++    Dispatch ops[2 * (MaxPasses + MaxFactor - 1)];
++    unsigned scheduled, barriers, pipelines;
+     uint64_t window;
+     uint32_t real_count, extra_count;
+ };
+@@ -215,8 +220,23 @@
+     VkDeviceSize offset;
+ };
+
++/* Scheduling by texture index requires disjoint backing. Every group
++ * owns a distinct Vulkan allocation and consumes increasing offsets. */
++bool disjoint(const Placement *items, unsigned first, unsigned end, VkDeviceSize size)
++{
++    VkDeviceSize tail = 0;
++    for (unsigned i = first; i < end; ++i) {
++        const Placement &item = items[i];
++        if (item.offset < tail || item.offset > size || !item.req.size ||
++            item.req.size > size - item.offset) return false;
++        tail = item.offset + item.req.size;
++    }
++    return first < end;
++}
++
+ bool bind_group(Context *c, Placement *items, unsigned first, unsigned end, VkDeviceSize size, uint32_t bits)
+ {
++    if (!disjoint(items, first, end, size)) return false;
+     VkDeviceMemory &heap = c->heaps[c->heap_count++];
+     if (!alloc(c, size, type_for(c, bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), &heap)) return false;
+     for (unsigned i = first; i < end; ++i) {
+@@ -360,13 +380,70 @@
+     return rc == VK_SUCCESS;
+ }
+
+-bool schedule(Context *c, const pc5_ls_graph &g, unsigned state, unsigned phase, Batch &batch)
+-{
+-    const pc5_ls_list &list = phase ? g.added[state] : g.real[state];
+-    batch.count = list.count;
+-    uint8_t access[MaxObjects]{};
++struct Step {
++    uint16_t pass, layer;
++};
++
++/* Resolve history rotation and output aliases before computing hazards.
++ * A sampled image waits for its last writer. A storage image waits for
++ * every earlier reader or writer. Each slot stores one plus the layer,
++ * so an untouched slot permits immediate execution in layer zero. */
++bool plan(const Context *c, const pc5_ls_graph &g, unsigned state, unsigned phase,
++          const pc5_ls_list &list, unsigned *physical, Step *order)
++{
++    for (unsigned i = 0; i < g.count; ++i) {
++        switch (g.images[i].role) {
++        case 1: physical[i] = c->history[state]; break;
++        case 3: physical[i] = c->history[state ^ 1]; break;
++        case 2: physical[i] = phase ? c->output[phase - 1] : MaxObjects; break;
++        case 4: physical[i] = c->output[0]; break;
++        default: physical[i] = c->index[i]; break;
++        }
++    }
++    uint16_t writer[MaxObjects]{}, used[MaxObjects]{};
+     for (unsigned n = 0; n < list.count; ++n) {
+         const pc5_ls_pass &p = list.passes[n];
++        uint16_t layer = 0;
++        for (unsigned i = 0; i < p.count; ++i) {
++            const pc5_ls_bind &b = p.binds[i];
++            if (!b.kind) continue;
++            unsigned id = physical[b.image];
++            if (id >= c->objects || (g.images[b.image].role == 4 && b.kind != 2)) return false;
++            uint16_t wait = b.kind == 2 ? used[id] : writer[id];
++            if (wait > layer) layer = wait;
++        }
++        for (unsigned i = 0; i < p.count; ++i) {
++            const pc5_ls_bind &b = p.binds[i];
++            if (!b.kind) continue;
++            unsigned id = physical[b.image];
++            if (b.kind == 2) writer[id] = layer + 1;
++            if (used[id] <= layer) used[id] = layer + 1;
++        }
++        /* Stable insertion is bounded by the pack's pass count and
++         * runs once per chain. Group equal pipelines within a layer. */
++        unsigned j = n;
++        while (j && (order[j - 1].layer > layer ||
++                     (order[j - 1].layer == layer && list.passes[order[j - 1].pass].shader > p.shader))) {
++            order[j] = order[j - 1];
++            --j;
++        }
++        order[j] = {(uint16_t)n, layer};
++    }
++    return true;
++}
++
++bool schedule(Context *c, const pc5_ls_graph &g, unsigned state, unsigned phase, Batch &batch)
++{
++    const pc5_ls_list &list = phase ? g.added[state] : g.real[state];
++    unsigned physical[MaxResources];
++    Step order[MaxPasses];
++    if (list.count > MaxPasses || list.count > sizeof(c->ops) / sizeof(*c->ops) - c->scheduled ||
++        !plan(c, g, state, phase, list, physical, order)) return false;
++    batch.ops = c->ops + c->scheduled;
++    batch.count = list.count;
++    c->scheduled += list.count;
++    for (unsigned n = 0; n < list.count; ++n) {
++        const pc5_ls_pass &p = list.passes[order[n].pass];
+         if (!pipeline(c, g, p)) return false;
+         Dispatch &op = batch.ops[n];
+         op.shader = p.shader;
+@@ -380,7 +457,9 @@
+         VkWriteDescriptorSet writes[17]{};
+         VkDescriptorImageInfo images[17]{};
+         VkDescriptorBufferInfo uniform{c->constants, phase * Stride, sizeof(g.block)};
+-        unsigned ids[17]{};
++        op.barrier = n && order[n].layer != order[n - 1].layer;
++        c->barriers += op.barrier;
++        c->pipelines += !n || batch.ops[n - 1].shader != op.shader;
+         for (unsigned i = 0; i < p.count; ++i) {
+             const pc5_ls_bind &b = p.binds[i];
+             VkWriteDescriptorSet &w = writes[i];
+@@ -393,29 +472,14 @@
+                 w.pBufferInfo = &uniform;
+                 continue;
+             }
+-            unsigned id = c->index[b.image];
+-            switch (g.images[b.image].role) {
+-            case 1: id = c->history[state]; break;
+-            case 3: id = c->history[state ^ 1]; break;
+-            case 2: if (!phase) return false; id = c->output[phase - 1]; break;
+-            case 4: if (b.kind != 2) return false; id = c->output[0]; break;
+-            }
+-            ids[i] = id;
+-            if (access[id] && (access[id] == 2 || b.kind == 2)) op.barrier = true;
++            const unsigned id = physical[b.image];
++            if (b.kind == 2) op.writes[op.count++] = (uint16_t)id;
+             VkDescriptorImageInfo &img = images[i];
+             img.imageView = c->tex[id].view;
+             img.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+             if (b.kind == 1) img.sampler = c->sampler[2 * b.zero + b.nearest];
+             w.pImageInfo = &img;
+         }
+-        /* A single global memory dependency covers all earlier
+-         * dispatches. Independent levels can overlap until a hazard. */
+-        if (op.barrier) {
+-            memset(access, 0, sizeof(access));
+-            ++c->barriers;
+-        }
+-        for (unsigned i = 0; i < p.count; ++i)
+-            if (p.binds[i].kind) access[ids[i]] = (uint8_t)p.binds[i].kind;
+         vkUpdateDescriptorSets(c->device, p.count, writes, 0, nullptr);
+     }
+     return true;
+@@ -452,9 +516,9 @@
+             if (!schedule(c, g, s, k + 1, c->added[s][k]) ||
+                 vkCreateSemaphore(c->device, &semaphore, nullptr, &c->acquired[s][k]) != VK_SUCCESS) return false;
+     }
+-    fprintf(stderr, "pc5_lsfg: graph %ux%u x%u resources=%u heaps=%u kib=%llu sets=%u barriers=%u\n",
++    fprintf(stderr, "pc5_lsfg: graph %ux%u x%u resources=%u heaps=%u kib=%llu sets=%u barriers=%u binds=%u\n",
+             c->extent.width, c->extent.height, c->factor, c->objects, c->heap_count,
+-            (unsigned long long)(c->allocated >> 10), pool.maxSets, c->barriers);
++            (unsigned long long)(c->allocated >> 10), pool.maxSets, c->barriers, c->pipelines);
+     return true;
+ }
+
+@@ -490,6 +554,36 @@
+     vkCmdBlitImage(cmd, src, from, dst, to, 1, &r, VK_FILTER_NEAREST);
+ }
+
++/* Publish every write to all later compute work, including consumers
++ * more than one layer away. The compute execution dependency also
++ * orders all earlier reads before the next layer's writes. Naming the
++ * actual subresource lets RADV determine L2 coherence per image. */
++void publish(Context *c, VkCommandBuffer cmd, const Dispatch *begin, const Dispatch *end)
++{
++    VkImageMemoryBarrier images[32];
++    VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++    image.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++    image.dstAccessMask = ShaderRW;
++    image.srcQueueFamilyIndex = image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    image.oldLayout = image.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++    image.subresourceRange = Color;
++    unsigned count = 0;
++    for (const Dispatch *op = begin; op < end; ++op) {
++        for (unsigned i = 0; i < op->count; ++i) {
++            if (count == sizeof(images) / sizeof(*images)) {
++                memory_barrier(cmd, Compute, Compute, ShaderRW, ShaderRW);
++                return;
++            }
++            image.image = c->tex[op->writes[i]].image;
++            images[count++] = image;
++        }
++    }
++    if (count)
++        vkCmdPipelineBarrier(cmd, Compute, Compute, 0, 0, nullptr, 0, nullptr, count, images);
++    else
++        memory_barrier(cmd, Compute, Compute, ShaderRW, ShaderRW);
++}
++
+ bool record(Context *c, Batch &b, VkCommandBuffer cmd)
+ {
+     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+@@ -498,10 +592,14 @@
+     memory_barrier(cmd, Compute | Transfer, Compute, ShaderRW | VK_ACCESS_TRANSFER_WRITE_BIT |
+                    VK_ACCESS_TRANSFER_READ_BIT, ShaderRW);
+     uint32_t last = UINT32_MAX;
++    const Dispatch *begin_layer = b.ops;
+     for (unsigned i = 0; i < b.count; ++i) {
+         const Dispatch &op = b.ops[i];
+         Stage &s = c->stages[op.shader];
+-        if (op.barrier) memory_barrier(cmd, Compute, Compute, ShaderRW, ShaderRW);
++        if (op.barrier) {
++            publish(c, cmd, begin_layer, &op);
++            begin_layer = &op;
++        }
+         if (last != op.shader) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline);
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.layout, 0, 1, &op.set, 0, nullptr);
+         vkCmdDispatch(cmd, op.x, op.y, 1);

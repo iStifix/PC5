@@ -27,6 +27,130 @@ static unsigned acquire_count, game_count, added_count;
 static bool miss_image, reject_present;
 static VkSwapchainKHR handle = (VkSwapchainKHR)(uintptr_t)1;
 static PFN_vkCmdPipelineBarrier real_barrier;
+static unsigned publications;
+
+/* A quadratic test oracle checks all original pairs independently
+ * of the streaming read/write counters used by the runtime. */
+static void check_order(const pc5_ls_list &list, const Step *order, const unsigned *physical)
+{
+    unsigned layers[MaxPasses]{};
+    for (unsigned i = 0; i < list.count; ++i) {
+        const unsigned pos = order[i].pass;
+        assert(pos < list.count && !layers[pos]);
+        layers[pos] = order[i].layer + 1;
+        if (!i) assert(!order[i].layer);
+        else if (order[i].layer == order[i-1].layer)
+            assert(list.passes[pos].shader >= list.passes[order[i-1].pass].shader);
+        else assert(order[i].layer == order[i-1].layer + 1);
+    }
+    for (unsigned i = 0; i < list.count; ++i) {
+        const auto &a = list.passes[i];
+        for (unsigned j = i + 1; j < list.count; ++j) {
+            const auto &b = list.passes[j];
+            for (unsigned x = 0; x < a.count; ++x) {
+                const auto &left = a.binds[x];
+                if (!left.kind) continue;
+                for (unsigned y = 0; y < b.count; ++y) {
+                    const auto &right = b.binds[y];
+                    if (!right.kind || (left.kind == 1 && right.kind == 1)) continue;
+                    if (physical[left.image] == physical[right.image]) assert(layers[i] < layers[j]);
+                }
+            }
+        }
+    }
+}
+
+static void scheduler_test()
+{
+    Placement p[3]{};
+    p[0].req.size = p[1].req.size = p[2].req.size = 64;
+    p[1].offset = 64;
+    p[2].offset = 128;
+    assert(disjoint(p, 0, 3, 192));
+    assert(!disjoint(p, 0, 3, 191));
+    p[2].offset = 127;
+    assert(!disjoint(p, 0, 3, 192));
+    p[2].offset = UINT64_MAX - 3;
+    assert(!disjoint(p, 0, 3, UINT64_MAX));
+    Context c{};
+    c.objects = 6;
+    c.history[0] = 1;
+    c.history[1] = 2;
+    c.output[0] = 3;
+    c.output[1] = 4;
+    c.index[5] = 5;
+    pc5_ls_image resources[6]{};
+    for (unsigned i = 1; i < 5; ++i) resources[i].role = i;
+    pc5_ls_graph g{};
+    g.count = 6;
+    g.images = resources;
+    pc5_ls_pass passes[8]{};
+    const unsigned image[] = {0, 0, 5, 0, 5, 0, 4, 2};
+    const unsigned kind[] = {1, 2, 2, 1, 1, 2, 2, 2};
+    for (unsigned i = 0; i < 8; ++i) {
+        passes[i].shader = 7 - i;
+        passes[i].count = 1;
+        passes[i].binds[0].image = image[i];
+        passes[i].binds[0].kind = kind[i];
+    }
+    pc5_ls_list list{8, passes};
+    Step order[MaxPasses];
+    unsigned physical[MaxResources];
+    for (unsigned s = 0; s < 2; ++s) {
+        assert(!plan(&c, g, s, 0, list, physical, order));
+        for (unsigned k = 1; k <= 2; ++k) {
+            assert(plan(&c, g, s, k, list, physical, order));
+            assert(physical[1] == c.history[s] && physical[3] == c.history[s ^ 1]);
+            assert(physical[2] == c.output[k-1] && physical[4] == c.output[0]);
+            check_order(list, order, physical);
+            /* Scratch and phase one share a physical image. In phase
+             * two these two writes are independent. */
+            for (const Step *it = order; it < order + list.count; ++it)
+                if (it->pass == 7) assert(it->layer == (k == 1 ? 1 : 0));
+        }
+    }
+    passes[6].binds[0].kind = 1;
+    assert(!plan(&c, g, 0, 1, list, physical, order));
+    puts("LSFG verified disjoint backing, history rotation, aliases and RAW, WAR, WAW ordering");
+}
+
+static void verify_schedule(Context *c)
+{
+    pc5_ls_graph g{};
+    void *pack = read_pack(&g, c->extent);
+    assert(pack);
+    for (unsigned s = 0; s < 2; ++s) {
+        for (unsigned k = 0; k < c->factor; ++k) {
+            const auto &list = k ? g.added[s] : g.real[s];
+            const auto &batch = k ? c->added[s][k-1] : c->real[s];
+            Step order[MaxPasses];
+            unsigned physical[MaxResources];
+            assert(plan(c, g, s, k, list, physical, order));
+            check_order(list, order, physical);
+            assert(batch.count == list.count);
+            for (unsigned n = 0; n < list.count; ++n) {
+                const auto &op = batch.ops[n];
+                const auto &pass = list.passes[order[n].pass];
+                assert(op.shader == pass.shader && op.x == pass.gx && op.y == pass.gy);
+                assert(op.barrier == (n && order[n].layer != order[n-1].layer));
+                unsigned count = 0;
+                for (unsigned i = 0; i < pass.count; ++i) {
+                    const auto &b = pass.binds[i];
+                    if (b.kind == 2) {
+                        assert(count < op.count);
+                        assert(op.writes[count++] == physical[b.image]);
+                    }
+                }
+                assert(count == op.count);
+            }
+        }
+    }
+    const bool large = c->extent.width == 3840;
+    assert(c->scheduled == 2 * ((large ? 332 : 300) + c->factor - 1));
+    assert(c->barriers == 2u * (large ? 270 : 245));
+    assert(c->pipelines == 2 * ((large ? 292 : 265) + c->factor - 1));
+    free(pack);
+}
 
 /* Offscreen targets have no presentation engine. Model PRESENT using
  * GENERAL on these regular images. Keep the actual barriers. */
@@ -36,7 +160,19 @@ static void barrier_model(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipel
                           const VkImageMemoryBarrier *img)
 {
     VkImageMemoryBarrier value{};
-    if (ni) {
+    if (src == Compute && dst == Compute) {
+        assert(!nm && !nb && ni && ni <= 32);
+        ++publications;
+        for (unsigned i = 0; i < ni; ++i) {
+            const auto &b = img[i];
+            assert(b.image && b.oldLayout == VK_IMAGE_LAYOUT_GENERAL && b.newLayout == b.oldLayout);
+            assert(b.srcAccessMask == VK_ACCESS_SHADER_WRITE_BIT && b.dstAccessMask == ShaderRW);
+            assert(b.srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED && b.srcQueueFamilyIndex == b.dstQueueFamilyIndex);
+            assert(b.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT);
+            assert(b.subresourceRange.levelCount == 1 && b.subresourceRange.layerCount == 1);
+            for (unsigned j = 0; j < i; ++j) assert(b.image != img[j].image);
+        }
+    } else if (ni) {
         assert(ni == 1);
         value = *img;
         if (value.oldLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) value.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -141,6 +277,8 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     VkSwapchainKHR swap;
     assert(ls_CreateSwapchainKHR(device, &create, nullptr, &swap) == VK_SUCCESS && chains[0]);
     assert(chains[0]->factor == scale);
+    verify_schedule(chains[0]);
+    publications = 0;
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     assert(vkCreateCommandPool(device, &pool, nullptr, &scratch->pool) == VK_SUCCESS);
@@ -193,6 +331,7 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
         submit.pSignalSemaphores = &scratch->shown[0];
         assert(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
         const VkResult rc = ls_QueuePresentKHR(queue, &present);
+        assert(publications == chains[0]->barriers);
         assert(rc == status && rc == (reject_present ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS));
         assert(vkDeviceWaitIdle(device) == VK_SUCCESS);
         uint64_t frames, generated;
@@ -234,6 +373,8 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
 
 int main(int argc, char **argv)
 {
+    scheduler_test();
+    if (argc == 1) return 0;
     assert(argc == 2 && argv[1][0] == '/');
     assert(!setenv("PW_PC5_LSFG_PACK", argv[1], 1));
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW);
