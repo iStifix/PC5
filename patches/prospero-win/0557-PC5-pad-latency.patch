@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 06:14:00 +0700
+Subject: [PATCH] PC5: feed new native pad states inside the Vulkan title wait
+
+The native title owns scePadRead and the keyboard filter. Keep both on
+that thread. Split its existing 16 ms Vulkan idle interval at the Wine
+DualSense HID period, consuming real samples into the existing sinks.
+No additional sleep after the window, no polling in render or HID
+threads, no extra reports or synthetic packet counter changes.
+
+Keep every digital edge for the next normal binding pass. Leave mouse
+integration, keyboard text rate, rumble, player discovery, display and
+the close gesture on their original cadence. A late wake never causes
+a burst of reads. Skip inactive controllers and back off on empty input.
+---
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -2087,6 +2087,101 @@
+                    "status=%s rc=%d", place + 1, (unsigned)out->set, large, small, out->light[0], out->light[1],
+                    out->light[2], out->trigger[0][0], out->trigger[1][0], pw_result_name(vibrate), pad->vibration_rc);
+ }
++
++#if defined(PW_PC5) && !PW_WINE64_SCRIPT
++/* PC5_PAD_WINDOW_BEGIN */
++typedef struct Pc5PadWindow {
++    uint32_t pressed, released;
++    void (*xinput)(const PwWinePad *);
++    void (*dualsense)(const PwDualSenseState *);
++    void (*xinput_at)(uint32_t, const PwWinePad *);
++    void (*dualsense_at)(uint32_t, const PwDualSenseState *);
++} Pc5PadWindow;
++
++static void pc5_pad_merge_edges(Pc5PadWindow *window, PwPadPs5 *pad)
++{
++    /* Each batch already passed the keyboard filter. Merge it after
++     * filtering the new batch so IME clicks are never processed twice. */
++    pad->core.pressed_edges |= window->pressed;
++    pad->core.released_edges |= window->released;
++    window->pressed = window->released = 0;
++}
++
++static int pc5_pad_publish(Pc5PadWindow *window, PwPadPs5 *pad, unsigned place)
++{
++    if (!pad || !pad->core.connected || pw_pad_ps5_read(pad) != PW_OK || !pad->last_read_rc)
++        return 0;
++
++    /* A failed read is a disconnect. Publish the release immediately.
++     * Keep the unmasked physical state for the next native edge batch. */
++    const uint32_t held = pad->core.previous_buttons;
++    if (!place) {
++        uint32_t hidden = pc5_game_keyboard(&pc5_game, held, pad->core.pressed_edges,
++                                           pad->core.released_edges, pad->touch.fingers);
++        pad->core.previous_buttons &= ~hidden;
++        window->pressed |= pad->core.pressed_edges & ~hidden;
++        window->released |= pad->core.released_edges & ~hidden;
++    }
++    if (place ? window->dualsense_at != NULL : window->dualsense != NULL) {
++        PwDualSenseState state;
++        const PwDualSenseState *value = pw_wine_dualsense_state(pad, &state) ? &state : NULL;
++        if (place) window->dualsense_at(place, value);
++        else window->dualsense(value);
++    }
++    /* The combined XInput + DualSense profile uses both for player 1.
++     * Other signed-in players expose exactly one of these interfaces. */
++    if (place ? window->xinput_at && !window->dualsense_at : window->xinput != NULL) {
++        PwWinePad state;
++        const PwWinePad *value = pw_wine_game_pad(pad, &state) ? &state : NULL;
++        if (place) window->xinput_at(place, value);
++        else window->xinput(value);
++    }
++    pad->core.previous_buttons = held;
++    return 1;
++}
++
++static void pc5_pad_wait(Pc5PadWindow *window, PwPadPs5 *primary, PwPlayersPs5 *players)
++{
++    /* Wine xinput1_3/dualsense.c emits one USB report every 4 ms.
++     * Budget a single ordinary title wait. Deadlines are relative to
++     * its start, so work and oversleep are charged to this same wait. */
++    const uint64_t period = UINT64_C(4000000);
++    const uint64_t budget = (uint64_t)PW_WINE64_TICK_US * 1000u;
++    const uint64_t start = now_ns();
++    uint64_t elapsed = 0, due = period;
++    unsigned empty = 0;
++
++    if (!start) {
++        const struct timespec whole = {0, (long)budget};
++        title_sleep(&whole);
++        return;
++    }
++    while (elapsed < budget) {
++        const struct timespec delay = {0, (long)(due - elapsed)};
++        title_sleep(&delay);
++        if (due == budget) return;
++        const uint64_t wake = now_ns() - start;
++        if (wake < due || wake >= budget) return; /* interrupted, late or invalid clock */
++        if (budget - wake <= period / 2) {
++            const struct timespec tail = {0, (long)(budget - wake)};
++            title_sleep(&tail);
++            return;
++        }
++        int fresh = pc5_pad_publish(window, primary, 0);
++        if (players && (window->xinput_at || window->dualsense_at)) {
++            for (unsigned i = 1; i < PW_PLAYERS_PS5_MAX; ++i)
++                fresh |= pc5_pad_publish(window, pw_players_ps5_pad(players, i), i);
++        }
++        empty = fresh ? 0 : empty + 1;
++        elapsed = now_ns() - start;
++        if (elapsed < wake || elapsed >= budget) return;
++        due = wake + period;
++        if (empty >= 2 || due >= budget || due <= elapsed || budget - due <= period / 2)
++            due = budget;
++    }
++}
++/* PC5_PAD_WINDOW_END */
++#endif
+
+ /* A player is let go: the light bar and triggers the game set on their controller go back. */
+ static void player_left(void *context, unsigned place, PwPadPs5 *pad)
+@@ -2702,6 +2797,12 @@
+     if (script_input.pad_events && !set_pad)
+         PS5LOG_LOG("PW_WINE64 script pad events ignored: the profile's [input] mode is not xinput");
+ #endif
++#if defined(PW_PC5) && !PW_WINE64_SCRIPT
++    Pc5PadWindow pad_window = {
++        .xinput = set_pad, .dualsense = set_dualsense,
++        .xinput_at = set_pad_at, .dualsense_at = set_dualsense_at,
++    };
++#endif
+     for (uint64_t tick = 1; status == PW_OK; tick++) {
+         uint64_t now = now_ns();
+         if (PC5_TELEMETRY) pw_diagnostics_tick(now);
+@@ -2791,6 +2892,9 @@
+             pad.core.pressed_edges &= ~pc5_hidden;
+             pad.core.released_edges &= ~pc5_hidden;
+         }
++#if !PW_WINE64_SCRIPT
++        if (pad_read) pc5_pad_merge_edges(&pad_window, &pad);
++#endif
+         if (PC5_TELEMETRY && pad_read) pc5_play_pad(&pad);
+ #endif
+         /* XInput controller 0: the DualSense, and in a script build the
+@@ -2994,19 +3098,27 @@
+         pc5_game_tick(start.descriptor, &pad, pad_status == PW_OK, &video, video_status == PW_OK, shown, loading.content,
+                       now);
+ #endif
++        const uint32_t close_buttons = pad.core.previous_buttons;
++        const uint32_t marker_buttons = pad.core.pressed_edges;
++#if defined(PW_PC5) && !PW_WINE64_SCRIPT
++        if (!presented && pc5_game_on && pad_read && pad.core.connected && !close_requested &&
++            (set_pad || set_dualsense) && __atomic_load_n(&display_closed, __ATOMIC_ACQUIRE))
++            pc5_pad_wait(&pad_window, &pad, players_on ? &players : NULL);
++        else
++#endif
+         if (!presented) title_sleep(&title_tick);
+
+         /* Closing: Options+Create held for a second (with PC5: the touchpad
+          * and Options for two), or the deadline, asks the game to close with
+          * Alt+F4; Wine's exit then restarts the title (on_exit_report). A
+          * game that does not close is left. */
+-        if (pad_status == PW_OK && (pad.core.pressed_edges & PAD_CREATE) &&
+-            !(pad.core.previous_buttons & PAD_OPTIONS))
++        if (pad_status == PW_OK && (marker_buttons & PAD_CREATE) &&
++            !(close_buttons & PAD_OPTIONS))
+             PS5LOG_LOG("PW_WINE64 marker by=player tick=%llu", (unsigned long long)tick);
+         /* A game a home screen tile started is closed as any app is, from its own menu or the
+          * home screen: the combo is the screens' way back, and a tile has none. */
+         combo_ticks = pad_status == PW_OK && !launch.exit_after &&
+-                      (pad.core.previous_buttons & PAD_CLOSE) == PAD_CLOSE ? combo_ticks + 1 : 0;
++                      (close_buttons & PAD_CLOSE) == PAD_CLOSE ? combo_ticks + 1 : 0;
+         if (!close_requested &&
+             (combo_ticks >= PW_WINE64_CLOSE_HOLD_TICKS ||
+              (PW_WINE64_SECONDS && now - started >= (uint64_t)PW_WINE64_SECONDS * 1000000000u))) {
+diff --git a/native/pw_pad_ps5.c b/native/pw_pad_ps5.c
+--- a/native/pw_pad_ps5.c
++++ b/native/pw_pad_ps5.c
+@@ -137,17 +137,21 @@
+             pad->last_generation=raw[i].connected_count;pad->generation_valid=1;
+             pad->generation_changes++;
+         }
+-        if(intercepted){pad->intercepted_samples++;centre_analog(pad);}
+-        else if(raw[i].connected) {
+-            pad->connected_samples++;
+-            pad->left_stick=raw[i].left_stick;pad->right_stick=raw[i].right_stick;
+-            pad->l2=raw[i].l2;pad->r2=raw[i].r2;
+-            pad->touch=raw[i].touch_data;pad->timestamp=raw[i].timestamp;
+-            if(pad->touch.fingers>2)pad->touch.fingers=2;
+-            memcpy(pad->angular_velocity,raw[i].angular_velocity,sizeof(pad->angular_velocity));
+-            memcpy(pad->acceleration,raw[i].acceleration,sizeof(pad->acceleration));
+-        }
+-        else{pad->disconnected_samples++;centre_analog(pad);}
++        if(intercepted)pad->intercepted_samples++;
++        else if(raw[i].connected){pad->connected_samples++;pad->timestamp=raw[i].timestamp;}
++        else pad->disconnected_samples++;
++    }
++    /* Digital transitions and the last connected timestamp require the
++     * whole batch. The producer publishes just the newest analog state. */
++    const PwPadPs5Data *last=&raw[count-1];
++    if(!last->connected || (last->buttons&PW_PAD_INTERCEPTED))centre_analog(pad);
++    else {
++        pad->left_stick=last->left_stick;pad->right_stick=last->right_stick;
++        pad->l2=last->l2;pad->r2=last->r2;
++        pad->touch=last->touch_data;
++        if(pad->touch.fingers>2)pad->touch.fingers=2;
++        memcpy(pad->angular_velocity,last->angular_velocity,sizeof(pad->angular_velocity));
++        memcpy(pad->acceleration,last->acceleration,sizeof(pad->acceleration));
+     }
+     return count;
+ }
