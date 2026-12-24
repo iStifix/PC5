@@ -41,13 +41,22 @@ static void compare(unsigned first, unsigned count)
     unsigned old_queries = queries;
     queries = 0;
     unsigned actual = videoout_free_buffer_locked(first, count, &new_wait);
-    assert(expected == actual && old_wait == new_wait);
+    assert(expected == actual);
     assert(queries <= old_queries);
     bool occupied = true;
     for (unsigned i = first; i < first + count; ++i)
         occupied &= videoout_output.buffer[i].held || videoout_output.buffer[i].pending;
     if (occupied)
         assert(!queries && actual == UINT32_MAX && !new_wait);
+#ifdef OUTPUT_WIDE_WAKE
+    /* With no free image and at least one eligible buffer, an accepted
+     * flip still awaiting scanout can wake the caller even if that
+     * flip belongs to a different range. Selection stays unchanged. */
+    bool outside = actual == UINT32_MAX && !occupied && videoout_output.flip_argument > shown;
+    assert(new_wait == (old_wait || outside));
+#else
+    assert(old_wait == new_wait);
+#endif
     saved += old_queries - queries;
     ++cases;
 }

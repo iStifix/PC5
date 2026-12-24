@@ -1,0 +1,22 @@
+Subject: [PATCH] wsi/videoout: wake for scanout beyond the public image range
+PC5-Cache-Compatible: yes
+
+An already submitted private image can displace the last eligible public
+image. The flip thread notified waiters at submit time. Scanout will not
+send another condition signal. Use the output's successful submit serial
+to choose the next vblank, while keeping the same scanout safety check.
+
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -1555,5 +1555,10 @@
+       if (argument > out->buffer[best].argument && argument <= shown)
+          return best;
+    }
++   /* The candidate is still on screen. A later successful submit can
++    * belong to a private LSFG image outside the caller's range. Its
++    * vblank may free this image without another queue notification. */
++   if (out->flip_argument > shown)
++      *vblank = true;
+    return UINT32_MAX;
+ }

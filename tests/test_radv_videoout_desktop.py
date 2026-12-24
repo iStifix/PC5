@@ -35,8 +35,12 @@ def main():
                       "static int64_t\nvideoout_shown_argument_locked(",
                       "static bool\nvideoout_cpu_idle_locked(",
                       "bool\nwsi_videoout_idle(",
+                      "static inline uint32_t\nvideoout_select_range_locked(",
+                      "static inline uint32_t\nvideoout_select_buffer_locked(",
                       "static uint32_t\nvideoout_free_buffer_locked(",
                       "int\nwsi_videoout_show_tiled("):
+        if "videoout_select_" in signature and signature not in source:
+            continue
         functions.append(function(source, signature))
     with tempfile.TemporaryDirectory(prefix="pc5-videoout-desktop-") as tmp:
         work = Path(tmp)

@@ -23,11 +23,14 @@ def main():
     assert "i < count;" in enum
     assert "videoout_image_count(pCreateInfo->minImageCount," in video
     code = [function(video, x) for x in (
+        "static int64_t\nvideoout_shown_argument_locked(",
+        "static inline uint32_t\nvideoout_select_range_locked(",
+        "static inline uint32_t\nvideoout_select_buffer_locked(",
         "static uint32_t\nvideoout_free_buffer_locked(", "static uint32_t\nvideoout_acquire_count(",
         "static VkResult\nvideoout_swapchain_acquire_next_image_impl(",
         "static VkResult\nvideoout_swapchain_acquire_next_image(",
         "static uint32_t\nvideoout_image_count(", "uint32_t\nwsi_videoout_public_images(",
-        "uint32_t\nwsi_videoout_lsfg_register(")]
+        "uint32_t\nwsi_videoout_lsfg_register(") if "videoout_select_" not in x or x in video]
     with tempfile.TemporaryDirectory(prefix="pc5-wsi-") as tmp:
         out = Path(tmp)
         (out / "video.inc").write_text("\n".join(code))

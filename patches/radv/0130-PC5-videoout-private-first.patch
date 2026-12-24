@@ -1,0 +1,132 @@
+Subject: [PATCH] wsi/videoout: prefer private images for interpolation
+PC5-Cache-Compatible: yes
+
+Preserve the public pool for application frames when a private image
+is writable. Keep the existing acquisition rules in each range and
+sample VideoOut once for both. Do not change hidden swapchains.
+
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -1512,15 +1512,55 @@
+    return &chain->images[image_index];
+ }
+
++/* Select the oldest writable image of a half-open range. Both ranges
++ * of an interpolation acquire use the same scanout observation. */
++static inline uint32_t
++videoout_select_range_locked(uint32_t first, uint32_t end, int64_t shown, bool *vblank)
++{
++   struct wsi_videoout_output *out = &videoout_output;
++   uint32_t best = UINT32_MAX;
++   for (uint32_t i = first; i < end; i++) {
++      if (out->buffer[i].held || out->buffer[i].pending)
++         continue;
++      if (out->buffer[i].argument > shown) {
++         *vblank = true;
++         continue;
++      }
++      if (best == UINT32_MAX || out->buffer[i].argument < out->buffer[best].argument)
++         best = i;
++   }
++
++   /* Finish the range first: a later flip can still set vblank. An unused
++    * buffer cannot be on screen. With no candidate, scanout is irrelevant. */
++   if (best == UINT32_MAX || out->buffer[best].argument == 0)
++      return best;
++
++   /* A later shown flip anywhere on the output makes the oldest candidate
++    * safe. Flip arguments increase strictly, so otherwise it is the only
++    * eligible buffer and is still on screen. */
++   for (uint32_t i = 0; i < ARRAY_SIZE(out->buffer); i++) {
++      const int64_t argument = out->buffer[i].argument;
++      if (argument > out->buffer[best].argument && argument <= shown)
++         return best;
++   }
++   /* The candidate is still on screen. A later successful submit can
++    * belong to a private LSFG image outside the caller's range. Its
++    * vblank may free this image without another queue notification. */
++   if (out->flip_argument > shown)
++      *vblank = true;
++   return UINT32_MAX;
++}
++
+ /* A buffer of first to first + count - 1 an application may render into, under lock:
+  * neither held, nor waiting for its flip, nor flipped past the flip shown
+  * last, nor on screen; the one flipped longest ago. UINT32_MAX when none is,
+  * with *vblank set when only a flip still to show holds one. */
+-static uint32_t
+-videoout_free_buffer_locked(uint32_t first, uint32_t count, bool *vblank)
++static inline uint32_t
++videoout_select_buffer_locked(uint32_t first, uint32_t count, uint32_t public_count, bool *vblank)
+ {
+    struct wsi_videoout_output *out = &videoout_output;
+    const uint32_t end = first + count;
++   const uint32_t split = first + public_count;
+    *vblank = false;
+    /* Held and queued images cannot be acquired at any scanout position.
+     * Skip this prefix once, including a fully occupied swapchain. */
+@@ -1530,37 +1570,21 @@
+       return UINT32_MAX;
+
+    const int64_t shown = videoout_shown_argument_locked();
+-   uint32_t best = UINT32_MAX;
+-   for (uint32_t i = first; i < end; i++) {
+-      if (out->buffer[i].held || out->buffer[i].pending)
+-         continue;
+-      if (out->buffer[i].argument > shown) {
+-         *vblank = true;
+-         continue;
+-      }
+-      if (best == UINT32_MAX || out->buffer[i].argument < out->buffer[best].argument)
+-         best = i;
+-   }
+-
+-   /* Finish the range first: a later flip can still set vblank. An unused
+-    * buffer cannot be on screen. With no candidate, scanout is irrelevant. */
+-   if (best == UINT32_MAX || out->buffer[best].argument == 0)
+-      return best;
+-
+-   /* A later shown flip anywhere on the output makes the oldest candidate
+-    * safe. Flip arguments increase strictly, so otherwise it is the only
+-    * eligible buffer and is still on screen. */
+-   for (uint32_t i = 0; i < ARRAY_SIZE(out->buffer); i++) {
+-      const int64_t argument = out->buffer[i].argument;
+-      if (argument > out->buffer[best].argument && argument <= shown)
+-         return best;
+-   }
+-   /* The candidate is still on screen. A later successful submit can
+-    * belong to a private LSFG image outside the caller's range. Its
+-    * vblank may free this image without another queue notification. */
+-   if (out->flip_argument > shown)
+-      *vblank = true;
+-   return UINT32_MAX;
++   if (public_count && first < split && split < end) {
++      /* Leave public buffers available to the application whenever a
++       * private one is safe. Both scans accumulate the wake condition. */
++      const uint32_t extra = videoout_select_range_locked(split, end, shown, vblank);
++      if (extra != UINT32_MAX)
++         return extra;
++      return videoout_select_range_locked(first, split, shown, vblank);
++   }
++   return videoout_select_range_locked(first, end, shown, vblank);
++}
++
++static uint32_t
++videoout_free_buffer_locked(uint32_t first, uint32_t count, bool *vblank)
++{
++   return videoout_select_buffer_locked(first, count, 0, vblank);
+ }
+
+ /* A never-shown swapchain is out of date once the display changes hands, and once its owner
+@@ -1631,7 +1655,9 @@
+          return VK_ERROR_OUT_OF_DATE_KHR;
+       }
+       bool vblank;
+-      const uint32_t index = videoout_free_buffer_locked(chain->first, count, &vblank);
++      const uint32_t index = chain->public_count && count > chain->public_count
++         ? videoout_select_buffer_locked(chain->first, count, chain->public_count, &vblank)
++         : videoout_free_buffer_locked(chain->first, count, &vblank);
+       if (index != UINT32_MAX) {
+          out->buffer[index].held = true;
+          mtx_unlock(&out->lock);

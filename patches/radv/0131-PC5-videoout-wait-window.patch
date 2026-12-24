@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 01:12:00 +0700
+Subject: [PATCH] PC5: measure scanout and application image waits
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -346,6 +346,12 @@
+     * image and blit arrays. Public enumeration and acquire agree. */
+    uint32_t public_count;
+    VkSemaphore generation[2][2];
++#ifdef RADV_PS5
++   struct pc5_acquire_window {
++      uint64_t wait_ns, peak_ns;
++      uint32_t calls, waits, retraces, sleeps, private_hits, borrowed;
++   } window;
++#endif
+    /* Its set: its images are, or are blitted into, buffers first to
+     * first + image_count - 1. */
+    uint32_t set;
+@@ -1644,6 +1650,12 @@
+       return info->timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
+    }
+
++#ifdef RADV_PS5
++   /* Per-swapchain totals use the existing VideoOut mutex. Clock reads
++    * are restricted to blocking waits, never a successful first probe. */
++   uint64_t waiting = 0;
++   uint32_t retraces = 0, sleeps = 0;
++#endif
+    mtx_lock(&out->lock);
+    for (;;) {
+       if (out->failure) {
+@@ -1660,7 +1672,41 @@
+          : videoout_free_buffer_locked(chain->first, count, &vblank);
+       if (index != UINT32_MAX) {
+          out->buffer[index].held = true;
++#ifdef RADV_PS5
++         struct pc5_acquire_window sample;
++         bool report = false;
++         if (chain->public_count && count > chain->public_count) {
++            if (index - chain->first >= chain->public_count)
++               chain->window.private_hits++;
++            else
++               chain->window.borrowed++;
++         } else {
++            if (waiting) {
++               const uint64_t now = os_time_get_nano();
++               const uint64_t elapsed = now > waiting ? now - waiting : 0;
++               chain->window.waits++;
++               chain->window.wait_ns += elapsed;
++               chain->window.retraces += retraces;
++               chain->window.sleeps += sleeps;
++               if (elapsed > chain->window.peak_ns)
++                  chain->window.peak_ns = elapsed;
++            }
++            if (++chain->window.calls == 128) {
++               sample = chain->window;
++               chain->window = (struct pc5_acquire_window){0};
++               report = true;
++            }
++         }
++#endif
+          mtx_unlock(&out->lock);
++#ifdef RADV_PS5
++         if (report)
++            fprintf(stderr, "PC5 acquire extent=%ux%u calls=%u waits=%u wait_us=%" PRIu64
++                    " max_us=%" PRIu64 " vblanks=%u sleeps=%u private=%u borrowed=%u\n",
++                    chain->extent.width, chain->extent.height, sample.calls, sample.waits,
++                    sample.wait_ns / 1000, sample.peak_ns / 1000, sample.retraces,
++                    sample.sleeps, sample.private_hits, sample.borrowed);
++#endif
+          *image_index = index - chain->first;
+          return VK_SUCCESS;
+       }
+@@ -1668,10 +1714,19 @@
+          mtx_unlock(&out->lock);
+          return VK_NOT_READY;
+       }
+-      if (os_time_get_nano() >= deadline) {
++      const uint64_t check_time = os_time_get_nano();
++      if (check_time >= deadline) {
+          mtx_unlock(&out->lock);
+          return VK_TIMEOUT;
+       }
++#ifdef RADV_PS5
++      if (!waiting)
++         waiting = check_time;
++      if (vblank)
++         retraces++;
++      else
++         sleeps++;
++#endif
+       if (vblank) {
+          /* A flip still to show frees one at a vblank. */
+          const int handle = out->handle;

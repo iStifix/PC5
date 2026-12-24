@@ -24,21 +24,30 @@ def main():
     signature = "static uint32_t\nvideoout_free_buffer_locked("
     with tempfile.TemporaryDirectory(prefix="pc5-videoout-") as tmp:
         directory = Path(tmp)
-        path = directory / relative
-        path.parent.mkdir(parents=True)
-        path.write_text(source)
-        reverse = "Skip this prefix once" in function(source, signature)
-        args = ["git", "apply", "--reverse"] if reverse else ["git", "apply"]
-        subprocess.run([*args, str(patch)], cwd=tmp, check=True)
-        before, after = source, path.read_text()
-        if reverse:
-            before, after = after, before
+        # The single 0073 hunk includes both complete selector bodies.
+        # Read the original directly to avoid reversing later WSI patches
+        # on top of each other while testing the live implementation.
+        hunk = patch.read_text().split("@@\n", 1)[1].splitlines()
+        def selector(sign):
+            text = "static uint32_t\n" + "\n".join(
+                line[1:] for line in hunk if line.startswith((" ", sign)))
+            return function(text, signature)
+        before = selector("-")
+        current = function(source, signature)
+        helpers = [function(source, sig) for sig in
+                   ("static inline uint32_t\nvideoout_select_range_locked(",
+                    "static inline uint32_t\nvideoout_select_buffer_locked(") if sig in source]
+        if not helpers and current == before:
+            current = selector("+")
+        output_wake = any("out->flip_argument > shown" in f for f in [current, *helpers])
         constants = [line for line in source.splitlines()
                      if line.startswith(("#define VIDEOOUT_SETS ", "#define VIDEOOUT_BUFFERS "))]
+        if output_wake:
+            constants.append("#define OUTPUT_WIDE_WAKE 1")
         (directory / "limits.inc").write_text("\n".join(constants) + "\n")
-        code = [function(before, "static int64_t\nvideoout_shown_argument_locked("),
-                function(before, signature).replace("videoout_free_buffer_locked", "previous_free_buffer_locked"),
-                function(after, signature)]
+        code = [function(source, "static int64_t\nvideoout_shown_argument_locked("),
+                before.replace("videoout_free_buffer_locked", "previous_free_buffer_locked"),
+                *helpers, current]
         (directory / "selection.inc").write_text("\n".join(code))
         binary = directory / "free"
         flags = shlex.split(os.getenv("CFLAGS", "-O2"))

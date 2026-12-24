@@ -620,6 +620,9 @@ radv_cache_revision() {
                 c8551af6b7cc4eafb33843867be4f3f155b8a3b9c18875f294d4c716766f099e) ;; # 0126, DCB submission and barrier traversal
                 9203a48ee23fa959c44dbeda9650a356c4e03c2faf3b8d52152b492f919cba93) ;; # 0127, host-side descriptor binding state
                 179c42d8bde770af3d8d731a2f756ff6fdb4893db71cb2536dfcf318b11fa0c7) ;; # 0128, VideoOut image enumeration and acquisition
+                53339eb010e5827337328b4320aeb5d78f78946baa43b2302968349a734c22e6) ;; # 0129, scanout wake
+                3d1166e1f7c5207096b0a07950646c5087765bf02b1e22a4ceb6b231ed8e9910) ;; # 0130, generation image selection
+                6ffe335fd59ec2b830790cc5b7922e8808921022fbd1965fa043c618fa508846) ;; # 0131, image wait metrics
                 *) continue ;;
             esac
         fi
