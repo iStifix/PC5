@@ -302,6 +302,17 @@ cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -DPC5_TEST_LINK_WRAP -Wl,--wrap=pread
 "$out/test-native-link"
 bash tests/test-native-calibration.sh "$PW"
 bash tests/test-native-title-time.sh "$PW"
+bash tests/test-native-diagnostics.sh "$PW"
+cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Ititle tests/test-native-title-io.c -o "$out/test-native-title-io"
+"$out/test-native-title-io"
+cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -DPC5_HEAP_ONLY -DPC5_TEST_TITLE_IO -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=close \
+    -Ititle tests/test-native-title-files.c title/pc5_base.c -o "$out/test-native-title-files"
+"$out/test-native-title-files"
+cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$PW/wine/ps5" tests/test-native-file-status.c -o "$out/test-native-file-status"
+"$out/test-native-file-status"
 cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I"$PW/wine/ps5" tests/test-native-swap-fd.c -o "$out/test-native-swap-fd"
 "$out/test-native-swap-fd"
@@ -311,6 +322,10 @@ cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined
 cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
     -DPC5_TEST_AIO_WAIT=1 -DPC5_TEST_CPU_LOANS=1 -I"$PW/wine/ps5" tests/test_wine_wide_aio.c -o "$out/test_wine_cpu_loans"
 "$out/test_wine_cpu_loans"
+cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -DPC5_TEST_AIO_WAIT=1 -DPC5_TEST_CPU_LOANS=1 -DPC5_TEST_AIO_MULTI=1 \
+    -I"$PW/wine/ps5" tests/test_wine_wide_aio.c -o "$out/test_wine_multi"
+"$out/test_wine_multi"
 for case_name in test_wine_file_cache test_wine_file_frames test_wine_large_views test_wine_growing_file test_wine_dmem_compact test_wine_dmem_gap test_pc5_pacing; do
     cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         -pthread -I"$PW/wine/ps5" "tests/$case_name.c" -o "$out/$case_name"
@@ -421,7 +436,7 @@ if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
 fi
 if [[ -f $B/PS5_Vulkan/.deps/work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c ]]; then
     python3 tests/test_radv_ps5_tail.py "$B/PS5_Vulkan/.deps/work/radv-src"
-    for check in window hw timeline page_extents recovery sparse types budget upload recording storage; do
+    for check in window hw timeline page_extents native_memory recovery sparse types budget upload recording storage; do
         CFLAGS="-O2 -fsanitize=address,undefined -fno-sanitize-recover=all" \
             python3 "tests/test_radv_ps5_$check.py" "$B/PS5_Vulkan/.deps/work/radv-src"
     done
