@@ -64,7 +64,7 @@ config='-DMBEDTLS_USER_CONFIG_FILE="pc5_mbedtls_config.h"'
 checked=("${common[@]}" -I"$mbedtls/include" "$config" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DPC5_HEAP_ONLY)
 pc5_sources=(title/pc5_base.c title/pc5_controls.c title/pc5_cover.c title/pc5_draw.c title/pc5_game.c title/pc5_image.c title/pc5_json.c \
     title/pc5_library.c title/pc5_logs.c title/pc5_matrix.c title/pc5_pe.c title/pc5_settings.c title/pc5_source.c \
-    title/pc5_stb.c title/pc5_ui.c title/pc5_update.c title/pc5_home.c title/pc5_psfwd.c title/pc5_zip.c title/pc5_qr.c title/pc5_report.c title/pc5_play.c \
+    title/pc5_stb.c title/pc5_store_page.c title/pc5_ui.c title/pc5_update.c title/pc5_home.c title/pc5_psfwd.c title/pc5_zip.c title/pc5_qr.c title/pc5_report.c title/pc5_play.c \
     title/pc5_upgrade.c title/pc5_sound.c title/pc5_video.c title/pc5_appearance.c title/pc5_compat.c title/pc5_look.c title/pc5_backgrounds.c title/pc5_tile.c title/pc5_dds.c title/pc5_files.c title/pc5_textdoc.c title/pc5_ftp.c title/pc5_web.c title/pc5_cab.c title/pc5_msi.c title/pc5_vc_package.c title/pc5_vcredist.c title/pc5_steam.c title/pc5_gog.c title/pc5_gog_plan.c title/pc5_gog_fetch.c title/pc5_gog_job.c title/pc5_gog_play.c title/pc5_epic.c title/pc5_epic_manifest.c title/pc5_epic_job.c title/pc5_lzma.c title/pc5_inno.c title/pc5_gamezip.c title/pc5_zstd.c title/pc5_steam_wire.c title/pc5_steam_crypto.c title/pc5_steam_cm.c title/pc5_steam_online.c title/pc5_steam_auth.c title/pc5_steam_app.c title/pc5_steam_depot.c title/pc5_steam_job.c title/pc5_net.c title/pc5_identity.c title/pc5_i18n.c title/pc5_child_wire.c tests/pc5_ftp_host.c "${upstream[@]}" title/pc5_bidi.c)
 # PC5's page for a browser (pc5_web.c) served alone, for Python's urllib.
 web_flags=("${common[@]}" -I"$mbedtls/include" "$config" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DPC5_WEB_SERVE)
@@ -173,7 +173,7 @@ make_mbedtls() {
     ar rcs "$out/libmbedtls-pc5.a" "$out"/mbedtls/*.o
 }
 make_pc5_objects() {
-    objects "$out/obj" "${checked[@]}" -- tests/test_pc5.c tests/test_cleanup.c tests/test_net.c tests/test_steam_download.c \
+    objects "$out/obj" "${checked[@]}" -- tests/test_pc5.c tests/test_store_page.c tests/test_cleanup.c tests/test_net.c tests/test_steam_download.c \
         tests/test_steam_online.c "${pc5_sources[@]}"
 }
 make_web_objects() { objects "$out/obj-web" "${web_flags[@]}" -- "${web_sources[@]}"; }
@@ -195,6 +195,8 @@ check_rtl() {
 }
 
 check_pc5() {
+    link test_store_page tests/test_store_page.c title/pc5_store_page.c title/pc5_base.c title/pc5_json.c
+    "$out/test_store_page"
     link test_pc5 tests/test_pc5.c "${pc5_sources[@]}" "$out/fribidi/libfribidi-pc5.a" "$out/libmbedtls-pc5.a"
     "$out/test_pc5" "$work" tests/fixtures "$out/programs" "$out/covers" "$out/fonts.bin"
     # Game maintenance › Clean up, and a game's own pictures going with it: nothing of an installed game goes.
@@ -466,6 +468,10 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
     python3 -B tests/test_radv_agc.py "$amd_work/radv-src"
     python3 -B tests/test_radv_descriptor_offsets.py "$amd_work/radv-src"
     python3 -B tests/test_radv_videoout_public.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_videoout_hdr.py "$amd_work/radv-src"
+    if [[ -d $B/dxvk-source && -d $B/vkd3d-proton-source ]]; then
+        python3 -B tests/test_pc5_hdr_chain.py "$B"
+    fi
     if [[ -f $PW/wine/ps5/pw_lsfg.cpp ]]; then
         bash tests/test-lsfg-runtime.sh "$B" --plan
     fi
@@ -714,7 +720,7 @@ check_clang() {
 draw_shots() {
     cc "${common[@]}" -I"$mbedtls/include" "$config" -O2 tests/shots.c title/pc5_base.c title/pc5_controls.c title/pc5_cover.c title/pc5_draw.c title/pc5_game.c \
         title/pc5_image.c title/pc5_json.c title/pc5_library.c title/pc5_logs.c title/pc5_matrix.c title/pc5_pe.c \
-        title/pc5_settings.c title/pc5_source.c title/pc5_stb.c title/pc5_ui.c title/pc5_update.c title/pc5_home.c \
+        title/pc5_settings.c title/pc5_source.c title/pc5_stb.c title/pc5_store_page.c title/pc5_ui.c title/pc5_update.c title/pc5_home.c \
         title/pc5_psfwd.c title/pc5_zip.c title/pc5_qr.c title/pc5_report.c title/pc5_play.c title/pc5_upgrade.c title/pc5_sound.c title/pc5_video.c title/pc5_appearance.c title/pc5_compat.c title/pc5_look.c title/pc5_backgrounds.c \
         title/pc5_tile.c title/pc5_dds.c title/pc5_files.c title/pc5_textdoc.c title/pc5_ftp.c title/pc5_web.c title/pc5_cab.c title/pc5_msi.c title/pc5_vc_package.c title/pc5_vcredist.c title/pc5_steam.c title/pc5_gog.c title/pc5_gog_plan.c title/pc5_gog_fetch.c title/pc5_gog_job.c title/pc5_gog_play.c title/pc5_epic.c title/pc5_epic_manifest.c title/pc5_epic_job.c title/pc5_lzma.c title/pc5_inno.c title/pc5_gamezip.c title/pc5_zstd.c title/pc5_steam_wire.c title/pc5_steam_crypto.c title/pc5_steam_cm.c title/pc5_steam_online.c title/pc5_steam_auth.c title/pc5_steam_app.c title/pc5_steam_depot.c title/pc5_steam_job.c title/pc5_net.c title/pc5_identity.c title/pc5_i18n.c "${upstream[@]}" "${text_sources[@]}" "$out/libmbedtls-pc5.a" -lm -lpthread -o "$out/draw-shots"
     mkdir -p "$out/shots" "$out/shotwork"

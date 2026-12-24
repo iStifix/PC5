@@ -58,6 +58,7 @@ typedef struct Pc5Details {
     char genres[160];             /* "Action / Adventure", or "" */
     char description[400];        /* a line or two about it, or "" */
     int has_logo;
+    uint32_t appid;                /* Steam ID recorded alongside these details */
 } Pc5Details;
 /* What is kept for the game: 0, or -1 when nothing is yet. */
 int pc5_details_read(const char *root, const char *prefix, Pc5Details *details);

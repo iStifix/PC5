@@ -39,6 +39,17 @@ int pc5_image_decode(const void *bytes, size_t size, Pc5Image *out)
     return 0;
 }
 
+/* Store thumbnails are 600x338. Reject oversized decodes before allocating pixels. */
+int pc5_image_decode_preview(const void *bytes, size_t size, Pc5Image *out)
+{
+    int w, h, channels;
+    *out = (Pc5Image){0};
+    if (!bytes || size < 8 || size > 512u * 1024 ||
+        !stbi_info_from_memory(bytes, (int)size, &w, &h, &channels) ||
+        w < 1 || h < 1 || w > 640 || h > 360) return -1;
+    return pc5_image_decode(bytes, size, out);
+}
+
 /* ---- PNG writing ---------------------------------------------------------------- */
 
 typedef struct PngSink {

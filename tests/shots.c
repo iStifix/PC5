@@ -129,6 +129,36 @@ static int sample_net(void *context, const char *url, Pc5Buf *out, size_t max, i
     (void)context;
     *status = 200;
     out->len = 0;
+    if (strstr(url, "api/appdetails?appids=1&")) {
+        int ru = strstr(url, "l=russian") != NULL;
+        pc5_buf_printf(out, "{\"1\":{\"success\":true,\"data\":{\"steam_appid\":1,"
+            "\"short_description\":\"%s\",\"genres\":[{\"description\":\"%s\"}],"
+            "\"release_date\":{\"date\":\"%s\"},\"metacritic\":{\"score\":86},"
+            "\"supported_languages\":\"%s\",\"screenshots\":[",
+            ru ? "Ночью город превращается в гоночную трассу. Выберите машину, настройте подвеску и найдите свой путь по мокрым улицам, горным перевалам и заброшенным тоннелям." :
+                 "When the city falls asleep, the streets become your racetrack. Choose your car, tune its suspension and find your line through wet streets, mountain passes and abandoned tunnels.",
+            ru ? "Гонки, Приключения" : "Racing, Adventure", ru ? "12 сен. 2026 г." : "12 Sep, 2026",
+            ru ? "Русский, Английский, Немецкий, Французский, Испанский, Японский, Итальянский, Корейский" :
+                 "English, Russian, German, French, Spanish, Japanese, Italian, Korean");
+        for (int i = 0; i < 5; ++i)
+            pc5_buf_printf(out,"%s{\"path_thumbnail\":\"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1/ss_%040d.600x338.jpg\"}",i ? "," : "", i);
+        return pc5_buf_puts(out, "]}}}");
+    }
+    const char *shot = strstr(url,"/apps/1/ss_");
+    if (shot) {
+        Pc5Buf data = {0};
+        Pc5Image full = {0}, thumb = {0};
+        fmt(file,sizeof(file),"%s/cover-0%c.png",covers,shot[11+39]);
+        int error = pc5_read_file(file,&data,1u<<24) || pc5_image_decode(data.data,data.len,&full);
+        if (!error) {
+            Pc5Image crop = {full.w,full.w*9/16,full.px + (size_t)(full.h/5)*full.w};
+            error = pc5_image_resize(&crop,600,338,&thumb) || pc5_image_png(&thumb,out);
+        }
+        pc5_image_free(&thumb);
+        pc5_image_free(&full);
+        pc5_buf_free(&data);
+        return error || out->len > max ? -1 : 0;
+    }
     if (strstr(url, "Game-compatibility.md"))
         return pc5_buf_puts(out,
             "| Game | How it runs | PC5 | Store and version | Controller | Settings that helped | Notes | Report or issue |\n"
@@ -439,12 +469,20 @@ int main(int argc, char **argv)
         pc5_image_free(&picture);
         pc5_image_free(&background);
     }
-    ui = open_ui(root, 0);
+    ui = open_ui(root, 1);
     settle(ui);
     save("04b-library-background");
     step(ui, PC5_KEY_DOWN, 1);
     settle(ui);
     save("04c-focus-mode");
+    step(ui, PC5_KEY_R2, 1);
+    save("04c-gallery-next");
+    if (getenv("PC5_SHOTS_FOCUS")) {
+        pc5_ui_destroy(ui);
+        pc5_free(canvas.px);
+        pc5_buf_free(&names);
+        return 0;
+    }
     step(ui, PC5_KEY_UP, 1);
     step(ui, PC5_KEY_UP, 1);
     save("04d-home-play");
@@ -511,8 +549,9 @@ int main(int argc, char **argv)
     step(ui, PC5_KEY_TRIANGLE, 1);
     settle(ui);
     save("15-game-menu");
-    /* Its controller: Keyboard & mouse, its buttons, and the key picker. */
+    /* Its controller: DualSense -> Xbox -> Keyboard & mouse. */
     step(ui, PC5_KEY_DOWN, 1);
+    step(ui, PC5_KEY_LEFT, 1);
     step(ui, PC5_KEY_LEFT, 1);
     settle(ui);
     save("15b-game-menu-keyboard");

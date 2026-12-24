@@ -2,6 +2,7 @@
 /* PC5: the launcher's screens (pc5_ui.h). */
 #include "pc5_ui.h"
 #include "pc5_backgrounds.h"
+#include "pc5_store_page.h"
 #include "pc5_identity.h"
 #include "pc5_ftp.h"
 #include "pc5_web.h"
@@ -167,11 +168,13 @@ static int page_rows(const Pc5Settings *set, int page, int offer_update, Setting
     } else if (page == PAGE_OVERLAY) {
         rows[n++] = SR_FPS;
         rows[n++] = SR_FRAME_TIME;
-        rows[n++] = SR_CPU_USAGE;
-        rows[n++] = SR_GPU_USAGE;
-        rows[n++] = SR_CPU_TEMPERATURE;
-        rows[n++] = SR_SOC_TEMPERATURE;
-        rows[n++] = SR_MEMORY;
+        if (PC5_TELEMETRY) {
+            rows[n++] = SR_CPU_USAGE;
+            rows[n++] = SR_GPU_USAGE;
+            rows[n++] = SR_CPU_TEMPERATURE;
+            rows[n++] = SR_SOC_TEMPERATURE;
+            rows[n++] = SR_MEMORY;
+        }
         rows[n++] = SR_FPS_CORNER;
         rows[n++] = SR_OVERLAY_SIZE;
     } else if (page == PAGE_GAMES) {
@@ -186,7 +189,7 @@ static int page_rows(const Pc5Settings *set, int page, int offer_update, Setting
     } else if (page == PAGE_SYSTEM) {
         rows[n++] = SR_STARTUP_SOUND;
         if (strcmp(set->startup_sound, "off")) rows[n++] = SR_STARTUP_VOLUME;
-        rows[n++] = SR_KEEP_LOGS;
+        if (PC5_TELEMETRY) rows[n++] = SR_KEEP_LOGS;
         rows[n++] = SR_PICTURES;
         rows[n++] = SR_CHECK_ON_OPEN;
         rows[n++] = SR_CHECK_NOW;
@@ -211,7 +214,7 @@ static int page_rows(const Pc5Settings *set, int page, int offer_update, Setting
         rows[n++] = SR_REMOTE_PASSWORD;
         rows[n++] = SR_PHONE_LIBRARY;
         rows[n++] = SR_GITHUB;
-        rows[n++] = SR_MY_REPORTS;
+        if (PC5_TELEMETRY) rows[n++] = SR_MY_REPORTS;
     } else {
         rows[n++] = SR_MAINTENANCE;
         rows[n++] = SR_GAMES;
@@ -552,7 +555,55 @@ typedef struct UnpackUi {
 } UnpackUi;
 static void unpack_zip_installed(Pc5Ui *ui, const char *source, int installed);
 
+/* Steam details belong exclusively to the library process. One writer
+ * publishes immutable text and then a prefix of decoded images. */
+typedef struct StoreJob {
+    pthread_t thread;
+    Pc5Http http;
+    Pc5StorePage page;
+    Pc5Image images[PC5_STORE_SHOTS];
+    char locale[20], id[PC5_ID];
+    uint32_t appid;
+    atomic_int text, count, done, stop;
+    int started;
+} StoreJob;
+
+static void *store_worker(void *arg)
+{
+    StoreJob *job = arg;
+    if (atomic_load(&job->stop) ||
+        pc5_store_page_fetch(job->appid, job->locale, &job->http, &job->page)) goto done;
+    atomic_store(&job->text, 1);
+    int saved = 0;
+    for (int i = 0; i < job->page.shot_count && !atomic_load(&job->stop); ++i) {
+        Pc5Buf bytes = {0};
+        int status = 0;
+        int failed = job->http.get(job->http.context, job->page.shots[i], &bytes, 512u << 10, &status);
+        if (!failed && !atomic_load(&job->stop) && status == 200 &&
+            !pc5_image_decode_preview(bytes.data, bytes.len, &job->images[saved])) {
+            ++saved;
+            atomic_store(&job->count, saved);
+        }
+        pc5_buf_free(&bytes);
+        if (failed && !status) break;
+    }
+done:
+    atomic_store(&job->done, 1);
+    return NULL;
+}
+
+static void store_dispose(StoreJob *job)
+{
+    if (!job) return;
+    atomic_store(&job->stop, 1);
+    if (job->started) pthread_join(job->thread, NULL);
+    for (int i = 0; i < PC5_STORE_SHOTS; ++i) pc5_image_free(job->images + i);
+    pc5_free(job);
+}
+
 struct Pc5Ui {
+    StoreJob *store;
+    int shot_index, store_progress;
     GogUi gog;
     EpicUi epic;
     SteamUi steam;
@@ -914,7 +965,7 @@ static void say(Pc5Ui *ui, const char *format, ...)
 {
     char line[600];
     va_list args;
-    if (!ui->platform.log) return;
+    if (!PC5_TELEMETRY || !ui->platform.log) return;
     va_start(args, format);
     vsnprintf(line, sizeof(line), format, args);
     va_end(args);
@@ -1307,6 +1358,7 @@ static void unpack_destroy(Pc5Ui *ui);
 void pc5_ui_destroy(Pc5Ui *ui)
 {
     if (!ui) return;
+    store_dispose(ui->store);
     gog_destroy(ui);
     epic_destroy(ui);
     steam_destroy(ui);
@@ -1315,7 +1367,7 @@ void pc5_ui_destroy(Pc5Ui *ui)
     atomic_store(&ui->link.stop, 1);
     while (atomic_load(&ui->rep.busy) || atomic_load(&ui->start_busy) || atomic_load(&ui->link.busy)) usleep(10000);
     pc5_buf_free(&ui->session.log);
-    pc5_ping_stop();
+    if (PC5_TELEMETRY) pc5_ping_stop();
     pc5_matrix_destroy(ui->launch_matrix);
     ui->launch_matrix = NULL;
     library_music_stop(ui);
@@ -3953,9 +4005,10 @@ static void to_library(Pc5Ui *ui)
 {
     covers_clear(ui);
     go(ui, S_LIBRARY);
-    reports_start(ui);
-    /* the heartbeat: PC5 is open (pc5_play.h) */
-    pc5_ping_start(ui->root, pc5_net_random, share_post);
+    if (PC5_TELEMETRY) {
+        reports_start(ui);
+        pc5_ping_start(ui->root, pc5_net_random, share_post);
+    }
     if (ui->issue_pending) {
         issue_message(ui);
     } else if (ui->install_waiting) {
@@ -3982,6 +4035,48 @@ static void settings_open(Pc5Ui *ui, int page, int row);
 static void github_link_open(Pc5Ui *ui);
 static void lists_make(Pc5Ui *ui);
 static void hero_refresh(Pc5Ui *ui);
+
+static void store_follow(Pc5Ui *ui)
+{
+    StoreJob *job = ui->store;
+    const Pc5Game *game = ui->focus && ui->tab == TAB_HOME && ui->screen == S_LIBRARY &&
+                          ui->selected >= 0 && ui->selected < ui->library.count
+                            ? ui->library.games + ui->selected : NULL;
+    const char *locale = pc5_i18n_code();
+    if (job && (!game || strcmp(job->id, game->id) || strcmp(job->locale, locale) ||
+                atomic_load(&job->stop))) {
+        atomic_store(&job->stop, 1);
+        if (!atomic_load(&job->done)) return;
+        store_dispose(job);
+        ui->store = job = NULL;
+        ui->dirty = 1;
+    }
+    if (!game || !ui->platform.http.get || (ui->settings.pictures_off & PC5_PICTURES_STEAM)) return;
+    if (!job) {
+        Pc5Identity identity;
+        if (ui->hero_for != ui->selected || ui->now - ui->bg_selected_at < BG_SETTLE_MS) return;
+        uint32_t appid = ui->hero.appid;
+        if (!pc5_identity_read(ui->root, game->prefix, &identity) && identity.steam_appid)
+            appid = identity.steam_appid;
+        if (!(job = pc5_alloc(sizeof(*job)))) return;
+        ui->store = job;
+        ui->shot_index = ui->store_progress = 0;
+        pc5_copy(job->id, sizeof(job->id), game->id);
+        pc5_copy(job->locale, sizeof(job->locale), locale);
+        job->appid = appid;
+        job->http = ui->platform.http;
+        if (job->http.get == pc5_net_get) job->http.get = pc5_net_get_preview;
+        if (appid && !pc5_thread_start(&job->thread, store_worker, job, 0)) job->started = 1;
+        else atomic_store(&job->done, 1);
+        ui->dirty = 1;
+    }
+    int progress = 16 * atomic_load(&job->done) + 8 * atomic_load(&job->text) + atomic_load(&job->count);
+    if (progress != ui->store_progress) ui->store_progress = progress, ui->dirty = 1;
+    if (job->started && atomic_load(&job->done)) {
+        pthread_join(job->thread, NULL);
+        job->started = 0;
+    }
+}
 
 static int home_focus_input(Pc5Ui *ui, uint32_t k)
 {
@@ -5347,6 +5442,8 @@ static void launch_hand_over(Pc5Ui *ui)
     pc5_video_stop(&ui->video);
     library_music_stop(ui);
     if (ui->compat_initialized) pc5_compat_wait(&ui->compatibility);
+    store_dispose(ui->store);
+    ui->store = NULL;
     if (ui->platform.play) ui->platform.play(ui->platform.context, ui->launch_id);
     pc5_tf(title, sizeof(title), "%s didn't start", index >= 0 ? ui->library.games[index].title : T("The game"));
     say(ui, "PC5 problem play %s: the console refused to start it", ui->launch_id);
@@ -5411,7 +5508,7 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
      * the game under it before the library is even seen. */
     if (ui->config.boot && !ui->boot_at) ui->boot_at = now_ms ? now_ms : 1;
     if (ui->config.boot && now_ms - ui->boot_at < BOOT_SHOW_MS + BOOT_FADE_MS) k = 0;
-    reports_tick(ui);
+    if (PC5_TELEMETRY) reports_tick(ui);
 
     switch (ui->screen) {
     case S_START:
@@ -5476,7 +5573,7 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
             last_played(ui, id, sizeof(id));
             library_reload(ui, id[0] ? id : NULL);
             /* Last time's logs: kept only when something went wrong, for a week. */
-            if (now > 0) {
+            if (PC5_TELEMETRY && now > 0) {
                 pc5_logs_on_session(share_session, ui);
                 int issues = pc5_logs_tidy(ui->root, ui->settings.keep_logs, now, offset, &ui->issue);
                 pc5_logs_on_session(NULL, NULL);
@@ -5485,7 +5582,7 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
                 if (issues) say(ui, "PC5 logs kept=%d newest=%s problem=%d", issues, ui->issue.file, (int)ui->issue.problem);
             }
             /* This session's kernel messages, once last time's have been kept (pc5_logs.h). */
-            pc5_kmsg_start(ui->root, NULL);
+            if (PC5_TELEMETRY) pc5_kmsg_start(ui->root, NULL);
             /* Started from a home screen tile: its game, now. */
             if (ui->start[0]) {
                 int index = pc5_library_find(&ui->library, ui->start);
@@ -5639,7 +5736,16 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
                 break;
             }
         }
+        if (ui->focus && ui->tab == TAB_HOME && (k & back)) k |= PC5_KEY_UP;
         if (home_focus_input(ui, k)) break;
+        if (ui->focus && ui->tab == TAB_HOME && (k & (PC5_KEY_L2 | PC5_KEY_R2))) {
+            int count = ui->store ? atomic_load(&ui->store->count) : 0;
+            if (count > 1) {
+                ui->shot_index = (ui->shot_index + ((k & PC5_KEY_R2) ? 1 : count-1)) % count;
+                ui->dirty = 1;
+            }
+            break;
+        }
         /* Library: a grid of the filter's games; L2 and R2 change the filter */
         if (count && ui->tab == TAB_LIBRARY) {
             int l = ui->list_at, n = ui->list_count[l], *at = &ui->list_item[l];
@@ -7109,6 +7215,7 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
         ui->screen != S_UNINSTALL_LIST && covers_near(ui))
         ui->dirty = 1;
     if (ui->library.count) hero_refresh(ui);
+    if (ui->focus || ui->store) store_follow(ui);
     /* the Library tab's covers, wherever they are in the library: two a frame */
     if (ui->screen == S_LIBRARY && ui->tab == TAB_LIBRARY) {
         int loaded = 0;
@@ -7839,16 +7946,106 @@ static void home_empty(Pc5Ui *ui, Pc5Canvas *c)
     pc5_text_wrap(c, &ui->fonts, PC5_FACE_BODY, 376, top + 176 + used * 40, 1168, lines, 40, 0xffbfd0e5u, network, 1);
 }
 
+/* Darken four BGRX pixels per iteration using packed shifts. Keep the
+ * cover artwork visible above the text. The presentation copy and flip
+ * use the same AGC path as the rest of the launcher. */
+static void store_shade(Pc5Canvas *c)
+{
+    typedef uint32_t Pixels __attribute__((vector_size(16)));
+    for (int y = 0; y < c->h; ++y) {
+        uint32_t *row = c->px + (size_t)y * c->stride;
+        const unsigned shift = y < 214 ? 3u : 2u;
+        const unsigned mask = shift == 3 ? 0x001f1f1fu : 0x003f3f3fu;
+        int x = 0;
+        for (; x + 4 <= c->w; x += 4) {
+            Pixels v;
+            memcpy(&v, row + x, sizeof(v));
+            v = ((v >> shift) & mask) + 0xff04080eu;
+            memcpy(row + x, &v, sizeof(v));
+        }
+        for (; x < c->w; ++x) row[x] = ((row[x] >> shift) & mask) + 0xff04080eu;
+    }
+}
+
+static void store_draw(Pc5Ui *ui, Pc5Canvas *c)
+{
+    const Pc5Game *game = &ui->library.games[ui->selected];
+    StoreJob *job = ui->store;
+    if (job && (atomic_load(&job->stop) || strcmp(job->id, game->id))) job = NULL;
+    const Pc5StorePage *info = job && atomic_load(&job->text) ? &job->page : NULL;
+    const int count = info ? atomic_load(&job->count) : 0;
+    const int current = count ? ui->shot_index % count : 0;
+    const int hero = ui->hero_for == ui->selected;
+    const char *desc = info && info->description[0] ? info->description : hero ? ui->hero.description : "";
+    const char *genres = info && info->genres[0] ? info->genres : hero ? ui->hero.genres : "";
+    const char *locale = pc5_i18n_code();
+    const int ru = !strcmp(locale,"ru");
+    const uint32_t cool = 0xffa7d9ff, muted = 0xffc2cddb;
+    char index[64];
+    store_shade(c);
+    pc5_line(c, MARGIN, 214, W-MARGIN, 214, 1, 0x62d0e4ff);
+    pc5_round_rect(c, MARGIN, 55, 37, 4, 2, cool);
+    pc5_text(c,&ui->fonts,PC5_FACE_SMALL,125,65,cool,info ? "STEAM" : T("Details"),300,0);
+    if (info && info->release_date[0])
+        pc5_text(c,&ui->fonts,PC5_FACE_SMALL,W-MARGIN,65,C_TEXT,info->release_date,840,2);
+    Pc5Face heading = pc5_text_width(&ui->fonts,PC5_FACE_HERO,game->title) > 1730 ?
+                      PC5_FACE_TITLE : PC5_FACE_HERO;
+    pc5_text(c,&ui->fonts,heading,MARGIN,160,C_TEXT,game->title,W-2*MARGIN,0);
+    const int left = count ? 766 : 1060;
+    pc5_text(c,&ui->fonts,PC5_FACE_LABEL,MARGIN,300,cool,genres[0] ? genres : game->detail,left,0);
+    if (desc[0])
+        pc5_text_wrap(c,&ui->fonts,PC5_FACE_BODY,MARGIN,365,left,7,40,C_TEXT,desc,0);
+    else if (job && !atomic_load(&job->done))
+        pc5_text(c,&ui->fonts,PC5_FACE_BODY,MARGIN,365,muted,ru ? "Загрузка…" : "Loading…",left,0);
+    if (info && info->languages[0]) {
+        pc5_line(c,MARGIN,675,MARGIN+left,675,1,0x47c8d8ef);
+        pc5_text(c,&ui->fonts,PC5_FACE_LABEL,MARGIN,735,cool,
+                 ru ? "Поддерживаемые языки" : !strcmp(locale,"en") ? "Supported languages" : T("Language"),left,0);
+        pc5_text_wrap(c,&ui->fonts,PC5_FACE_SMALL,MARGIN,786,left,5,31,muted,info->languages,0);
+    }
+    if (count) {
+        const int x=896, y=273, width=952, height=536;
+        pc5_shadow(c,x,y,width,height,6,28,0x80000000);
+        pc5_draw_image(c,&job->images[current],x,y,width,height,256);
+        pc5_round_frame(c,x,y,width,height,0,1,0x50e1f4ff);
+        snprintf(index,sizeof(index),"%02d  /  %02d",current+1,count);
+        pc5_text(c,&ui->fonts,PC5_FACE_SMALL,W-MARGIN,859,muted,index,182,2);
+        pc5_text(c,&ui->fonts,PC5_FACE_SMALL,x,859,C_TEXT,
+                 ru ? "Снимки экрана" : !strcmp(locale,"en") ? "Screenshots" : T("Details"),550,0);
+        for (int i=0;i<count;++i) {
+            int tx=x+i*193;
+            pc5_draw_image(c,job->images+i,tx,879,179,101,i==current ? 256 : 142);
+            if (i==current) pc5_round_frame(c,tx-4,875,187,109,4,3,cool);
+        }
+    } else {
+        const Pc5Picture *cover = &ui->covers[ui->selected].picture;
+        const Pc5Image *img = cover->levels ? &cover->level[0] : &ui->art_cover;
+        if (img->px) {
+            pc5_shadow(c,1290,262,448,672,6,24,0x88000000);
+            pc5_draw_image(c,img,1290,262,448,672,256);
+        }
+    }
+    if (info && info->metacritic) {
+        snprintf(index,sizeof(index),"Metacritic   %d / 100",info->metacritic);
+        pc5_text(c,&ui->fonts,PC5_FACE_SMALL,MARGIN,970,cool,index,left,0);
+    }
+    pc5_line(c,MARGIN,1007,W-MARGIN,1007,1,0x40c8d8ef);
+    pc5_text(c,&ui->fonts,PC5_FACE_SMALL,MARGIN,1054,muted,game->detail,728,0);
+    Hint list[3];
+    int n=0;
+    if (count>1) list[n++]=(Hint){G_L2R2,ru ? "Снимки" : !strcmp(locale,"en") ? "Gallery" : T("Details")};
+    list[n++]=(Hint){G_UP_PAD,T("Back")};
+    list[n++]=(Hint){accept_glyph(ui),T("Play")};
+    hints_fit(ui,c,860,1045,W-MARGIN-860,list,n,1);
+}
+
 static void library_screen(Pc5Ui *ui, Pc5Canvas *c)
 {
     int active = ui->screen == S_LIBRARY;
     backdrop(ui, c);
     if (ui->focus && ui->library.count && ui->tab == TAB_HOME) {
         if (!active) return;
-        pc5_round_rect(c, 0, 928, W, H - 928, 0, 0xcd061020u);
-        pc5_text(c, &ui->fonts, PC5_FACE_TITLE, MARGIN, 1008, C_TEXT, ui->library.games[ui->selected].title, 1008, 0);
-        Hint list[] = { { G_UP_PAD, T("Back") }, { accept_glyph(ui), T("Play") } };
-        hints_right(ui, c, 1000, list, 2);
+        store_draw(ui, c);
         return;
     }
     /* Drawers provide their own top bar and controls. Empty Home has no content behind a dialog. */

@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 enum { CONNECT_MS = 8000, IO_MS = 15000, REDIRECTS = 4, HEADER_MAX = 64 * 1024, PATH_MAX_URL = 4096 };
 
@@ -29,6 +30,27 @@ static mbedtls_x509_crt roots;
 /* GETs, requests and the WebSocket: one at a time. Downloads don't take it; they run side by
  * side, as the random generator and PSA's state lock themselves (MBEDTLS_THREADING_C). */
 static pthread_mutex_t net_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Only the preview worker uses this deadline. Other HTTPS traffic,
+ * including downloads on independent threads, keeps its own policy. */
+typedef struct Tls {
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    int sock;
+    int64_t deadline;
+} Tls;
+static int64_t preview_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int io_budget(int64_t preview_until, int normal)
+{
+    if (!preview_until) return normal;
+    int64_t left = preview_until - preview_ms();
+    return left > 0 && left <= 5500 ? (int)left : 0;
+}
 static pthread_mutex_t crypto_lock = PTHREAD_MUTEX_INITIALIZER;   /* the setting up, once */
 static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;      /* a line at a time */
 
@@ -195,13 +217,15 @@ int pc5_net_random(void *data, size_t size)
 
 static int bio_send(void *context, const unsigned char *data, size_t size)
 {
-    int got = ops.send(*(int *)context, data, size, IO_MS);
+    int limit = io_budget(((Tls *)context)->deadline, IO_MS);
+    int got = limit ? ops.send(((Tls *)context)->sock, data, size, limit) : -1;
     return got > 0 ? got : -0x004E;   /* MBEDTLS_ERR_NET_SEND_FAILED */
 }
 
 static int bio_recv(void *context, unsigned char *data, size_t size)
 {
-    int got = ops.recv(*(int *)context, data, size, IO_MS);
+    int limit = io_budget(((Tls *)context)->deadline, IO_MS);
+    int got = limit ? ops.recv(((Tls *)context)->sock, data, size, limit) : -1;
     return got >= 0 ? got : -0x004C;  /* MBEDTLS_ERR_NET_RECV_FAILED */
 }
 
@@ -229,12 +253,6 @@ int pc5_url_split(const char *url, char *host, size_t host_size, uint16_t *port,
 }
 
 /* A TLS connection to host:port, checked against the roots. */
-typedef struct Tls {
-    mbedtls_ssl_context ssl;
-    mbedtls_ssl_config conf;
-    int sock;
-} Tls;
-
 static void tls_close(Tls *t)
 {
     mbedtls_ssl_free(&t->ssl);
@@ -245,7 +263,7 @@ static void tls_close(Tls *t)
 
 /* Connects and shakes hands with host:port: 0, or -1 (closed again). bio_context, send_fn and
  * recv_fn: NULL for the socket's own. */
-static int tls_open(Tls *t, const char *host, uint16_t port, void *bio_context,
+static int tls_open(Tls *t, const char *host, uint16_t port, int64_t deadline, void *bio_context,
                     int (*send_fn)(void *, const unsigned char *, size_t), int (*recv_fn)(void *, unsigned char *, size_t))
 {
     uint32_t address = 0;
@@ -255,7 +273,9 @@ static int tls_open(Tls *t, const char *host, uint16_t port, void *bio_context,
     mbedtls_ssl_config_init(&t->conf);
     t->sock = -1;
     if (resolve_host(host, &address)) goto fail;
-    if ((t->sock = ops.connect(address, port, CONNECT_MS)) < 0) {
+    t->deadline = deadline;
+    int timeout = io_budget(deadline, CONNECT_MS);
+    if (!timeout || (t->sock = ops.connect(address, port, timeout)) < 0) {
         note("PC5 net can't connect to %s:%u", host, (unsigned)port);
         goto fail;
     }
@@ -265,7 +285,7 @@ static int tls_open(Tls *t, const char *host, uint16_t port, void *bio_context,
     mbedtls_ssl_conf_ca_chain(&t->conf, &roots, NULL);
     mbedtls_ssl_conf_rng(&t->conf, mbedtls_ctr_drbg_random, &drbg);
     if (mbedtls_ssl_setup(&t->ssl, &t->conf) || mbedtls_ssl_set_hostname(&t->ssl, host)) goto fail;
-    mbedtls_ssl_set_bio(&t->ssl, bio_context ? bio_context : &t->sock, send_fn ? send_fn : bio_send,
+    mbedtls_ssl_set_bio(&t->ssl, bio_context ? bio_context : t, send_fn ? send_fn : bio_send,
                         recv_fn ? recv_fn : bio_recv, NULL);
     while ((r = mbedtls_ssl_handshake(&t->ssl))) {
         if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -327,7 +347,7 @@ static void connection_free(Tls *t)
 static Tls *connection_open(const char *host, uint16_t port)
 {
     Tls *t = pc5_alloc(sizeof(Tls));
-    if (t && tls_open(t, host, port, NULL, NULL, NULL)) {
+    if (t && tls_open(t, host, port, 0, NULL, NULL, NULL)) {
         pc5_free(t);
         t = NULL;
     }
@@ -404,12 +424,12 @@ static int tls_read(Tls *t, uint8_t *data, size_t size, int lenient)
 
 /* One request: the raw answer (headers and body) into answer. */
 static int exchange(const char *host, uint16_t port, const char *path, const char *authorization, Pc5Buf *answer,
-                    size_t max)
+                    size_t max, int64_t preview_until)
 {
     Tls t;
     int r;
 
-    if (tls_open(&t, host, port, NULL, NULL, NULL)) return -1;
+    if (tls_open(&t, host, port, preview_until, NULL, NULL, NULL)) return -1;
     if (send_get(&t, host, path, authorization, NULL, 0)) { tls_close(&t); return -1; }
     answer->len = 0;
     for (;;) {
@@ -524,7 +544,7 @@ static int follow(const char *host, uint16_t port, char *path, const char *locat
     return pc5_format(next, size, "https://%s:%u%s%s", host, (unsigned)port, path, location);
 }
 
-static int get_locked(const char *url, const char *authorization, Pc5Buf *out, size_t max, int *status)
+static int get_locked(const char *url, const char *authorization, Pc5Buf *out, size_t max, int *status, int64_t preview_until)
 {
     char host[256], path[PATH_MAX_URL], next[PATH_MAX_URL + 300], location[PATH_MAX_URL];
     uint16_t port;
@@ -539,7 +559,7 @@ static int get_locked(const char *url, const char *authorization, Pc5Buf *out, s
             return -1;
         }
         /* The key goes to the host asked only, not to one it redirects to. */
-        if (exchange(host, port, path, hop ? NULL : authorization, out, max)) return -1;
+        if (exchange(host, port, path, hop ? NULL : authorization, out, max, preview_until)) return -1;
         if (pc5_buf_terminate(out)) return -1;
         char *end = strstr((char *)out->data, "\r\n\r\n");
         if (!end || strncmp((char *)out->data, "HTTP/1.", 7) || out->len < 12) {
@@ -549,7 +569,7 @@ static int get_locked(const char *url, const char *authorization, Pc5Buf *out, s
         *end = 0;
         size_t header_length = (size_t)(end - (char *)out->data) + 4;
         *status = atoi((char *)out->data + 9);
-        if (redirected(*status) && !header_value((char *)out->data, "Location", location, sizeof(location))) {
+        if (!preview_until && redirected(*status) && !header_value((char *)out->data, "Location", location, sizeof(location))) {
             if (follow(host, port, path, location, next, sizeof(next))) {
                 note("PC5 net %s: a redirect too long to follow", host);
                 return -1;
@@ -571,7 +591,23 @@ int pc5_net_get(void *context, const char *url, Pc5Buf *out, size_t max, int *st
 {
     (void)context;
     pthread_mutex_lock(&net_lock);
-    int result = get_locked(url, NULL, out, max, status);
+    int result = get_locked(url, NULL, out, max, status, 0);
+    pthread_mutex_unlock(&net_lock);
+    return result;
+}
+
+int pc5_net_get_preview(void *context, const char *url, Pc5Buf *out, size_t max, int *status)
+{
+    (void)context;
+    *status = 0;
+    /* A cover request may still be completing when the card opens.
+     * Share the same deadline with the transfer. Never block the UI. */
+    const int64_t until = preview_ms() + 5500;
+    for (int attempt = 0; pthread_mutex_trylock(&net_lock); ++attempt) {
+        if (attempt >= 24 || !io_budget(until, 0)) return -1;
+        usleep(10000);
+    }
+    int result = get_locked(url, NULL, out, max, status, until);
     pthread_mutex_unlock(&net_lock);
     return result;
 }
@@ -583,7 +619,7 @@ int pc5_net_get_authorized(void *context, const char *url, const char *authoriza
     for (const char *p = authorization; *p; p++)
         if (*p < ' ' || *p > '~') return -1;   /* nothing that would end the header's line */
     pthread_mutex_lock(&net_lock);
-    int result = get_locked(url, authorization, out, max, status);
+    int result = get_locked(url, authorization, out, max, status, 0);
     pthread_mutex_unlock(&net_lock);
     return result;
 }
@@ -874,7 +910,7 @@ static int request_locked(const char *method, const char *url, const char *autho
         pc5_buf_free(&head);
         return -1;
     }
-    if (tls_open(&t, host, port, NULL, NULL, NULL)) {
+    if (tls_open(&t, host, port, 0, NULL, NULL, NULL)) {
         if (head.data) memset(head.data, 0, head.len);
         pc5_buf_free(&head);
         return -1;
@@ -1061,7 +1097,7 @@ Pc5Ws *pc5_ws_open(const char *url, char *error, size_t size)
         snprintf(joined, sizeof(joined), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
         ws_sha1((const uint8_t *)joined, strlen(joined), digest);
         base64_of(digest, sizeof(digest), expect);
-        ok = !tls_open(&ws->t, host, port, ws, ws_bio_send, ws_bio_recv);
+        ok = !tls_open(&ws->t, host, port, 0, ws, ws_bio_send, ws_bio_recv);
         ws->opened = ok;
     }
     if (ok) {

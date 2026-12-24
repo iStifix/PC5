@@ -274,7 +274,12 @@ int pc5_details_read(const char *root, const char *prefix, Pc5Details *details)
     for (char *line = (char *)text.data, *next; line && *line; line = next) {
         next = strchr(line, '\n');
         if (next) *next++ = 0;
-        if (!strncmp(line, "genres=", 7)) pc5_copy(details->genres, sizeof(details->genres), line + 7);
+        if (!strncmp(line, "appid=", 6)) {
+            char *end;
+            unsigned long app = strtoul(line + 6, &end, 10);
+            if (*end == 0 && app <= UINT32_MAX) details->appid = (uint32_t)app;
+        }
+        else if (!strncmp(line, "genres=", 7)) pc5_copy(details->genres, sizeof(details->genres), line + 7);
         else if (!strncmp(line, "description=", 12)) pc5_copy(details->description, sizeof(details->description), line + 12);
     }
     pc5_buf_free(&text);

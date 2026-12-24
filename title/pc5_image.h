@@ -14,6 +14,7 @@ enum { PC5_ICON_SIZE = 512 };
 
 /* A JPEG or PNG file's pixels; -1 if it is neither or is damaged. */
 int pc5_image_decode(const void *bytes, size_t size, Pc5Image *out);
+int pc5_image_decode_preview(const void *bytes, size_t size, Pc5Image *out);
 /* src resized to w x h (averaged when it shrinks, so it stays smooth). */
 int pc5_image_resize(const Pc5Image *src, int w, int h, Pc5Image *out);
 /* A 2:3 cover from any picture, never stretched: it fills the frame, what

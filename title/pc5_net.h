@@ -35,6 +35,8 @@ void pc5_net_init(const Pc5NetOps *ops);
  * HTTP status. 0 when an answer came, -1 when none did (no network, no name,
  * a certificate that doesn't check out). */
 int pc5_net_get(void *context, const char *url, Pc5Buf *out, size_t max, int *status);
+/* A bounded, redirect-free public store request with no credentials. */
+int pc5_net_get_preview(void *context, const char *url, Pc5Buf *out, size_t max, int *status);
 /* The same with "Authorization: <authorization>" (an API key's), sent to url's host only and
  * never logged; -1 for one with a line break. */
 int pc5_net_get_authorized(void *context, const char *url, const char *authorization, Pc5Buf *out, size_t max,
