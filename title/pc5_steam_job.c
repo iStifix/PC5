@@ -8,6 +8,7 @@
  * https://github.com/leolobato/playden-ps5, GPL 3.0 or later, Copyright Playden contributors),
  * written again in C for PC5. */
 #include "pc5_net.h"
+#include "pc5_native_io.h"
 #include "pc5_steam_base.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -1053,7 +1054,7 @@ static int already_applied(const Pc5SteamJob *job, const Plan *plan, const Steam
         }
         size_t got = 0;
         while (got < chunk->original) {
-            ssize_t n = read(fd, buffer + got, chunk->original - got);
+            ssize_t n = pc5_fd_read(fd, buffer + got, chunk->original - got);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { valid = 0; break; }
             got += (size_t)n;

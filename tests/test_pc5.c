@@ -9886,6 +9886,26 @@ static void test_files(void)
     path(file, sizeof(file), "%s/Zeta", a); pc5_mkdirs(file);
     pc5_mkdirs(b);
 
+    /* The last byte of a power-of-two buffer is also the EOF probe.
+     * A bounded successful read must always leave a NUL terminator. */
+    {
+        unsigned char bytes[512];
+        Pc5Buf data = {0};
+        memset(bytes, 0x96, sizeof(bytes));
+        path(file, sizeof(file), "%s/size-boundary", base);
+        CHECK(!pc5_write_file(file, bytes, 255) && !pc5_read_file(file, &data, 255) &&
+              data.len == 255 && data.cap == 256 && !data.data[255] && !memcmp(bytes, data.data, 255),
+              "exact size limit shares the buffer's last byte with the EOF probe");
+        CHECK(!pc5_write_file(file, bytes, 511) && !pc5_read_file(file, &data, 512) &&
+              data.len == 511 && data.cap == 512 && !data.data[511] && !memcmp(bytes, data.data, 511),
+              "reading 511 bytes does not double a 512-byte allocation");
+        CHECK(pc5_read_file(file, &data, 510) < 0, "large reusable buffer respects smaller input limit");
+        CHECK(!pc5_write_file(file, bytes, 0) && !pc5_read_file(file, &data, 0) &&
+              !data.len && !data.data[0], "empty file fits a zero limit");
+        pc5_buf_free(&data);
+        CHECK(!unlink(file), "remove the size fixture");
+    }
+
     /* listing: folders first, by name with case aside */
     CHECK(!pc5_files_list(a, &list) && list.count == 4, "a's four items listed (%d)", list.count);
     if (list.count == 4) {

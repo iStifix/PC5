@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* PC5 in a game's process (pc5_game.h). */
 #include "pc5_game.h"
+#include "pc5_native_io.h"
 #include "pc5_logs.h"
 #include "pc5_cab.h"
 #include "pc5_i18n.h"
@@ -15,6 +16,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
@@ -83,6 +85,20 @@ static uint32_t bright(uint32_t rgb)
     return (r * 230 / hi) << 16 | (g * 230 / hi) << 8 | (b * 230 / hi);
 }
 
+/* An interrupted header read must not invalidate a healthy cache. */
+static ssize_t read_header(int fd, uint8_t *data, size_t size)
+{
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = pc5_fd_read(fd, data + done, size - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (!n) break;
+        done += (size_t)n;
+    }
+    return (ssize_t)done;
+}
+
 /* The tint in the cover file's header ("PC5D" or "PC5C", width, height, tint). */
 static uint32_t cover_tint(const char *root, const char *prefix)
 {
@@ -93,7 +109,7 @@ static uint32_t cover_tint(const char *root, const char *prefix)
     if (!prefix[0] || pc5_format(path, sizeof(path), "%s/prefixes/%s/pc5/cover.bin", root, prefix) ||
         (fd = open(path, O_RDONLY)) < 0)
         return 0;
-    int got = (int)read(fd, head, sizeof(head));
+    int got = (int)read_header(fd, head, sizeof(head));
     close(fd);
     if (got != 16 || memcmp(head, "PC5", 3)) return 0;
     return ((uint32_t)head[12] | (uint32_t)head[13] << 8 | (uint32_t)head[14] << 16) & 0xffffffu;
@@ -359,10 +375,12 @@ static int dx9_cab_read(void *context, uint64_t offset, void *out, size_t size)
 {
     Dx9CabIn *in = context;
     uint8_t *p = out;
-    if (offset > in->size || size > in->size - offset) return -1;
+    if (offset > in->size || size > in->size - offset ||
+        in->base > INT64_MAX || in->size > INT64_MAX - in->base) return -1;
     offset += in->base;
     while (size) {
-        ssize_t got = pread(in->fd, p, size, (off_t)offset);
+        ssize_t got = pc5_fd_pread(in->fd, p, size, (off_t)offset);
+        if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return -1;
         p += (size_t)got;
         offset += (uint64_t)got;
@@ -410,7 +428,8 @@ static int dx9_cab_write(void *context, const void *data, size_t size)
     Dx9CabOut *out = context;
     const uint8_t *p = data;
     while (size) {
-        ssize_t put = write(out->fd, p, size);
+        ssize_t put = pc5_fd_write(out->fd, p, size);
+        if (put < 0 && errno == EINTR) continue;
         if (put <= 0) return -1;
         p += (size_t)put;
         size -= (size_t)put;
@@ -502,12 +521,14 @@ static int64_t embedded_cabinet(int fd, uint64_t size, uint64_t *cab_size)
     static uint8_t buf[CHUNK + HEADER];
     uint64_t at = 0;
 
+    if (size > INT64_MAX) return -1;
     while (at < size) {
         size_t want = size - at < sizeof(buf) ? (size_t)(size - at) : sizeof(buf), have = 0;
         while (have < want) {
             size_t left = want - have;
             if (left > sizeof(buf) || have > sizeof(buf) - left) return -1;
-            ssize_t got = pread(fd, buf + have, left, (off_t)(at + have));
+            ssize_t got = pc5_fd_pread(fd, buf + have, left, (off_t)(at + have));
+            if (got < 0 && errno == EINTR) continue;
             if (got <= 0 || (size_t)got > left) return -1;
             have += (size_t)got;
         }
@@ -1447,8 +1468,9 @@ static int web_blocks_cut_short(const char *dir)
         if (st.st_size < 8192) return 1;
         int fd = open(block, O_RDONLY);
         if (fd < 0) continue;
-        ssize_t got = read(fd, magic, sizeof(magic));
+        ssize_t got = read_header(fd, magic, sizeof(magic));
         close(fd);
+        if (got < 0) continue;
         if (got != 4 || magic[0] != 0xc3 || magic[1] != 0xca || magic[2] != 0x04 || magic[3] != 0xc1) return 1;
     }
     return 0;
@@ -1465,22 +1487,15 @@ static int web_cache_cut_short(const char *dir)
 
     if (pc5_format(index, sizeof(index), "%s/index", dir) || stat(index, &st) || !S_ISREG(st.st_mode)) return 0;
     if (web_blocks_cut_short(dir)) return 1;
-    if (!pc5_format(data0, sizeof(data0), "%s/data_0", dir) && st.st_size >= 4 && !pc5_exists(data0)) {
-        int fd0 = open(index, O_RDONLY);
-        if (fd0 >= 0) {
-            ssize_t got0 = read(fd0, magic, sizeof(magic));
-            close(fd0);
-            /* Only the block-file cache has data_N files; the simple cache's index has none. */
-            if (got0 == 4 && magic[0] == 0xc3 && magic[1] == 0xca && magic[2] == 0x03 && magic[3] == 0xc1) return 1;
-        }
-    }
     if (st.st_size < 4) return 1;
     int fd = open(index, O_RDONLY);
     if (fd < 0) return 0;
-    ssize_t got = read(fd, magic, sizeof(magic));
+    ssize_t got = read_header(fd, magic, sizeof(magic));
     close(fd);
-    return got == 4 && magic[0] == 0xc3 && magic[1] == 0xca && magic[2] == 0x03 && magic[3] == 0xc1 &&
-           st.st_size < 368 + 4 * 0x10000;
+    /* Only the block-file cache needs data_N. Inspect the index once. */
+    if (got != 4 || rd32(magic) != 0xc103cac3u) return 0;
+    return st.st_size < 368 + 4 * 0x10000 ||
+           (!pc5_format(data0, sizeof(data0), "%s/data_0", dir) && !pc5_exists(data0));
 }
 
 /* The files of dir (not its folders) removed: 0, or -1. */

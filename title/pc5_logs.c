@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* PC5: keeping logs for a report (pc5_logs.h). */
 #include "pc5_logs.h"
+#include "pc5_native_io.h"
 #include "pc5_zip.h"
 
 #include <dirent.h>
@@ -896,12 +897,15 @@ static int read_end(const char *path, uint64_t size, size_t max, Pc5Buf *out, in
     size_t want = size > max ? max : (size_t)size;
     *cut = size > max;
     if (fd < 0) return -1;
-    if ((*cut && lseek(fd, (off_t)(size - want), SEEK_SET) < 0) || pc5_buf_reserve(out, want)) {
+    if (size > INT64_MAX || pc5_buf_reserve(out, want)) {
         close(fd);
         return -1;
     }
     while (out->len < want) {
-        ssize_t n = read(fd, out->data + out->len, want - out->len);
+        ssize_t n = pc5_fd_pread(fd, out->data + out->len, want - out->len,
+                                 (off_t)(size - want + out->len));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { close(fd); return -1; }
         if (n <= 0) break;
         out->len += (size_t)n;
     }
@@ -919,12 +923,15 @@ static int read_ends(const char *path, uint64_t size, size_t max, size_t head, P
     pc5_size_text(size - max, amount, sizeof(amount));
     snprintf(gap, sizeof(gap), "\n[... PC5 left out %s here: the log's start and end are kept ...]\n", amount);
     size_t tail = max - head;
-    failed = pc5_buf_reserve(out, max + strlen(gap));
+    failed = size > INT64_MAX || pc5_buf_reserve(out, max + strlen(gap));
     for (int part = 0; part < 2 && !failed; part++) {
         size_t want = part ? tail : head, got = 0;
-        if (part && (pc5_buf_puts(out, gap) || lseek(fd, (off_t)(size - tail), SEEK_SET) < 0)) { failed = 1; break; }
+        if (part && pc5_buf_puts(out, gap)) { failed = 1; break; }
+        off_t pos = part ? (off_t)(size - tail) : 0;
         while (got < want) {
-            ssize_t n = read(fd, out->data + out->len, want - got);
+            ssize_t n = pc5_fd_pread(fd, out->data + out->len, want - got, pos + (off_t)got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { failed = 1; break; }
             if (n <= 0) break;
             out->len += (size_t)n;
             got += (size_t)n;

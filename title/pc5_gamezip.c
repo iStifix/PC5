@@ -4,6 +4,7 @@
  * RFC 1951, decoded as a stream through a 64 KiB window, so a file of any size takes little
  * memory. */
 #include "pc5_gamezip.h"
+#include "pc5_native_io.h"
 #include "pc5_files.h"
 #include "pc5_i18n.h"
 
@@ -32,8 +33,10 @@ static void fail(char *error, size_t size, const char *text)
 
 static int read_at(int fd, void *data, size_t size, uint64_t offset)
 {
+    if (offset > INT64_MAX || size > INT64_MAX - offset) return -1;
     for (size_t got = 0; got < size;) {
-        ssize_t n = pread(fd, (uint8_t *)data + got, size - got, (off_t)(offset + got));
+        ssize_t n = pc5_fd_pread(fd, (uint8_t *)data + got, size - got, (off_t)(offset + got));
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
         got += (size_t)n;
     }
@@ -43,7 +46,8 @@ static int read_at(int fd, void *data, size_t size, uint64_t offset)
 static int write_all(int fd, const void *data, size_t size)
 {
     for (size_t done = 0; done < size;) {
-        ssize_t n = write(fd, (const uint8_t *)data + done, size - done);
+        ssize_t n = pc5_fd_write(fd, (const uint8_t *)data + done, size - done);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
         done += (size_t)n;
     }

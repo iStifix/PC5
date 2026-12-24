@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* PC5: memory, buffers, images, files, SHA-256 and text (pc5.h). */
 #include "pc5.h"
+#include "pc5_native_io.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -226,14 +227,22 @@ int pc5_read_file(const char *path, Pc5Buf *out, size_t max)
         close(fd);
         return -1;
     }
-    while ((got = read(fd, out->data + out->len, out->cap - 1 - out->len)) > 0) {
+    /* Allow the reserved terminator byte to detect growth. A file of
+     * exactly cap-1 bytes can now reach EOF without another allocation. */
+    for (;;) {
+        size_t left = max - out->len;
+        size_t count = out->cap - out->len;
+        if (left < count) count = left + 1;
+        got = pc5_fd_read(fd, out->data + out->len, count);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        if ((size_t)got > left) { errno = EFBIG; got = -1; break; }
         out->len += (size_t)got;
-        if (out->len + 1 == out->cap) {
-            if (out->len >= max || pc5_buf_reserve(out, 4096)) { got = -1; break; }
-        }
+        if (out->len == out->cap && pc5_buf_reserve(out, 0)) { got = -1; break; }
     }
+    int saved = got < 0 ? errno : 0;
     close(fd);
-    if (got < 0 || out->len > max) return -1;
+    if (got < 0) { errno = saved; return -1; }
     out->data[out->len] = 0;
     return 0;
 }
@@ -247,14 +256,17 @@ int pc5_write_file(const char *path, const void *data, size_t size)
     if (pc5_format(part, sizeof(part), "%s.part", path)) return -1;
     if ((fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666)) < 0) return -1;
     for (size_t done = 0; ok && done < size;) {
-        ssize_t put = write(fd, at + done, size - done);
+        ssize_t put = pc5_fd_write(fd, at + done, size - done);
+        if (put < 0 && errno == EINTR) continue;
+        if (!put) errno = EIO;
         if (put <= 0) ok = 0;
         else done += (size_t)put;
     }
-    if (ok && fsync(fd)) ok = 0;
-    if (close(fd)) ok = 0;
+    if (ok && pc5_fd_sync(fd)) ok = 0;
+    int saved = ok ? 0 : errno;
+    if (close(fd) && ok) { saved = errno; ok = 0; }
     if (!ok || rename(part, path)) {
-        int saved = errno;
+        if (ok) saved = errno;
         unlink(part);
         errno = saved;
         return -1;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "pc5_files.h"
+#include "pc5_native_io.h"
 #include "pc5_i18n.h"
 
 #include <dirent.h>
@@ -391,7 +392,8 @@ static int copy_some(Pc5FilesJob *job, const Pc5FilesTask *t, uint64_t until)
         return fail(job, N_("PC5 ran out of memory copying %s."), base_name(src));
     }
     do {
-        ssize_t got = read(job->in, job->chunk, CHUNK);
+        ssize_t got = pc5_fd_read(job->in, job->chunk, CHUNK);
+        if (got < 0 && errno == EINTR) continue;
         if (got < 0) {
             int saved = errno;
             close_copy(job, 0);
@@ -399,7 +401,8 @@ static int copy_some(Pc5FilesJob *job, const Pc5FilesTask *t, uint64_t until)
         }
         if (got == 0) break;
         for (ssize_t put = 0; put < got;) {
-            ssize_t n = write(job->out, job->chunk + put, (size_t)(got - put));
+            ssize_t n = pc5_fd_write(job->out, job->chunk + put, (size_t)(got - put));
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
                 int saved = n < 0 ? errno : ENOSPC;
                 close_copy(job, 0);
@@ -413,10 +416,11 @@ static int copy_some(Pc5FilesJob *job, const Pc5FilesTask *t, uint64_t until)
     } while (1);
     (void)fchmod(job->out, (mode_t)(t->mode | 0600));
     if (close(job->out)) {
+        int saved = errno;
         job->out = -1;
         close_copy(job, 0);
         unlink(part);
-        return fail(job, N_("PC5 can't write %s: %s."), base_name(dst), strerror(errno));
+        return fail(job, N_("PC5 can't write %s: %s."), base_name(dst), strerror(saved));
     }
     job->out = -1;
     close(job->in);
