@@ -4987,14 +4987,30 @@ static void test_controls_from_report(void)
     int n = pc5_controls_from_report("Thanks! 64-bit, draws with DirectX 11; Graphics mode WineD3D on Vulkan; Controller "
                                      "DualSense; Frame generation on; Memory 4 GB; CPU sharing on; Steam emulator off; "
                                      "Sound 5.1; and -dx11 in launch.txt", PC5_API_D3D11, &k);
-    CHECK(n > 0 && k.graphics == PC5_GRAPHICS_WINE_VULKAN && k.mode == PC5_PAD_DUALSENSE && k.frame_generation == 1 &&
+    CHECK(n > 0 && k.graphics == PC5_GRAPHICS_WINE_VULKAN && k.mode == PC5_PAD_DUALSENSE && k.frame_generation == 2 &&
           k.memory_4gb && k.cpu_sharing && k.steam_off && k.surround == 1 && k.speed == 3,
           "the report's settings: %d %d %d %d", n, (int)k.graphics, (int)k.mode, k.surround);
     /* A Direct3D 12 game's Wine's VKD3D; a choice the game doesn't have stays as it was. */
     pc5_controls_default(&k);
     CHECK(pc5_controls_from_report("64-bit, draws with DirectX 12; Graphics mode Wine's VKD3D; Controller Xbox controller; "
                                    "Frame generation 40 -> 120 (MihawkGen); Memory Auto; CPU sharing off", PC5_API_D3D12, &k) > 0 &&
-          k.graphics == PC5_GRAPHICS_WINE && k.frame_generation == 2 && !k.steam_off && !k.surround, "Direct3D 12's");
+          k.graphics == PC5_GRAPHICS_WINE && k.frame_generation == 3 && !k.steam_off && !k.surround, "Direct3D 12's");
+    CHECK(pc5_controls_from_report("Graphics mode Auto; Lossless Scaling x2; Memory Auto", PC5_API_D3D12, &k) > 0 &&
+          k.frame_generation == 2, "Lossless Scaling x2 in the report");
+    CHECK(pc5_controls_from_report("Graphics mode Auto; Lossless Scaling x3", PC5_API_D3D12, &k) > 0 &&
+          k.frame_generation == 3, "Lossless Scaling x3 in the report");
+    CHECK(pc5_controls_from_report("Graphics mode Auto; Lossless Scaling off", PC5_API_D3D12, &k) > 0 &&
+          !k.frame_generation, "Lossless Scaling off in the report");
+    pc5_controls_apply_text("frame_generation = on\n", &k);
+    CHECK(k.frame_generation == 2, "previous double mode migrates to x2");
+    pc5_controls_apply_text("frame_generation = mihawkgen\n", &k);
+    CHECK(k.frame_generation == 3, "previous triple mode migrates to x3");
+    pc5_controls_apply_text("lossless_scaling = off\nframe_generation = on\n", &k);
+    CHECK(!k.frame_generation, "current choice has priority over a stale legacy key");
+    pc5_controls_apply_text("frame_generation = mihawkgen\nlossless_scaling = x2\n", &k);
+    CHECK(k.frame_generation == 2, "current key has priority in either order");
+    pc5_controls_apply_text("lossless_scaling = x4\n", &k);
+    CHECK(k.frame_generation == 2, "ignore unsupported multipliers");
     pc5_controls_default(&k);
     pc5_controls_from_report("Graphics mode WineD3D 2D only; Controller Keyboard & mouse", PC5_API_D3D11, &k);
     CHECK(k.graphics == PC5_GRAPHICS_AUTO && k.mode == PC5_PAD_KEYBOARD, "2D only isn't a Direct3D 11 game's");
@@ -7767,56 +7783,84 @@ static void test_game(const char *fonts_path)
     pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
     CHECK(game.cover_tint == 0x203040u && game.settings.triggers == PC5_TRIGGERS_RUMBLE, "settings and colour: %06x",
           (unsigned)game.cover_tint);
-    CHECK(!game.frame_generation && !getenv("PW_PC5_FRAMEGEN"), "no frame generation by default");
+    CHECK(!game.frame_generation && !getenv("PW_PC5_FRAMEGEN") && !getenv("PW_FRAMEGEN") &&
+          !getenv("PW_PC5_LSFG") && !getenv("PW_PC5_LSFG_PACK"), "Lossless Scaling off by default");
     CHECK(getenv("WINE_PS5_CURSOR_IDLE_MS") && !strcmp(getenv("WINE_PS5_CURSOR_IDLE_MS"), "0") &&
           getenv("WINE_PS5_KEYBOARD") && !strcmp(getenv("WINE_PS5_KEYBOARD"), "us"),
           "the pointer never hides by default, and the keyboard is the US one with no console language");
     {
         Pc5Controls controls, again;
         pc5_controls_load(game_root, "liberty", &controls);
-        controls.frame_generation = 1;
-        CHECK(!pc5_controls_save(game_root, "liberty", &controls) && !pc5_controls_load(game_root, "liberty", &again) &&
-              again.frame_generation == 1, "Frame generation is kept with the game");
-        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
-        const char *env = getenv("PW_PC5_FRAMEGEN");
-        CHECK(game.frame_generation && env && !strcmp(env, "1"), "a game with Frame generation on tells libvulkan.prx");
-        controls.frame_generation = 0;
-        pc5_controls_save(game_root, "liberty", &controls);
-        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
-        CHECK(!game.frame_generation && !getenv("PW_PC5_FRAMEGEN"), "and off again");
-        /* 40 -> 120 (MihawkGen), kept as "mihawkgen": at 60 Hz PC5's own 30 -> 60 instead */
+        char pack[PC5_PATH];
+        path(pack, sizeof(pack), "%s/pc5/lsfg4.ngp", app);
         controls.frame_generation = 2;
+        controls.fps_cap = 30;
         CHECK(!pc5_controls_save(game_root, "liberty", &controls) && !pc5_controls_load(game_root, "liberty", &again) &&
-              again.frame_generation == 2, "40 -> 120 is kept with the game");
+              again.frame_generation == 2, "Lossless Scaling x2 is kept with the game");
+        setenv("PW_PC5_FRAMEGEN", "1", 1);
+        setenv("PW_FRAMEGEN", "3", 1);
+        setenv("PW_PC5_LSFG", "3", 1);
+        setenv("PW_PC5_LSFG_PACK", "/invalid", 1);
         pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
-        env = getenv("PW_PC5_FRAMEGEN");
-        CHECK(!getenv("PW_FRAMEGEN") && env && !strcmp(env, "1"), "40 -> 120 at 60 Hz is PC5's own 30 -> 60");
+        const char *env = getenv("PW_PC5_FPS_CAP");
+        CHECK(!game.frame_generation && !getenv("PW_PC5_LSFG") && !getenv("PW_PC5_LSFG_PACK") &&
+              !getenv("PW_PC5_FRAMEGEN") && !getenv("PW_FRAMEGEN") && env && !strcmp(env, "30"),
+              "missing pack clears stale generators and keeps the manual cap");
+        CHECK(!pc5_write_file(pack, "", 0), "create an empty pack fixture");
+        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
+        CHECK(!game.frame_generation && !getenv("PW_PC5_LSFG"), "an empty pack is unavailable");
+        /* Only exercise launch settings. The renderer validates the actual model. */
+        CHECK(!pc5_write_file(pack, "fixture", 7), "create a nonempty file for launch settings");
+        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
+        env = getenv("PW_PC5_LSFG");
+        CHECK(game.frame_generation == 2 && env && !strcmp(env, "2") && getenv("PW_PC5_LSFG_PACK") &&
+              !strcmp(getenv("PW_PC5_LSFG_PACK"), pack) && !getenv("PW_PC5_FPS_CAP") &&
+              !getenv("PW_PC5_FRAMEGEN") && !getenv("PW_FRAMEGEN"), "LSFG x2 and its pack at 60 Hz");
+        controls.frame_generation = 3;
+        CHECK(!pc5_controls_save(game_root, "liberty", &controls) && !pc5_controls_load(game_root, "liberty", &again) &&
+              again.frame_generation == 3, "Lossless Scaling x3 is kept with the game");
+        pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
+        env = getenv("PW_PC5_FPS_CAP");
+        CHECK(!game.frame_generation && !getenv("PW_PC5_LSFG") && !getenv("PW_PC5_LSFG_PACK") &&
+              !getenv("PW_FRAMEGEN") && !getenv("PW_PC5_FRAMEGEN") && env && !strcmp(env, "30"),
+              "x3 at 60 Hz uses regular presentation and the stored cap");
         {
             Pc5Settings high;
             pc5_settings_load(game_root, &high);
             high.high_refresh = 1;
             pc5_settings_save(game_root, &high);
             pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
-            env = getenv("PW_FRAMEGEN");
-            CHECK(env && !strcmp(env, "3") && !getenv("PW_PC5_FRAMEGEN"), "40 -> 120 with 120 Hz output: MihawkGen, alone");
+            env = getenv("PW_PC5_LSFG");
+            CHECK(game.frame_generation == 3 && env && !strcmp(env, "3") && !getenv("PW_PC5_FRAMEGEN") &&
+                  !getenv("PW_FRAMEGEN") && !getenv("PW_PC5_FPS_CAP") && getenv("PW_PC5_LSFG_PACK") &&
+                  !strcmp(getenv("PW_PC5_LSFG_PACK"), pack), "LSFG x3 at 120 Hz");
+            controls.frame_generation = 2;
+            pc5_controls_save(game_root, "liberty", &controls);
+            pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
+            env = getenv("PW_PC5_LSFG");
+            CHECK(env && !strcmp(env, "2") && !getenv("PW_PC5_FPS_CAP"), "LSFG x2 at 120 Hz");
             high.high_refresh = 0;
             pc5_settings_save(game_root, &high);
         }
         controls.frame_generation = 0;
+        controls.fps_cap = 0;
         pc5_controls_save(game_root, "liberty", &controls);
-        /* Frame rate cap: off by default, its rate for RADV, none with frame generation on */
+        /* LSFG manages pacing only while enabled. */
         pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
-        CHECK(!getenv("PW_PC5_FPS_CAP"), "no frame rate cap by default");
+        CHECK(!getenv("PW_PC5_FPS_CAP") && !getenv("PW_PC5_LSFG") && !getenv("PW_PC5_LSFG_PACK"),
+              "off clears both mode and path");
         controls.fps_cap = 30;
         CHECK(!pc5_controls_save(game_root, "liberty", &controls) && !pc5_controls_load(game_root, "liberty", &again) &&
               again.fps_cap == 30, "the frame rate cap is kept with the game");
         pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
         env = getenv("PW_PC5_FPS_CAP");
         CHECK(env && !strcmp(env, "30"), "a capped game tells RADV its rate");
-        controls.frame_generation = 1;
+        controls.frame_generation = 2;
         pc5_controls_save(game_root, "liberty", &controls);
         pc5_game_begin(&game, &ops, game_root, app, "liberty", "Liberty Town");
-        CHECK(!getenv("PW_PC5_FPS_CAP"), "and no cap with frame generation on");
+        CHECK(!getenv("PW_PC5_FPS_CAP") && !pc5_controls_load(game_root, "liberty", &again) && again.fps_cap == 30,
+              "LSFG suspends the manual limit without erasing it");
+        CHECK(!unlink(pack), "remove the LSFG file fixture");
         controls.frame_generation = 0;
         controls.fps_cap = 0;
         pc5_controls_save(game_root, "liberty", &controls);
@@ -9290,11 +9334,11 @@ static void test_screens(const char *fonts)
     press(ui, PC5_KEY_ACCEPT, &canvas);
     CHECK(controls_has("orbital-nine", "graphics_api = auto\n"), "and Auto");
     press(ui, PC5_KEY_DOWN, &canvas);
-    press(ui, PC5_KEY_ACCEPT, &canvas);     /* Frame generation, the next row: 30 -> 60, then off (60 Hz: no 40 -> 120) */
-    CHECK(!strcmp(pc5_ui_screen(ui), "game-menu") && controls_has("orbital-nine", "frame_generation = on\n"),
-          "Frame generation on: %s", pc5_ui_screen(ui));
+    press(ui, PC5_KEY_ACCEPT, &canvas);     /* At 60 Hz the choices are Off and x2. */
+    CHECK(!strcmp(pc5_ui_screen(ui), "game-menu") && controls_has("orbital-nine", "lossless_scaling = x2\n") &&
+          !controls_has("orbital-nine", "frame_generation = "), "Lossless Scaling x2: %s", pc5_ui_screen(ui));
     press(ui, PC5_KEY_RIGHT, &canvas);
-    CHECK(controls_has("orbital-nine", "frame_generation = off\n"), "and off, with no 40 -> 120 at 60 Hz");
+    CHECK(controls_has("orbital-nine", "lossless_scaling = off\n"), "and off, without x3 at 60 Hz");
     press(ui, PC5_KEY_DOWN, &canvas);       /* Frame rate cap: 30, then off (60 Hz: no 40 or 60) */
     press(ui, PC5_KEY_ACCEPT, &canvas);
     CHECK(!strcmp(pc5_ui_screen(ui), "game-menu") && controls_has("orbital-nine", "frame_rate_cap = 30\n"),

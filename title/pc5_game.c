@@ -2484,6 +2484,36 @@ static void redist_path(const char *root, const char *prefix, char *path, size_t
     pc5_buf_free(&text);
 }
 
+/* The renderer checks the pack and swapchain at presentation time.
+ * A saved x3 mode must never silently select a different multiplier. */
+static void configure_lsfg(Pc5GameSession *game, const char *app)
+{
+    int requested = game->frame_generation;
+    char pack[PC5_PATH];
+    unsetenv("PW_PC5_FRAMEGEN");
+    unsetenv("PW_FRAMEGEN");
+    unsetenv("PW_PC5_LSFG");
+    unsetenv("PW_PC5_LSFG_PACK");
+    game->frame_generation = 0;
+    if (!requested) return;
+    if (requested != 2 && (requested != 3 || !game->settings.high_refresh)) {
+        say(game, "PC5 LSFG 4 x%d unsupported at %d Hz, using regular presentation",
+            requested, game->settings.high_refresh ? 120 : 60);
+        return;
+    }
+    if (!pc5_lsfg_pack(app, pack, sizeof(pack))) {
+        say(game, "PC5 LSFG 4 x%d unavailable, missing or empty pc5/lsfg4.ngp", requested);
+        return;
+    }
+    if (setenv("PW_PC5_LSFG_PACK", pack, 1) || setenv("PW_PC5_LSFG", requested == 3 ? "3" : "2", 1)) {
+        unsetenv("PW_PC5_LSFG_PACK");
+        unsetenv("PW_PC5_LSFG");
+        say(game, "PC5 LSFG 4 x%d unavailable, could not set the launch environment", requested);
+        return;
+    }
+    game->frame_generation = requested;
+}
+
 void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *root, const char *app,
                     const char *prefix, const char *title)
 {
@@ -2602,7 +2632,7 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
                 say(game, "PC5 Microsoft's XACT for this game %s %d", xact > 0 ? "added" : "failed", xact > 0 ? xact : 0);
         }
     }
-    /* Frame generation and the aspect ratio, which libvulkan.prx reads from the
+    /* Lossless Scaling and the aspect ratio, which libvulkan.prx reads from the
      * environment (the picture of a game drawn on the CPU follows its profile's
      * scaling), a 32-bit game's address space, which Wine does (patch 0921:
      * 4 GB for any program unless PW_LARGE_ADDRESS_AWARE=0, which Auto sets: then only for one
@@ -2689,19 +2719,22 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
         say(game, "PC5 this game's data files are read into memory, not mapped");
     } else
         unsetenv("WINE_PS5_READ_VIEWS");
-    /* One generator at most: PC5's own (PW_PC5_FRAMEGEN=1; 60 -> 120, or 30 -> 60 at 60 Hz) or
-     * MihawkGen at three pictures a frame (PW_FRAMEGEN=3; 40 -> 120). That one only with 120 Hz
-     * output: without, it would be 30 -> 60 as PC5's own is, and the menu shows it as that. */
-    const int generator = game->frame_generation == 2 && !game->settings.high_refresh ? 1 : game->frame_generation;
-    if (generator == 1) setenv("PW_PC5_FRAMEGEN", "1", 1);
-    else unsetenv("PW_PC5_FRAMEGEN");
-    if (generator == 2) setenv("PW_FRAMEGEN", "3", 1);
-    else unsetenv("PW_FRAMEGEN");
-    /* Frame rate cap: RADV's presenter shows a frame no sooner than its turn at that rate
-     * (patches/radv 0013). Not with frame generation, which sets the rate itself. */
+    configure_lsfg(game, app);
+    /* The PE side accepts a fixed PC5 app path only. Leave ordinary
+     * FFX clients and unrelated titles alone when no provider is installed. */
+    unsetenv("PW_PC5_FSR4");
+    if (app && app[0] == '/') {
+        char library[PC5_PATH];
+        if (!pc5_format(library, sizeof(library), "Z:%s/pc5/pc5_fsr4.dll", app) && pc5_is_file(library+2)) {
+            for (char *p = library + 2; *p; ++p) if (*p == '/') *p = '\\';
+            if (!setenv("PW_PC5_FSR4", library, 1))
+                say(game, "PC5 FSR4 INT8 provider available for dynamic FidelityFX x64");
+        }
+    }
+    /* Preserve the stored manual limit when LSFG takes over pacing. */
     char fps_cap[8];
     snprintf(fps_cap, sizeof(fps_cap), "%d", game->fps_cap);
-    if (!generator && (game->fps_cap == 30 || game->fps_cap == 40 || game->fps_cap == 60)) setenv("PW_PC5_FPS_CAP", fps_cap, 1);
+    if (!game->frame_generation && (game->fps_cap == 30 || game->fps_cap == 40 || game->fps_cap == 60)) setenv("PW_PC5_FPS_CAP", fps_cap, 1);
     else unsetenv("PW_PC5_FPS_CAP");
     /* 120 Hz output: RADV opens the display at 119.88 Hz where the TV takes it (patches/radv 0004),
      * the title tells Wine (WINE_PS5_REFRESH); "0" keeps it at 60 Hz. */
@@ -2907,11 +2940,11 @@ void pc5_game_begin(Pc5GameSession *game, const Pc5GameOps *ops, const char *roo
     }
 #endif
     say(game, "PC5 game fps=%d overlay=%#x corner=%d vibration=%d light=%d triggers=%d trigger_rumble=%d "
-        "trigger_resistance=%d tint=%06x frame_generation=%d fps_cap=%d memory_32bit=%s aspect_ratio=%s cpu_sharing=%d cpu_cores=%d high_refresh=%d speakers=%d direct_system_calls=%d steam_online=%d",
+        "trigger_resistance=%d tint=%06x lossless_scaling=%s fps_cap=%d memory_32bit=%s aspect_ratio=%s cpu_sharing=%d cpu_cores=%d high_refresh=%d speakers=%d direct_system_calls=%d steam_online=%d",
         game->settings.fps,
         pc5_game_overlay_lines(&game->settings), (int)game->settings.fps_corner, game->settings.vibration,
         (int)game->settings.light_bar, (int)game->settings.triggers, game->settings.trigger_rumble,
-        game->settings.trigger_resistance, (unsigned)game->cover_tint, game->frame_generation,
+        game->settings.trigger_resistance, (unsigned)game->cover_tint, pc5_lsfg_key(game->frame_generation),
         game->frame_generation ? 0 : game->fps_cap, memory_4gb ? "4gb" : "auto",
         stretch ? "stretch" : "keep", cpu_sharing, cpu_cores, game->settings.high_refresh,
         surround == 2 ? 8 : surround == 1 ? 6 : 2, direct_syscalls, steam_online);

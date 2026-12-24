@@ -94,15 +94,14 @@ typedef struct Pc5Controls {
     /* What the touchpad is with Keyboard & mouse (prospero-win's touchpad_mode): 0 one button
      * (its click is Touchpad's), 1 its halves and swipes, 2 a mouse, a finger moving the pointer. */
     int touch_mode;
-    /* Frame generation (libvulkan.prx): 0 off; 1 PC5's own (FSR 3), the game held at half the
-     * display's rate and shown at the whole, 30 -> 60 or, with 120 Hz output, 60 -> 120;
-     * 2 MihawkGen, three pictures a frame, 40 -> 120 with 120 Hz output (30 -> 60 without).
-     * "frame_generation = off|on|mihawkgen". */
+    /* Lossless Scaling (LSFG 4) multiplier. 0 means off, 2 doubles the
+     * rate, 3 triples it on a 120 Hz display. Keep the saved choice
+     * even if the current display or installation cannot run it. */
     int frame_generation;
     /* Frame rate cap: the most frames a second the game is shown at (the console's Vulkan
      * presenter waits for its turn before each, PW_PC5_FPS_CAP), 30, 40 or 60; 0, Off (the
-     * default): as the game draws, up to the display's rate. Not with Frame generation, which
-     * sets the rate itself. "frame_rate_cap = off|30|40|60". */
+     * default) leaves the game's rate up to the display. LSFG sets its
+     * own target while active. "frame_rate_cap = off|30|40|60". */
     int fps_cap;
     /* A 32-bit game's address space. 0, Auto (the default from 1.9.8): as on Windows, 4 GB for a
      * program made for it (its large-address flag), 2 GB for one that isn't, which may take an
@@ -182,12 +181,15 @@ int pc5_controls_mapping_load(const char *root, Pc5Controls *controls);
 int pc5_controls_mapping_save(const char *root, const Pc5Controls *controls);
 int pc5_controls_mapping_exists(const char *root);
 int pc5_controls_save(const char *root, const char *id, const Pc5Controls *controls);
+const char *pc5_lsfg_key(int multiplier);
+/* Only checks for a nonempty regular file. The renderer validates the pack. */
+int pc5_lsfg_pack(const char *app, char *path, size_t size);
 /* controls.txt's lines ("graphics_api = wine_2d\n", a recipe's) over controls, as a load reads them. */
 void pc5_controls_apply_text(const char *text, Pc5Controls *controls);
 /* A report's settings line, as Report it works writes it ("64-bit, draws with DirectX 12; Graphics
- * mode WineD3D on Vulkan; Controller DualSense; Frame generation off; Memory Auto; CPU sharing on;
+ * mode WineD3D on Vulkan; Controller DualSense; Lossless Scaling off; Memory Auto; CPU sharing on;
  * Steam emulator off; Sound 5.1"), put on controls for a game that draws with api: Graphics mode
- * (when it is one of the game's choices), Controller, Frame generation, Memory, CPU sharing, Steam
+ * (when it is one of the game's choices), Controller, Lossless Scaling, Memory, CPU sharing, Steam
  * emulator and Sound. What the line leaves out is PC5's default (Steam emulator Auto, stereo), as
  * the line says only what isn't. How many of its settings were read: 0 for text without it. */
 int pc5_controls_from_report(const char *text, int api, Pc5Controls *controls);

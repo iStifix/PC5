@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* PC5: a game's controller (pc5_controls.h). */
 #include "pc5_controls.h"
+#include "pc5_native_io.h"
 #include "pc5_i18n.h"
 #include "pc5_pe.h"
 
@@ -183,6 +184,18 @@ static int mapping_path(const char *root, char *out, size_t size)
 
 static void controls_parse(char *data, Pc5Controls *controls);
 
+const char *pc5_lsfg_key(int multiplier)
+{
+    return multiplier == 3 ? "x3" : multiplier == 2 ? "x2" : "off";
+}
+
+int pc5_lsfg_pack(const char *app, char *path, size_t size)
+{
+    struct stat st;
+    return app && *app && !pc5_join(path, size, app, "pc5/lsfg4.ngp") &&
+           !pc5_path_stat(path, &st) && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
 /* The mapping's own fields (the sticks, the pointer and the keys) from one controls into another. */
 static void mapping_copy(Pc5Controls *to, const Pc5Controls *from)
 {
@@ -272,6 +285,7 @@ int pc5_controls_load(const char *root, const char *id, Pc5Controls *controls)
 
 static void controls_parse(char *data, Pc5Controls *controls)
 {
+    int has_lsfg = 0;
     for (char *line = data, *next; line && *line; line = next) {
         char name[32], value[32];
         next = strchr(line, '\n');
@@ -283,9 +297,15 @@ static void controls_parse(char *data, Pc5Controls *controls)
         } else if (!strcmp(name, "left_stick") || !strcmp(name, "right_stick")) {
             for (int i = 0; i < PC5_STICK_USES; i++)
                 if (!strcmp(value, stick_keys[i])) controls->stick[name[0] == 'r'] = (Pc5StickUse)i;
-        } else if (!strcmp(name, "frame_generation")) {
-            if (!strcmp(value, "on")) controls->frame_generation = 1;
-            else if (!strcmp(value, "mihawkgen")) controls->frame_generation = 2;
+        } else if (!strcmp(name, "lossless_scaling")) {
+            if (!strcmp(value, "x2")) controls->frame_generation = 2;
+            else if (!strcmp(value, "x3")) controls->frame_generation = 3;
+            else if (!strcmp(value, "off")) controls->frame_generation = 0;
+            else continue;
+            has_lsfg = 1;
+        } else if (!has_lsfg && !strcmp(name, "frame_generation")) {
+            if (!strcmp(value, "on")) controls->frame_generation = 2;
+            else if (!strcmp(value, "mihawkgen")) controls->frame_generation = 3;
             else if (!strcmp(value, "off")) controls->frame_generation = 0;
         } else if (!strcmp(name, "frame_rate_cap")) {
             if (!strcmp(value, "off")) controls->fps_cap = 0;
@@ -387,7 +407,7 @@ int pc5_controls_save(const char *root, const char *id, const Pc5Controls *contr
                                    "slow_button = %s\nslow_percent = %d\n"
                                    "# Button mapping, then Touchpad: button (one button), zones (halves and swipes) or mouse\n"
                                    "touchpad_mode = %s\n"
-                                   "# Triangle on the game, then Frame generation: off, on (60 -> 120, or 30 -> 60 at 60 Hz) or mihawkgen (40 -> 120)\nframe_generation = %s\n"
+                                   "# Lossless Scaling (LSFG 4) supports off, x2 and x3. The x3 mode requires 120 Hz output.\nlossless_scaling = %s\n"
                                    "# Triangle on the game, then Frame rate cap: off, 30, or 40 and 60 with 120 Hz output\nframe_rate_cap = %s\n"
                                    "# Triangle on a 32-bit game, then Game memory: auto (as Windows) or 4gb\nmemory = %s\n"
                                    "# Triangle on the game, then Graphics memory: auto, full (Maximum), or 2gb, 3gb, 5gb, 6gb (a 64-bit game), 512mb, 1gb, 3gb (a 32-bit one)\n"
@@ -415,7 +435,7 @@ int pc5_controls_save(const char *root, const char *id, const Pc5Controls *contr
                             controls->slow_button >= 0 && controls->slow_button < PC5_BUTTONS
                                 ? control_keys[controls->slow_button] : "none",
                             controls->slow_percent, touch_mode_keys[controls->touch_mode >= 0 && controls->touch_mode < 3 ? controls->touch_mode : 0],
-                            controls->frame_generation == 2 ? "mihawkgen" : controls->frame_generation ? "on" : "off",
+                            pc5_lsfg_key(controls->frame_generation),
                             controls->fps_cap == 30 ? "30" : controls->fps_cap == 40 ? "40" : controls->fps_cap == 60 ? "60" : "off",
                             controls->memory_4gb ? "4gb" : "auto",
                             pc5_video_memory_key(controls),
@@ -522,10 +542,14 @@ int pc5_controls_from_report(const char *text, int api, Pc5Controls *controls)
         } else if (report_part(p, length, "Controller", &v, &vn)) {
             for (int m = 0; m < PC5_PAD_MODES; m++)
                 if (report_is(v, vn, pc5_pad_mode_name((Pc5PadMode)m))) { controls->mode = (Pc5PadMode)m; read++; }
+        } else if (report_part(p, length, "Lossless Scaling", &v, &vn)) {
+            if (report_is(v, vn, "off")) { controls->frame_generation = 0; read++; }
+            else if (report_is(v, vn, "x2")) { controls->frame_generation = 2; read++; }
+            else if (report_is(v, vn, "x3")) { controls->frame_generation = 3; read++; }
         } else if (report_part(p, length, "Frame generation", &v, &vn)) {
             if (report_is(v, vn, "off")) { controls->frame_generation = 0; read++; }
-            else if (report_is(v, vn, "on")) { controls->frame_generation = 1; read++; }
-            else if (vn >= 9 && !strncmp(v, "40 -> 120", 9)) { controls->frame_generation = 2; read++; }
+            else if (report_is(v, vn, "on")) { controls->frame_generation = 2; read++; }
+            else if (vn >= 9 && !strncmp(v, "40 -> 120", 9)) { controls->frame_generation = 3; read++; }
         } else if (report_part(p, length, "Memory", &v, &vn)) {
             if (report_is(v, vn, "Auto")) { controls->memory_4gb = 0; read++; }
             else if (report_is(v, vn, "4 GB")) { controls->memory_4gb = 1; read++; }

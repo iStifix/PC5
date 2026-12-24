@@ -303,7 +303,7 @@ static void known_shots(const char *root)
         "| Game | How it runs | PC5 | Store and version | Controller | Settings that helped | Notes | Report or issue |\n"
         "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
         "| %s | Works perfectly | 2.2.9 | Steam | DualSense | 64-bit, draws with DirectX 11; Graphics mode WineD3D on Vulkan; "
-        "Controller DualSense; Frame generation off; Memory Auto; CPU sharing on | Sample | "
+        "Controller DualSense; Lossless Scaling off; Memory Auto; CPU sharing on | Sample | "
         "[#1](https://github.com/bornaradusin/PC5/discussions/1) by Sample |\n", library.games[0].title);
     fmt(file, sizeof(file), "%s/compatibility.md", root);
     put(file, text);
@@ -540,9 +540,9 @@ int main(int argc, char **argv)
     step(ui, PC5_KEY_ACCEPT, 1);           /* Graphics */
     settle(ui);
     save("15i-game-menu-graphics");
-    step(ui, PC5_KEY_ACCEPT, 1);           /* Frame generation on */
+    step(ui, PC5_KEY_ACCEPT, 1);           /* Lossless Scaling x2 */
     settle(ui);
-    save("15e-game-menu-frame-generation");
+    save("15e-game-menu-lossless-scaling");
     step(ui, PC5_KEY_ACCEPT, 1);           /* and off again */
     step(ui, PC5_KEY_BACK, 1);
     step(ui, PC5_KEY_DOWN, 1);             /* Sound output */

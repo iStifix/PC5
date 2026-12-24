@@ -227,7 +227,7 @@ static int page_rows(const Pc5Settings *set, int page, int offer_update, Setting
 /* The game's groups and media submenus each have their own page. */
 typedef enum GameRow {
     GR_PLAY, GR_CONTROLLER, GR_BUTTONS, GR_CREATE, GR_POINTER, GR_GRAPHICS, GR_SOUND, GR_APPEARANCE, GR_MANAGE,
-    GR_GRAPHICS_API, GR_FRAMEGEN, GR_FPS_CAP, GR_RESOLUTION, GR_ASPECT, GR_MEMORY, GR_VIDEO_MEMORY, GR_CPU_SHARING, GR_CPU_CORES,
+    GR_GRAPHICS_API, GR_LSFG, GR_FPS_CAP, GR_RESOLUTION, GR_ASPECT, GR_MEMORY, GR_VIDEO_MEMORY, GR_CPU_SHARING, GR_CPU_CORES,
     GR_KNOWN, GR_COVER, GR_BACKGROUND, GR_HOME, GR_ICON, GR_MUSIC, GR_MUSIC_CLEAR,
     GR_BACKGROUND_IMAGE, GR_BACKGROUND_VIDEO, GR_VIDEO_CLEAR, GR_MEDIA_OPTIONS, GR_MUSIC_FILE, GR_VIDEO_FILE,
     GR_MEDIA, GR_LOADING, GR_LOADING_FILE, GR_LOADING_BACKGROUND, GR_LOADING_CLEAR,
@@ -269,7 +269,7 @@ static int game_rows(const Pc5Controls *controls, int kind, int page, GameRow ro
         /* Settings a player's report on the compatibility list gave it, when they differ (known_find). */
         if (kind & GAME_KNOWN) rows[n++] = GR_KNOWN;
         if (kind & GAME_API) rows[n++] = GR_GRAPHICS_API;
-        rows[n++] = GR_FRAMEGEN;
+        rows[n++] = GR_LSFG;
         rows[n++] = GR_FPS_CAP;
         if (kind & GAME_VULKAN) rows[n++] = GR_RESOLUTION;
         rows[n++] = GR_ASPECT;
@@ -559,6 +559,7 @@ struct Pc5Ui {
     UnpackUi unpack;
     Pc5UiConfig config;
     char root[PC5_PATH], template_prefix[PC5_PATH], app[PC5_PATH];
+    int lsfg_missing;
     /* Starting a .NET game the first time: the runtime's copy (pc5_game.h). 0: not looked
      * at yet, 1: copying, 2: nothing (more) to do. */
     Pc5Runtime runtime;
@@ -847,6 +848,20 @@ struct Pc5Ui {
     uint32_t composed_glow;
     int composed_ready;
 };
+
+/* Check once per menu visit, never during a draw. A host UI may have
+ * no application root. Only the actual launch then checks the pack. */
+static void lsfg_refresh(Pc5Ui *ui)
+{
+    char pack[PC5_PATH];
+    ui->lsfg_missing = ui->app[0] && !pc5_lsfg_pack(ui->app, pack, sizeof(pack));
+}
+
+static int lsfg_pacing(const Pc5Ui *ui, const Pc5Controls *controls)
+{
+    return !ui->lsfg_missing && (controls->frame_generation == 2 ||
+                                 (controls->frame_generation == 3 && ui->settings.high_refresh));
+}
 
 /* GAME_32BIT, GAME_VULKAN, GAME_PC5 of the game whose menu is open (0 when it isn't found). */
 static int ui_game_kind(const Pc5Ui *ui)
@@ -1263,6 +1278,7 @@ Pc5Ui *pc5_ui_create(const Pc5UiConfig *config, const Pc5Platform *platform)
         if (n > 11 && !strcmp(ui->app + n - 11, "/pc5/prefix")) ui->app[n - 11] = 0;
         else ui->app[0] = 0;
     }
+    lsfg_refresh(ui);
     if (config->start) pc5_copy(ui->start, sizeof(ui->start), config->start);
     ui->usb_roots = config->usb_roots;
     pc5_usb_roots(config->usb_roots);   /* where games played from a USB drive are looked for */
@@ -3316,10 +3332,10 @@ static void controls_changed(Pc5Ui *ui)
 {
     const Pc5Controls *k = &ui->controls;
     if (pc5_controls_save(ui->root, ui->launch_id, k)) say(ui, "PC5 problem controls %s: can't write them", ui->launch_id);
-    say(ui, "PC5 controls id=%s mode=%s left=%s right=%s speed=%d slow=%s/%d frame_generation=%d memory_32bit=%s "
+    say(ui, "PC5 controls id=%s mode=%s left=%s right=%s speed=%d slow=%s/%d lossless_scaling=%s memory_32bit=%s "
         "video_memory=%s resolution=%s aspect_ratio=%s cpu_sharing=%d graphics_api=%s", ui->launch_id,
         pc5_pad_mode_name(k->mode), pc5_stick_use_name(k->stick[0]), pc5_stick_use_name(k->stick[1]), k->speed,
-        k->slow_button >= 0 ? pc5_control_name(k->slow_button) : "none", k->slow_percent, k->frame_generation,
+        k->slow_button >= 0 ? pc5_control_name(k->slow_button) : "none", k->slow_percent, pc5_lsfg_key(k->frame_generation),
         k->memory_4gb ? "4gb" : "auto", pc5_video_memory_key(k), k->resolution == 2 ? "2160p" : k->resolution == 1 ? "1440p" : "1080p",
         k->stretch ? "stretch" : "keep", k->cpu_sharing, pc5_graphics_tech_name(k->graphics, ui_game_api(ui)));
 }
@@ -3432,7 +3448,7 @@ static void known_lines(Pc5Ui *ui, const Pc5Controls *now, char *out, size_t siz
     if (k->graphics != now->graphics) KNOWN_LINE(T("Graphics mode"), T(pc5_graphics_name(k->graphics, api)));
     if (k->mode != now->mode) KNOWN_LINE(T("Controller"), T(pc5_pad_mode_name(k->mode)));
     if (k->frame_generation != now->frame_generation)
-        KNOWN_LINE(T("Frame generation"), k->frame_generation == 2 ? T("40 \xe2\x86\x92 120 fps") : k->frame_generation ? T("On") : T("Off"));
+        KNOWN_LINE("Lossless Scaling", k->frame_generation ? pc5_lsfg_key(k->frame_generation) : T("Off"));
     if (k->memory_4gb != now->memory_4gb) KNOWN_LINE(T("Game memory"), k->memory_4gb ? T("4 GB") : T("Auto"));
     if (k->cpu_sharing != now->cpu_sharing) KNOWN_LINE(T("Stutter fix"), k->cpu_sharing ? T("On") : T("Off"));
     if (k->steam_off != now->steam_off || k->steam_replace != now->steam_replace)
@@ -3445,6 +3461,7 @@ static void known_lines(Pc5Ui *ui, const Pc5Controls *now, char *out, size_t siz
 /* A game's menu, with its controller as PC5 kept it. */
 static void game_menu_open(Pc5Ui *ui, const char *id)
 {
+    lsfg_refresh(ui);
     pc5_copy(ui->launch_id, sizeof(ui->launch_id), id);
     pc5_controls_load(ui->root, id, &ui->controls);
     if (!ui->config.tiles_root || !pc5_home_find(ui->config.tiles_root, id, ui->tile)) ui->tile[0] = 0;
@@ -3805,9 +3822,9 @@ static void report_settings(Pc5Ui *ui, const Pc5Game *game, char *settings, size
     Pc5Controls k;
     pc5_controls_load(ui->root, game->prefix, &k);
     snprintf(settings, size,
-             "%d-bit, draws with %s; Graphics mode %s; Controller %s; Frame generation %s; Memory %s; CPU sharing %s%s%s",
+             "%d-bit, draws with %s; Graphics mode %s; Controller %s; Lossless Scaling %s; Memory %s; CPU sharing %s%s%s",
              game->bits, pc5_api_name((Pc5Api)game->api), pc5_graphics_tech_name(k.graphics, game->api),
-             pc5_pad_mode_name(k.mode), k.frame_generation == 2 ? "40 -> 120 (MihawkGen)" : k.frame_generation ? "on" : "off", k.memory_4gb ? "4 GB" : "Auto",
+             pc5_pad_mode_name(k.mode), pc5_lsfg_key(k.frame_generation), k.memory_4gb ? "4 GB" : "Auto",
              k.cpu_sharing ? "on" : "off", k.steam_off ? "; Steam emulator off" : k.steam_replace ? "; Steam emulator PC5's" : "",
              k.surround == 2 ? "; Sound 7.1" : k.surround == 1 ? "; Sound 5.1" : "");
     /* launch.txt's options last: they may hold anything but a new line (pc5_report_launch_options). */
@@ -5254,7 +5271,7 @@ static void known_answer(Pc5Ui *ui, int use)
         return;
     }
     known_find(ui, &ui->controls, ui->steam_dlls);
-    game_menu_at(ui, ui->known ? GR_KNOWN : GR_FRAMEGEN);
+    game_menu_at(ui, ui->known ? GR_KNOWN : GR_LSFG);
     go(ui, S_GAME_MENU);
 }
 
@@ -6207,14 +6224,17 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
             for (int i = 0; i < count; i++)
                 if (choices[i] == ui->controls.graphics) ui->api_choice = i;
             go(ui, S_GRAPHICS_API);
-        } else if ((k & (PC5_KEY_LEFT | PC5_KEY_RIGHT | accept)) && row == GR_FRAMEGEN) {
-            /* Off, 60 -> 120, 40 -> 120 with 120 Hz output; Off, 30 -> 60 without (40 -> 120 shows as that) */
+        } else if ((k & (PC5_KEY_LEFT | PC5_KEY_RIGHT | accept)) && row == GR_LSFG) {
+            static const int modes[] = { 0, 2, 3 };
             int step = (k & PC5_KEY_LEFT) ? -1 : 1, count = ui->settings.high_refresh ? 3 : 2;
-            int now = ui->controls.frame_generation >= count ? count - 1 : ui->controls.frame_generation;
-            ui->controls.frame_generation = (now + count + step) % count;
+            int now = ui->controls.frame_generation == 3 ? 2 : ui->controls.frame_generation == 2 ? 1 : 0;
+            if (now >= count) ui->controls.frame_generation = step > 0 ? 0 : 2;
+            else ui->controls.frame_generation = modes[(now + count + step) % count];
             controls_changed(ui);
             ui->dirty = 1;
-        } else if ((k & (PC5_KEY_LEFT | PC5_KEY_RIGHT | accept)) && row == GR_FPS_CAP) {
+        } else if ((k & accept) && row == GR_FPS_CAP && lsfg_pacing(ui, &ui->controls)) {
+            go(ui, S_SETTING_ABOUT);
+        } else if ((k & (PC5_KEY_LEFT | PC5_KEY_RIGHT | accept)) && row == GR_FPS_CAP && !lsfg_pacing(ui, &ui->controls)) {
             /* Off, 30, and with 120 Hz output 40 and 60 (at 60 Hz the screen can't show 40 evenly,
              * and 60 is its own rate): a cap set to them shows as Off at 60 Hz. */
             static const int caps[] = { 0, 30, 40, 60 };
@@ -7693,7 +7713,7 @@ static void hero(Pc5Ui *ui, Pc5Canvas *c)
         else if (game->usb) parts[count++] = T("USB drive");
     }
     if (ready && game->vulkan) parts[count++] = k->resolution == 2 ? "2160p" : k->resolution == 1 ? "1440p" : "1080p";
-    if (ready && k->frame_generation) parts[count++] = T("Frame gen");
+    if (ready && lsfg_pacing(ui, k)) parts[count++] = k->frame_generation == 3 ? "LSFG 4 x3" : "LSFG 4 x2";
     if (ready) parts[count++] = T(pc5_pad_mode_name(k->mode));
     for (int i = 0; i < count && x < MARGIN + 992; i++) {
         if (i) pc5_circle(c, x - 16, 424, 2.5f, 0xc09dd8ffu);
@@ -8049,7 +8069,7 @@ static void game_row_text(Pc5Ui *ui, const Pc5Game *game, int kind, GameRow row,
         break;
     case GR_GRAPHICS:
         *label = T("Graphics");
-        *text = kind & GAME_VULKAN ? (kind & GAME_32BIT ? T("Frames, resolution, aspect ratio, memory and CPU") : T("Frame generation, resolution, aspect ratio and CPU")) : (kind & GAME_32BIT ? T("Frame generation, aspect ratio, memory and CPU") : T("Frame generation, aspect ratio and CPU"));
+        *text = kind & GAME_VULKAN ? (kind & GAME_32BIT ? T("Frames, resolution, aspect ratio, memory and CPU") : T("Lossless Scaling, resolution, aspect ratio and CPU")) : (kind & GAME_32BIT ? T("Lossless Scaling, aspect ratio, memory and CPU") : T("Lossless Scaling, aspect ratio and CPU"));
         *value = more;
         break;
     case GR_APPEARANCE:
@@ -8078,21 +8098,20 @@ static void game_row_text(Pc5Ui *ui, const Pc5Game *game, int kind, GameRow row,
         *value = T(pc5_graphics_name(ui->controls.graphics, api));
         break;
     }
-    case GR_FRAMEGEN:
-        *label = T("Frame generation");
-        /* 40 -> 120 (MihawkGen) only with 120 Hz output: at 60 Hz it would be 30 -> 60 as well,
-         * so a game set to it shows and starts with 30 -> 60 until 120 Hz output is on again. */
-        if (ui->controls.frame_generation == 2 && ui->settings.high_refresh) {
-            *text = T("Held at 40 fps, two frames made between each two: for a game that can't hold 60");
-            *value = T("40 \xe2\x86\x92 120 fps");
-        } else if (ui->controls.frame_generation) {
-            *text = ui->settings.high_refresh ? T("Held at 60 fps, a frame made between each two: smoother on a 120 Hz TV")
-                                              : T("Held at 30 fps and shown at 60: smoother where it runs below 60");
-            *value = ui->settings.high_refresh ? T("60 \xe2\x86\x92 120 fps") : T("30 \xe2\x86\x92 60 fps");
+    case GR_LSFG:
+        *label = "Lossless Scaling (LSFG 4)";
+        *value = ui->controls.frame_generation ? pc5_lsfg_key(ui->controls.frame_generation) : T("Off");
+        if (ui->lsfg_missing) {
+            *text = T("Missing pc5/lsfg4.ngp. The game will run without Lossless Scaling.");
+        } else if (ui->controls.frame_generation == 3 && !ui->settings.high_refresh) {
+            *text = T("x3 requires 120 Hz output. Lossless Scaling will stay off at 60 Hz.");
+        } else if (ui->controls.frame_generation == 3) {
+            *text = T("40 \xe2\x86\x92 120 fps");
+        } else if (ui->controls.frame_generation == 2) {
+            *text = ui->settings.high_refresh ? T("60 \xe2\x86\x92 120 fps") : T("30 \xe2\x86\x92 60 fps");
         } else {
             *text = ui->settings.high_refresh ? T("Off. Left and right: 60 \xe2\x86\x92 120 or 40 \xe2\x86\x92 120 fps")
                                               : T("Off. Left and right: 30 \xe2\x86\x92 60 fps (with 120 Hz output on, 60 \xe2\x86\x92 120 or 40 \xe2\x86\x92 120)");
-            *value = T("Off");
         }
         break;
     case GR_FPS_CAP: {
@@ -8101,9 +8120,9 @@ static void game_row_text(Pc5Ui *ui, const Pc5Game *game, int kind, GameRow row,
                                                                               ui->controls.fps_cap == 60))
                       ? ui->controls.fps_cap : 0;
         *label = T("Frame rate cap");
-        if (ui->controls.frame_generation) {
-            *text = T("Off while Frame generation is on, which sets the rate itself");
-            *value = T("Off");
+        if (lsfg_pacing(ui, &ui->controls)) {
+            *text = T("Lossless Scaling controls the game frame rate. Turn it off to use your saved cap.");
+            *value = ui->controls.frame_generation == 3 ? T("40 fps") : ui->settings.high_refresh ? T("60 fps") : T("30 fps");
         } else if (cap) {
             *text = T("Shown at most at this rate, evenly: steadier for a game that can't hold its full speed");
             *value = cap == 30 ? T("30 fps") : cap == 40 ? T("40 fps") : T("60 fps");
@@ -8387,17 +8406,18 @@ static int setting_about(Pc5Ui *ui, GameRow row, const char *lines[6])
         }
         lines[n++] = T("Choose the row to see each one with what it does.");
         break;
-    case GR_FRAMEGEN:
+    case GR_LSFG:
         lines[n++] = T("Makes extra frames between the game's own, so movement looks smoother. It can add a little delay to the controls.");
         lines[n++] = T("30 \xe2\x86\x92 60 fps: the game is held at 30 fps and shown at 60.");
         lines[n++] = T("60 \xe2\x86\x92 120 fps: held at 60 and shown at 120, on a 120 Hz TV with 120 Hz output on in Settings.");
         lines[n++] = T("40 \xe2\x86\x92 120 fps: held at 40, two frames made between each two, for a game that can't hold 60.");
+        lines[n++] = T("LSFG 4 supports 1080p, 1440p and 4K. Unsupported display formats use the game's own frames.");
         break;
     case GR_FPS_CAP:
         lines[n++] = T("Holds the game to a steady frame rate. A game that jumps between fast and slow feels smoother kept at a rate it can always reach.");
         lines[n++] = T("30 fps: for a demanding game that can't hold 60.");
         lines[n++] = T("40 or 60 fps: with 120 Hz output on in Settings and a TV that takes it, where 40 is shown evenly.");
-        lines[n++] = T("It works on games drawn with DirectX, OpenGL or Vulkan. It is off while Frame generation is on.");
+        lines[n++] = T("Lossless Scaling controls the game frame rate. Turn it off to use your saved cap.");
         break;
     case GR_RESOLUTION:
         lines[n++] = T("The size the game is drawn at. The console always shows 4K, so a smaller picture is scaled up.");
@@ -8527,7 +8547,8 @@ static void game_menu_screen(Pc5Ui *ui, Pc5Canvas *c, int chosen)
                    label, text, value);
     }
     GameRow row = chosen >= 0 && chosen < count ? rows[chosen] : GR_PLAY;
-    int changes = row == GR_CONTROLLER || row == GR_FRAMEGEN || row == GR_FPS_CAP || row == GR_RESOLUTION || row == GR_ASPECT ||
+    int changes = row == GR_CONTROLLER || row == GR_LSFG || (row == GR_FPS_CAP && !lsfg_pacing(ui, &ui->controls)) ||
+                  row == GR_RESOLUTION || row == GR_ASPECT ||
                   row == GR_MEMORY || row == GR_VIDEO_MEMORY || row == GR_CPU_SHARING || row == GR_CPU_CORES || row == GR_HOME || row == GR_STEAM || row == GR_STEAM_ONLINE || row == GR_DIRECT_SYSCALLS || row == GR_READ_FILES ||
                   row == GR_SOUND;
     const char *about_lines[6];
