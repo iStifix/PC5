@@ -1,153 +1,76 @@
-# PC5
+# PC5 · iStifix
 
-<p align="center"><img src="art/icon0.png" width="200" alt="PC5's icon"></p>
-<p align="center"><img src="art/background-source.png" width="600" alt="PC5's home screen background"></p>
+<p align="center"><img src="art/icon0.png" width="144" alt="PC5"></p>
 
-<p align="center">
-  <a href="https://github.com/bornaradusin/PC5/releases/latest"><b>Download</b></a> ·
-  <a href="https://github.com/bornaradusin/PC5/wiki"><b>Wiki</b></a> ·
-  <a href="https://github.com/bornaradusin/PC5/wiki/Game-compatibility"><b>Game compatibility</b></a> ·
-  <a href="https://github.com/bornaradusin/PC5/issues"><b>Report a problem</b></a>
-</p>
+**Запуск собственных Windows-игр на PS5 с поддержкой homebrew.** Этот форк [PC5](https://github.com/bornaradusin/PC5) развивает графический стек, управление общей памятью и библиотеку игр. Игры и коммерческие файлы Lossless Scaling в репозиторий не входят.
 
-PC5 is a launcher for your own PC games on a PS5 that runs homebrew. It installs games from a
-USB drive, shows them as a row of covers, and runs them with
-[prospero-win](https://github.com/mpereiraesaa/prospero-win) (Wine on the PS5). The app is
-`PPSA11018`, and its tile is called **PC5**.
+[Скачать исходники](https://github.com/iStifix/PC5/archive/refs/heads/main.zip) · [Сообщить о проблеме](https://github.com/iStifix/PC5/issues) · [Справка оригинального проекта](https://github.com/bornaradusin/PC5/wiki)
 
-No game is part of PC5, and PC5 downloads none: you install the games you own.
+## Как собрать на Windows
 
-<p align="right">
-  <a href="https://www.buymeacoffee.com/bornaradusin">
-    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" width="140">
-  </a>
-</p>
+1. Один раз откройте Терминал от имени администратора и выполните `wsl --install -d Ubuntu-24.04`. Если Windows попросит перезагрузку, перезагрузитесь. Откройте Ubuntu и создайте имя пользователя и пароль. Если Ubuntu 24.04 в WSL 2 уже настроена, переходите к следующему шагу.
+2. Скачайте исходники по ссылке выше, распакуйте ZIP в папку и дважды щёлкните **`build-pc5.cmd`**.
+3. Нажмите **1**, чтобы найти свою `Lossless.dll` в Steam, **2**, чтобы указать файл вручную, или **3** для сборки без LSFG. Если мастер предложит установить пакеты, подтвердите и введите пароль Ubuntu. Во время ввода пароль не отображается.
 
-> [!IMPORTANT]
-> **PC5 2.7.0 or 2.7.1 closes by itself after you linked GitHub?** PC5 2.7.2 fixes it.
-> [How to get PC5 open again](https://github.com/bornaradusin/PC5/wiki/Troubleshooting#pc5-crashes-after-linking-github)
+Первой сборке нужны интернет, свободное место на диске Linux и несколько часов. Результат появится в папке **`release`** рядом со скриптом.
 
-## Getting started
-
-1. Install PC5 from **ProsperoStore**, or download `PPSA11018.zip` from
-   [the releases](https://github.com/bornaradusin/PC5/releases/latest), unzip it and copy the
-   `PPSA11018` folder to the console the way you add any homebrew app.
-2. Put each game's installed folder (the one with its `.exe`) at the top of an **exFAT** USB
-   drive, or in a `Games` folder there. A game's installer works too: an Inno Setup one, as GOG's
-   offline installers are (`setup_<game>.exe` with its `.bin` files), which PC5 unpacks itself.
-3. In PC5 open the **Install** tab (R1 twice) › **Install games from USB**, choose the game,
-   then press **✕** to play. Hold the **touchpad** and **Options** for two seconds to leave a game.
-
-Each game has its own menu (**△**) for its controller, graphics, cover, home screen tile,
-program, updating and uninstalling. PC5 updates itself from **Settings** › **System**.
-PC5 shows in the console's language, or the one chosen in **Settings** › **System** ›
-**Language**; [translations](https://github.com/bornaradusin/PC5/wiki/Translations) are
-welcome, one `.po` file a language in [`lang/`](lang).
-
-## The wiki
-
-Everything else is in the **[wiki](https://github.com/bornaradusin/PC5/wiki)**:
-
-| Page | What it covers |
+| Файл | Когда использовать |
 | --- | --- |
-| [Installing and updating PC5](https://github.com/bornaradusin/PC5/wiki/Installing-and-updating) | Putting PC5 on the console, and updating it |
-| [Installing games](https://github.com/bornaradusin/PC5/wiki/Installing-games) | USB drives, several games in a row, the right program, uninstalling |
-| [Playing games](https://github.com/bornaradusin/PC5/wiki/Playing-games) | The game's menu: frame generation, resolution, aspect ratio, memory, .NET |
-| [Controllers](https://github.com/bornaradusin/PC5/wiki/Controllers) | Xbox controller, DualSense, keyboard and mouse, button mapping, more players |
-| [Settings](https://github.com/bornaradusin/PC5/wiki/Settings) | The overlay, vibration, light bar, adaptive triggers, updates |
-| [Translations](https://github.com/bornaradusin/PC5/wiki/Translations) | PC5's languages, and fixing or adding a translation |
-| [Covers](https://github.com/bornaradusin/PC5/wiki/Covers) | Where covers and backgrounds come from, and your own |
-| [Home screen tiles](https://github.com/bornaradusin/PC5/wiki/Home-screen-tiles) | A game on the PS5's home screen |
-| [Launch options](https://github.com/bornaradusin/PC5/wiki/Launch-options) | A game's command line (`launch.txt`) |
-| [File manager](https://github.com/bornaradusin/PC5/wiki/File-manager) | A game's own files, and the console's, from PC5 |
-| [Files and folders](https://github.com/bornaradusin/PC5/wiki/Files-and-folders) | What PC5 keeps where on the console |
-| [Troubleshooting](https://github.com/bornaradusin/PC5/wiki/Troubleshooting) and [FAQ](https://github.com/bornaradusin/PC5/wiki/FAQ) | When something doesn't work |
-| [Reporting a problem](https://github.com/bornaradusin/PC5/wiki/Reporting-a-problem) | How to report one, and which log to attach |
-| [Game compatibility](https://github.com/bornaradusin/PC5/wiki/Game-compatibility) | Games players have tried; [add one](https://github.com/bornaradusin/PC5/discussions/new?category=game-compatibility) |
+| **PPSA11018-Release.zip** | Для игры. Без записи журналов сеансов и фоновой телеметрии PC5. Счётчик FPS и время кадра можно включить в настройках. |
+| **PPSA11018-Debug.zip** | Для диагностики. Включает журналы, счётчики и трассировку. Измерения могут влиять на скорость. |
 
-## What runs
+**Linux** · На Ubuntu 24.04 или Debian 13 для x86-64 запустите из папки проекта `bash build-pc5.sh`. Параметр `--check` проверяет окружение без сборки. Контрольные суммы лежат рядом с архивами.
 
-Direct3D 8 to 11 run through DXVK, Direct3D 12 through VKD3D-Proton, Vulkan on RADV, OpenGL
-on Mesa Zink, DirectDraw through Wine's Direct3D, and .NET Framework games with Wine Mono.
-Games that need a store's launcher or client running (Steam, EA app, Ubisoft Connect, Rockstar
-Games Launcher), online DRM, anti-cheat or kernel drivers don't run. Whether a game runs is only
-known by trying it: PC5 makes no promise about any game.
+### Где взять Lossless.dll
 
-## Reporting a problem
+В Steam откройте **Lossless Scaling → Управление → Просмотреть локальные файлы**. Выберите оригинальную `Lossless.dll` из установленной версии 3.3.0.0. Мастер проверяет контрольную сумму. Если версия не подходит, можно собрать PC5 без LSFG.
 
-Report problems from PC5, with a GitHub account linked on your console (**Settings › Network ›
-GitHub account**): when a game goes wrong, press **△** on PC5's message and PC5 opens the
-[GitHub issue](https://github.com/bornaradusin/PC5/issues) as you, so you get replies. Issues
-from accounts not linked to a console are closed automatically. Please don't report in
-ProsperoStore's comments. See
-[Reporting a problem](https://github.com/bornaradusin/PC5/wiki/Reporting-a-problem).
+С личной DLL оба архива включают оригинальный файл и подготовленный граф `lsfg4.ngp`. Во время игры PC5 выполняет граф на Vulkan. **Не публикуйте личные архивы, DLL и полученные из неё данные.** Публичные сборки исключают эти файлы.
 
-## Helping
+## Первый запуск
 
-PC5 has grown beyond what one person can keep up with, and help is very welcome: testing games, checking translations, or fixing an issue and sending a pull request (tested on a PS5 first). See [CONTRIBUTING.md](CONTRIBUTING.md) for how.
+Закройте PC5. Распакуйте один архив и перенесите папку `PPSA11018` на консоль обычным для вашей установки homebrew способом. Сохраните права на исполнение файлов. Для установки с USB положите папку с установленной игрой на накопитель exFAT и откройте в PC5 раздел установки.
 
-## Building
+| Управление | Действие |
+| --- | --- |
+| ↓ на главной | Открыть карточку игры с описанием, языками и снимками из Steam |
+| L2 / R2 | Листать снимки в карточке |
+| ↑ или «Назад» | Вернуться к обложкам |
+| ✕ / △ | Запустить игру / открыть её настройки |
+| Сенсорная панель + Options, 2 секунды | Выйти из игры |
 
-On Debian 13 or Ubuntu 24.04 (x86-64), as root:
+По умолчанию выбран **DualSense**. Проверка обновлений при запуске выключена. Явно сохранённые настройки сохраняют приоритет. Для обновления этого форка используйте архивы из его исходников.
 
-```sh
-apt-get install -y $(cat tools/packages.txt)
-tools/build.sh
-```
+## Что изменено в форке
 
-The app comes out as `release/PPSA11018/` and `release/PPSA11018.zip`, with the source of
-everything in it as `release/PPSA11018-sources.tar.xz`. A first build takes a few hours, most
-of it Wine. GitHub's build (**Actions** › **Build** › **Run workflow**) runs the same steps and
-makes a draft release.
+- **Общая память CPU и GPU.** PC5 учитывает доступную процессу физическую память, повторно использует блоки, освобождает холодные файловые страницы и сжимает подходящие изменяемые страницы. Для подкачки на SSD используются асинхронные операции. Освобождение памяти при нехватке ограничено временем. Объём памяти консоли остаётся конечным.
+- **Vulkan и Direct3D.** RADV передаёт командные буферы через AGC. DXVK и VKD3D-Proton используют оптимизации дескрипторов, временных ресурсов, очередей и синхронизации. Команды, зависящие от завершения GPU, сохраняют свои барьеры и сроки жизни ресурсов.
+- **Lossless Scaling Frame Generation.** В локальной сборке доступны режимы x2 и x3 для совместимых SDR-игр. PC5 разделяет игровые и служебные поверхности. Генерация кадров увеличивает частоту вывода и может добавлять задержку. В Debug реальные и сгенерированные кадры учитываются отдельно.
+- **FSR 4 INT8.** Поддерживается совместимый 64-битный интерфейс FidelityFX. Выберите FSR в игре. Фактическая модель и входное разрешение видны в Debug. Встроенные в игру реализации FSR без поддерживаемого интерфейса сохраняют собственный алгоритм.
+- **HDR10, экспериментально.** Нужны активный HDR на совместимом дисплее, поддержка игры и 10-битная поверхность PQ. PC5 проверяет возможности VideoOut без изменения системных настроек. При выводе HDR10 сохраняется исходный цветовой диапазон игры. Текущий граф LSFG работает только с SDR.
+- **Библиотека.** Карточка использует Steam App ID и язык PC5. Если Steam доступен, она показывает описание, жанры, дату выпуска, поддерживаемые языки, галерею и оценку Metacritic, когда она есть. При отсутствии сети остаются локальные сведения. Загрузчик и изображения карточки освобождаются перед передачей управления игре.
 
 <details>
-<summary>More on the build, tests and releases</summary>
+<summary>Авторы, репозитории и лицензии</summary>
 
-- The build is in pieces (the script's first lines name them). Each fetches what it is built
-  from, writes `.build/logs/<piece>.log`, and is skipped when its key
-  (`tools/build.sh key <piece>`) hasn't changed. `tools/build.sh <piece>` runs one on its own.
-  Elsewhere the script runs itself in Docker (`tools/Dockerfile`).
-- `tests/test.sh` runs the host checks (after `tools/build.sh sources`), `tests/test.sh --shots`
-  also draws every screen, and `tests/PS5-CHECKLIST.md` is what to try on a console.
-- Releasing: raise `PC5_VERSION` in `title/pc5.h` and `contentVersion` in
-  `sce_sys/param.json`, then publish the build's draft. PC5's updater installs the release's
-  `PPSA11018-update.zip` (only the files that changed) or `PPSA11018.zip`, checked against the
-  size and SHA-256 GitHub lists, so those names must stay.
+Спасибо **bornaradusin** за [оригинальный PC5](https://github.com/bornaradusin/PC5), всем авторам, переводчикам и тестировщикам проекта. Полная [история изменений](https://github.com/iStifix/PC5/commits/main/) и [список участников](https://github.com/iStifix/PC5/graphs/contributors) сохраняют авторство. За изменения в этом форке отвечают его разработчики.
+
+Отдельно благодарим [Manuel Pereira](https://github.com/mpereiraesaa) за prospero-win и платформенные библиотеки, [mihawk-99](https://github.com/mihawk-99) за переносы Wine и Mesa, [Youss Riaal](https://github.com/youss17x) за графические патчи и совместимость Wine, [marckaraujo](https://github.com/marckaraujo) за Steam и файловые отображения, [Hauntix](https://github.com/Hauntix) за исправления RADV и управления, [Zak Peirce](patches/prospero-win/0094-PC5-a-refused-reservation-names-what-holds-the-range.patch) за диагностику резервирования адресов, [lavavex](https://github.com/lavavex) за журналирование NFS Black Box, [SuperLeiyan](https://github.com/SuperLeiyan) за видео, контроллеры и ярлыки, [Leo Lobato](https://github.com/leolobato) за патчи FAudio, Wine и VideoOut.
+
+- **Платформа и Wine** · [mpereiraesaa/prospero-win](https://github.com/mpereiraesaa/prospero-win), [mpereiraesaa/ps5-native-app-boilerplate](https://github.com/mpereiraesaa/ps5-native-app-boilerplate), [mpereiraesaa/PS5-Lapy-JB-Daemon](https://github.com/mpereiraesaa/PS5-Lapy-JB-Daemon), [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk), [mihawk-99/PS5_PayloadSDK](https://github.com/mihawk-99/PS5_PayloadSDK), [mihawk-99/PS5_MihawkOS](https://github.com/mihawk-99/PS5_MihawkOS), [leolobato/prospero-win](https://github.com/leolobato/prospero-win), [wine-mirror/wine](https://github.com/wine-mirror/wine), [ValveSoftware/wine](https://github.com/ValveSoftware/wine), [madewokherd/wine-mono](https://github.com/madewokherd/wine-mono), [heydemoura/ps5-forwarder-format](https://github.com/heydemoura/ps5-forwarder-format).
+- **Графика и трансляция шейдеров** · [mpereiraesaa/PS5_Vulkan](https://github.com/mpereiraesaa/PS5_Vulkan), [mpereiraesaa/PS5_Mesa](https://github.com/mpereiraesaa/PS5_Mesa), [mihawk-99/PS5_Mesa](https://github.com/mihawk-99/PS5_Mesa), [leolobato/PS5_Mesa](https://github.com/leolobato/PS5_Mesa), [mpereiraesaa/dxvk](https://github.com/mpereiraesaa/dxvk), [doitsujin/dxvk](https://github.com/doitsujin/dxvk), [HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton), [HansKristian-Work/dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv), [doitsujin/dxbc-spirv](https://github.com/doitsujin/dxbc-spirv), [GPUOpen-LibrariesAndSDKs/AGS_SDK](https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK), [KhronosGroup/Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers), [KhronosGroup/SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools), [KhronosGroup/SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers), [KhronosGroup/SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross), [KhronosGroup/glslang](https://github.com/KhronosGroup/glslang).
+- **Масштабирование, экспозиция, RCAS и инструменты LSFG** · [HSgod/Prism5](https://github.com/HSgod/Prism5), [windystrife/ps5-vicefx](https://github.com/windystrife/ps5-vicefx), [GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), [Swordpdf/ps5-fgng](https://github.com/Swordpdf/ps5-fgng).
+- **Предыдущие реализации генерации кадров** · [Swordpdf/ps5-framegen](https://github.com/Swordpdf/ps5-framegen), [mihawk-99/PS5_MihawkGen](https://github.com/mihawk-99/PS5_MihawkGen).
+- **Архитектурные решения и материалы по HDR** · [Michele-M-Media/D3d12-AGC](https://github.com/Michele-M-Media/D3d12-AGC), [KrisEnigma/PS5_Mesa](https://github.com/KrisEnigma/PS5_Mesa), [punktfunk/client-ps5](https://github.com/punktfunk/client-ps5).
+- **Аудио, видео, форматы и инструменты** · [FFmpeg/FFmpeg](https://github.com/FFmpeg/FFmpeg), [kcat/openal-soft](https://github.com/kcat/openal-soft), [mackron/dr_libs](https://github.com/mackron/dr_libs), [lieff/minimp3](https://github.com/lieff/minimp3), [nothings/stb](https://github.com/nothings/stb), [nayuki/QR-Code-generator](https://github.com/nayuki/QR-Code-generator), [Mbed-TLS/mbedtls](https://github.com/Mbed-TLS/mbedtls), [madler/zlib](https://github.com/madler/zlib), [facebook/zstd](https://github.com/facebook/zstd), [ip7z/7zip](https://github.com/ip7z/7zip), [mstorsjo/llvm-mingw](https://github.com/mstorsjo/llvm-mingw), [Detanup01/gbe_fork](https://github.com/Detanup01/gbe_fork).
+- **Шрифты и локализация** · [fribidi/fribidi](https://github.com/fribidi/fribidi), [rsms/inter](https://github.com/rsms/inter), [liberationfonts/liberation-fonts](https://github.com/liberationfonts/liberation-fonts), [notofonts/noto-fonts](https://github.com/notofonts/noto-fonts), [notofonts/noto-cjk](https://github.com/notofonts/noto-cjk), [aosp-mirror/platform_frameworks_base](https://github.com/aosp-mirror/platform_frameworks_base).
+
+Отдельная благодарность сообществам [Wine](https://gitlab.winehq.org/wine/wine), [Mesa](https://gitlab.freedesktop.org/mesa/mesa), [FreeType](https://freetype.org/), [GnuTLS](https://www.gnutls.org/), [Nettle](https://www.lysator.liu.se/~nisse/nettle/), [FAudio](https://github.com/FNA-XNA/FAudio), [Mozilla и curl](https://curl.se/docs/caextract.html), а также авторам зависимостей из их комплектов исходников. Спасибо [Pharaoh2k/ps5debug-NG](https://github.com/Pharaoh2k/ps5debug-NG) за инструмент диагностики и разработчикам [Lossless Scaling](https://store.steampowered.com/app/993090/) за технологию генерации кадров.
+
+Метаданные и изображения предоставляют Steam, GOG, PCGamingWiki, Wikidata и SteamGridDB. Права на изображения, игры и коммерческое ПО принадлежат их владельцам.
+
+Код PC5 распространяется по [GPL-3.0-or-later](LICENSE). Патчи к prospero-win и Wine сохраняют LGPL-2.1-or-later. Для остальных патчей и зависимостей применяются лицензии из их исходников. См. [лицензию моделей AMD](tools/pc5-fsr4/AMD-LICENSE.md), [происхождение шейдеров](tools/pc5-fsr4/README.md), [уведомление LSFG](tools/pc5-lsfg/NOTICE.md), а также `SOURCES.txt` и `LICENSES` в сборке. Для комплекта открытых исходников предусмотрена команда `bash tools/build.sh bundle` после сборки.
 
 </details>
 
-## How it is made
-
-- `title/`: PC5's own code, plain C built into prospero-win's title.
-- `patches/prospero-win/`: PC5's patches to prospero-win v0.2.0 and its Wine.
-- `patches/dxvk/`, `patches/radv/` and `patches/zink/`: PC5's patches to DXVK, RADV and Mesa's Zink (OpenGL games).
-- `tools/`: the build, the Windows template, the font atlas and the app.
-- `lang/`: PC5's text in other languages (`pc5.pot` and a `.po` a language; `tools/update-po.py`).
-- `wiki/`: the wiki's pages, copied to the wiki when they change.
-
-## Credits and licence
-
-PC5's own code is free software under the GNU GPL 3.0 or later ([LICENSE](LICENSE)), since 2.5.6
-(before, the LGPL 2.1 or later). Its patches to prospero-win and Wine (`patches/`) stay under the
-LGPL 2.1 or later, as prospero-win and Wine are. The app as a whole is under the GPL 3.0 or later; its source is
-`PPSA11018-sources.tar.xz`, with Wine Mono's in `wine-mono-11.3.0-src.tar.xz`.
-
-It is built on [prospero-win](https://github.com/mpereiraesaa/prospero-win) by mpereiraesaa and
-the projects it uses: Wine, DXVK, Mesa (RADV, Zink; including mihawk-99's PS5 work), the PS5
-payload SDK and boilerplate, and the Lapy helper. Also:
-
-- Wine patches from PS5_MihawkOS by mihawk-99 (LGPL 2.1 or later)
-- a logging patch from NFS Black Box by lavavex (LGPL 2.1 or later)
-- movie and controller fixes by SuperLeiyan (LGPL 2.1 or later, the DXVK one zlib)
-- FAudio's resampler fix as Leo Lobato backported it to prospero-win (zlib)
-- Wine Mono (MIT, its parts under their own licences), FFmpeg (LGPL 2.1 or later)
-- ps5-framegen by Swordpdf (GPL 3.0 or later, its shaders from AMD's FSR3 under MIT)
-- VKD3D-Proton (LGPL 2.1 or later), Mbed TLS (Apache 2.0 or GPL 2.0 or later), GnuTLS and nettle (LGPL), Mozilla's root
-  certificates (MPL 2.0)
-- stb_image and stb_image_write (public domain / MIT), Project Nayuki's QR Code generator (MIT)
-- the PS5 Forwarder Format by heydemoura (GPL 3.0 or later)
-- the Liberation fonts (SIL OFL 1.1), Droid Sans Fallback (Apache 2.0), Inter (SIL OFL 1.1) and
-  Noto Sans KR (SIL OFL 1.1)
-
-PC5 is not made by or connected to Sony, Valve, GOG, GitHub, PCGamingWiki or the Wikimedia
-Foundation.
+PC5 — независимый проект. Sony, Valve, AMD и авторы сторонних компонентов не выпускают и не поддерживают этот форк.

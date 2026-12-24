@@ -3,21 +3,68 @@
 # Called only while assembling local titles. No PE is loaded on the host.
 set -euo pipefail
 umask 077
-work=$1
-app=$2
-dll=${PC5_LOSSLESS_DLL:-"/mnt/d/Steam/steamapps/common/Lossless Scaling/Lossless.dll"}
-if [[ -n ${CI:-} || -n ${GITHUB_ACTIONS:-} || $dll == off ]]; then
-    echo "LSFG: public build, no private resources"
-    exit 0
-fi
-if [[ ! -f $dll && ! -v PC5_LOSSLESS_DLL ]]; then
-    echo "LSFG: no local Steam installation"
-    exit 0
-fi
-check() { [[ $(sha256sum -- "$1" | cut -d' ' -f1) == "$2" ]]; }
+check() { [[ $(sha256sum < "$1" | cut -d' ' -f1) == "$2" ]]; }
 source_hash=91bf76c28891de37b93ebf34c21b4f195da518a0a6f69e9f5dd642e04bb0d540
 graph_hash=0d8341ea6857976b2abaf688f0465b159ee604e9548046d01bcb9af3754e0d65
-[[ -f $dll ]] && check "$dll" "$source_hash" || { echo "LSFG requires verified Lossless.dll 3.3.0.0" >&2; exit 1; }
+
+local_path() {
+    if [[ $1 =~ ^[a-zA-Z]:[/\\] ]] && command -v wslpath >/dev/null; then
+        wslpath -u "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+# Search known Steam roots, then the libraries recorded by Steam. Paths
+# are data only. Never source libraryfolders.vdf or execute the DLL.
+steam_dll() {
+    local root entry path dll
+    local -a roots=("$HOME/.local/share/Steam" "$HOME/.steam/root" "$HOME/.steam/steam"
+                    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+                    /mnt/[a-z]/{"Program Files (x86)/Steam","Program Files/Steam",Steam,SteamLibrary})
+    for root in "${roots[@]}"; do
+        [[ -f $root/steamapps/libraryfolders.vdf ]] || continue
+        while IFS= read -r entry; do
+            path=$(local_path "${entry//\\\\/\\}") || continue
+            [[ $path == /* ]] && roots+=("$path")
+        done < <(sed -nE 's/^[[:space:]]*"path"[[:space:]]*"([^"]+)".*/\1/p' "$root/steamapps/libraryfolders.vdf")
+    done
+    for root in "${roots[@]}"; do
+        dll="$root/steamapps/common/Lossless Scaling/Lossless.dll"
+        if [[ -f $dll && -r $dll ]] && check "$dll" "$source_hash"; then
+            realpath -- "$dll"
+            return
+        fi
+    done
+    return 0
+}
+
+# --find is side-effect free. An explicit incompatible DLL must fail
+# immediately instead of being silently replaced by a different copy.
+mode=${1:-}
+dll=${PC5_LOSSLESS_DLL:-}
+if [[ -n ${CI:-} || -n ${GITHUB_ACTIONS:-} || $dll == off ]]; then
+    [[ $mode == --find ]] || echo "LSFG: public build, no private resources"
+    exit 0
+fi
+if [[ -n $dll ]]; then
+    dll=$(local_path "$dll")
+    [[ -f $dll && -r $dll ]] && check "$dll" "$source_hash" ||
+        { echo "LSFG requires the original Steam Lossless.dll 3.3.0.0" >&2; exit 1; }
+    dll=$(realpath -- "$dll")
+else
+    dll=$(steam_dll)
+fi
+if [[ $mode == --find ]]; then
+    [[ -z $dll ]] || printf '%s\n' "$dll"
+    exit 0
+fi
+work=$1
+app=$2
+if [[ -z $dll ]]; then
+    echo "LSFG: no compatible local Steam installation"
+    exit 0
+fi
 mkdir -p "$work"
 file=$work/lsfg4.ngp
 if [[ ! -s $file ]] || ! check "$file" "$graph_hash"; then
