@@ -218,7 +218,7 @@ parallel() { # function...
 # when one of them changed or the tree was.
 src_pw() {
     local id=(-c user.name="PC5 build" -c user.email="pc5@invalid") made want
-    want=$(cd "$here" && { echo "$PW_COMMIT"
+    want=$(cd "$here" && { echo "$PW_COMMIT" pw-series-v2
         sha256sum patches/prospero-win/*.patch tools/pc5-lsfg/{pc5_lsfg_pack.h,resolve.comp,build-resolve.py} title/pc5*.c title/pc5*.h title/child/*.c title/third_party/stb_image.h \
             title/third_party/stb_image_write.h title/third_party/dr_mp3.h $(find title/third_party/psfwd title/third_party/qrcodegen title/third_party/lzma title/third_party/zstd -type f | sort)
     } | sha256sum | cut -c1-64)
@@ -226,10 +226,10 @@ src_pw() {
     if [[ -n $made && $(cat "$B/stamps/prospero-win" 2>/dev/null) == "$want $made" ]] && git -C "$PW" diff --quiet HEAD; then
         return 0
     fi
-    fetch "$PW" "$PW_URL" "$PW_COMMIT"
-    git -C "$PW" reset -q --hard "$PW_COMMIT"
-    git -C "$PW" clean -q -fd
-    git -C "$PW" "${id[@]}" am -q --committer-date-is-author-date "$here"/patches/prospero-win/*.patch
+    fetch "$PW" "$PW_URL" "$PW_COMMIT" || return 1
+    git -C "$PW" reset -q --hard "$PW_COMMIT" || return 1
+    git -C "$PW" clean -q -fd || return 1
+    git -C "$PW" "${id[@]}" am -q --committer-date-is-author-date "$here"/patches/prospero-win/*.patch || return 1
     cp "$here"/title/pc5*.c "$here"/title/pc5*.h "$PW/native/"
     cp "$here/tools/pc5-lsfg/pc5_lsfg_pack.h" "$PW/wine/ps5/"
     python3 "$here/tools/pc5-lsfg/build-resolve.py" "$PW/wine/ps5/pc5_lsfg_resolve.h"
@@ -637,6 +637,13 @@ radv_cache_revision() {
                 806fba152f70e655501ada2b43abf99aa088de4a138fbce04352d14b22097b92) ;; # 0133, native scanout colour capabilities
                 c3adf1db7ae1c1550db39ffb0d714186d453caaf5d17114e713a6666847d588d) ;; # 0134, VideoOut FIFO pacing
                 ceb47457fcb1c1844fe8f34804309e00e6a49f8eeb15775465585bb3bc6a388b) ;; # 0135, native AGC entry points
+                442d1262cae28fb47bbaa6177aa129540d6010a3f4c980780fb7d5afa5464388) ;; # 0136, partial command cleanup and inline RRA set
+                2099d0f6ad7fe8c0af588fd739a0b1851bda41f599afff160d43496b1c0bed5c) ;; # 0137, shared command pressure
+                050348bfb2888efff9589f6c4fd78b59f844684336005314bf8255429608c776) ;; # 0138, direct AGC publishing
+                4ea71d8fe78a4790f2ca9ac1a179fe2a98b424a0f92f57a88098ee87ef0656b6) ;; # 0139, fixed PS5 backend dispatch
+                73b86d750aba355e70ac24cb12d96a3a6e9fe9130d9fe8b40df6cadd8628127a) ;; # 0140, bounded RT query recording
+                700cb938034f82b667c0d752fd65948b7e97bb10b6c1658960043d2d0a54dca9) ;; # 0141, skip clean graphics validation
+                b748226e02a9c58281fc7fe8fca4949e8fa63e3c93be84c9453012b4b529a940) ;; # 0142, bound multi-draw command growth
                 *) continue ;;
             esac
         fi
@@ -1166,7 +1173,15 @@ toolchain() {
 }
 # prospero-win as patched, quietly: the keys read it.
 quiet_pw() {
-    src_pw > "$B/logs/prospero-win.log" 2>&1 || { tail -25 "$B/logs/prospero-win.log" >&2; exit 1; }
+    # A function on the left of || disables errexit for its entire body.
+    # Prepare in an independent shell so a failed patch or generator can
+    # never publish a cache stamp for a partially applied series.
+    local rc
+    set +e
+    (set -e; src_pw) > "$B/logs/prospero-win.log" 2>&1
+    rc=$?
+    set -e
+    if ((rc)); then tail -25 "$B/logs/prospero-win.log" >&2; exit "$rc"; fi
 }
 
 case ${1:-} in

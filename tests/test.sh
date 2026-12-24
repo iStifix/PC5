@@ -408,6 +408,9 @@ check_pc5_wine() {
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_flip_probes.py "$PW"
     python3 -B tests/test_pc5_pad_latency.py "$PW"
+    bash tests/test_pc5_agc_native.sh "$PW"
+    python3 -B tests/test_wine_command_oom.py "$PW/.deps/wine-ps5/source"
+    python3 -B tests/test_wine_command_retry.py "$PW/.deps/wine-ps5/source"
     for check in direct_fd fd_cache demand_zero refault pressure_burst recommit vulkan_import server_io direct_submit pthread_report wait_targets select_client; do
         python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
     done
@@ -447,7 +450,7 @@ if [[ -f $B/vkd3d-proton-source/libs/vkd3d/memory.c ]]; then
 fi
 if [[ -f $B/PS5_Vulkan/.deps/work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c ]]; then
     python3 tests/test_radv_ps5_tail.py "$B/PS5_Vulkan/.deps/work/radv-src"
-    for check in window hw timeline page_extents native_memory recovery sparse types budget upload recording storage; do
+    for check in window hw timeline page_extents native_memory recovery sparse types budget upload recording retirement storage; do
         CFLAGS="-O2 -fsanitize=address,undefined -fno-sanitize-recover=all" \
             python3 "tests/test_radv_ps5_$check.py" "$B/PS5_Vulkan/.deps/work/radv-src"
     done
@@ -467,6 +470,16 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
     python3 tests/test_radv_ps5_wait.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_submit.py "$amd_work/radv-src"
     python3 -B tests/test_radv_agc.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_ps5_direct_agc.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_command_oom.py "$amd_work/radv-src"
+    local -a ps5_elf=()
+    if [[ -f "$PW/.deps/wine-ps5/prx/libvulkan.shared.elf" ]]; then
+        ps5_elf+=("$PW/.deps/wine-ps5/prx/libvulkan.shared.elf")
+    fi
+    python3 -B tests/test_radv_ps5_dispatch.py "$amd_work/radv-src" "${ps5_elf[@]}"
+    python3 -B tests/test_radv_ps5_rt_query.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_ps5_multidraw.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_ps5_clean_draw.py "$amd_work/radv-src"
     python3 -B tests/test_radv_descriptor_offsets.py "$amd_work/radv-src"
     python3 -B tests/test_radv_videoout_public.py "$amd_work/radv-src"
     python3 -B tests/test_radv_videoout_hdr.py "$amd_work/radv-src"
@@ -793,6 +806,24 @@ DDS
 }
 
 check_release_tools() {
+# Source preparation must never accept a partial patch series or generator.
+mkdir -p "$out/series/logs"
+sed -n '/^quiet_pw() {$/,/^}$/p' tools/build.sh > "$out/series/prepare.sh"
+for rc in 0 17; do
+    actual=0
+    B="$out/series" bash -eu -s -- "$rc" 2>"$out/series/error" <<'PREPARE' || actual=$?
+source "$B/prepare.sh"
+# Simulate failure within src_pw, before the write of the key.
+failure=$1
+src_pw() {
+    (exit "$failure")
+    echo complete > "$B/stamp-$failure"
+}
+quiet_pw
+PREPARE
+    [[ $actual == "$rc" ]]
+done
+[[ -f "$out/series/stamp-0" && ! -e "$out/series/stamp-17" ]]
 # The release's list of its files (tools/make-app.py), its PE modules' one date, the Windows
 # template's registry made the same each build (tools/make-prefix.py), and the update zip
 # (tools/make-update.py): the files that changed and the list, as they are in the app's zip.
