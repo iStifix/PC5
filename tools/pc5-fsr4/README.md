@@ -53,6 +53,19 @@ constants and a 4×1 R32F state. Reset decisions stay with the recorder.
 The base graph has 14 dispatches and three push descriptor updates.
 Auto exposure and RCAS add one dispatch each when requested.
 
+The PRE and POST kernels are locally adapted for the FFX raster jitter
+convention. Both color sampling and the cooperative tile bounds add the
+offset in render pixels. The depth search stays on its own grid. Motion
+vectors retain the separate previous-minus-current jitter cancellation.
+The Vulkan test follows crossing lines through opposite offsets, a camera
+pan and a stationary hold. It checks the position in render pixels.
+
+The automatic selector tolerates rounded-up Quality render extents when
+both axes corroborate the 1.49 to 1.50 scale window. This extends the v07
+dispatch rule at the lower edge using its creation threshold. A change
+from 1706 to 1707 pixels at 2560×1440 with 960 input rows now stays in
+Quality without resetting history. Explicit presets and DRS stay fixed.
+
 ## Lifetime and compatibility
 
 Use Vulkan 1.1 or later with shaderFloat16 and VK_KHR_push_descriptor

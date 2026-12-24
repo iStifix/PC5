@@ -61,6 +61,8 @@ void pc5_fsr4_retire(Pc5Fsr4 *ctx, uint64_t completed_serial);
  * to these resources. This function never waits on the device. */
 void pc5_fsr4_destroy(Pc5Fsr4 *ctx);
 uint64_t pc5_fsr4_allocated_bytes(const Pc5Fsr4 *ctx);
+/* Last model for which recording succeeded, or AUTO before the first frame. */
+unsigned pc5_fsr4_recorded_model(const Pc5Fsr4 *ctx);
 
 #ifdef __cplusplus
 }

@@ -149,6 +149,101 @@ static void verify_output(void)
     vkUnmapMemory(device,dst);
 }
 
+/* An FFX jitter displaces the rasterized scene by +j render pixels.
+ * Sample the analytic scene at (pixel - j), so reconstruction must
+ * sample the input at (pixel + j). Track two narrow crossing lines,
+ * moving the camera for 12 frames and then holding it still. */
+static void check_motion(Pc5Fsr4 *ctx, Pc5Fsr4Frame f)
+{
+    static const float phase[][2] = {
+        {0.375f,-0.375f}, {-0.375f,0.375f}, {0.125f,0.25f}, {-0.125f,-0.25f},
+        {0.3125f,0.125f}, {-0.3125f,-0.125f}, {0.25f,-0.3125f}, {-0.25f,0.3125f}
+    };
+    float data[LOW_H][LOW_W][4];
+    begin();
+    Target input=target(LOW_W,LOW_H,VK_FORMAT_R32G32B32A32_SFLOAT,0,0,0);
+    Target output=target(WIDTH,HEIGHT,VK_FORMAT_R32G32B32A32_SFLOAT,0,0,0);
+    submit();
+    f.color=input.ext;
+    f.output=output.ext;
+    f.sharpness=0;
+    f.inverted_depth=1;
+    f.auto_exposure=0;
+    f.jittered_motion=0;
+    const VkImageSubresourceRange range={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    const VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+                                  .imageExtent={LOW_W,LOW_H,1}};
+    VkMemoryBarrier ready={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT};
+    void *mapped;
+    CHECK(vkMapMemory(device,dst,0,RESULTS*sizeof(float),0,&mapped));
+    const float *pixels=mapped;
+    double mae[2][2]={{0}}, shift[2][2];
+    uint64_t serial;
+    for (unsigned i=0;i<26;++i) {
+        const unsigned n=i<2 ? i : (i-2)%8;
+        const unsigned moved=i<2 ? 0 : i<14 ? i-2 : 11;
+        const float center[]={24.0f + moved*0.5f,24.0f - moved*0.25f};
+        f.reset=i<=2;
+        f.jitter_x=phase[n][0];
+        f.jitter_y=phase[n][1];
+        for (unsigned y=0;y<LOW_H;++y)
+            for (unsigned x=0;x<LOW_W;++x) {
+                /* First two frames have identical input and opposite
+                 * jitter. Measure each axis directly before using history. */
+                float dx=x-center[0]-(i<2 ? 0 : f.jitter_x);
+                float dy=y-center[1]-(i<2 ? 0 : f.jitter_y);
+                data[y][x][0]=0.04f+0.8f/(1+dx*dx*dx*dx*0.125f);
+                data[y][x][1]=0.04f+0.8f/(1+dy*dy*dy*dy*0.125f);
+                data[y][x][2]=0.04f;
+                data[y][x][3]=1;
+            }
+        begin();
+        vkCmdUpdateBuffer(cmd,readback,0,sizeof(data),data);
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0,1,&ready,0,NULL,0,NULL);
+        vkCmdCopyBufferToImage(cmd,readback,f.color.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+        VkClearColorValue velocity={.float32={0,0,0,0}};
+        if (i>2 && i<14) {
+            velocity.float32[0]=-0.5f/LOW_W;
+            velocity.float32[1]=0.25f/LOW_H;
+        }
+        vkCmdClearColorImage(cmd,f.motion.image,VK_IMAGE_LAYOUT_GENERAL,&velocity,1,&range);
+        CHECK(pc5_fsr4_record(ctx,&f,&serial));
+        copy_to_cpu(f.output.image);
+        submit();
+        pc5_fsr4_retire(ctx,serial);
+        double weight[2]={0},moment[2]={0};
+        for (unsigned y=8;y<HEIGHT-8;++y)
+            for (unsigned x=8;x<WIDTH-8;++x) {
+                const float coord[]={(x+0.5f)*LOW_W/WIDTH-0.5f,(y+0.5f)*LOW_H/HEIGHT-0.5f};
+                const float *rgba=pixels+4*(y*WIDTH+x);
+                assert(isfinite(rgba[0]) && isfinite(rgba[1]) && rgba[3]==1);
+                for (unsigned axis=0;axis<2;++axis) {
+                    double value=rgba[axis]-0.08;
+                    if (value<=0 || fabs(coord[axis]-center[axis])>6) continue;
+                    weight[axis]+=value;
+                    moment[axis]+=value*(coord[axis]-center[axis]);
+                }
+            }
+        for (unsigned axis=0;axis<2;++axis) {
+            assert(weight[axis]>1);
+            double error=moment[axis]/weight[axis];
+            if (i<2) shift[i][axis]=error;
+            else mae[i>=14][axis]+=fabs(error)/12;
+        }
+    }
+    double dx=shift[0][0]-shift[1][0], dy=shift[0][1]-shift[1][1];
+    printf("FSR4 Quality centroid (render px): reset delta %.4f %.4f, moving MAE %.4f %.4f, stopped MAE %.4f %.4f\n",
+           dx,dy,mae[0][0],mae[0][1],mae[1][0],mae[1][1]);
+    fflush(stdout);
+    assert(dx < -0.4 && dx > -1.1 && dy > 0.4 && dy < 1.1);
+    for (unsigned i=0;i<2;++i) assert(mae[i][0]<0.2 && mae[i][1]<0.2);
+    vkUnmapMemory(device,dst);
+    destroy_target(input);
+    destroy_target(output);
+}
+
 int main(void)
 {
     VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_2};
@@ -188,8 +283,8 @@ int main(void)
     VkCommandBufferAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,
                                     .commandBufferCount=1,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY};
     CHECK(vkAllocateCommandBuffers(device,&ai,&cmd));
-    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=RESULTS*sizeof(uint16_t),
-                           .usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=RESULTS*sizeof(float),
+                           .usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
     CHECK(vkCreateBuffer(device,&bi,NULL,&readback));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device,readback,&req);
@@ -203,6 +298,7 @@ int main(void)
     assert(pc5_fsr4_create(&cfg,&ctx)==VK_ERROR_EXTENSION_NOT_PRESENT && !ctx);
     cfg.gdpa=device_proc;
     CHECK(pc5_fsr4_create(&cfg,&ctx));
+    assert(pc5_fsr4_recorded_model(ctx)==PC5_FSR4_AUTO);
     uint64_t allocated=pc5_fsr4_allocated_bytes(ctx);
     assert(allocated >= WIDTH*HEIGHT*20u + OPTI_FSR4I8_SSBO_TOTAL_BYTES);
     printf("FSR4: %llu bytes GPU allocations excluding pipelines\n",(unsigned long long)allocated);
@@ -226,6 +322,7 @@ int main(void)
     assert(pc5_fsr4_record(ctx,&invalid,&serial)!=VK_SUCCESS && !dispatches);
     CHECK(pc5_fsr4_record(ctx,&f,&serial));
     assert(serial==1 && dispatches==14 && pushes==3 && updates==1);
+    assert(pc5_fsr4_recorded_model(ctx)==PC5_FSR4_QUALITY);
     copy_to_cpu(out.ext.image);
     submit();
     verify_output();
@@ -269,6 +366,7 @@ int main(void)
     submit();
     verify_output();
     pc5_fsr4_retire(ctx,serial);
+    check_motion(ctx,f);
     const VkFormat extra[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32G32B32A32_SFLOAT,
                                VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32 };
     for (unsigned i=0; i<sizeof(extra)/sizeof(*extra); ++i) {

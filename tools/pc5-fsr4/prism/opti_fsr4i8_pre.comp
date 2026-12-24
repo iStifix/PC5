@@ -24,7 +24,7 @@ layout(set = 0, binding = 6, std140) uniform OptiUpscaleConstants {
     vec2  inv_size;
     vec2  scale;
     vec2  inv_scale;
-    vec2  jitter;
+    vec2  jitter; // PC5: FFX raster offset, added only to LR color coordinates.
     vec2  mv_scale;
     vec2  tex_size;
     vec2  max_render_size;
@@ -341,8 +341,8 @@ void main() {
     const vec2  wg_hi0     = vec2(float(gl_WorkGroupID.x * 16u), float(gl_WorkGroupID.y * 8u));
     const vec2  wg_hi1     = wg_hi0 + vec2(15.0, 7.0);
     const vec2  origin_off = 0.5 * ubo.inv_scale - 0.5;
-    const vec2  lr_c_min   = (-0.5 + 0.5 * ubo.inv_scale + wg_hi0 * ubo.inv_scale) - ubo.jitter;
-    const vec2  lr_c_max   = (-0.5 + 0.5 * ubo.inv_scale + wg_hi1 * ubo.inv_scale) - ubo.jitter;
+    const vec2  lr_c_min   = (-0.5 + 0.5 * ubo.inv_scale + wg_hi0 * ubo.inv_scale) + ubo.jitter;
+    const vec2  lr_c_max   = (-0.5 + 0.5 * ubo.inv_scale + wg_hi1 * ubo.inv_scale) + ubo.jitter;
     const vec2  lr_d_min   = (wg_hi0 - vec2(1.0)) * ubo.inv_scale + origin_off;
     const vec2  lr_d_max   = (wg_hi1 + vec2(1.0)) * ubo.inv_scale + origin_off;
     const ivec2 outer_min     = min(ivec2(floor(lr_c_min)), ivec2(floor(lr_d_min))) - ivec2(1);
@@ -389,8 +389,8 @@ void main() {
     const ivec2 base_hi = cell * 2;
     // The four subpixels share two x and two y positions. Preserve the
     // original coordinate expression and accumulation order for every tap.
-    const vec2 f0 = (-0.5 + 0.5 * ubo.inv_scale + vec2(base_hi) * ubo.inv_scale) - ubo.jitter;
-    const vec2 f1 = (-0.5 + 0.5 * ubo.inv_scale + vec2(base_hi + ivec2(1)) * ubo.inv_scale) - ubo.jitter;
+    const vec2 f0 = (-0.5 + 0.5 * ubo.inv_scale + vec2(base_hi) * ubo.inv_scale) + ubo.jitter;
+    const vec2 f1 = (-0.5 + 0.5 * ubo.inv_scale + vec2(base_hi + ivec2(1)) * ubo.inv_scale) + ubo.jitter;
     const vec2 wx0 = tap_weights(f0.x, ubo.scale.x);
     const vec2 wx1 = tap_weights(f1.x, ubo.scale.x);
     const vec2 wy0 = tap_weights(f0.y, ubo.scale.y);

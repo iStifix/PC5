@@ -2,6 +2,7 @@
 /* PC5 FSR4 INT8. The host records directly into the caller's command
  * buffer. No private queue, wait, submission or application hooks. */
 #include "pc5_fsr4.h"
+#include "pc5_fsr4_preset.h"
 #include "prism/fsr4i8_engine.h"
 #include <math.h>
 #include <stddef.h>
@@ -341,6 +342,10 @@ void pc5_fsr4_destroy(Pc5Fsr4 *c)
 }
 
 uint64_t pc5_fsr4_allocated_bytes(const Pc5Fsr4 *c) { return c ? c->bytes : 0; }
+unsigned pc5_fsr4_recorded_model(const Pc5Fsr4 *c)
+{
+    return c && c->serial ? c->last_preset : PC5_FSR4_AUTO;
+}
 
 static VkImageAspectFlags aspects(VkFormat fmt)
 {
@@ -395,14 +400,8 @@ static void descriptors(Pc5Fsr4 *c, VkCommandBuffer cmd, const Network *net,
 
 static unsigned select_model(const Pc5Fsr4 *c, const Pc5Fsr4Frame *f)
 {
-    if (c->cfg.preset != PC5_FSR4_AUTO) return c->cfg.preset;
-    /* Match the display/render thresholds at FFX v07 dispatch. A DRS
-     * context uses the explicit preset throughout its lifetime. */
-    float ratio = (float)c->cfg.width / f->render_width;
-    if (ratio >= 2.99f) return PC5_FSR4_ULTRA_PERFORMANCE;
-    if (ratio >= 1.99f) return PC5_FSR4_PERFORMANCE;
-    if (ratio >= 1.69f) return PC5_FSR4_BALANCED;
-    return ratio >= 1.50f ? PC5_FSR4_QUALITY : PC5_FSR4_NATIVE;
+    return pc5_fsr4_select_model(c->cfg.preset, c->cfg.width, c->cfg.height,
+                                 f->render_width, f->render_height);
 }
 
 static Constants parameters(const Pc5Fsr4 *c, const Pc5Fsr4Frame *f, unsigned preset)

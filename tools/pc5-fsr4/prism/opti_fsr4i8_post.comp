@@ -25,7 +25,7 @@ layout(set = 0, binding = 3, std140) uniform OptiUpscaleConstants {
     vec2  inv_size;
     vec2  scale;
     vec2  inv_scale;
-    vec2  jitter;
+    vec2  jitter; // PC5: FFX raster offset, added only to LR color coordinates.
     vec2  mv_scale;
     vec2  tex_size;
     vec2  max_render_size;
@@ -162,7 +162,7 @@ vec3 apply_model_filter_3x3(ivec2 hi_p, vec4 filt, ivec2 lr_hi, float ev,
     const float sxy  = sx * sy;
     const float k_g2 = -3.2654935; // (-0.5 / (0.47 * 0.47)) * log2(e)
 
-    const vec2  lr_pos_f = (-0.5 + 0.5 * ubo.inv_scale + vec2(hi_p) * ubo.inv_scale) - ubo.jitter;
+    const vec2  lr_pos_f = (-0.5 + 0.5 * ubo.inv_scale + vec2(hi_p) * ubo.inv_scale) + ubo.jitter;
     const ivec2 lr_pos_i = ivec2(round(lr_pos_f));
 
     vec3  up_col = vec3(0.0);
@@ -396,8 +396,8 @@ void main() {
 
     const vec2  wg_hi0   = vec2(float(gl_WorkGroupID.x * 16u), float(gl_WorkGroupID.y * 16u));
     const vec2  wg_hi1   = wg_hi0 + vec2(15.0, 15.0);
-    const vec2  lr_min_f = (-0.5 + 0.5 * ubo.inv_scale + wg_hi0 * ubo.inv_scale) - ubo.jitter;
-    const vec2  lr_max_f = (-0.5 + 0.5 * ubo.inv_scale + wg_hi1 * ubo.inv_scale) - ubo.jitter;
+    const vec2  lr_min_f = (-0.5 + 0.5 * ubo.inv_scale + wg_hi0 * ubo.inv_scale) + ubo.jitter;
+    const vec2  lr_max_f = (-0.5 + 0.5 * ubo.inv_scale + wg_hi1 * ubo.inv_scale) + ubo.jitter;
     const ivec2 outer_min   = ivec2(floor(lr_min_f)) - ivec2(1);
     const ivec2 outer_max   = ivec2(ceil(lr_max_f)) + ivec2(1);
     const int   outer_w  = outer_max.x - outer_min.x + 1;

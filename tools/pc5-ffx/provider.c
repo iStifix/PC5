@@ -20,6 +20,7 @@ struct Context {
     Pc5Fsr4 *engine;
     uint32_t flags, max_width, max_height;
     unsigned busy, original_only, first, used, recorded, attempted;
+    unsigned reported_models;
     uint64_t accounted;
     struct FrameEnd frames[MAX_FRAMES];
     PFN_vkCreateEvent create_event;
@@ -532,6 +533,20 @@ static int try_record(struct Context *c, const Pc5Dispatch *d)
         add(&totals.resource_rejections,1);
         report_once(NOTICE_FALLBACK,"record_failed",(uint32_t)rc,frame.output.format);
         return UNSUPPORTED;
+    }
+    /* One sample per model, after a completed recording. Avoid formatting
+     * floats or writing to the log in the normal frame loop. */
+    const unsigned model = pc5_fsr4_recorded_model(c->engine);
+    if (model < PC5_FSR4_PRESETS && !(c->reported_models & (1u << model))) {
+        static const char *const names[PC5_FSR4_PRESETS] = {
+            "quality", "balanced", "performance", "native", "drs", "ultra_performance"
+        };
+        char msg[180];
+        c->reported_models |= 1u << model;
+        snprintf(msg,sizeof(msg),"PC5 FFX FSR4 model=%s render=%ux%u output=%ux%u mv=%ux%u flags=%u\n",
+                 names[model],frame.render_width,frame.render_height,c->create.width,c->create.height,
+                 frame.motion.width,frame.motion.height,c->flags);
+        note(msg);
     }
     uint64_t bytes = pc5_fsr4_allocated_bytes(c->engine);
     lock_table();
