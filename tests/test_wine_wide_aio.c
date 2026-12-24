@@ -32,6 +32,103 @@ static unsigned poll_mask, delete_mask, uncertain;
 static int poll_error, delete_error, refuse;
 static unsigned refuse_scratch, corrupt_scratch;
 
+#ifdef PC5_TEST_AIO_MULTI
+static unsigned many_calls, one_calls, scratch_calls, during_submit;
+static int multi_fault;
+enum { MULTI_OK, MULTI_EMPTY, MULTI_PARTIAL, MULTI_DUPLICATE, MULTI_BUSY, MULTI_MISSING };
+static struct pc5_aio_request *borrowed;
+static struct pc5_aio_request image[2];
+
+static void check_borrowed(void)
+{
+    if (!borrowed) return;
+    for (unsigned j = 0; j < 2; ++j) {
+        const struct pc5_aio_request *q = borrowed + j;
+        assert(q->fd == image[j].fd && q->offset == image[j].offset && q->nbyte == image[j].nbyte);
+        assert(q->buf == image[j].buf && q->result == image[j].result);
+    }
+}
+
+int sceKernelAioSubmitWriteCommandsMultiple(struct pc5_aio_request *req, int count,
+                                            int priority, int *out)
+{
+    assert(req && count == 2 && priority == 2 && out && out[0] == -1 && out[1] == -1);
+    assert(req[0].fd == req[1].fd && req[0].buf != req[1].buf && req[0].result != req[1].result);
+    struct stat st;
+    assert(!fstat(req[0].fd, &st) && !st.st_nlink);
+    unsigned scratch = req[0].fd != pc5_swap_fd;
+    if (scratch) {
+        ++scratch_calls;
+        assert(!unlocked && !pc5_aio.pending && !pc5_pairs.multi_enabled);
+    } else {
+        ++many_calls;
+        assert(unlocked && !pc5_pairs.queued && pc5_pairs.multi_enabled);
+        check_borrowed();
+        assert(!borrowed || borrowed != req);
+    }
+    unsigned free_slots = ALL & ~live;
+    unsigned slots[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        struct pc5_aio_request *q = req + i;
+        assert(q->result && !((uintptr_t)q->buf % LEN) && q->offset >= 0 && !(q->offset % LEN));
+        assert(free_slots && q->nbyte && !(q->nbyte % LEN) && q->nbyte <= 64 * LEN);
+        slots[i] = (unsigned)__builtin_ctz(free_slots);
+        free_slots &= free_slots - 1;
+        if (scratch) {
+            assert(q->nbyte == LEN && q->offset == (off_t)i * LEN);
+            assert(q->buf == pc5_pairs.data + i * LEN);
+        } else {
+            unsigned bank;
+            for (bank = 0; bank < PC5_NORMAL_BANKS; ++bank)
+                if (pc5_banks[bank].pages[0] == q->buf) break;
+            assert(bank < PC5_NORMAL_BANKS && bank != pc5_stage);
+            const struct pc5_stage_bank *b = pc5_banks + bank;
+            assert(b->writing && b->mask && !b->active && b->base * (off_t)LEN == q->offset);
+            assert(q->nbyte == (size_t)__builtin_popcountll(b->writing) * LEN);
+        }
+        for (unsigned k = 0; k < WIDTH; ++k) {
+            const struct pc5_aio_request *other = in_flight[k];
+            if (!other) continue;
+            assert(other != q && other->result != q->result && other->buf != q->buf);
+            assert(other->fd != q->fd || other->offset + (off_t)other->nbyte <= q->offset ||
+                   q->offset + (off_t)q->nbyte <= other->offset);
+        }
+    }
+    assert(req[0].offset + (off_t)req[0].nbyte <= req[1].offset ||
+           req[1].offset + (off_t)req[1].nbyte <= req[0].offset);
+    if (during_submit && !scratch) {
+        /* Both buffers must be visible while the VM is unlocked, even
+         * before a kernel ID has been written back. */
+        deny_read = 1;
+        load_rw(32);
+        load_rw(36);
+        deny_read = 0;
+        during_submit = 0;
+    }
+    if (multi_fault == MULTI_EMPTY) return -114;
+    out[0] = ids[slots[0]];
+    if (multi_fault == MULTI_PARTIAL) return -115;
+    if (multi_fault == MULTI_MISSING) return 0;
+    if (multi_fault == MULTI_DUPLICATE) { out[1] = out[0]; return 0; }
+    if (multi_fault == MULTI_BUSY) {
+        assert(live & 1);
+        out[1] = ids[0];
+        return 0;
+    }
+    out[1] = ids[slots[1]];
+    for (unsigned i = 0; i < 2; ++i) {
+        live |= 1u << slots[i];
+        in_flight[slots[i]] = req + i;
+    }
+    if (!scratch && !borrowed) {
+        borrowed = req;
+        image[0] = req[0];
+        image[1] = req[1];
+    }
+    return 0;
+}
+#endif
+
 static unsigned lookup_id(int id)
 {
     for (unsigned i = 0; i < WIDTH; ++i)
@@ -46,6 +143,9 @@ static unsigned lookup_id(int id)
 
 int sceKernelAioSubmitWriteCommands(struct pc5_aio_request *q, int count, int priority, int *id)
 {
+#ifdef PC5_TEST_AIO_MULTI
+    ++one_calls;
+#endif
     assert(count == 1 && priority == 2 && *id == -1 && q->result);
     assert(q->nbyte && !(q->nbyte % LEN) && q->nbyte <= 64 * LEN);
     assert(!((uintptr_t)q->buf % LEN) && !(q->offset % LEN) && q->offset >= 0);
@@ -58,6 +158,13 @@ int sceKernelAioSubmitWriteCommands(struct pc5_aio_request *q, int count, int pr
         assert(i < WIDTH && pc5_aio.jobs[i].bank < PC5_STAGE_BANKS);
         struct pc5_stage_bank *b = &pc5_banks[pc5_aio.jobs[i].bank];
         assert(q->buf == b->pages[0] && b->writing && q->offset == (off_t)b->base * LEN);
+#ifdef PC5_TEST_AIO_MULTI
+        if (multi_fault == MULTI_BUSY && (pc5_pairs.multi_checking || pc5_pairs.multi_done)) {
+            assert(in_flight[1] && in_flight[1]->fd != q->fd);
+            *id = ids[1]; /* A still-live scratch ID, including zero. */
+            return 0;
+        }
+#endif
         if (refuse) {
 #ifdef PC5_TEST_AIO_WAIT
             if (refuse == 2) *id = 6000; /* Error with an ambiguous lease. */
@@ -94,7 +201,8 @@ static int observe(unsigned i)
             size_t bytes = q->nbyte - ((short_mask & bit) ? 31 : 0);
             n = pwrite(q->fd, q->buf, bytes, q->offset);
             assert(n == (ssize_t)bytes);
-            if (q->fd != pc5_swap_fd && corrupt_scratch && i == WIDTH - 1) {
+            if (q->fd != pc5_swap_fd && ((corrupt_scratch == 1 && i == WIDTH - 1) ||
+                                         (corrupt_scratch == 2 && i == 1))) {
                 unsigned char b = ((unsigned char *)q->buf)[bytes - 1] ^ 0x40;
                 assert(pwrite(q->fd, &b, 1, q->offset + n - 1) == 1);
             }
@@ -228,6 +336,11 @@ static void cpu(unsigned first)
 static void scalar_probe(void)
 {
     empty();
+#ifdef PC5_TEST_AIO_MULTI
+    borrowed = NULL;
+    many_calls = one_calls = scratch_calls = during_submit = 0;
+    multi_fault = MULTI_OK;
+#endif
 #ifdef PC5_TEST_AIO_WAIT
     wait_calls = polls_at_wait = after_wait = consume_on_wait = change_wait_id = 0;
     wait_rc = 0;
@@ -250,7 +363,7 @@ static void scalar_probe(void)
     assert(pc5_aio_limit() == 1 && !pc5_pairs.verified);
 }
 
-static void begin_queue(void)
+static void vector_probe(void)
 {
     scalar_probe();
     pc5_pair_probe(0);
@@ -264,6 +377,11 @@ static void begin_queue(void)
     assert(pc5_pairs.done && pc5_pairs.enabled && !live && !terminal);
     assert(pc5_pairs.verified == WIDTH && pc5_aio_limit() == WIDTH);
     empty();
+}
+
+static void begin_queue(void)
+{
+    vector_probe();
     ready = 0;
     post_gpu(3, 1);
     assert(pc5_swap_fd >= 0 && !pc5_aio.pending && pc5_defer_ready);
@@ -560,6 +678,247 @@ static void pump_one(struct pc5_stage_bank *expected, unsigned remaining)
         if (in_flight[i] && in_flight[i]->buf == expected->pages[0]) ++matches;
     assert(matches == 1);
 }
+
+#ifdef PC5_TEST_AIO_MULTI
+static void multi_probe_suite(int error)
+{
+    vector_probe();
+    unsigned prior_poll = vector_polls, prior_delete = vector_deletes;
+    assert(!pc5_pairs.multi_enabled && !pc5_pairs.multi_checking && !pc5_pairs.multi_done);
+    pc5_multi_probe(0);
+    assert(scratch_calls == 1 && !many_calls && !pc5_aio.submitted && !pc5_aio.pending);
+    assert(pc5_pairs.multi_checking && !pc5_pairs.multi_enabled && live == 3);
+    if (error == 1) {
+        ready = 2;
+        pc5_multi_probe(0);
+        assert(pc5_pairs.multi_checking && live == 3 && terminal == 2);
+        assert(!pc5_pairs.multi_enabled && vector_deletes == prior_delete);
+    }
+    ready = ALL;
+    if (error == 2) short_mask = 2;
+    if (error == 3) deny_read = 1;
+    if (error == 4) corrupt_scratch = 2;
+    pc5_multi_probe(0);
+    deny_read = short_mask = corrupt_scratch = 0;
+    assert(pc5_pairs.multi_done && !pc5_pairs.multi_checking && !live && !terminal);
+    assert(pc5_pairs.multi_enabled == (error < 2) && !!pc5_pairs.multi_rc == (error >= 2));
+    assert(vector_polls == prior_poll + 1 + (error == 1) && vector_deletes == prior_delete + 1);
+    pc5_multi_probe(0);
+    assert(scratch_calls == 1 && pc5_pairs.enabled && pc5_aio.enabled && !pc5_aio.pending);
+    assert(!pc5_aio.submitted && !pc5_aio.completed && !pc5_pairs.multi_mask);
+    empty();
+}
+
+/* The second batch must use scalar requests while a half-retired
+ * command array is still visible to the kernel. The retired job slot
+ * and ID themselves may be recycled immediately. */
+static void multi_split(unsigned released)
+{
+    struct backlog b = queue_two();
+    unsigned singles = one_calls;
+    pc5_pairs.multi_enabled = 1;
+    during_submit = 1;
+    ready = 0x92; /* Jobs 1 and 4 for the pair, job 7 for a fresh capture. */
+    post_gpu(38, 3);
+    ready = 0;
+    assert(!during_submit && many_calls == 1 && one_calls == singles + 1);
+    assert(pc5_pairs.multi_calls == 1 && !pc5_pairs.multi_errors && pc5_pairs.multi_mask);
+    assert(live == ALL && !pc5_pairs.queued && pc5_aio.pending == WIDTH && pc5_aio.submitted == 11);
+    assert(in_flight[1]->buf == b.first->pages[0] && in_flight[4]->buf == b.second->pages[0]);
+    assert(pc5_aio.jobs[1].id == ids[1] && pc5_aio.jobs[4].id == ids[4]);
+    assert(b.first->mask == 6 && b.second->mask == 5);
+    unsigned kept = released == 1 ? 4 : 1;
+    struct pc5_aio_request *peer = in_flight[kept];
+    struct pc5_stage_bank *held = kept == 1 ? b.first : b.second;
+    unsigned pin = held->base + (kept == 4);
+    reap(1u << released);
+    assert(pc5_pairs.multi_mask && pc5_aio.retired == 1 && !pc5_disk_is_free(&pc5_store.disk, pin));
+    ready = 0;
+    post_gpu(41, 3);
+    assert(pc5_aio.jobs[released].id == ids[released] && in_flight[kept] == peer && live == ALL);
+    check_borrowed();
+    post_gpu(44, 3);
+    post_gpu(47, 3);
+    assert(pc5_pairs.queued == 2);
+    ready = 0x25; /* Three fresh slots, separate from the first pair. */
+    singles = one_calls;
+    post_gpu(50, 3);
+    assert(!pc5_pairs.queued && many_calls == 1 && one_calls == singles + 3);
+    assert(live == ALL && in_flight[kept] == peer && pc5_pairs.multi_mask);
+    check_borrowed();
+    reap(1u << kept);
+    assert(!pc5_pairs.multi_mask && pc5_aio.retired == 2 && pc5_disk_is_free(&pc5_store.disk, pin));
+    borrowed = NULL;
+    ready = 0;
+    post_gpu(53, 3);
+    post_gpu(56, 3);
+    post_gpu(59, 3);
+    ready = 0x49;
+    post_gpu(62, 3);
+    assert(many_calls == 2 && pc5_pairs.multi_calls == 2 && pc5_pairs.multi_mask);
+    reap(ALL);
+    assert(!pc5_pairs.multi_mask && pc5_aio.completed == 19 && pc5_aio.bytes == 57 * LEN);
+    assert(!wait_calls && !pc5_aio.fallbacks && write_calls == b.writes);
+    finish_queue();
+}
+
+static void multi_pulse(void)
+{
+    struct backlog b = queue_two();
+    pc5_pairs.multi_enabled = 1;
+    reap(ALL);
+    unsigned singles = one_calls;
+    pump_one(b.first, 1);
+    pump_one(b.second, 0);
+    assert(!many_calls && one_calls == singles + 2 && !pc5_pairs.multi_mask);
+    reap(ALL);
+    finish_queue();
+    b = queue_two();
+    pc5_pairs.multi_enabled = 1;
+    singles = one_calls;
+    struct pc5_stage_bank *next = &pc5_batch;
+    ready = 0x40;
+    post_gpu(38, 3);
+    assert(!many_calls && one_calls == singles + 1 && in_flight[6]->buf == b.first->pages[0]);
+    assert(pc5_pairs.queued == 2 && !wait_calls && !pc5_pairs.multi_mask);
+    reap(ALL);
+    pump_one(b.second, 1);
+    pump_one(next, 0);
+    reap(ALL);
+    finish_queue();
+}
+
+static void multi_ambiguous(int mode, int probe)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child) {
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        return;
+    }
+    if (probe) {
+        vector_probe();
+        multi_fault = mode;
+        pc5_multi_probe(0);
+        assert(!pc5_pairs.multi_enabled && pc5_pairs.multi_done && pc5_pairs.multi_rc);
+        assert(pc5_pairs.enabled && pc5_aio.enabled && !pc5_aio.pending && !pc5_aio.errors);
+        assert(scratch_calls == 1 && !many_calls && opens == closes + 1);
+        pc5_multi_probe(0);
+        if (mode != MULTI_EMPTY) {
+            /* The scratch submit returned an ID but no trustworthy
+             * completion. A later scalar write is given that same ID. */
+            assert(pc5_pairs.scratch[0].id == ids[0] && pc5_pairs.scratch[0].pending);
+            unsigned before = vector_polls + single_polls + vector_deletes + single_deletes;
+            post_gpu(3, 1);
+            post_gpu(4, 3);
+            assert(pc5_aio.disabled && pc5_aio.pending == 1 && pc5_aio.jobs[0].id < 0);
+            assert(pc5_pairs.multi_rc == -14 && pc5_pairs.fd >= 0);
+            assert(before == vector_polls + single_polls + vector_deletes + single_deletes);
+        }
+        assert(scratch_calls == 1 && !__wine_ps5_swap_stop());
+        _exit(0);
+    }
+    struct backlog b = queue_two();
+    unsigned singles = one_calls;
+    multi_fault = mode;
+    pc5_pairs.multi_enabled = 1;
+    ready = 0x92;
+    post_gpu(38, 3);
+    assert(!pc5_aio.enabled && pc5_aio.disabled && !pc5_pairs.multi_enabled);
+    assert(many_calls == 1 && pc5_pairs.multi_errors == 1 && one_calls == singles);
+    assert(!pc5_pairs.queued && b.first->writing == 7 && b.second->writing == 7);
+    assert(pc5_aio.jobs[1].pending && pc5_aio.jobs[1].id < 0);
+    assert(pc5_aio.jobs[4].pending && pc5_aio.jobs[4].id < 0);
+    unsigned count = mode == MULTI_BUSY ? 3 : 2;
+    if (mode == MULTI_BUSY) {
+        assert(pc5_aio.jobs[0].pending && pc5_aio.jobs[0].id < 0);
+        live &= ~1u;
+        in_flight[0] = NULL; /* No second use of the conflicting number. */
+    }
+    assert(write_calls == b.writes + 1); /* only the unrelated new capture */
+    deny_read = 1;
+    for (unsigned i = 32; i < 38; ++i) load_rw(i);
+    deny_read = 0;
+    ready = ALL;
+    assert(!__wine_ps5_swap_stop() && !live && !terminal && pc5_aio.pending == count);
+    assert(!__wine_ps5_swap_stop() && !__wine_ps5_deferred_pump(leave_vm, enter_vm));
+    assert(b.first->writing == 7 && b.second->writing == 7 && pc5_swap_fd >= 0);
+    assert(many_calls == 1 && one_calls == singles && write_calls == b.writes + 1);
+    _exit(0);
+}
+
+static void multi_retirement_error(void)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child) {
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        return;
+    }
+    struct backlog b = queue_two();
+    pc5_pairs.multi_enabled = 1;
+    ready = 0x92;
+    post_gpu(38, 3);
+    assert(many_calls == 1 && pc5_pairs.multi_mask);
+    ready = 0x12;
+    uncertain = 0x10;
+    assert(__wine_ps5_swap_poll() == WIDTH - 1 && pc5_aio.disabled);
+    assert(!b.first->writing && !b.first->mask && b.second->writing == 7);
+    assert(pc5_aio.jobs[4].pending && pc5_aio.jobs[4].id < 0);
+    assert(pc5_pairs.multi_mask && pc5_pairs.held == 1);
+    check_borrowed();
+    deny_read = 1;
+    for (unsigned i = 35; i < 38; ++i) load_rw(i);
+    deny_read = 0;
+    ready = ALL;
+    assert(!__wine_ps5_swap_stop() && pc5_aio.pending == 1 && pc5_aio.completed == 10);
+    assert(pc5_pairs.multi_mask && b.second->writing == 7 && pc5_swap_fd >= 0);
+    check_borrowed();
+    _exit(0);
+}
+
+static void multi_probe_conflict(int after_error)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child) {
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        return;
+    }
+    vector_probe();
+    pc5_multi_probe(0);
+    assert(pc5_pairs.multi_checking && live == 3 && pc5_pairs.scratch[1].id == 0);
+    if (after_error) {
+        if (after_error == 1) poll_error = 1;
+        else pc5_pairs.multi_tries = 16;
+        pc5_multi_probe(0);
+        poll_error = 0;
+        assert(pc5_pairs.multi_done && !pc5_pairs.multi_checking && pc5_pairs.multi_rc);
+        assert(pc5_pairs.fd >= 0 && pc5_pairs.scratch[1].pending && pc5_pairs.scratch[1].id == 0);
+    }
+    unsigned polls_before = vector_polls + single_polls;
+    unsigned deleted_before = vector_deletes + single_deletes;
+    multi_fault = MULTI_BUSY;
+    post_gpu(3, 1);
+    unsigned writes = write_calls;
+    post_gpu(4, 3);
+    assert(pc5_aio.disabled && pc5_aio.pending == 1 && pc5_aio.jobs[0].id < 0);
+    assert(pc5_pairs.scratch[1].id < 0 && pc5_pairs.multi_rc);
+    pc5_multi_probe(0);
+    assert(pc5_pairs.multi_done && !pc5_pairs.multi_enabled && !pc5_pairs.multi_checking);
+    assert(pc5_pairs.fd >= 0 && pc5_pairs.fd != pc5_swap_fd);
+    deny_read = 1;
+    for (unsigned i = 4; i < 7; ++i) load_rw(i);
+    deny_read = 0;
+    assert(!__wine_ps5_swap_stop() && pc5_aio.pending == 1 && live == 3);
+    assert(vector_polls + single_polls == polls_before && vector_deletes + single_deletes == deleted_before);
+    assert(write_calls == writes && pc5_banks[pc5_aio.jobs[0].bank].writing == 7);
+    _exit(0);
+}
+#endif
 
 static void backpressure(unsigned progress, int timeout)
 {
@@ -1077,6 +1436,19 @@ int main(void)
     drop_tail();
     commit_queue();
     ambiguous_backlog();
+#ifdef PC5_TEST_AIO_MULTI
+    for (int i = 0; i < 5; ++i) multi_probe_suite(i);
+    multi_split(1);
+    multi_split(4);
+    multi_pulse();
+    multi_retirement_error();
+    for (int i = 0; i < 3; ++i) multi_probe_conflict(i);
+    for (int mode = MULTI_EMPTY; mode <= MULTI_MISSING; ++mode) {
+        multi_ambiguous(mode, 0);
+        if (mode != MULTI_BUSY) multi_ambiguous(mode, 1);
+    }
+    puts("Multiple submission: scratch validation, independent retirement, ID reuse, collisions and quarantine passed");
+#endif
     puts("Wide AIO: queued banks, bounded wait, late completion, FIFO drain, dropped and ambiguous requests passed");
 #ifdef PC5_TEST_CPU_LOANS
     cpu_loan_window();

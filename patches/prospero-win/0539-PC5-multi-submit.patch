@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 05:39:00 +0700
+Subject: [PATCH] Pager: submit two sealed SSD banks through one verified native call
+
+Keep the descriptor vector alive through both independent completions.
+Only an idle scratch round trip may enable the multi-submit ABI. Hold
+all affected banks on ambiguous submission. Continue to drain partial
+windows and single heartbeat jobs through the ordinary submitter.
+---
+diff --git a/wine/ps5/pw_wine_swap_aio.h b/wine/ps5/pw_wine_swap_aio.h
+--- a/wine/ps5/pw_wine_swap_aio.h
++++ b/wine/ps5/pw_wine_swap_aio.h
+@@ -66,9 +66,21 @@
+     unsigned fifo[PC5_SEALED_BANKS], first, queued, high;
+     uint64_t sealed, posted, discarded, waits, resumed, timeout, wait_ns, worst_ns, sync_full;
+     int wait_rc;
++#if defined(__PROSPERO__) || defined(PC5_TEST_AIO_MULTI)
++#define PC5_AIO_MULTI 1
++    /* Fits in the alignment padding preceding the scratch pages. */
++    struct pc5_aio_request multi_request[2];
++    unsigned multi_enabled, multi_checking, multi_done, multi_marked, multi_mask, multi_tries;
++    int multi_rc;
++    uint64_t multi_calls, multi_errors;
++#endif
+ #endif
+     unsigned char data[PC5_AIO_DEPTH * PC5_CODEC_BYTES] __attribute__((aligned(16384)));
+ } pc5_pairs;
++#ifdef PC5_AIO_MULTI
++extern int sceKernelAioSubmitWriteCommandsMultiple(struct pc5_aio_request *, int, int, int *);
++_Static_assert(offsetof(struct pc5_aio_pairs, data) == 16384, "no new scratch page");
++#endif
+ 
+ /* The native API takes dense arrays. The live jobs need not be dense,
+  * in submission order, or in the same order as their reusable IDs. */
+@@ -157,12 +169,18 @@
+         return 0;
+     }
+ #ifdef PC5_AIO_PAIRS
+-    if (job->id >= 0 && pc5_pairs.checking) {
++    /* Any held scratch lease can outlive its probe after a partial
++     * submit or timeout. The anonymous fd stays open in that case. */
++    if (job->id >= 0 && pc5_pairs.started && pc5_pairs.fd >= 0) {
+         for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
+             struct pc5_aio_job *probe = pc5_pairs.scratch + i;
+             if (probe->pending && probe->id == job->id) {
+                 probe->id = job->id = -1;
+-                pc5_pairs.rc = -14;
++#ifdef PC5_AIO_MULTI
++                if (pc5_pairs.multi_checking || pc5_pairs.multi_done) pc5_pairs.multi_rc = -14;
++                else
++#endif
++                    pc5_pairs.rc = -14;
+                 break;
+             }
+         }
+@@ -194,6 +212,11 @@
+ 
+ static int pc5_aio_released(struct pc5_aio_job *a)
+ {
++#ifdef PC5_AIO_MULTI
++    /* Only live jobs call this helper. A reused job slot is independent
++     * of the descriptor vector, which stays immutable for its sibling. */
++    pc5_pairs.multi_mask &= ~(1u << (unsigned)(a - pc5_aio.jobs));
++#endif
+     a->pending = 0;
+     --pc5_aio.pending;
+     if (a->terminal != PC5_AIO_COMPLETE ||
+@@ -430,6 +453,85 @@
+ }
+ #endif
+ 
++#ifdef PC5_AIO_MULTI
++static void pc5_multi_finish(int rc, int held)
++{
++    struct pc5_aio_pairs *p = &pc5_pairs;
++    if (!held && p->fd >= 0) {
++        pc5_swap_close(p->fd);
++        p->fd = -1;
++    }
++    p->multi_rc = rc;
++    p->multi_checking = 0;
++    p->multi_done = 1;
++    p->multi_enabled = !rc && pc5_aio.enabled && p->enabled;
++}
++
++/* The eight-ID check must have retired every scratch lease first.
++ * Reuse its storage but use a new anonymous file and a distinct pattern.
++ * Neither the device nor any other caller may borrow a stack request. */
++static void pc5_multi_probe(int stopping)
++{
++    struct pc5_aio_pairs *p = &pc5_pairs;
++    const unsigned bytes = 2 * PC5_CODEC_BYTES;
++    if (p->multi_done || !p->done || !p->verified) return;
++    if (!p->multi_checking) {
++        const char path[] = "/data/prospero-win/.pc5-aio-multi";
++        if (stopping || pc5_aio.pending || !pc5_aio.enabled || !p->enabled || p->fd >= 0) return;
++        p->fd = pc5_swap_open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++        if (p->fd < 0) { pc5_multi_finish(-31, 0); return; }
++        if (pc5_swap_unlink(path)) { pc5_multi_finish(-32, 0); return; }
++        for (unsigned i = 0; i < bytes; ++i) p->data[i] = pc5_pair_byte(i) ^ 0x93;
++        int ids[2] = {-1, -1};
++        uint64_t now = pc5_io_stamp();
++        for (unsigned i = 0; i < 2; ++i) {
++            struct pc5_aio_job *j = p->scratch + i;
++            *j = (struct pc5_aio_job){.id = -1, .pending = 1, .start = now};
++            p->multi_request[i] = (struct pc5_aio_request){(off_t)i * PC5_CODEC_BYTES, PC5_CODEC_BYTES,
++                                                           p->data + i * PC5_CODEC_BYTES, &j->result, p->fd};
++        }
++        int rc = sceKernelAioSubmitWriteCommandsMultiple(p->multi_request, 2, 2, ids);
++        /* On error these are exclusion keys only. No poll or delete
++         * can consume an ID from an uncertain command array. */
++        p->scratch[0].id = ids[0];
++        p->scratch[1].id = ids[1];
++        if (rc || ids[0] < 0 || ids[1] < 0 || ids[0] == ids[1]) {
++            pc5_multi_finish(rc ? rc : -33, 1);
++            return;
++        }
++        p->multi_checking = 1;
++        return;
++    }
++    uint64_t now = pc5_io_stamp(), start = p->scratch[0].start;
++    if (p->multi_rc || ++p->multi_tries > 16 || (p->multi_tries > 1 &&
++        (!start || now < start || now - start >= UINT64_C(250000000)))) {
++        pc5_multi_finish(p->multi_rc ? p->multi_rc : -34, 1);
++        return;
++    }
++    struct pc5_aio_job *refs[2] = {p->scratch, p->scratch + 1};
++    int states[2], deleted[2];
++    int rc = pc5_vector_poll(refs, 2, states);
++    if (rc) { pc5_multi_finish(rc, 1); return; }
++    if (states[0] < PC5_AIO_COMPLETE || states[1] < PC5_AIO_COMPLETE) return;
++    rc = pc5_vector_delete(refs, 2, deleted);
++    if (rc || deleted[0] || deleted[1]) { pc5_multi_finish(rc ? rc : -35, 1); return; }
++    for (unsigned i = 0; i < 2; ++i) {
++        refs[i]->pending = 0;
++        if (states[i] != PC5_AIO_COMPLETE ||
++            (refs[i]->result.state & ~PC5_AIO_NOTIFIED) != PC5_AIO_COMPLETE ||
++            refs[i]->result.value != PC5_CODEC_BYTES) rc = -36;
++    }
++    if (stopping) rc = -37;
++    if (!rc) {
++        memset(p->data, 0, bytes);
++        if (pc5_pager_pread(p->fd, p->data, bytes, 0) != (ssize_t)bytes) rc = -38;
++        for (unsigned i = 0; !rc && i < bytes; ++i)
++            if (p->data[i] != (pc5_pair_byte(i) ^ 0x93)) rc = -39;
++    }
++    pc5_multi_finish(rc, 0);
++}
++#endif
++
+ /* Called under both the gate and the VM. The original range can include
+  * addresses that have already been reused. The allocator still owns those
+  * disk bits, independently of the records currently bound to the VAs. */
+@@ -554,6 +656,9 @@
+     if (!a->checked || a->probing) pc5_aio_probe();
+ #ifdef PC5_AIO_PAIRS
+     pc5_pair_probe(0);
++#ifdef PC5_AIO_MULTI
++    pc5_multi_probe(0);
++#endif
+ #endif
+     uint64_t now = pc5_io_stamp();
+     if ((!a->probing || a->disabled) && (!a->last_report ||
+@@ -596,6 +701,15 @@
+ #undef PC5_Q64
+ #endif
+     }
++#ifdef PC5_AIO_MULTI
++    if (pc5_pairs.multi_done && (!pc5_pairs.multi_marked || a->last_report == now)) {
++        pc5_pairs.multi_marked = 1;
++        fprintf(stderr, "wine-ps5: aio_multi enabled=%u rc=%d calls=%llu errors=%llu live=%u\n",
++                (unsigned)(pc5_pairs.multi_enabled && pc5_pairs.enabled && pc5_aio.enabled),
++                pc5_pairs.multi_rc, (unsigned long long)pc5_pairs.multi_calls,
++                (unsigned long long)pc5_pairs.multi_errors, __builtin_popcount(pc5_pairs.multi_mask));
++    }
++#endif
+ #endif
+     errno = saved;
+ }
+@@ -733,6 +847,71 @@
+     return 0;
+ }
+ 
++#ifdef PC5_AIO_MULTI
++/* The foreground owner already holds the pulse gate and VM. Each
++ * sealed prefix owns every slot, even a page discarded during unlock.
++ * No queue operation can race the handoff. The VM may drop or read
++ * a page while both buffers remain immutable. */
++static int pc5_queue_post_two(void (*unlock)(void), void (*lock)(void))
++{
++    struct pc5_aio_pairs *p = &pc5_pairs;
++    if (!p->multi_enabled || p->multi_mask || !p->enabled || !pc5_aio.enabled ||
++        p->queued != 2 || pc5_aio.pending + 2 > pc5_aio_limit()) return 0;
++    unsigned slots[2], n = 0;
++    for (unsigned j = 0; j < PC5_AIO_DEPTH && n < 2; ++j)
++        if (!pc5_aio.jobs[j].pending) slots[n++] = j;
++    if (n != 2) return 0;
++
++    int ids[2] = {-1, -1}, saved = errno;
++    for (unsigned i = 0; i < 2; ++i) {
++        unsigned bank = pc5_queue_pop();
++        struct pc5_stage_bank *b = pc5_banks + bank;
++        struct pc5_aio_job *j = pc5_aio.jobs + slots[i];
++        *j = (struct pc5_aio_job){.id = -1, .bank = bank};
++        j->request = (struct pc5_aio_request){(off_t)b->base * PC5_CODEC_BYTES,
++                       (size_t)__builtin_popcountll(b->writing) * PC5_CODEC_BYTES,
++                       b->pages[0], &j->result, pc5_swap_fd};
++        p->multi_request[i] = j->request;
++    }
++    p->multi_mask = (1u << slots[0]) | (1u << slots[1]);
++    ++p->multi_calls;
++    unlock();
++    uint64_t start = pc5_io_stamp();
++    int rc = sceKernelAioSubmitWriteCommandsMultiple(p->multi_request, 2, 2, ids);
++    lock();
++    /* An aggregate error need not mean that neither write started.
++     * Collect every colliding older lease before publishing either ID.
++     * Never retry a possible partial submission or delete an alien ID. */
++    if (!rc && (ids[0] < 0 || ids[1] < 0 || ids[0] == ids[1])) rc = -40;
++    for (unsigned i = 0; i < PC5_AIO_DEPTH; ++i) {
++        struct pc5_aio_job *other = pc5_aio.jobs + i;
++        if (other->pending && other->id >= 0 && (other->id == ids[0] || other->id == ids[1])) {
++            rc = -41;
++            pc5_aio_hold(other, rc);
++        }
++    }
++    pc5_aio.pending += 2;
++    pc5_aio.submitted += 2;
++    p->posted += 2;
++    if (pc5_aio.pending > p->peak) p->peak = pc5_aio.pending;
++    if (rc) {
++        ++p->multi_errors;
++        p->multi_rc = rc;
++        p->multi_enabled = 0;
++    }
++    for (unsigned i = 0; i < 2; ++i) {
++        struct pc5_aio_job *j = pc5_aio.jobs + slots[i];
++        j->pending = 1;
++        j->start = start;
++        if (rc) pc5_aio_hold(j, rc);
++        else j->id = ids[i];
++    }
++    pc5_defer_refresh();
++    errno = saved;
++    return 1;
++}
++#endif
++
+ /* No waits in the idle or restore pumps. A full foreground window
+  * can spend one positive, bounded timeout waiting for ANY completion.
+  * The native wait result is advisory only. Poll and delete remain the
+@@ -768,6 +947,9 @@
+             if (ids[i] != pc5_aio.jobs[i].id) p->wait_rc = -21;
+         if (__wine_ps5_swap_poll() < PC5_AIO_DEPTH && pc5_aio.enabled) ++p->resumed;
+     }
++#ifdef PC5_AIO_MULTI
++    if (pc5_queue_post_two(unlock, lock)) return;
++#endif
+     for (unsigned i = 0; i < PC5_SEALED_BANKS && p->queued; ++i)
+         if (!pc5_queue_post(unlock, lock)) break;
+ }
+@@ -783,6 +965,9 @@
+     pc5_aio.disabled = 1;
+ #ifdef PC5_AIO_PAIRS
+     if (pc5_pairs.checking) pc5_pair_probe(1);
++#ifdef PC5_AIO_MULTI
++    if (pc5_pairs.multi_checking) pc5_multi_probe(1);
++#endif
+ #endif
+ #ifdef PC5_DEFERRED_WRITE
+     pc5_defer_refresh();
+@@ -804,6 +989,9 @@
+         if (pc5_aio.jobs[i].pending && pc5_aio.jobs[i].id >= 0) return 1;
+ #ifdef PC5_AIO_PAIRS
+     if (pc5_pairs.checking) return 1;
++#ifdef PC5_AIO_MULTI
++    if (pc5_pairs.multi_checking) return 1;
++#endif
+ #endif
+ #ifdef PC5_PARALLEL_READ
+     if (pc5_lane_active) return 1;

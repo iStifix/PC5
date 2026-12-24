@@ -697,6 +697,17 @@ class Probe(unittest.TestCase):
         self.assertEqual(report["commit_events"][1]["status"], 0xc000012d)
         self.assertEqual(report["last"]["deferred_write"]["loan_posts"], 3)
 
+    def test_multiple_submit_is_independent_of_vector_poll(self):
+        record = "wine-ps5: aio_multi enabled={} rc={} calls={} errors={} live={}"
+        r = summarize(record.format(1, 0, 2, 0, 2), record.format(1, 0, 6, 0, 1),
+                      record.format(0, -41, 7, 1, 2), record.format(1, -1, 7, 1, 0),
+                      record.format(1, 0, 8, 0, 3), record.format(0, -31, 0, 1, 0))
+        self.assertEqual(r["last"]["aio_multi"]["rc"], -41)
+        self.assertEqual(r["deltas"]["aio_multi"]["calls"], 5)
+        self.assertEqual(r["deltas"]["aio_multi"]["errors"], 1)
+        self.assertNotIn("aio_pairs", r["last"])
+        self.assertEqual(summarize(record.format(0, -31, 0, 0, 0))["last"]["aio_multi"]["enabled"], 0)
+
     def test_mixed_reserve(self):
         report = summarize(
             "radv/ps5: host_heap mapped_kib=524288 upload_retired_kib=1024 gs_retired_kib=65536 "
