@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:43:00 +0700
+Subject: [PATCH] Wine: bind the optional PC5 FidelityFX provider for dynamic x64 FFX API clients
+
+---
+diff --git a/wine/patches/1296-pc5-ffx-compat.patch b/wine/patches/1296-pc5-ffx-compat.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1296-pc5-ffx-compat.patch
+@@ -0,0 +1,125 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 14:43:00 +0700
++Subject: [PATCH] Wine: bind the optional PC5 FidelityFX provider for dynamic x64 FFX API clients
++
++---
++diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
++--- a/dlls/ntdll/loader.c
+++++ b/dlls/ntdll/loader.c
++@@ -2061,6 +2061,104 @@
++ }
++ 
++ 
+++#if defined(__x86_64__) && defined(_WIN64)
+++/* PC5_FFX_BEGIN
+++ * FFX clients resolve a table of five documented AMD entry points by
+++ * name. Keep one coherent table per process, even if the AMD loader
+++ * resolves a second provider internally. Under the recursive loader
+++ * section. Never change any module's import or export tables. */
+++static int pc5_ffx_slot( const ANSI_STRING *name )
+++{
+++    static const char *const names[] = {
+++        "ffxCreateContext", "ffxDestroyContext", "ffxDispatch", "ffxQuery", "ffxConfigure"
+++    };
+++    unsigned int i;
+++    for (i = 0; i < ARRAY_SIZE(names); i++)
+++        if (name->Length == strlen(names[i]) && !memcmp( name->Buffer, names[i], name->Length )) return i;
+++    return -1;
+++}
+++
+++static BOOL pc5_ffx_owner( const WCHAR *base )
+++{
+++    return !wcsicmp( base, L"amd_fidelityfx_loader_dx12.dll" ) ||
+++           !wcsicmp( base, L"amd_fidelityfx_loader_vk.dll" ) ||
+++           !wcsicmp( base, L"amd_fidelityfx_dx12.dll" ) ||
+++           !wcsicmp( base, L"amd_fidelityfx_vk.dll" ) ||
+++           !wcsicmp( base, L"amd_fidelityfx_upscaler_dx12.dll" ) ||
+++           !wcsicmp( base, L"amd_fidelityfx_upscaler_vk.dll" );
+++}
+++
+++static void *pc5_ffx_proc( WINE_MODREF *wm, const ANSI_STRING *name, void *original )
+++{
+++    static const char *const slots[] = {
+++        "ffxCreateContext", "ffxDestroyContext", "ffxDispatch", "ffxQuery", "ffxConfigure"
+++    };
+++    static const WCHAR env[] = L"PW_PC5_FSR4";
+++    static HMODULE owner;
+++    static BOOL binding;
+++    static void *api[5];
+++    typedef UINT (WINAPI *bind_t)( HMODULE, const void *const * );
+++    bind_t bind;
+++    HMODULE backend = NULL, module = wm->ldr.DllBase;
+++    UNICODE_STRING path;
+++    WCHAR filename[MAX_PATH];
+++    SIZE_T length;
+++    const void *source[5];
+++    void *target[5], *entry;
+++    ANSI_STRING sym;
+++    unsigned int i;
+++    int slot;
+++
+++    if (process_detaching || binding || (owner && owner != module)) return original;
+++    if ((slot = pc5_ffx_slot( name )) < 0) return original;
+++    if (owner) return api[slot];
+++    if (!pc5_ffx_owner( wm->ldr.BaseDllName.Buffer ) || NtCurrentTeb()->WowTebOffset) return original;
+++    /* Only PC5's own app directory. Never search a title directory for
+++     * the adapter. Resolve the entire table before returning any pointer. */
+++    if (RtlQueryEnvironmentVariable( NULL, env, ARRAY_SIZE(env)-1, filename, ARRAY_SIZE(filename), &length ) ||
+++        !length || length >= ARRAY_SIZE(filename)) return original;
+++    filename[length] = 0;
+++    if (wcsicmp( filename, L"Z:\\data\\homebrew\\PPSA11018\\pc5\\pc5_fsr4.dll" ) &&
+++        wcsicmp( filename, L"Z:\\app0\\pc5\\pc5_fsr4.dll" ))
+++    {
+++        static const WCHAR root[] = L"Z:\\mnt\\sandbox\\PPSA11018_";
+++        const WCHAR *p = filename + ARRAY_SIZE(root)-1;
+++        if (length < ARRAY_SIZE(root)+3 || wcsnicmp( filename, root, ARRAY_SIZE(root)-1 ) ||
+++            p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9' ||
+++            wcsicmp( p+3, L"\\app0\\pc5\\pc5_fsr4.dll" )) return original;
+++    }
+++    binding = TRUE;
+++    for (i = 0; i < ARRAY_SIZE(slots); i++)
+++    {
+++        RtlInitAnsiString( &sym, slots[i] );
+++        if (LdrGetProcedureAddress( module, &sym, 0, &entry )) goto done;
+++        source[i] = entry;
+++    }
+++    RtlInitUnicodeString( &path, filename );
+++    if (LdrLoadDll( NULL, 0, &path, &backend )) goto done;
+++    for (i = 0; i < ARRAY_SIZE(slots); i++)
+++    {
+++        RtlInitAnsiString( &sym, slots[i] );
+++        if (LdrGetProcedureAddress( backend, &sym, 0, &target[i] )) goto done;
+++    }
+++    RtlInitAnsiString( &sym, "pc5FfxBind" );
+++    if (LdrGetProcedureAddress( backend, &sym, 0, &entry )) goto done;
+++    bind = (bind_t)entry;
+++    if (bind( module, source )) goto done;
+++    if (LdrAddRefDll( 0, module )) goto done;
+++    /* The context table can outlive an individual LoadLibrary client.
+++     * Keep one provider reference and its original owner until exit. */
+++    memcpy( api, target, sizeof(api) );
+++    owner = module;
+++    TRACE( "PC5 FSR4 table ready for %s\n", debugstr_us(&wm->ldr.BaseDllName) );
+++done:
+++    if (!owner && backend) LdrUnloadDll( backend );
+++    binding = FALSE;
+++    return owner ? api[slot] : original;
+++}
+++/* PC5_FFX_END */
+++#endif
+++
++ /******************************************************************
++  *		LdrGetProcedureAddress  (NTDLL.@)
++  */
++@@ -2083,6 +2181,10 @@
++                           : find_ordinal_export( module, exports, exp_size, ord - exports->Base, NULL, wm, TRUE );
++         if (proc)
++         {
+++#if defined(__x86_64__) && defined(_WIN64)
+++            if (name && name->Length >= 8 && !memcmp( name->Buffer, "ffx", 3 ))
+++                proc = pc5_ffx_proc( wm, name, proc );
+++#endif
++             *address = proc;
++             ret = STATUS_SUCCESS;
++         }

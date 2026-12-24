@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 21:30:00 +0700
+Subject: [PATCH] winevulkan: identify enabled features for the PC5 FFX provider
+
+Record only the requested device capabilities needed by the compute
+provider. A foreign wrapper, absent feature or full table leaves the
+original FFX implementation in charge. Preserve Vulkan object layout.
+---
+diff --git a/wine/patches/1297-pc5-ffx-device-features.patch b/wine/patches/1297-pc5-ffx-device-features.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1297-pc5-ffx-device-features.patch
+@@ -0,0 +1,114 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 21:30:00 +0700
++Subject: [PATCH] winevulkan: identify enabled features for the PC5 FFX provider
++
++Record only the requested device capabilities needed by the compute
++provider. A foreign wrapper, absent feature or full table leaves the
++original FFX implementation in charge. Preserve Vulkan object layout.
++---
++diff --git a/dlls/winevulkan/loader.c b/dlls/winevulkan/loader.c
++--- a/dlls/winevulkan/loader.c
+++++ b/dlls/winevulkan/loader.c
++@@ -618,6 +618,77 @@
++     return params.result;
++ }
++ 
+++/* Device support is not the same as features the application enabled.
+++ * Only trust a live device/physical pair created by this PE module.
+++ * A full table skips acceleration, without changing vkCreateDevice. */
+++static SRWLOCK pc5_fsr_lock = SRWLOCK_INIT;
+++static struct pc5_fsr_device
+++{
+++    VkDevice device;
+++    VkPhysicalDevice physical;
+++    unsigned int features;
+++} pc5_fsr_devices[64];
+++
+++static void pc5_fsr_register(VkDevice device, VkPhysicalDevice physical, const VkDeviceCreateInfo *create)
+++{
+++    const VkPhysicalDeviceFeatures *base = create->pEnabledFeatures;
+++    const VkBaseInStructure *p;
+++    unsigned int i, enabled = 0;
+++
+++    for (i = 0; i < create->enabledExtensionCount; ++i)
+++        if (!strcmp(create->ppEnabledExtensionNames[i], VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
+++            enabled |= 1;
+++    if (!enabled) return;
+++    for (p = create->pNext; p; p = p->pNext)
+++    {
+++        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+++            base = &((const VkPhysicalDeviceFeatures2 *)p)->features;
+++        else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES &&
+++                 ((const VkPhysicalDeviceShaderFloat16Int8Features *)p)->shaderFloat16)
+++            enabled |= 2;
+++        else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES &&
+++                 ((const VkPhysicalDeviceVulkan12Features *)p)->shaderFloat16)
+++            enabled |= 2;
+++    }
+++    if (!(enabled & 2)) return;
+++    if (base && base->shaderStorageImageExtendedFormats) enabled |= 4;
+++    AcquireSRWLockExclusive(&pc5_fsr_lock);
+++    for (i = 0; i < ARRAY_SIZE(pc5_fsr_devices); ++i)
+++        if (!pc5_fsr_devices[i].device)
+++        {
+++            pc5_fsr_devices[i] = (struct pc5_fsr_device){device, physical, enabled};
+++            break;
+++        }
+++    ReleaseSRWLockExclusive(&pc5_fsr_lock);
+++}
+++
+++unsigned int WINAPI __wine_pc5_fsr4_features(VkDevice device, VkPhysicalDevice physical)
+++{
+++    unsigned int i, flags = 0;
+++    AcquireSRWLockShared(&pc5_fsr_lock);
+++    for (i = 0; i < ARRAY_SIZE(pc5_fsr_devices); ++i)
+++        if (device && pc5_fsr_devices[i].device == device && pc5_fsr_devices[i].physical == physical)
+++        {
+++            flags = pc5_fsr_devices[i].features;
+++            break;
+++        }
+++    ReleaseSRWLockShared(&pc5_fsr_lock);
+++    return flags;
+++}
+++
+++static void pc5_fsr_forget(VkDevice device)
+++{
+++    unsigned int i;
+++    AcquireSRWLockExclusive(&pc5_fsr_lock);
+++    for (i = 0; i < ARRAY_SIZE(pc5_fsr_devices); ++i)
+++        if (pc5_fsr_devices[i].device == device)
+++        {
+++            pc5_fsr_devices[i] = (struct pc5_fsr_device){0};
+++            break;
+++        }
+++    ReleaseSRWLockExclusive(&pc5_fsr_lock);
+++}
+++
++ VkResult WINAPI vkCreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *create_info,
++                                const VkAllocationCallbacks *allocator, VkDevice *ret)
++ {
++@@ -650,6 +721,7 @@
++     params.pDevice = ret;
++ 
++     UNIX_CALL_CHECKED(vkCreateDevice, &params);
+++    if (!params.result) pc5_fsr_register(device, physical_device, create_info);
++     if (params.result)
++     {
++         free(device);
++@@ -664,6 +736,7 @@
++ 
++     params.device = device;
++     params.pAllocator = allocator;
+++    if (device) pc5_fsr_forget(device);
++     UNIX_CALL_CHECKED(vkDestroyDevice, &params);
++     free(device);
++ }
++diff --git a/dlls/winevulkan/winevulkan.spec b/dlls/winevulkan/winevulkan.spec
++--- a/dlls/winevulkan/winevulkan.spec
+++++ b/dlls/winevulkan/winevulkan.spec
++@@ -280,3 +280,4 @@
++ @ stdcall vkWaitSemaphores(ptr ptr int64)
++ @ stdcall -private DllRegisterServer()
++ @ stdcall -private DllUnregisterServer()
+++@ stdcall -private __wine_pc5_fsr4_features(ptr ptr)
