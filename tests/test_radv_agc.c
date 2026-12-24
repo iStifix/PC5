@@ -7,10 +7,11 @@
 #include <stdio.h>
 #include <time.h>
 
-static int sample_clock(clockid_t id, struct timespec *now);
-#define clock_gettime sample_clock
+#undef CLOCK_MONOTONIC
+#undef CLOCK_THREAD_CPUTIME_ID
+#define CLOCK_MONOTONIC 4
+#define CLOCK_THREAD_CPUTIME_ID 14
 #include "radv_ps5_agc.h"
-#undef clock_gettime
 
 enum phase { FLUSH, SUBMIT, SUSPEND };
 static enum phase next;
@@ -18,7 +19,7 @@ static unsigned clocks, submissions, suspends, fail_submit, fail_suspend, fail_c
 static uint32_t *base;
 static const unsigned offsets[] = {0, 2, 9, 12};
 
-static int sample_clock(clockid_t id, struct timespec *now)
+int sceKernelClockGettime(clockid_t id, struct timespec *now)
 {
     assert(id == CLOCK_MONOTONIC);
     now->tv_sec = 0;

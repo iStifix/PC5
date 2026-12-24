@@ -21,6 +21,42 @@ static int status_result(int rc)
     return rc < 0 ? (int32_t)(UINT32_C(0x80020000) | errno) : 0;
 }
 
+static unsigned opens_native, closes_native, maps_native, syncs_native, clocks_native;
+int sceKernelOpen(const char *path, int flags, uint16_t mode)
+{
+    assert(flags == O_RDONLY && !mode && path[0] == '/');
+    __atomic_fetch_add(&opens_native, 1, __ATOMIC_RELAXED);
+    int fd = open(path, flags);
+    return fd < 0 ? status_result(-1) : fd;
+}
+
+int sceKernelClose(int fd)
+{
+    __atomic_fetch_add(&closes_native, 1, __ATOMIC_RELAXED);
+    return status_result(close(fd));
+}
+
+int sceKernelClockGettime(clockid_t id, struct timespec *out)
+{
+    assert(id == CLOCK_MONOTONIC);
+    __atomic_fetch_add(&clocks_native, 1, __ATOMIC_RELAXED);
+    return status_result(clock_gettime(id, out));
+}
+
+int sceKernelMmap(void *want, size_t size, int prot, int flags, int fd, off_t off, void **target)
+{
+    assert(want && fd >= 0 && flags == (MAP_FIXED | MAP_SHARED));
+    __atomic_fetch_add(&maps_native, 1, __ATOMIC_RELAXED);
+    *target = mmap(want, size, prot, flags, fd, off);
+    return status_result(*target == MAP_FAILED ? -1 : 0);
+}
+
+int sceKernelFsync(int fd)
+{
+    ++syncs_native;
+    return status_result(fsync(fd));
+}
+
 int sceKernelFstat(int fd, struct stat *out)
 {
     __atomic_fetch_add(&fd_calls, 1, __ATOMIC_RELAXED);
@@ -76,6 +112,7 @@ int main(void)
     before = fd_calls;
     paths = path_calls;
     assert(!growing_suite() && fd_calls > before && path_calls == paths);
+    assert(opens_native && closes_native && clocks_native && maps_native && syncs_native);
     printf("Native file status: %u descriptor checks, %u resolved paths, identity and errno passed\n",
            fd_calls, path_calls);
     return 0;

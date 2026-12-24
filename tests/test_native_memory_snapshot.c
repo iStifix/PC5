@@ -11,7 +11,7 @@
 typedef uint64_t ULONGLONG;
 enum { PAGE = 16384, TTL = 250000000 };
 enum { NORMAL, EMPTY, MALFORMED, AGAIN, ZERO, TINY, TOO_BIG, FRAGMENTED };
-enum { VALID, BAD_CLOCK, OVERFLOW, BAD_NSEC, NEGATIVE, POSIX_ONLY };
+enum { VALID, BAD_CLOCK, OVERFLOW, BAD_NSEC, NEGATIVE };
 static _Thread_local uint64_t now, step;
 static _Thread_local size_t pool, run, new_pool;
 static _Thread_local unsigned probes, clocks, pause_probe, pause_clock, mode, timer;
@@ -29,7 +29,7 @@ int sceKernelClockGettime(clockid_t id, struct timespec *ts)
     ++clocks;
     if (pause_clock && clocks == 1) { barrier(); barrier(); }
     errno = EINTR;
-    if (timer == BAD_CLOCK || timer == POSIX_ONLY) return -1;
+    if (timer == BAD_CLOCK) return -1;
     ts->tv_sec = timer == OVERFLOW ? INT64_MAX : timer == NEGATIVE ? -1 : (int64_t)(now / 1000000000);
     ts->tv_nsec = timer == BAD_NSEC ? 1000000000 : (long)(now % 1000000000);
     now += step;
@@ -61,17 +61,7 @@ static int sceKernelAvailableDirectMemorySize(int64_t lo, int64_t hi, size_t ali
     return 0;
 }
 
-static int fallback(clockid_t id, struct timespec *ts)
-{
-    assert(id == CLOCK_MONOTONIC);
-    if (timer == BAD_CLOCK) return -1;
-    assert(timer == POSIX_ONLY);
-    ts->tv_sec = 1;
-    ts->tv_nsec = 1;
-    return 0;
-}
-
-#define clock_gettime fallback
+#define clock_gettime unexpected_posix_clock
 #define __PROSPERO__ 1
 #include "snapshot.inc"
 
@@ -146,9 +136,11 @@ int main(void)
     mode = FRAGMENTED;
     pool = 2048 * PAGE;
     for (timer = BAD_CLOCK; timer <= NEGATIVE; ++timer) check(PAGE, 1);
-    timer = POSIX_ONLY;
-    check(512 * PAGE, 512);
-    check(512 * PAGE, 0);
+    /* No valid clock means one conservative probe and no cached
+     * timestamp, even after a previous successful sample. */
+    timer = BAD_CLOCK;
+    check(PAGE, 1);
+    check(PAGE, 1);
     timer = VALID;
     now = 0;
     check(PAGE, 1);

@@ -7,6 +7,9 @@
 typedef size_t SIZE_T;
 typedef uint32_t ULONG;
 typedef uint64_t ULONGLONG;
+typedef uint64_t ULONG64;
+typedef int clockid_t;
+#define CLOCK_MONOTONIC 4
 typedef unsigned char BYTE;
 typedef int BOOL, sigset_t;
 enum { FALSE, TRUE, VPROT_SYSTEM = 0x200, VPROT_COMMITTED = 0x20,
@@ -34,8 +37,13 @@ static char bytes[16384];
     do { assert(!*(mutex)); *(mutex) = 1; *(sigset) = 1; } while (0)
 #define server_leave_uninterrupted_section(mutex, sigset) \
     do { assert(*(mutex) && *(sigset)); *(mutex) = 0; } while (0)
-#define clock_gettime(clock, stamp) \
-    ((stamp)->tv_sec = fake_time / 1000, (stamp)->tv_nsec = fake_time % 1000 * 1000000)
+int sceKernelClockGettime(clockid_t clock, struct timespec *stamp)
+{
+    assert(clock == CLOCK_MONOTONIC);
+    stamp->tv_sec = fake_time / 1000;
+    stamp->tv_nsec = fake_time % 1000 * 1000000;
+    return 0;
+}
 static SIZE_T get_vprot_range_size(char *addr, SIZE_T left, BYTE mask, BYTE *flags)
 {
     assert(virtual_mutex && left <= sizeof(bytes) && mask == VPROT_COMMITTED);

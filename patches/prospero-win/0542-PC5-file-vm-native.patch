@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:42:00 +0700
+Subject: [PATCH] Wine: keep mapped file IO, VM clocks and sleeps in libkernel
+
+---
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -133,6 +133,18 @@
+ #define CACHE_GET(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+ #define CACHE_ADD(x,n) ((void)__atomic_fetch_add(&(x), (uint64_t)(n), __ATOMIC_RELAXED))
+ 
++static inline int pc5_file_clock(struct timespec *t)
++{
++#if defined(__PROSPERO__) || defined(PC5_TEST_FILE_STATUS)
++    extern int sceKernelClockGettime(clockid_t, struct timespec *);
++    if (sceKernelClockGettime(CLOCK_MONOTONIC, t)) return -1;
++    return (uint64_t)t->tv_nsec >= 1000000000u ||
++           (uint64_t)t->tv_sec > (UINT64_MAX - 1000000000u) / 1000000000u;
++#else
++    return clock_gettime(CLOCK_MONOTONIC, t);
++#endif
++}
++
+ #if PC5_TRACE
+ /* Count first-block reads too. Keep raw nanoseconds until the once-per-second
+  * sample. The pager may run in a fault handler, so no logging or allocation. */
+@@ -143,7 +155,7 @@
+ static uint64_t pager_clock(void)
+ {
+     struct timespec t;
+-    if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
++    if (pc5_file_clock(&t)) return 0;
+     return (uint64_t)t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
+ }
+ 
+@@ -216,11 +228,11 @@
+             continue;
+         }
+         if (old) {
+-            __real_close(old->fd);
++            pc5_swap_close(old->fd);
+             old->fd = -1;
+             file_handles[idx] = NULL;
+         }
+-        do fd = __real_open(view->path, O_RDONLY);
++        do fd = pc5_swap_open(view->path, O_RDONLY, 0);
+         while (fd < 0 && errno == EINTR);
+         if (fd >= 0) break;
+         if (errno != EMFILE && errno != ENFILE) return -1;
+@@ -230,7 +242,7 @@
+         } while (!file_handles[idx]);
+     }
+     if (!file_matches(fd, view)) {
+-        __real_close(fd);
++        pc5_swap_close(fd);
+         return -1;
+     }
+     view->fd = fd;
+@@ -245,7 +257,7 @@
+         if (file_handles[i] == view) file_handles[i] = NULL;
+     /* Detached readers retain only the fd and private physical block.
+      * The last reader closes the fd without touching this view again. */
+-    if (!view->pins) __real_close(view->fd);
++    if (!view->pins) pc5_swap_close(view->fd);
+     view->fd = -1;
+ }
+ 
+@@ -604,7 +616,7 @@
+ {
+     struct timespec ts;
+     if (!deadline) return 1;
+-    return !clock_gettime(CLOCK_MONOTONIC, &ts) &&
++    return !pc5_file_clock(&ts) &&
+            (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec < deadline;
+ }
+ 
+@@ -683,7 +695,7 @@
+     int saved = errno;
+     struct timespec ts;
+     size_t released = 0;
+-    if (!clock_gettime(CLOCK_MONOTONIC, &ts)) {
++    if (!pc5_file_clock(&ts)) {
+         size_t blocks = (requested - 1) / FILE_BLOCK + 1;
+         unsigned budget = blocks > 2 * FILE_WINDOW ? 2 * FILE_WINDOW : (unsigned)blocks;
+         uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + 4000000;
+@@ -719,7 +731,7 @@
+         file_relief = 0;
+     }
+     unsigned target = file_urgent ? FILE_URGENT_SLOTS : FILE_MIN_SLOTS;
+-    if ((parked_head || file_used > target) && !clock_gettime(CLOCK_MONOTONIC, &ts)) {
++    if ((parked_head || file_used > target) && !pc5_file_clock(&ts)) {
+         uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + 2000000;
+         clean = file_reclaim_idle(0, target, deadline, FILE_WINDOW);
+     }
+@@ -874,7 +886,7 @@
+             if (other != r && other->refs && !other->published && other->load.fd == load->fd)
+                 ++left;
+         }
+-        if (!left) __real_close(load->fd);
++        if (!left) pc5_swap_close(load->fd);
+     }
+     if (!valid) rc = -EAGAIN;
+     if (r->frame) {
+@@ -1184,7 +1196,7 @@
+     if (delta < v->size && file_slot_id(v, (unsigned)(delta / FILE_BLOCK))) return 0;
+ #if !defined(PC5_TRACE) || PC5_TRACE
+     struct timespec start, end;
+-    clock_gettime(CLOCK_MONOTONIC, &start);
++    int timed = !pc5_file_clock(&start);
+ #endif
+     int ret = -1;
+     if (delta < v->size) {
+@@ -1219,8 +1231,12 @@
+         if (ret == -ENOBUFS) ret = -ENOMEM;
+     }
+ #if !defined(PC5_TRACE) || PC5_TRACE
+-    clock_gettime(CLOCK_MONOTONIC, &end);
+-    uint64_t us = ((end.tv_sec - start.tv_sec) * INT64_C(1000000000) + end.tv_nsec - start.tv_nsec) / 1000;
++    uint64_t us = 0;
++    if (timed && !pc5_file_clock(&end)) {
++        uint64_t from = (uint64_t)start.tv_sec * 1000000000 + start.tv_nsec;
++        uint64_t to = (uint64_t)end.tv_sec * 1000000000 + end.tv_nsec;
++        if (to > from) us = (to - from) / 1000;
++    }
+     CACHE_ADD(cache_time_us, us);
+     if (us >= 2000) CACHE_ADD(cache_slow, 1);
+     uint64_t worst = CACHE_GET(cache_worst_us);
+diff --git a/wine/ps5/pw_wine_growing_file.h b/wine/ps5/pw_wine_growing_file.h
+--- a/wine/ps5/pw_wine_growing_file.h
++++ b/wine/ps5/pw_wine_growing_file.h
+@@ -95,11 +95,25 @@
+     /* A larger mmap would publish uncommitted host pages in sparse
+      * reservations. The file system supplies the actual shared page. */
+     want = (void *)(view->base + start);
++#if defined(__PROSPERO__) || defined(PC5_TEST_FILE_STATUS)
++    /* Only this view owns the already reserved, committed page. */
++    extern int sceKernelMmap(void *, size_t, int, int, int, off_t, void **);
++    extern int sceKernelMunmap(void *, size_t);
++    mapped = NULL;
++    int rc = sceKernelMmap(want, PAGE, view->prot, MAP_SHARED | MAP_FIXED, view->fd,
++                           view->offset + (off_t)start, &mapped);
++    if (rc) return (int)pc5_io_error(rc);
++    if (mapped != want) {
++        if (mapped && mapped != MAP_FAILED) sceKernelMunmap(mapped, PAGE);
++        return -1;
++    }
++#else
+     mapped = mmap(want, PAGE, view->prot, MAP_SHARED | MAP_FIXED, view->fd, view->offset + (off_t)start);
+     if (mapped != want) {
+         if (mapped != MAP_FAILED) munmap(mapped, PAGE);
+         return -1;
+     }
++#endif
+     slot->base = (uintptr_t)want;
+     slot->owner = view;
+     return 0;
+@@ -132,7 +146,13 @@
+ int __wine_ps5_growing_flush(void *opaque)
+ {
+     struct growing_file *view = opaque;
++#if defined(__PROSPERO__) || defined(PC5_TEST_FILE_STATUS)
++    extern int sceKernelFsync(int);
++    int rc = sceKernelFsync(view->fd);
++    return rc ? (int)pc5_io_error(rc) : 0;
++#else
+     return fsync(view->fd);
++#endif
+ }
+ 
+ void __wine_ps5_growing_end(void *opaque)
+@@ -143,7 +163,7 @@
+         if (grow_slots[i].owner == view) grow_slots[i].owner = NULL;
+     if (view->prot & PROT_WRITE) __atomic_fetch_add(&grow_epoch, 1, __ATOMIC_RELEASE);
+     __atomic_fetch_sub(&grow_buckets[view->bucket], 1, __ATOMIC_RELEASE);
+-    __real_close(view->fd);
++    pc5_swap_close(view->fd);
+     free(view);
+ }
+ 
+diff --git a/wine/patches/1295-pc5-vm-time.patch b/wine/patches/1295-pc5-vm-time.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1295-pc5-vm-time.patch
+@@ -0,0 +1,96 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 14:42:00 +0700
++Subject: [PATCH] Wine: keep mapped file IO, VM clocks and sleeps in libkernel
++
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -2111,8 +2111,11 @@
++     sigset_t sigset;
++     BOOL report = FALSE;
++ 
++-    clock_gettime( CLOCK_MONOTONIC, &now );
++-    now_ms = (ULONGLONG)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+++    extern int sceKernelClockGettime( clockid_t, struct timespec * );
+++    now_ms = 0;
+++    if (!sceKernelClockGettime( CLOCK_MONOTONIC, &now ) && now.tv_sec >= 0 &&
+++        (ULONG64)now.tv_nsec < 1000000000)
+++        now_ms = (ULONGLONG)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++     /* Calls can acquire virtual_mutex in a different order than clock_gettime. */
++     if (!kept_at || (now_ms >= kept_at && now_ms - kept_at >= 1000))
++@@ -3977,6 +3980,27 @@
++     return desired;
++ }
++ 
+++static inline int pc5_vm_clock( struct timespec *sample )
+++{
+++#ifdef __PROSPERO__
+++    extern int sceKernelClockGettime( clockid_t, struct timespec * );
+++    if (sceKernelClockGettime( CLOCK_MONOTONIC, sample )) return -1;
+++    return sample->tv_sec < 0 || (ULONG64)sample->tv_nsec >= 1000000000;
+++#else
+++    return clock_gettime( CLOCK_MONOTONIC, sample );
+++#endif
+++}
+++
+++static inline void pc5_vm_pause(void)
+++{
+++#ifdef __PROSPERO__
+++    extern int sceKernelUsleep( unsigned int );
+++    (void)sceKernelUsleep( 1000 );
+++#else
+++    usleep( 1000 );
+++#endif
+++}
+++
++ static ULONG64 ps5_uma_now(void);
++ static ULONG64 ps5_age_yields;
++ static int ps5_closing, ps5_foreground, ps5_pulse_io;
++@@ -4163,7 +4187,7 @@
++             server_leave_uninterrupted_section( &virtual_mutex, sigset );
++         }
++         ++polls;
++-        usleep( 1000 );
+++        pc5_vm_pause();
++     }
++     server_enter_uninterrupted_section( &virtual_mutex, sigset );
++     ps5_wait_remove( id );
++@@ -4912,7 +4936,7 @@
++ static ULONG64 ps5_uma_now(void)
++ {
++     struct timespec ts;
++-    if (clock_gettime( CLOCK_MONOTONIC, &ts )) return 0;
+++    if (pc5_vm_clock( &ts )) return 0;
++     return (ULONG64)ts.tv_sec * 1000000000 + ts.tv_nsec;
++ }
++ 
++@@ -4942,7 +4966,7 @@
++                 pthread_mutex_unlock( &virtual_mutex );
++             }
++             if (!pending) break;
++-            usleep( 1000 );
+++            pc5_vm_pause();
++         }
++     }
++ #endif
++@@ -5403,7 +5427,7 @@
++         return;
++     }
++     if (bytes > ((ULONG64)1 << 36)) return;
++-    if (clock_gettime( CLOCK_MONOTONIC, &begin )) return;
+++    if (pc5_vm_clock( &begin )) return;
++     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++     /* A pending native retry owns the next attempt. Do not scan a
++      * physical pool we cannot act on. Preserve the peak and deadline
++@@ -5544,7 +5568,7 @@
++         if (n && ps5_fault_errors == errors) ps5_recovery_progress( ps5_uma_now() );
++         if (n) stalled = 0;
++         else if (++stalled == 256) break;
++-        if (ps5_fault_errors != errors || clock_gettime( CLOCK_MONOTONIC, &now )) break;
+++        if (ps5_fault_errors != errors || pc5_vm_clock( &now )) break;
++         elapsed = (now.tv_sec - begin.tv_sec) * 1000000000ULL + now.tv_nsec - begin.tv_nsec;
++         if (elapsed >= budget_ns) break;
++         if (adaptive)

@@ -1,0 +1,494 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 11:32:00 +0700
+Subject: [PATCH] PC5: keep diagnostics file operations and clocks on libkernel
+
+Honor short transfers and interrupted sync, preserve the diagnostic
+signal handler and leave the writer wakeable if realtime fails.
+Keep the native title and memory deadlines in a single clock domain.
+---
+diff --git a/native/pw_diagnostics.c b/native/pw_diagnostics.c
+--- a/native/pw_diagnostics.c
++++ b/native/pw_diagnostics.c
+@@ -40,7 +40,7 @@
+ static size_t used, bytes;
+ static size_t chunk = PW_DIAGNOSTICS_CHUNK; /* __atomic: set by any thread, read by the writer */
+ static uint64_t sequence, last_signal, dropped_records, dropped_bytes, dropped_total;
+-static int writing, writer_started, writer_refused;
++static int writing, writer_started, writer_refused, wake_on_record;
+ /* Chunks the session has filled: the first is kept as session-N.start.log
+  * (how the session began), the others in turn as session-N.previous.log. */
+ static unsigned rotations;
+@@ -70,6 +70,12 @@
+ 
+ #if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_DIAGNOSTICS)
+ #define PC5_NATIVE_DIAGNOSTICS 1
++extern ssize_t sceKernelRead(int, void *, size_t);
++extern int sceKernelFsync(int);
++extern int sceKernelOpen(const char *, int, uint16_t);
++extern int sceKernelClose(int);
++extern int sceKernelUnlink(const char *);
++extern int sceKernelNanosleep(const struct timespec *, struct timespec *);
+ extern ssize_t sceKernelWrite(int, const void *, size_t);
+ extern int sceKernelClockGettime(clockid_t, struct timespec *);
+ _Static_assert(sizeof(ssize_t) == 8 && sizeof(size_t) == 8 && PW_DIAGNOSTICS_PENDING <= INT32_MAX,
+@@ -77,31 +83,34 @@
+ _Static_assert(sizeof(clockid_t) == 4 && sizeof(struct timespec) == 16 &&
+                sizeof(((struct timespec *)0)->tv_nsec) == 8, "libkernel timespec");
+ #ifdef __PROSPERO__
+-_Static_assert(CLOCK_MONOTONIC == 4 && EINTR == 4, "PS5 clock and interrupted operation");
+-#endif
+-#endif
+-
+-static inline int read_monotonic(struct timespec *ts)
+-{
+-#ifdef PC5_NATIVE_DIAGNOSTICS
+-    if (!sceKernelClockGettime(CLOCK_MONOTONIC, ts) && ts->tv_sec >= 0 &&
+-        (unsigned long)ts->tv_nsec < 1000000000ul) return 1;
+-#endif
+-    return !clock_gettime(CLOCK_MONOTONIC, ts) && ts->tv_sec >= 0 &&
+-           (unsigned long)ts->tv_nsec < 1000000000ul;
++_Static_assert(sizeof(mode_t) == 2 && O_RDONLY == 0 && O_WRONLY == 1 && O_APPEND == 8 &&
++               O_CREAT == 0x200 && O_TRUNC == 0x400, "native diagnostics file flags");
++_Static_assert(CLOCK_REALTIME == 0 && CLOCK_MONOTONIC == 4 && EINTR == 4, "PS5 clock and interrupted operation");
++#endif
++#endif
++
++static inline int diagnostic_clock(clockid_t id, struct timespec *ts)
++{
++#ifdef PC5_NATIVE_DIAGNOSTICS
++    int rc = sceKernelClockGettime(id, ts);
++#else
++    int rc = clock_gettime(id, ts);
++#endif
++    return !rc && ts->tv_sec >= 0 && (unsigned long)ts->tv_nsec < 1000000000ul;
+ }
+ 
+ static uint64_t monotonic_ns(void)
+ {
+     struct timespec clock;
+-    if (!read_monotonic(&clock)) return 0;
++    if (!diagnostic_clock(CLOCK_MONOTONIC, &clock) ||
++        (uint64_t)clock.tv_sec > (UINT64_MAX - (uint64_t)clock.tv_nsec) / 1000000000ull) return 0;
+     return (uint64_t)clock.tv_sec * 1000000000ull + (uint64_t)clock.tv_nsec;
+ }
+ 
+ #ifdef PC5_NATIVE_DIAGNOSTICS
+ /* The native entry point returns an SCE status in the low word. Check
+  * both extensions before interpreting an impossible transfer count. */
+-static __attribute__((cold, noinline)) int write_error(ssize_t n)
++static __attribute__((cold, noinline)) int diagnostic_error(ssize_t n)
+ {
+     uint32_t code = (uint32_t)n;
+     unsigned error = code - UINT32_C(0x80020000);
+@@ -111,6 +120,73 @@
+ }
+ #endif
+ 
++/* These are title-owned files. Preserve errno when cleanup follows
++ * a failed operation. Never retry close on a potentially reused fd. */
++#ifdef PC5_NATIVE_DIAGNOSTICS
++static inline int diagnostic_open(const char *path, int flags, uint16_t mode)
++{
++    int n = sceKernelOpen(path, flags, mode);
++    if (n >= 0) return n;
++    errno = diagnostic_error(n);
++    return -1;
++}
++static inline int diagnostic_close(int target)
++{
++    int rc = sceKernelClose(target);
++    if (!rc) return 0;
++    errno = diagnostic_error(rc);
++    return -1;
++}
++#define diagnostic_unlink sceKernelUnlink
++#else
++#define diagnostic_open open
++#define diagnostic_close close
++#define diagnostic_unlink unlink
++#endif
++
++static int diagnostic_sync(int target)
++{
++#ifdef PC5_NATIVE_DIAGNOSTICS
++    unsigned retry = 0;
++    for (;;) {
++        int rc = sceKernelFsync(target);
++        if (!rc) return 0;
++        int error = diagnostic_error(rc);
++        if (error == EINTR && ++retry <= 64) continue;
++        errno = error;
++        return -1;
++    }
++#else
++    return fsync(target);
++#endif
++}
++
++static ssize_t read_index(int target, char *data, size_t length)
++{
++    size_t done = 0;
++    unsigned retry = 0;
++    while (done < length) {
++#ifdef PC5_NATIVE_DIAGNOSTICS
++        ssize_t n = sceKernelRead(target, data + done, length - done);
++        if ((size_t)n > length - done) {
++            int error = diagnostic_error(n);
++            if (error == EINTR && ++retry <= 64) continue;
++            errno = error;
++            return -1;
++        }
++#else
++        ssize_t n = read(target, data + done, length - done);
++        if (n < 0 && errno == EINTR && ++retry <= 64) continue;
++        if (n < 0) return -1;
++#endif
++        if (!n) break;
++        retry = 0;
++        done += (size_t)n;
++        if (data[done - 1] == '\n') break;
++    }
++    return (ssize_t)done;
++}
++
+ static int put_all(int target, const char *data, size_t length)
+ {
+ #ifdef PC5_NATIVE_DIAGNOSTICS
+@@ -120,7 +196,7 @@
+ #ifdef PC5_NATIVE_DIAGNOSTICS
+         ssize_t n = sceKernelWrite(target, data, length);
+         if (n <= 0 || (size_t)n > length) {
+-            int error = write_error(n);
++            int error = diagnostic_error(n);
+             if (error == EINTR && ++interruptions <= 64) continue;
+             errno = error;
+             return -1;
+@@ -152,7 +228,7 @@
+ {
+     static struct timespec last;
+     struct timespec current_time;
+-    if (read_monotonic(&current_time) &&
++    if (diagnostic_clock(CLOCK_MONOTONIC, &current_time) &&
+         (current_time.tv_sec > last.tv_sec ||
+          (current_time.tv_sec == last.tv_sec && current_time.tv_nsec >= last.tv_nsec)))
+         last = current_time;
+@@ -194,7 +270,7 @@
+ static void disk_failed(int error)
+ {
+     __atomic_store_n(&disk_error, error ? error : EIO, __ATOMIC_RELEASE);
+-    if (fd >= 0) close(fd);
++    if (fd >= 0) diagnostic_close(fd);
+     fd = -1;
+ }
+ 
+@@ -209,10 +285,10 @@
+         crash_kept = 1;
+     }
+     crash_in_chunk = 0;
+-    (void)fsync(fd);
+-    close(fd); fd = -1;
++    (void)diagnostic_sync(fd);
++    diagnostic_close(fd); fd = -1;
+     if (rename(current, to) != 0) { disk_failed(errno); return -1; }
+-    fd = open(current, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    fd = diagnostic_open(current, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+     bytes = strlen(identity);
+     if (fd < 0 || put_all(fd, identity, bytes) != 0) { disk_failed(errno); return -1; }
+     return 0;
+@@ -283,7 +359,9 @@
+     if (used + size < PW_DIAGNOSTICS_PENDING) {
+         size_t before = used;
+         used += size;
+-        if (before < PW_DIAGNOSTICS_PENDING / 2 && used >= PW_DIAGNOSTICS_PENDING / 2) pthread_cond_signal(&wake);
++        if ((wake_on_record && !before) ||
++            (before < PW_DIAGNOSTICS_PENDING / 2 && used >= PW_DIAGNOSTICS_PENDING / 2))
++            pthread_cond_signal(&wake);
+     } else {
+         /* Full: the writer is behind the records (a slow disk or network). */
+         dropped_records++; dropped_total++; dropped_bytes += size;
+@@ -320,7 +398,7 @@
+     save(draining, length);
+     if (fd >= 0 && length) {
+         uint64_t now = monotonic_ns();
+-        if (now >= last_sync && now - last_sync >= PW_DIAGNOSTICS_SYNC_NS) { (void)fsync(fd); last_sync = now; }
++        if (now >= last_sync && now - last_sync >= PW_DIAGNOSTICS_SYNC_NS) { (void)diagnostic_sync(fd); last_sync = now; }
+     }
+     send_records(draining, length);
+     pthread_mutex_lock(&lock);
+@@ -337,7 +415,22 @@
+     for (;;) {
+         while (!ready()) {
+             struct timespec until;
+-            clock_gettime(CLOCK_REALTIME, &until);
++            if (!diagnostic_clock(CLOCK_REALTIME, &until) || until.tv_sec == INT64_MAX) {
++                /* Keep batching even with a failed realtime clock.
++                 * Only the writer sleeps. Recheck readiness on relock
++                 * before handing off to notifications on timer failure. */
++#ifdef PC5_NATIVE_DIAGNOSTICS
++                const struct timespec cadence = { 0, PW_DIAGNOSTICS_CADENCE_NS };
++                pthread_mutex_unlock(&lock);
++                int failed = sceKernelNanosleep(&cadence, NULL);
++                pthread_mutex_lock(&lock);
++                if (!failed || ready()) continue;
++#endif
++                wake_on_record = 1;
++                (void)pthread_cond_wait(&wake, &lock);
++                wake_on_record = 0;
++                continue;
++            }
+             until.tv_nsec += PW_DIAGNOSTICS_CADENCE_NS;
+             if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+             (void)pthread_cond_timedwait(&wake, &lock, &until);
+@@ -357,10 +450,27 @@
+     while (writing || ready()) pthread_cond_wait(&drained, &lock);
+ }
+ 
+-static void sleep_ns(uint64_t ns)
++static int sleep_ns(uint64_t ns)
+ {
+     struct timespec delay = { (time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull) };
+-    while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
++#ifdef PC5_NATIVE_DIAGNOSTICS
++    for (unsigned i = 0; i <= 64; ++i) {
++        struct timespec left = {0, 0};
++        int rc = sceKernelNanosleep(&delay, &left);
++        if (!rc) return 0;
++        if ((uint32_t)rc != (UINT32_C(0x80020000) | EINTR) ||
++            left.tv_sec < 0 || (unsigned long)left.tv_nsec >= 1000000000ul ||
++            left.tv_sec > delay.tv_sec ||
++            (left.tv_sec == delay.tv_sec && left.tv_nsec > delay.tv_nsec)) return -1;
++        if (!left.tv_sec && !left.tv_nsec) return 0;
++        delay = left;
++    }
++    return -1;
++#else
++    int status;
++    do status = nanosleep(&delay, &delay); while (status && errno == EINTR);
++    return status;
++#endif
+ }
+ 
+ /* Brings the TCP channel back after it drops. A reconnect waits up to the
+@@ -369,7 +479,7 @@
+ {
+     (void)unused;
+     for (;;) {
+-        sleep_ns(retry_interval_ns);
++        if (sleep_ns(retry_interval_ns)) return NULL;
+         pthread_mutex_lock(&net_lock);
+         int up = ps5log_enabled();
+         pthread_mutex_unlock(&net_lock);
+@@ -429,7 +539,7 @@
+     int counter, result = -1;
+     pthread_mutex_lock(&lock);
+     wait_for_writer();
+-    if (fd >= 0) { close(fd); fd = -1; }
++    if (fd >= 0) { diagnostic_close(fd); fd = -1; }
+     disk_error = 0;
+     /* A new session's first line is never taken for a repeat of the last. */
+     last_message[0] = 0;
+@@ -440,9 +550,14 @@
+     if (open_folder(root) != 0) { disk_error = errno; goto out; }
+     if (open_folder(directory) != 0) { disk_error = errno; goto out; }
+     snprintf(index, sizeof(index), "%s/next.txt", directory);
+-    counter = open(index, O_RDONLY);
++    counter = diagnostic_open(index, O_RDONLY, 0);
++    if (counter < 0 && errno != ENOENT) { disk_error = errno; goto out; }
+     if (counter >= 0) {
+-        ssize_t n = read(counter, number, sizeof(number) - 1); close(counter);
++        ssize_t n = read_index(counter, number, sizeof(number) - 1);
++        int error = errno;
++        diagnostic_close(counter);
++        /* An unreadable rotation index must not select slot zero. */
++        if (n < 0) { disk_error = error; goto out; }
+         if (n > 0) { number[n] = 0; (void)sscanf(number, "%u", &next); }
+     }
+     next %= PW_DIAGNOSTICS_SESSIONS;
+@@ -450,25 +565,26 @@
+     snprintf(previous, sizeof(previous), "%s/session-%u.previous.log", directory, next);
+     snprintf(first, sizeof(first), "%s/session-%u.start.log", directory, next);
+     snprintf(crashed, sizeof(crashed), "%s/session-%u.crash.log", directory, next);
+-    (void)unlink(previous);
+-    (void)unlink(first);
+-    (void)unlink(crashed);
++    (void)diagnostic_unlink(previous);
++    (void)diagnostic_unlink(first);
++    (void)diagnostic_unlink(crashed);
+     rotations = 0;
+     crash_in_chunk = crash_kept = 0;
+-    fd = open(current, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    fd = diagnostic_open(current, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+     if (fd < 0) { disk_error = errno; goto out; }
+     /* Identity repeats on rotation so a retained tail can be identified. */
+     snprintf(identity, sizeof(identity), "PW_REPORT/1 build=%s profile=%s cycle=%u pid=%ld time=%lld\n",
+              build ? build : "unknown", profile ? profile : "launcher", cycle,
+              (long)getpid(), (long long)time(NULL));
+     bytes = strlen(identity);
+-    if (put_all(fd, identity, bytes) != 0) { disk_error = errno; close(fd); fd = -1; goto out; }
+-    counter = open(index, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+-    if (counter < 0) { disk_error = errno; close(fd); fd = -1; goto out; }
++    if (put_all(fd, identity, bytes) != 0) { disk_error = errno; diagnostic_close(fd); fd = -1; goto out; }
++    counter = diagnostic_open(index, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    if (counter < 0) { disk_error = errno; diagnostic_close(fd); fd = -1; goto out; }
+     int n = snprintf(number, sizeof(number), "%u\n", (next + 1) % PW_DIAGNOSTICS_SESSIONS);
+     int saved = put_all(counter, number, (size_t)n);
+-    close(counter);
+-    if (saved != 0) { disk_error = errno; close(fd); fd = -1; goto out; }
++    int error = errno;
++    int closed = diagnostic_close(counter);
++    if (saved != 0 || closed) { disk_error = saved ? error : errno; diagnostic_close(fd); fd = -1; goto out; }
+     result = 0;
+ out:
+     start_threads();
+@@ -494,7 +610,7 @@
+     size_t bytes_used = strlen(message);
+     pthread_mutex_lock(&lock);
+     if (last_message[0] && !memcmp(message, last_message, bytes_used + 1)) {
+-        repeats++;
++        if (!repeats++ && wake_on_record) pthread_cond_signal(&wake);
+         pthread_mutex_unlock(&lock);
+         return;
+     }
+@@ -516,7 +632,7 @@
+     pw_diagnostics_log("PW_WINE64 session_end reason=%s", reason);
+     pthread_mutex_lock(&lock);
+     wait_for_writer();
+-    if (fd >= 0) { (void)fsync(fd); close(fd); fd = -1; }
++    if (fd >= 0) { (void)diagnostic_sync(fd); diagnostic_close(fd); fd = -1; }
+     pthread_mutex_unlock(&lock);
+     pthread_mutex_lock(&net_lock);
+     ps5log_close(reason);
+@@ -528,7 +644,7 @@
+     pthread_mutex_lock(&lock);
+     wait_for_writer();
+     if (fd < 0 && current[0]) {
+-        fd = open(current, O_WRONLY | O_APPEND);
++        fd = diagnostic_open(current, O_WRONLY | O_APPEND, 0);
+         if (fd < 0) disk_error = errno;
+         else pthread_cond_signal(&wake);
+     }
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -513,6 +513,7 @@
+ /* PC5_NATIVE_TITLE_TIME_BEGIN */
+ extern int sceKernelClockGettime(clockid_t, struct timespec *);
+ extern int sceKernelNanosleep(const struct timespec *, struct timespec *);
++extern int sceKernelUsleep(uint32_t);
+ _Static_assert(sizeof(clockid_t) == 4 && CLOCK_MONOTONIC == 4, "PS5 monotonic clock ABI");
+ _Static_assert(sizeof(struct timespec) == 16 && sizeof(((struct timespec *)0)->tv_sec) == 8 &&
+                sizeof(((struct timespec *)0)->tv_nsec) == 8, "PS5 timespec ABI");
+@@ -527,16 +528,11 @@
+     return base + (uint64_t)value->tv_nsec;
+ }
+ 
+-/* Both reads use the same monotonic epoch. Read the clock afresh
+- * after a failed native call, never consume its partial output. */
++/* The calibration caller rejects missing or invalid samples. */
+ static uint64_t now_ns(void)
+ {
+     struct timespec value;
+-    if (!sceKernelClockGettime(CLOCK_MONOTONIC, &value)) {
+-        uint64_t now = title_timestamp(&value);
+-        if (now) return now;
+-    }
+-    return clock_gettime(CLOCK_MONOTONIC, &value) ? 0 : title_timestamp(&value);
++    return sceKernelClockGettime(CLOCK_MONOTONIC, &value) ? 0 : title_timestamp(&value);
+ }
+ 
+ /* Immutable relative intervals shared by the input and display loops.
+@@ -550,12 +546,13 @@
+ {
+     static unsigned unavailable;
+     if (__atomic_load_n(&unavailable, __ATOMIC_RELAXED)) {
+-        (void)nanosleep(delay, NULL);
++        uint64_t us = (uint64_t)delay->tv_sec * 1000000u + (uint64_t)delay->tv_nsec / 1000u;
++        (void)sceKernelUsleep(us > UINT32_MAX ? UINT32_MAX : (uint32_t)us);
+         return;
+     }
+     int rc = sceKernelNanosleep(delay, NULL);
+-    /* Return to the caller on interruption. A hard error disables the
+-     * native path starting at the next tick. Never repeat this delay. */
++    /* An interruption ends this tick. After a hard error use the other
++     * native timer starting at the NEXT tick. Never replay a delay. */
+     if (rc && (uint32_t)rc != (UINT32_C(0x80020000) | EINTR))
+         __atomic_store_n(&unavailable, 1, __ATOMIC_RELAXED);
+ }
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -46,35 +46,13 @@
+     RUNS = (16u * 1024u) * (1024u * 1024u / PAGE),
+ };
+ 
+-/* WINE_PS5_WAIT_WATCHDOG: a direct-memory call slower than 50 ms is
+- * logged (prospero-win#250). */
+-static uint64_t slow_start(void)
+-{
+-    static int enabled = -1;
+-    struct timespec ts;
+-
+-    if (enabled == -1) enabled = getenv("WINE_PS5_WAIT_WATCHDOG") != NULL;
+-    if (!enabled) return 0;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+-}
+-static void slow_end(uint64_t start, const char *what, size_t bytes)
+-{
+-    struct timespec ts;
+-    uint64_t now;
+-
+-    if (!start) return;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    now = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+-    if (now - start > 50000)
+-        fprintf(stderr, "wine-ps5: slow dmem %s bytes=%zu ms=%llu\n", what, bytes,
+-                (unsigned long long)((now - start) / 1000u));
+-}
+-
+ /* CPU read-write, unless the kernel wants the GPU bits too. */
+ static int map_protection = CPU_READ_WRITE;
+ 
+ static int largest_free_block(size_t pool, size_t *bytes);
++
++static uint64_t slow_start(void);
++static void slow_end(uint64_t start, const char *what, size_t bytes);
+ 
+ static inline int pc5_valid_extent(int64_t low, int64_t high, int64_t start, size_t size)
+ {
+@@ -597,12 +575,32 @@
+     struct timespec ts;
+ #ifdef __PROSPERO__
+     extern int sceKernelClockGettime(clockid_t, struct timespec *);
+-    if (sceKernelClockGettime(CLOCK_MONOTONIC, &ts))
++    if (sceKernelClockGettime(CLOCK_MONOTONIC, &ts)) return 0;
++#else
++    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+ #endif
+-        if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+     if ((uint64_t)ts.tv_nsec >= 1000000000 ||
+         (uint64_t)ts.tv_sec > (UINT64_MAX - 999999999) / 1000000000) return 0;
+     return (uint64_t)ts.tv_sec * 1000000000 + (uint64_t)ts.tv_nsec;
++}
++
++/* WINE_PS5_WAIT_WATCHDOG: a direct-memory call slower than 50 ms is
++ * logged (prospero-win#250). */
++static uint64_t slow_start(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1) enabled = getenv("WINE_PS5_WAIT_WATCHDOG") != NULL;
++    if (!enabled) return 0;
++    return native_split_clock() / 1000u;
++}
++static void slow_end(uint64_t start, const char *what, size_t bytes)
++{
++    if (!start) return;
++    uint64_t now = native_split_clock() / 1000u;
++    if (now >= start && now - start > 50000)
++        fprintf(stderr, "wine-ps5: slow dmem %s bytes=%zu ms=%llu\n", what, bytes,
++                (unsigned long long)((now - start) / 1000u));
+ }
+ 
+ /* Flexible memory can supply an anonymous commitment, but cannot replace
