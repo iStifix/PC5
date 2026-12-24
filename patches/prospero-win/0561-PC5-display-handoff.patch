@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:59:00 +0700
+Subject: [PATCH] wine64: require completed AGC retirement before display handoff
+
+---
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -797,12 +797,22 @@
+                waited, pending);
+ }
+
++/* The calling thread owns the VideoOut and AGC handles. A failing
++ * open can leave a partially detached display, independent of opened. */
++static int wine_close_display(PwVideoOutPs5 *video)
++{
++    if (video->handle < 0 && !video->allocated && !video->mapped &&
++        !video->agc.module_loaded && !video->agc.pending) return PW_OK;
++    return pw_videoout_ps5_close(video);
++}
++
+ static int wine_release_display(void *context)
+ {
+     (void)context;
+     __atomic_store_n(&display_request, 1, __ATOMIC_RELEASE);
+     for (int waited = 0; waited < 5000; waited++) {
+         if (__atomic_load_n(&display_closed, __ATOMIC_ACQUIRE)) return 0;
++        if (__atomic_load_n(&display_request, __ATOMIC_ACQUIRE) < 0) return -1;
+         title_sleep(&title_release);
+     }
+     return -1;
+@@ -2306,7 +2316,7 @@
+         .argc = 2, .argv = wine_argv, .stack_bytes = 16u << 20,
+     };
+     static PwWineStart start;
+-    static PwVideoOutPs5 video;
++    static PwVideoOutPs5 video = { .handle = -1 };
+     static PwPadPs5 pad;
+     static PwPlayersPs5 players;
+     static PwHidPs5 hid;
+@@ -2668,7 +2678,8 @@
+             rumble_at = (int (*)(uint32_t, uint32_t *, uint32_t *))
+                 (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_rumble_at");
+         }
+-        if (video_status != PW_OK) video_status = pw_videoout_ps5_open(&video);   /* open with the loading screen */
++        if (video_status != PW_OK && wine_close_display(&video) == PW_OK)
++            video_status = pw_videoout_ps5_open(&video);   /* open with the loading screen */
+         pad_status = pw_pad_ps5_platform_ops(&pad_ops);
+         if (pad_status == PW_OK)
+             pad_status = pw_pad_ps5_open(&pad, &pad_ops, pad_open_map,
+@@ -3065,13 +3076,21 @@
+             if (sent) pc5_game_keyboard_typed(&pc5_game, sent);
+         }
+ #endif
+-        if (__atomic_load_n(&display_request, __ATOMIC_ACQUIRE) &&
++        if (__atomic_load_n(&display_request, __ATOMIC_ACQUIRE) == 1 &&
+             !__atomic_load_n(&display_closed, __ATOMIC_RELAXED)) {
+-            int closed = video_status == PW_OK ? pw_videoout_ps5_close(&video) : PW_OK;
++            int closed = wine_close_display(&video);
++            /* Close resumes at the first unfinished phase. Never publish
++             * the display while the old owner still has pending DMA. */
++            if (closed != PW_OK) closed = wine_close_display(&video);
+             video_status = PW_ERR_STATE;
+-            __atomic_store_n(&display_closed, 1, __ATOMIC_RELEASE);
+-            PS5LOG_LOG("PW_WINE64 display released to vulkan close=%s shown=%llu",
+-                       pw_result_name(closed), (unsigned long long)shown);
++            if (closed == PW_OK) {
++                __atomic_store_n(&display_closed, 1, __ATOMIC_RELEASE);
++                PS5LOG_LOG("PW_WINE64 display released to vulkan close=%s shown=%llu",
++                           pw_result_name(closed), (unsigned long long)shown);
++            } else {
++                __atomic_store_n(&display_request, -1, __ATOMIC_RELEASE);
++                PS5LOG_LOG("PW_WINE64 display release failed close=%s", pw_result_name(closed));
++            }
+         }
+         if (video_status == PW_OK && frame_shown) {
+             PwPresentFrame spinner;

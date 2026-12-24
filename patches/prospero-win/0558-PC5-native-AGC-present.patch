@@ -1,0 +1,514 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:58:00 +0700
+Subject: [PATCH] native: publish the tiled scanout region and retire AGC work before reuse
+
+Use live VideoOut wait and flip packets, reusing only exact fixed DMA_DATA
+forms. Publish source, commands and fence together. Preserve a submitted
+frame through suspend failures, clock errors and timeouts. Keep resources
+owned until we can prove detachment.
+
+diff --git a/native/pw_agc_ps5.h b/native/pw_agc_ps5.h
+--- a/native/pw_agc_ps5.h
++++ b/native/pw_agc_ps5.h
+@@ -10,13 +10,18 @@
+     int64_t physical;
+     size_t bytes;
+     volatile uint64_t *fence;
+-    uint64_t submits;
++    uint64_t submits; /* accepted DCBs, including a delayed completion */
++    uint32_t wait_words, dirty_words, pending, clflushopt;
++    uint32_t dma[2][7];
+     unsigned module_loaded,reserved,allocated,mapped;
+     int unmap_rc,release_rc,munmap_rc,unload_rc;
+ } PwAgcPs5;
+
+ int pw_agc_ps5_open(PwAgcPs5 *);
+ int pw_agc_ps5_close(PwAgcPs5 *);
++/* The presenter has a single owner. It must retire pending work before
++ * touching either side of a DMA, even after a suspend or clock error. */
++int pw_agc_ps5_retire(PwAgcPs5 *,int wait);
+ int pw_agc_ps5_copy_flip(PwAgcPs5 *,int video_handle,int buffer_index,
+                          const void *source,void *destination,uint32_t bytes,
+                          uint64_t flip_arg);
+
+diff --git a/native/pw_agc_ps5.c b/native/pw_agc_ps5.c
+--- a/native/pw_agc_ps5.c
++++ b/native/pw_agc_ps5.c
+@@ -3,13 +3,18 @@
+  * measured on the console on FW 12.02:
+  * wait-safe -> memory DMA (L2, synchronized) -> SetFlip -> RELEASE_MEM fence. */
+ #include "pw_agc_ps5.h"
+-#include "pw_agc_submit_lifecycle.h"
++#include <cpuid.h>
+ #include <string.h>
+ #include <time.h>
+-#include <unistd.h>
++extern int sceKernelClockGettime(clockid_t,struct timespec *);
++extern int sceKernelUsleep(uint32_t);
+
+ enum { AGC_MODULE=0x80000094u,COMMAND_BYTES=0x20000u,COMMAND_ALIGNMENT=0x10000u,
+-       COMMAND_SLOT_DWORDS=0x1000u/4u,FENCE_OFFSET=0x1100u };
++       COMMAND_SLOT_DWORDS=0x1000u/4u,FENCE_OFFSET=0x1100u,
++       RELEASE_WORDS=8u,DMA_WORDS=7u,CACHE_LINE=64u };
++_Static_assert(COMMAND_SLOT_DWORDS*4<=FENCE_OFFSET && FENCE_OFFSET%CACHE_LINE==0 &&
++               FENCE_OFFSET+CACHE_LINE<=COMMAND_BYTES,"isolated AGC fence line");
++_Static_assert(sizeof(((PwAgcPs5 *)0)->dma[0])==DMA_WORDS*4,"DMA_DATA cache size");
+ typedef struct AgcWriter {
+     uint32_t *bottom,*top,*up,*down;
+     uintptr_t callback;
+@@ -52,27 +57,105 @@
+     *writer=(AgcWriter){.bottom=cursor,.top=end,.up=cursor,.down=end,
+         .callback=(uintptr_t)no_space};
+ }
+-static int writer_finish(const AgcWriter *writer,uint32_t *begin,uint32_t *end,
+-                         uint32_t **cursor)
+-{
+-    if(writer->bottom!=begin || writer->top!=end || writer->down!=end ||
+-       writer->up<begin || writer->up>end)return PW_ERR_STATE;
+-    *cursor=writer->up;return PW_OK;
+-}
+-static void flush(const void *address,size_t bytes)
+-{
+-    const uint8_t *line=address,*end=line+bytes;
+-    for(;line<end;line+=64)__asm__ volatile("clflush (%0)"::"r"(line):"memory");
+-    __asm__ volatile("mfence":::"memory");
+-}
+-static uint64_t monotonic_ns(void)
+-{
+-    struct timespec now;if(clock_gettime(CLOCK_MONOTONIC,&now))return 0;
+-    return (uint64_t)now.tv_sec*1000000000ull+(uint64_t)now.tv_nsec;
+-}
++static int writer_valid(const AgcWriter *writer,uint32_t *begin,uint32_t *end)
++{
++    uintptr_t up=(uintptr_t)writer->up;
++    return writer->bottom==begin && writer->top==end && writer->down==end &&
++           up>(uintptr_t)begin && up<=(uintptr_t)end && !(up&3u);
++}
++
++/* The API's size and reservation are firmware-dependent. Only learn the
++ * single self-contained GFX10 DMA_DATA form. No writer state, padding,
++ * VideoOut counters or mutable wait/flip words are ever replayed. */
++static int emit_dma(PwAgcPs5 *agc,int index,uintptr_t src,uintptr_t dst,
++                    uint32_t bytes,uint32_t **cursor,uint32_t *end)
++{
++    uint32_t *packet=*cursor,*cached=agc->dma[index];
++    if((size_t)(end-packet)<DMA_WORDS)return PW_ERR_STATE;
++    const uint32_t expected[DMA_WORDS]={
++        0xc0055000u,(1u<<31)|(3u<<29)|(3u<<20), /* cp_sync, L2 to L2 */
++        (uint32_t)src,(uint32_t)(src>>32),(uint32_t)dst,(uint32_t)(dst>>32),bytes
++    };
++    if(!memcmp(cached,expected,sizeof(expected))) {
++        memcpy(packet,expected,sizeof(expected));
++        *cursor=packet+DMA_WORDS;
++        return PW_OK;
++    }
++    AgcWriter writer;
++    writer_begin(&writer,packet,end);
++    /* GFX1013 address-through-L2 is selector 3. Leave raw_wait clear, use
++     * cp_sync for completion. Other valid encodings stay with the driver. */
++    if(!sceAgcDcbDmaData(&writer,0,3,0,dst,3,0,src,bytes,0,0,1) ||
++       !writer_valid(&writer,packet,end))return PW_ERR_STATE;
++    if(writer.up==packet+DMA_WORDS && !memcmp(packet,expected,sizeof(expected)))
++        memcpy(cached,expected,sizeof(expected));
++    *cursor=writer.up;
++    return PW_OK;
++}
++
++static unsigned has_clflushopt(void)
++{
++    unsigned a,b,c,d;
++    return __get_cpuid(1,&a,&b,&c,&d) && ((b>>8)&255u)*8u==CACHE_LINE &&
++           __get_cpuid_count(7,0,&a,&b,&c,&d) && (b&(1u<<23));
++}
++static inline void flush_lines(const void *address,size_t bytes,unsigned optimized)
++{
++    uintptr_t line=(uintptr_t)address & ~(uintptr_t)(CACHE_LINE-1u);
++    size_t count=(((uintptr_t)address-line)+bytes+CACHE_LINE-1u)/CACHE_LINE;
++    if(optimized) {
++        for(;count>=4;count-=4,line+=4*CACHE_LINE)
++            __asm__ volatile("clflushopt (%0)\n\tclflushopt 64(%0)\n\t"
++                             "clflushopt 128(%0)\n\tclflushopt 192(%0)"
++                             : : "r"(line) : "memory");
++        for(;count;--count,line+=CACHE_LINE)
++            __asm__ volatile("clflushopt (%0)" : : "r"(line) : "memory");
++    } else {
++        for(;count;--count,line+=CACHE_LINE)
++            __asm__ volatile("clflush (%0)" : : "r"(line) : "memory");
++    }
++}
++static int monotonic_ns(uint64_t *value)
++{
++    struct timespec now;
++    if(sceKernelClockGettime(CLOCK_MONOTONIC,&now) || (uint64_t)now.tv_nsec>=1000000000ull ||
++       (uint64_t)now.tv_sec>(UINT64_MAX-999999999ull)/1000000000ull)return PW_ERR_STATE;
++    *value=(uint64_t)now.tv_sec*1000000000ull+(uint64_t)now.tv_nsec;
++    return PW_OK;
++}
++
++int pw_agc_ps5_retire(PwAgcPs5 *agc,int wait)
++{
++    if(!agc)return PW_ERR_PRECONDITION;
++    if(!agc->pending)return PW_OK;
++    if(!agc->mapped || !agc->fence)return PW_ERR_STATE;
++    /* Check first: an already finished frame does not need a clock read.
++     * The independent poll limit also bounds a stuck monotonic clock. */
++    uint64_t start=0,previous=0;
++    unsigned delay=64;
++    for(unsigned poll=0;;poll++) {
++        __asm__ volatile("clflush (%0)\n\tmfence" : : "r"(agc->fence) : "memory");
++        uint64_t value=__atomic_load_n(agc->fence,__ATOMIC_ACQUIRE);
++        if(!value) {
++            agc->pending=0;
++            return PW_OK;
++        }
++        if(value!=1)return PW_ERR_STATE;
++        if(!wait || poll>=4096)return PW_ERR_LIMIT;
++        uint64_t now;
++        if(monotonic_ns(&now)!=PW_OK || now<previous)return PW_ERR_STATE;
++        if(!poll)start=now;
++        if(now-start>=2000000000ull)return PW_ERR_LIMIT;
++        previous=now;
++        if(sceKernelUsleep(delay))return PW_ERR_STATE;
++        if(delay<512)delay*=2;
++    }
++}
++
+ int pw_agc_ps5_open(PwAgcPs5 *agc)
+ {
+-    if(!agc)return PW_ERR_PRECONDITION;memset(agc,0,sizeof(*agc));agc->physical=-1;
++    if(!agc)return PW_ERR_PRECONDITION;
++    memset(agc,0,sizeof(*agc));agc->physical=-1;
+     int result=sceSysmoduleLoadModuleInternal(AGC_MODULE);if(result)return PW_ERR_STATE;
+     agc->module_loaded=1;uint64_t state=0;
+     if(sceAgcInit(&state,sizeof(state)))goto state_failed;
+@@ -84,9 +167,12 @@
+     agc->allocated=1;
+     BatchMapEntry entry={agc->command,agc->physical,COMMAND_BYTES,0xf2,0x0c,0,0};
+     int processed=-1;
+-    if(sceKernelBatchMap(&entry,1,&processed) || processed!=1)goto vm_failed;
+-    agc->mapped=1;agc->bytes=COMMAND_BYTES;
+-    memset(agc->command,0,COMMAND_BYTES);
++    int rc=sceKernelBatchMap(&entry,1,&processed);
++    agc->mapped=processed==1;
++    if(rc || !agc->mapped)goto vm_failed;
++    agc->bytes=COMMAND_BYTES;
++    agc->clflushopt=has_clflushopt();
++    agc->dirty_words=COMMAND_SLOT_DWORDS;
+     agc->fence=(volatile uint64_t *)((uint8_t *)agc->command+FENCE_OFFSET);
+     return PW_OK;
+ vm_failed:
+@@ -97,68 +183,99 @@
+ int pw_agc_ps5_close(PwAgcPs5 *agc)
+ {
+     if(!agc)return PW_ERR_PRECONDITION;
+-    int status=PW_OK;agc->unmap_rc=agc->release_rc=agc->munmap_rc=agc->unload_rc=0;
++    int status=pw_agc_ps5_retire(agc,1);
++    if(status!=PW_OK)return status;
++    agc->unmap_rc=agc->release_rc=agc->munmap_rc=agc->unload_rc=0;
++    agc->fence=NULL;agc->bytes=0;
+     if(agc->mapped) {
+         BatchMapEntry entry={agc->command,0,COMMAND_BYTES,0xf2,0x0c,0,1};
+-        int processed=-1;agc->unmap_rc=sceKernelBatchMap(&entry,1,&processed);
+-        if(agc->unmap_rc || processed!=1)status=PW_ERR_STATE;
+-        else agc->mapped=0;
++        int processed=-1;
++        agc->unmap_rc=sceKernelBatchMap(&entry,1,&processed);
++        if(processed==1)agc->mapped=0;
++        if(agc->unmap_rc || agc->mapped)return PW_ERR_STATE;
++    }
++    /* The reserved VA must be gone even for a partial map report. Retain
++     * ownership and each remaining handle on failure so close can retry. */
++    if(agc->reserved) {
++        agc->munmap_rc=sceKernelMunmap(agc->command,COMMAND_BYTES);
++        if(agc->munmap_rc)return PW_ERR_STATE;
++        agc->reserved=0;agc->command=NULL;
+     }
+     if(agc->allocated) {
+         agc->release_rc=sceKernelReleaseDirectMemory(agc->physical,COMMAND_BYTES);
+-        if(agc->release_rc)status=PW_ERR_STATE;else agc->allocated=0;
+-    }
+-    if(agc->reserved) {
+-        agc->munmap_rc=sceKernelMunmap(agc->command,COMMAND_BYTES);
+-        if(agc->munmap_rc)status=PW_ERR_STATE;else agc->reserved=0;
++        if(agc->release_rc)return PW_ERR_STATE;
++        agc->allocated=0;agc->physical=-1;
+     }
+     if(agc->module_loaded) {
+         agc->unload_rc=sceSysmoduleUnloadModuleInternal(AGC_MODULE);
+-        if(agc->unload_rc)status=PW_ERR_STATE;else agc->module_loaded=0;
+-    }
+-    agc->command=NULL;agc->fence=NULL;agc->physical=-1;agc->bytes=0;
+-    return status;
+-}
++        if(agc->unload_rc)return PW_ERR_STATE;
++        agc->module_loaded=0;
++    }
++    return PW_OK;
++}
++
++static int separate(uintptr_t a,size_t na,uintptr_t b,size_t nb)
++{
++    return a<b ? b-a>=na : a-b>=nb;
++}
++
+ int pw_agc_ps5_copy_flip(PwAgcPs5 *agc,int video_handle,int buffer_index,
+                          const void *source,void *destination,uint32_t bytes,
+                          uint64_t flip_arg)
+ {
+-    if(!agc || !agc->mapped || video_handle<0 || buffer_index<0 || buffer_index>1 ||
+-       !source || !destination || !bytes || bytes>0x03ffffffu)return PW_ERR_PRECONDITION;
+-    uint32_t *begin=agc->command,*end=begin+COMMAND_SLOT_DWORDS,*cursor=begin;
+-    memset(begin,0,0x1000);*agc->fence=1;
+-    uint32_t wait_words=sceAgcDriverGetWaitRenderingPacketSizeInDwords();
+-    if(!wait_words || wait_words>(uint32_t)(end-cursor) ||
+-       sceAgcDriverWaitUntilSafeForRendering(&cursor,wait_words,0,
++    uintptr_t src=(uintptr_t)source,dst=(uintptr_t)destination;
++    if(!agc || !agc->mapped || !agc->fence || !agc->command || video_handle<0 ||
++       buffer_index<0 || buffer_index>1 || !src || !dst || !bytes || bytes>0x03ffffffu ||
++       src>UINTPTR_MAX-bytes || dst>UINTPTR_MAX-bytes || !separate(src,bytes,dst,bytes) ||
++       !separate(src,bytes,(uintptr_t)agc->command,COMMAND_BYTES) ||
++       !separate(dst,bytes,(uintptr_t)agc->command,COMMAND_BYTES))return PW_ERR_PRECONDITION;
++    if(agc->pending) {
++        int status=pw_agc_ps5_retire(agc,0);
++        if(status!=PW_OK)return status;
++    }
++    uint32_t *begin=agc->command,*cursor=begin,*end=begin+COMMAND_SLOT_DWORDS-RELEASE_WORDS;
++    uint32_t wait_words=agc->wait_words;
++    if(!wait_words)wait_words=sceAgcDriverGetWaitRenderingPacketSizeInDwords();
++    if(!wait_words || wait_words>=COMMAND_SLOT_DWORDS-RELEASE_WORDS-DMA_WORDS ||
++       agc->dirty_words>COMMAND_SLOT_DWORDS)return PW_ERR_STATE;
++    /* Both wait and flip may leave part of their reservations untouched.
++     * The rest of the slot was already zeroed. After any encoding failure
++     * forget the prefix and clear the full slot on the next attempt. */
++    memset(begin,0,(size_t)agc->dirty_words*4);
++    agc->dirty_words=COMMAND_SLOT_DWORDS;
++    if(sceAgcDriverWaitUntilSafeForRendering(&cursor,wait_words,0,
+                                              (uint32_t)video_handle,buffer_index) ||
+-       cursor!=begin+wait_words)return PW_ERR_STATE;
+-    AgcWriter writer;uint32_t *packet=cursor;writer_begin(&writer,packet,end);
+-    /* GFX1013's address-through-L2 source form is selector 3.  raw_wait is a
+-     * source-hazard policy, not a generic ordering bit; PAL and our validated
+-     * FW 12.02 packet contract leave it clear and use cp_sync for completion. */
+-    (void)sceAgcDcbDmaData(&writer,0,3,0,(uint64_t)(uintptr_t)destination,
+-                           3,0,(uint64_t)(uintptr_t)source,bytes,0,0,1);
+-    if(writer_finish(&writer,packet,end,&cursor)!=PW_OK || cursor<=packet)
++       cursor!=begin+wait_words) {
++        agc->wait_words=0;
+         return PW_ERR_STATE;
+-    packet=cursor;writer_begin(&writer,packet,end);
+-    (void)sceAgcDcbSetFlip(&writer,(uint32_t)video_handle,buffer_index,1,(int64_t)flip_arg);
+-    if(writer_finish(&writer,packet,end,&cursor)!=PW_OK || cursor<=packet || end-cursor<8)
++    }
++    agc->wait_words=wait_words;
++    if(emit_dma(agc,buffer_index,src,dst,bytes,&cursor,end)!=PW_OK || cursor==end)
+         return PW_ERR_STATE;
++    AgcWriter writer;
++    writer_begin(&writer,cursor,end);
++    if(!sceAgcDcbSetFlip(&writer,(uint32_t)video_handle,buffer_index,1,(int64_t)flip_arg) ||
++       !writer_valid(&writer,cursor,end))return PW_ERR_STATE;
++    cursor=writer.up;
+     const uintptr_t fence=(uintptr_t)agc->fence;
+-    const uint32_t release[8]={0xc0064900u,0x06000528u,0x42010000u,
++    const uint32_t release[RELEASE_WORDS]={0xc0064900u,0x06000528u,0x42010000u,
+         (uint32_t)fence,(uint32_t)(fence>>32),0,0,0};
+-    memcpy(cursor,release,sizeof(release));cursor+=8;
+-    flush(source,bytes);flush(begin,(size_t)(cursor-begin)*4u);flush((const void *)agc->fence,8);
+-    AgcSubmit submit={begin,(uint32_t)(cursor-begin),0,{0,0,0}};
+-    /* Close Game may suspend the process immediately after a frame.  A fence
+-     * proves completion, but only sceAgcSuspendPoint makes the submitted AGC
+-     * queue eligible for the system suspension lifecycle. */
+-    int submit_status=pw_agc_submit_and_suspend(&submit,sceAgcDriverSubmitDcb,
+-                                                sceAgcSuspendPoint);
+-    if(submit_status!=PW_OK)return submit_status;
+-    const uint64_t deadline=monotonic_ns()+2000000000ull;
+-    while(__atomic_load_n(agc->fence,__ATOMIC_ACQUIRE)!=0 && monotonic_ns()<deadline)
+-        (void)usleep(1000);
+-    if(__atomic_load_n(agc->fence,__ATOMIC_ACQUIRE)!=0)return PW_ERR_LIMIT;
+-    agc->submits++;return PW_OK;
+-}
++    memcpy(cursor,release,sizeof(release));cursor+=RELEASE_WORDS;
++    agc->dirty_words=(uint32_t)(cursor-begin);
++    __atomic_store_n(agc->fence,1,__ATOMIC_RELEASE);
++    __asm__ volatile("mfence" : : : "memory");
++    flush_lines(source,bytes,agc->clflushopt);
++    flush_lines(begin,(size_t)agc->dirty_words*4,agc->clflushopt);
++    __asm__ volatile("clflush (%0)\n\tmfence" : : "r"(fence) : "memory");
++
++    AgcSubmit submit={begin,agc->dirty_words,0,{0,0,0}};
++    if(sceAgcDriverSubmitDcb(&submit))return PW_ERR_STATE;
++    agc->pending=1;
++    agc->submits++;
++    /* Suspend eligibility and resource completion are separate contracts.
++     * Even a failed suspend point leaves this DCB and both DMA ranges live. */
++    int suspended=sceAgcSuspendPoint();
++    int status=pw_agc_ps5_retire(agc,1);
++    if(status!=PW_OK)return status;
++    return suspended ? PW_ERR_STATE : PW_OK;
++}
+
+diff --git a/native/pw_videoout_ps5.c b/native/pw_videoout_ps5.c
+--- a/native/pw_videoout_ps5.c
++++ b/native/pw_videoout_ps5.c
+@@ -30,7 +30,18 @@
+ #include <string.h>
+
+ enum { WIDTH=PW_VIDEOOUT_PS5_WIDTH,HEIGHT=PW_VIDEOOUT_PS5_HEIGHT,FRAME_BYTES=PW_VIDEOOUT_PS5_FRAME_BYTES,
+-       MEMORY_BYTES=0x3000000 };
++       MEMORY_BYTES=0x3000000,
++       TILE_W=512u,TILE_H=128u,
++       PADDED_W=((WIDTH+TILE_W-1)/TILE_W)*TILE_W,
++       PADDED_H=((HEIGHT+TILE_H-1)/TILE_H)*TILE_H,
++       SCANOUT_BYTES=PADDED_W*PADDED_H*4u };
++/* The last row starts at floor((H-1)/128)*128*W. Including all four
++ * complete 512x128 tiles in that row is bounded by the full padded grid
++ * below. Registration, 16 MiB slot spacing and base alignment do not move. */
++_Static_assert((unsigned)WIDTH==(unsigned)PW_VIDEOOUT_TILE_WIDTH &&
++               (unsigned)HEIGHT==(unsigned)PW_VIDEOOUT_TILE_HEIGHT,"fixed tile tables");
++_Static_assert(SCANOUT_BYTES<=FRAME_BYTES && SCANOUT_BYTES%0x40000u==0 &&
++               FRAME_BYTES*3u<=MEMORY_BYTES,"scanout fits in whole tile units");
+ typedef struct VideoBuffer {void *data,*metadata,*reserved0,*reserved1;} VideoBuffer;
+ typedef struct VideoAttribute {uint8_t bytes[80];} VideoAttribute;
+ extern size_t sceKernelGetDirectMemorySize(void);
+@@ -59,7 +70,8 @@
+
+ int pw_videoout_ps5_open(PwVideoOutPs5 *video)
+ {
+-    if(!video)return PW_ERR_PRECONDITION;memset(video,0,sizeof(*video));
++    if(!video)return PW_ERR_PRECONDITION;
++    memset(video,0,sizeof(*video));
+     video->handle=-1;video->physical=-1;
+     pw_videoout_tiles_init(&tiles);
+     int status=pw_agc_ps5_open(&video->agc);if(status!=PW_OK)return status;
+@@ -94,10 +106,27 @@
+     int supported=sceVideoOutIsOutputSupported(video->handle,PW_VIDEOOUT_PS5_MODE_HIGH_FRAME_RATE,NULL,NULL,NULL);
+     return supported>0?1:supported==0?0:supported;
+ }
++/* A late fence or a failed suspend can leave an accepted flip. Consume its
++ * vblank and advance the buffer exactly once before a new present. */
++static int finish_flip(PwVideoOutPs5 *video,int wait)
++{
++    if(video->agc.pending) {
++        int status=pw_agc_ps5_retire(&video->agc,wait);
++        if(status!=PW_OK)return status;
++    }
++    if(video->flips!=video->agc.submits) {
++        if(sceVideoOutWaitVblank(video->handle))return PW_ERR_STATE;
++        video->index^=1u;
++        video->flips=video->agc.submits;
++    }
++    return PW_OK;
++}
+ int pw_videoout_ps5_close(PwVideoOutPs5 *video)
+ {
+     if(!video)return PW_ERR_PRECONDITION;
+-    int status=PW_OK;
++    int status=finish_flip(video,1);
++    if(status!=PW_OK)return status;
++    video->opened=0;
+     video->unregister_rc=video->close_rc=video->munmap_rc=video->release_rc=0;
+     if(video->buffers_registered) {
+         video->unregister_rc=sceVideoOutUnregisterBuffers(video->handle,0);
+@@ -105,26 +134,27 @@
+          * unmap and direct-memory release. Preserve it as the measured
+          * deferred-close case; other unregister errors still fail closed. */
+         if(video->unregister_rc && (uint32_t)video->unregister_rc!=0x80290009u)
+-            status=PW_ERR_STATE;
+-        else video->buffers_registered=0;
++            return PW_ERR_STATE;
++        video->buffers_registered=0;
+     }
+     if(video->handle>=0) {
+         video->close_rc=sceVideoOutClose(video->handle);
+-        if(video->close_rc)status=PW_ERR_STATE;else video->handle=-1;
+-    }
+-    video->opened=0;
++        if(video->close_rc)return PW_ERR_STATE;
++        video->handle=-1;
++    }
+     if(video->mapped) {
+         video->munmap_rc=sceKernelMunmap(video->memory,MEMORY_BYTES);
+-        if(video->munmap_rc)status=PW_ERR_STATE;else video->mapped=0;
++        if(video->munmap_rc)return PW_ERR_STATE;
++        video->mapped=0;video->memory=NULL;
+     }
+     if(video->allocated) {
+         video->release_rc=sceKernelReleaseDirectMemory(video->physical,MEMORY_BYTES);
+-        if(video->release_rc)status=PW_ERR_STATE;else video->allocated=0;
++        if(video->release_rc)return PW_ERR_STATE;
++        video->allocated=0;video->physical=-1;
+     }
+     video->agc_close_rc=pw_agc_ps5_close(&video->agc);
+-    if(video->agc_close_rc!=PW_OK)status=PW_ERR_STATE;
+-    video->memory=NULL;video->physical=-1;video->bytes=video->frame_bytes=0;
+-    return status;
++    video->bytes=video->frame_bytes=0;
++    return video->agc_close_rc;
+ }
+ /* The tiled image is drawn in the third frame of video memory, then copied
+  * to the scanout buffer not on screen and flipped to at the vblank. */
+@@ -137,9 +167,10 @@
+     unsigned index=video->index^1u;
+     void *scanout=(uint8_t *)video->memory+(size_t)index*video->frame_bytes;
+     int status=pw_agc_ps5_copy_flip(&video->agc,video->handle,(int)index,draw_frame(video),
+-                                    scanout,(uint32_t)video->frame_bytes,video->flips+1);
+-    if(status!=PW_OK)return status;
+-    (void)sceVideoOutWaitVblank(video->handle);video->index=index;video->flips++;return PW_OK;
++                                    scanout,SCANOUT_BYTES,video->flips+1);
++    if(status!=PW_OK && video->agc.pending)return status;
++    int finished=finish_flip(video,0);
++    return status!=PW_OK ? status : finished;
+ }
+ int pw_videoout_ps5_present_scaled(PwVideoOutPs5 *video,const PwPresentFrame *frame,int mode,
+                                    uint32_t background)
+@@ -148,6 +179,8 @@
+     PwPresentPlacement placement;
+     int status=pw_present_scale_placement(frame,mode,WIDTH,HEIGHT,&placement);
+     if(status!=PW_OK)return status;
++    status=finish_flip(video,0);
++    if(status!=PW_OK)return status;
+     pw_videoout_tiles_scale(&tiles,&scale_rows,frame,&placement,background,draw_frame(video));
+     return flip(video);
+ }
+@@ -166,12 +199,17 @@
+ {
+     if(!video || !video->opened || !view || !view->pixels || !view->width || !view->height)
+         return PW_ERR_PRECONDITION;
++    PwPresentFrame validated;
++    int status=pw_present_frame_from_view(view,&validated);
++    if(status!=PW_OK)return status;
++    status=finish_flip(video,0);
++    if(status!=PW_OK)return status;
+     uint32_t *output=draw_frame(video);
+     uint32_t background=0xff181010u;
+     /* A target larger than the scanout is cropped, never placed at an
+      * underflowed offset: the old centring wrote outside the scratch frame. */
+     PwVideoOutLayout layout;
+-    int status=pw_videoout_layout(view->width,view->height,WIDTH,HEIGHT,80u,3u,&layout);
++    status=pw_videoout_layout(view->width,view->height,WIDTH,HEIGHT,80u,3u,&layout);
+     if(status!=PW_OK)return status;
+     const uint32_t scale=layout.scale;
+     /* The background shows only where the frame does not cover the screen. */
+
+diff --git a/tests/test_native_contract.py b/tests/test_native_contract.py
+--- a/tests/test_native_contract.py
++++ b/tests/test_native_contract.py
+@@ -115,9 +115,13 @@
+ def test_agc_submit_establishes_a_suspend_point() -> None:
+     adapter = read("native/pw_agc_ps5.c")
+     stub = read("native/stubs/libSceAgc.c")
+-    assert "sceAgcSuspendPoint" in adapter
+-    assert "pw_agc_submit_and_suspend(&submit,sceAgcDriverSubmitDcb," in adapter
+-    assert "sceAgcSuspendPoint);" in adapter
++    body = code_without_literals_or_comments(adapter)
++    submit = body.index("if(sceAgcDriverSubmitDcb(&submit))return PW_ERR_STATE;")
++    pending = body.index("agc->pending=1;", submit)
++    suspend = body.index("sceAgcSuspendPoint();", pending)
++    retire = body.index("pw_agc_ps5_retire(agc,1);", suspend)
++    assert submit < pending < suspend < retire
++    assert "return" not in body[pending:retire]
+     assert "int32_t sceAgcSuspendPoint(void)" in stub
+
+
+--
+PC5
