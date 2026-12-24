@@ -619,6 +619,7 @@ radv_cache_revision() {
                 96f8739bb540274b294f90c88e39356750e49ab4f6524443dc67c488c381048c) ;; # 0125, host deadlines and telemetry
                 c8551af6b7cc4eafb33843867be4f3f155b8a3b9c18875f294d4c716766f099e) ;; # 0126, DCB submission and barrier traversal
                 9203a48ee23fa959c44dbeda9650a356c4e03c2faf3b8d52152b492f919cba93) ;; # 0127, host-side descriptor binding state
+                179c42d8bde770af3d8d731a2f756ff6fdb4893db71cb2536dfcf318b11fa0c7) ;; # 0128, VideoOut image enumeration and acquisition
                 *) continue ;;
             esac
         fi

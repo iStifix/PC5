@@ -26,6 +26,16 @@ static VkDeviceMemory backing[5];
 static unsigned acquire_count, game_count, added_count;
 static bool miss_image, reject_present;
 static VkSwapchainKHR handle = (VkSwapchainKHR)(uintptr_t)1;
+static uint32_t public_images;
+static VkSemaphore own[2][2];
+
+extern "C" uint32_t wsi_videoout_lsfg_register(VkSwapchainKHR h, uint32_t requested,
+                                                const VkSemaphore generation[2][2])
+{
+    assert(h == handle && !public_images && requested == 4 && generation);
+    memcpy(own, generation, sizeof(own));
+    return public_images = requested;
+}
 static PFN_vkCmdPipelineBarrier real_barrier;
 static unsigned publications;
 
@@ -193,12 +203,13 @@ static VkResult create_swap(VkDevice d, const VkSwapchainCreateInfoKHR *info,
 
 static void destroy_swap(VkDevice d, VkSwapchainKHR h, const VkAllocationCallbacks *)
 {
-    assert(d == device && h == handle);
+    assert(d == device && h == handle && public_images == 4);
+    public_images = 0;
 }
 
 static VkResult swap_images(VkDevice d, VkSwapchainKHR h, uint32_t *count, VkImage *out)
 {
-    assert(d == device && h == handle && *count >= 5);
+    assert(d == device && h == handle && *count >= 5 && !public_images);
     *count = 5;
     memcpy(out, images, sizeof(images));
     return VK_SUCCESS;
@@ -208,6 +219,8 @@ static VkResult acquire_image(VkDevice d, VkSwapchainKHR h, uint64_t timeout, Vk
                               VkFence fence, uint32_t *index)
 {
     assert(d == device && h == handle && !timeout && signal && !fence);
+    assert(public_images == 4 && (signal == own[0][0] || signal == own[0][1] ||
+                                  signal == own[1][0] || signal == own[1][1]));
     if (miss_image) return VK_NOT_READY;
     assert(acquire_count < 2);
     *index = ++acquire_count;
@@ -277,6 +290,7 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     VkSwapchainKHR swap;
     assert(ls_CreateSwapchainKHR(device, &create, nullptr, &swap) == VK_SUCCESS && chains[0]);
     assert(chains[0]->factor == scale);
+    assert(chains[0]->image_count == 5 && public_images == 4);
     verify_schedule(chains[0]);
     publications = 0;
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};

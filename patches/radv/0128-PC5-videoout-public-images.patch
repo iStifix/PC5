@@ -1,0 +1,153 @@
+Subject: [PATCH] wsi/videoout: keep interpolation images out of the application index range
+
+Visible swapchain images use the same count policy as an ordinary chain.
+Private acquisition is identified by per-chain semaphore identity. Native
+fences, ownership, presentation and teardown use the full physical count.
+
+PC5-Cache-Compatible: yes
+---
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2191,6 +2191,10 @@
+    return swapchain->get_wsi_image(swapchain, index)->memory;
+ }
+
++#ifdef MESA_WSI_VIDEOOUT
++uint32_t wsi_videoout_public_images(const struct wsi_swapchain *base);
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ wsi_GetSwapchainImagesKHR(VkDevice device,
+                           VkSwapchainKHR _swapchain,
+@@ -2201,7 +2205,12 @@
+    VK_FROM_HANDLE(wsi_swapchain, swapchain, _swapchain);
+    VK_OUTARRAY_MAKE_TYPED(VkImage, images, pSwapchainImages, pSwapchainImageCount);
+
+-   for (uint32_t i = 0; i < swapchain->image_count; i++) {
++#ifdef MESA_WSI_VIDEOOUT
++   const uint32_t count = wsi_videoout_public_images(swapchain);
++#else
++   const uint32_t count = swapchain->image_count;
++#endif
++   for (uint32_t i = 0; i < count; i++) {
+       vk_outarray_append_typed(VkImage, &images, image) {
+          *image = swapchain->get_wsi_image(swapchain, i)->image;
+       }
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -342,6 +342,10 @@
+
+ struct wsi_videoout_swapchain {
+    struct wsi_swapchain base;
++   /* Immutable after creation. The driver retains its full fence,
++    * image and blit arrays. Public enumeration and acquire agree. */
++   uint32_t public_count;
++   VkSemaphore generation[2][2];
+    /* Its set: its images are, or are blitted into, buffers first to
+     * first + image_count - 1. */
+    uint32_t set;
+@@ -1570,12 +1574,26 @@
+    return wsi_videoout_owner_stale(&owner, os_time_get_nano());
+ }
+
++/* LSFG acquires with its own live binary semaphores. A game can also use
++ * a zero timeout or a fence only. Neither identifies internal work. */
++static uint32_t
++videoout_acquire_count(const struct wsi_videoout_swapchain *chain, VkSemaphore semaphore)
++{
++   if (!chain->public_count)
++      return chain->base.image_count;
++   if (semaphore && (semaphore == chain->generation[0][0] || semaphore == chain->generation[0][1] ||
++                     semaphore == chain->generation[1][0] || semaphore == chain->generation[1][1]))
++      return chain->base.image_count;
++   return chain->public_count;
++}
++
+ static VkResult
+ videoout_swapchain_acquire_next_image_impl(struct wsi_swapchain *wsi_chain, const VkAcquireNextImageInfoKHR *info,
+                                       uint32_t *image_index)
+ {
+    struct wsi_videoout_swapchain *chain = (struct wsi_videoout_swapchain *)wsi_chain;
+    struct wsi_videoout_output *out = &videoout_output;
++   const uint32_t count = videoout_acquire_count(chain, info->semaphore);
+    const uint64_t deadline = os_time_get_absolute_timeout(info->timeout);
+
+    if (chain->hidden) {
+@@ -1586,8 +1604,8 @@
+       mtx_unlock(&out->lock);
+       if (out_of_date)
+          return VK_ERROR_OUT_OF_DATE_KHR;
+-      for (uint32_t n = 0; n < chain->base.image_count; n++) {
+-         const uint32_t index = (chain->hidden_next + n) % chain->base.image_count;
++      for (uint32_t n = 0; n < count; n++) {
++         const uint32_t index = (chain->hidden_next + n) % count;
+          if (!chain->images[index].acquired) {
+             chain->hidden_next = index + 1;
+             *image_index = index;
+@@ -1608,7 +1626,7 @@
+          return VK_ERROR_OUT_OF_DATE_KHR;
+       }
+       bool vblank;
+-      const uint32_t index = videoout_free_buffer_locked(chain->first, chain->base.image_count, &vblank);
++      const uint32_t index = videoout_free_buffer_locked(chain->first, count, &vblank);
+       if (index != UINT32_MAX) {
+          out->buffer[index].held = true;
+          mtx_unlock(&out->lock);
+@@ -1658,6 +1676,45 @@
+    }
+ #endif
+    return result;
++}
++
++/* Same image-count policy with and without interpolation, including
++ * strict-count applications. No application-facing image remapping. */
++static uint32_t
++videoout_image_count(uint32_t requested, bool strict)
++{
++   return MAX2(requested, strict ? 2u : 3u);
++}
++
++uint32_t wsi_videoout_public_images(const struct wsi_swapchain *base);
++uint32_t
++wsi_videoout_public_images(const struct wsi_swapchain *base)
++{
++   if (base->acquire_next_image == videoout_swapchain_acquire_next_image)
++      return videoout_acquire_count((const struct wsi_videoout_swapchain *)base, VK_NULL_HANDLE);
++   return base->image_count;
++}
++
++/* Internal to libvulkan.prx. Call only while creating the swapchain,
++ * after enumerating all physical images and before returning to Wine.
++ * A failed LSFG registration still publishes the original public count. */
++uint32_t wsi_videoout_lsfg_register(VkSwapchainKHR handle, uint32_t requested,
++                                    const VkSemaphore generation[2][2]);
++uint32_t
++wsi_videoout_lsfg_register(VkSwapchainKHR handle, uint32_t requested,
++                           const VkSemaphore generation[2][2])
++{
++   struct wsi_swapchain *base = wsi_swapchain_from_handle(handle);
++   if (base->acquire_next_image != videoout_swapchain_acquire_next_image)
++      return base->image_count;
++   struct wsi_videoout_swapchain *chain = (struct wsi_videoout_swapchain *)base;
++   uint32_t count = videoout_image_count(requested, base->wsi->x11.strict_imageCount);
++   if (count >= base->image_count)
++      return base->image_count;
++   chain->public_count = count;
++   if (generation)
++      memcpy(chain->generation, generation, sizeof(chain->generation));
++   return count;
+ }
+
+ static VkResult
+@@ -1881,8 +1938,7 @@
+     * for its flip; exactly the count asked for (the surface's minimum at
+     * least) for an application with vk_x11_strict_image_count, which refuses
+     * a swapchain with more images than it asked for. */
+-   const uint32_t num_images = wsi_device->x11.strict_imageCount ? MAX2(pCreateInfo->minImageCount, 2)
+-                                                                 : MAX2(pCreateInfo->minImageCount, 3);
++   const uint32_t num_images = videoout_image_count(pCreateInfo->minImageCount, wsi_device->x11.strict_imageCount);
+    const size_t size = sizeof(struct wsi_videoout_swapchain) + num_images * sizeof(struct wsi_image);
+    struct wsi_videoout_swapchain *chain = vk_zalloc(pAllocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (chain == NULL)

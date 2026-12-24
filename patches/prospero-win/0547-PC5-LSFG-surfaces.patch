@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Fri, 25 Dec 2026 00:37:00 +0700
+Subject: [PATCH] PC5: keep LSFG generation surfaces private to VideoOut
+
+---
+diff --git a/wine/ps5/pw_lsfg.cpp b/wine/ps5/pw_lsfg.cpp
+--- a/wine/ps5/pw_lsfg.cpp
++++ b/wine/ps5/pw_lsfg.cpp
+@@ -21,6 +21,7 @@
+ extern "C" int sceKernelFstat(int, struct stat *);
+ extern "C" ssize_t sceKernelRead(int, void *, size_t);
+ extern "C" int sceKernelClockGettime(clockid_t, struct timespec *);
++extern "C" uint32_t wsi_videoout_lsfg_register(VkSwapchainKHR, uint32_t, const VkSemaphore [2][2]);
+ #ifdef __PROSPERO__
+ static_assert(sizeof(struct stat) == 120 && offsetof(struct stat, st_size) == 72, "PS5 stat ABI");
+ #endif
+@@ -811,10 +812,16 @@
+     VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+     for (unsigned i = 0; complete && i < c->image_count; ++i)
+         complete = vkCreateSemaphore(device, &semaphore, nullptr, &c->shown[i]) == VK_SUCCESS;
++    /* The private enumeration above must precede publication of the
++     * original public count. Do not expose a new frame index to the game,
++     * even if a presentation semaphore or registry slot was unavailable. */
++    uint32_t visible = 0;
++    const uint32_t physical_count = complete ? c->image_count : 0;
+     if (complete) {
+         pthread_mutex_lock(&mutex);
+         for (auto &slot : chains) {
+             if (slot) continue;
++            visible = wsi_videoout_lsfg_register(*swap, info->minImageCount, c->acquired);
+             slot = c;
+             c = nullptr;
+             break;
+@@ -822,8 +829,12 @@
+         pthread_mutex_unlock(&mutex);
+     }
+     if (c) {
++        wsi_videoout_lsfg_register(*swap, info->minImageCount, nullptr);
+         fprintf(stderr, "pc5_lsfg: swapchain registration failed, real frames only\n");
+         destroy(c);
++    } else {
++        fprintf(stderr, "pc5_lsfg: surfaces requested=%u public=%u total=%u\n",
++                info->minImageCount, visible, physical_count);
+     }
+     return rc;
+ }

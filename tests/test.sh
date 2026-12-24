@@ -464,6 +464,10 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
     python3 tests/test_radv_ps5_submit.py "$amd_work/radv-src"
     python3 -B tests/test_radv_agc.py "$amd_work/radv-src"
     python3 -B tests/test_radv_descriptor_offsets.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_videoout_public.py "$amd_work/radv-src"
+    if [[ -f $PW/wine/ps5/pw_lsfg.cpp ]]; then
+        bash tests/test-lsfg-runtime.sh "$B" --plan
+    fi
     python3 -B tests/test_radv_videoout_desktop.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_draw.py "$amd_work/radv-src"
     python3 tests/test_radv_ps5_lifetime.py "$amd_work/radv-src"
