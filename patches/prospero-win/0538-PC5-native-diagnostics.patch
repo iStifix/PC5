@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 05:05:00 +0700
+Subject: [PATCH] PC5: emit REC headers directly and use native diagnostics writes
+
+Do not parse or format the same Wine log message twice under the
+producer mutex. Keep the sequence and monotonic stamp serialized,
+handle partial native writes and finite EINTR bursts in the writer.
+Leave the signal-safe emergency channel and realtime waits unchanged.
+---
+diff --git a/native/pw_diagnostics.c b/native/pw_diagnostics.c
+--- a/native/pw_diagnostics.c
++++ b/native/pw_diagnostics.c
+@@ -68,33 +68,119 @@
+ #define PW_DIAGNOSTICS_SYNC_NS 2000000000ull
+ static uint64_t last_sync;
+ 
++#if defined(__PROSPERO__) || defined(PC5_TEST_NATIVE_DIAGNOSTICS)
++#define PC5_NATIVE_DIAGNOSTICS 1
++extern ssize_t sceKernelWrite(int, const void *, size_t);
++extern int sceKernelClockGettime(clockid_t, struct timespec *);
++_Static_assert(sizeof(ssize_t) == 8 && sizeof(size_t) == 8 && PW_DIAGNOSTICS_PENDING <= INT32_MAX,
++               "bounded native writes");
++_Static_assert(sizeof(clockid_t) == 4 && sizeof(struct timespec) == 16 &&
++               sizeof(((struct timespec *)0)->tv_nsec) == 8, "libkernel timespec");
++#ifdef __PROSPERO__
++_Static_assert(CLOCK_MONOTONIC == 4 && EINTR == 4, "PS5 clock and interrupted operation");
++#endif
++#endif
++
++static inline int read_monotonic(struct timespec *ts)
++{
++#ifdef PC5_NATIVE_DIAGNOSTICS
++    if (!sceKernelClockGettime(CLOCK_MONOTONIC, ts) && ts->tv_sec >= 0 &&
++        (unsigned long)ts->tv_nsec < 1000000000ul) return 1;
++#endif
++    return !clock_gettime(CLOCK_MONOTONIC, ts) && ts->tv_sec >= 0 &&
++           (unsigned long)ts->tv_nsec < 1000000000ul;
++}
++
+ static uint64_t monotonic_ns(void)
+ {
+     struct timespec clock;
+-    clock_gettime(CLOCK_MONOTONIC, &clock);
++    if (!read_monotonic(&clock)) return 0;
+     return (uint64_t)clock.tv_sec * 1000000000ull + (uint64_t)clock.tv_nsec;
+ }
+ 
++#ifdef PC5_NATIVE_DIAGNOSTICS
++/* The native entry point returns an SCE status in the low word. Check
++ * both extensions before interpreting an impossible transfer count. */
++static __attribute__((cold, noinline)) int write_error(ssize_t n)
++{
++    uint32_t code = (uint32_t)n;
++    unsigned error = code - UINT32_C(0x80020000);
++    if ((n == (ssize_t)code || n == (ssize_t)(int32_t)code) && error && error < 256)
++        return (int)error;
++    return EIO;
++}
++#endif
++
+ static int put_all(int target, const char *data, size_t length)
+ {
++#ifdef PC5_NATIVE_DIAGNOSTICS
++    unsigned interruptions = 0;
++#endif
+     while (length) {
++#ifdef PC5_NATIVE_DIAGNOSTICS
++        ssize_t n = sceKernelWrite(target, data, length);
++        if (n <= 0 || (size_t)n > length) {
++            int error = write_error(n);
++            if (error == EINTR && ++interruptions <= 64) continue;
++            errno = error;
++            return -1;
++        }
++        interruptions = 0;
++#else
+         ssize_t n = write(target, data, length);
+         if (n < 0 && errno == EINTR) continue;
+         if (n <= 0) return -1;
++#endif
+         data += n; length -= (size_t)n;
+     }
+     return 0;
+ }
+ 
+-/* Lock held. The sequence counts dropped records too, so a gap in the saved
+- * numbers is a drop and the drop record says how many. */
+-static size_t format_record(char *out, size_t capacity, const char *message)
+-{
+-    struct timespec clock;
+-    clock_gettime(CLOCK_MONOTONIC, &clock);
+-    int n = snprintf(out, capacity, "REC seq=%llu t=%lld.%09ld %s\n",
+-                     (unsigned long long)++sequence, (long long)clock.tv_sec, clock.tv_nsec, message);
+-    return n > 0 ? (size_t)n : 0;
++static inline char *record_digits(char *end, uint64_t value)
++{
++    do {
++        *--end = (char)('0' + value % 10);
++        value /= 10;
++    } while (value);
++    return end;
++}
++
++/* Lock held. Preserve sequence gaps and exact dropped-byte counts.
++ * Compose only the fixed header under the lock. Copy an accepted
++ * message directly into pending without another printf traversal. */
++static size_t format_record(char *out, size_t capacity, const char *message, size_t length)
++{
++    static struct timespec last;
++    struct timespec current_time;
++    if (read_monotonic(&current_time) &&
++        (current_time.tv_sec > last.tv_sec ||
++         (current_time.tv_sec == last.tv_sec && current_time.tv_nsec >= last.tv_nsec)))
++        last = current_time;
++
++    /* 8 literal bytes + 20 digits + 3 + 20 + 1 + 9 + 1 = 62 bytes. */
++    char prefix[64], *end = prefix + sizeof(prefix), *p = end;
++    *--p = ' ';
++    unsigned ns = (unsigned)last.tv_nsec;
++    for (unsigned i = 0; i < 9; ++i) {
++        *--p = (char)('0' + ns % 10);
++        ns /= 10;
++    }
++    *--p = '.';
++    p = record_digits(p, (uint64_t)last.tv_sec);
++    p -= 3;
++    memcpy(p, " t=", 3);
++    p = record_digits(p, ++sequence);
++    p -= 8;
++    memcpy(p, "REC seq=", 8);
++    size_t head = (size_t)(end - p);
++    size_t bytes_needed = head + length + 1;
++    if (bytes_needed < capacity) {
++        memcpy(out, p, head);
++        memcpy(out + head, message, length);
++        out[bytes_needed - 1] = '\n';
++        out[bytes_needed] = 0;
++    }
++    return bytes_needed;
+ }
+ 
+ /* Lock held: records to save or send (a count of repeats is one), and a file
+@@ -191,9 +277,9 @@
+ 
+ /* Lock held: the record for a message, or a drop when the buffer is full.
+  * Dropping keeps the caller, a game thread, out of the wait. */
+-static void add_record(const char *message)
+-{
+-    size_t size = format_record(pending + used, PW_DIAGNOSTICS_PENDING - used, message);
++static void add_record(const char *message, size_t length)
++{
++    size_t size = format_record(pending + used, PW_DIAGNOSTICS_PENDING - used, message, length);
+     if (used + size < PW_DIAGNOSTICS_PENDING) {
+         size_t before = used;
+         used += size;
+@@ -211,7 +297,7 @@
+     if (!repeats) return;
+     snprintf(text, sizeof(text), "PW_WINE64 the line before came %u more times", repeats);
+     repeats = 0;
+-    add_record(text);
++    add_record(text, strlen(text));
+ }
+ 
+ /* Lock held on entry and return. Takes the pending buffer and saves and
+@@ -226,7 +312,7 @@
+         char text[128];
+         snprintf(text, sizeof(text), "PW_WINE64 diagnostics dropped records=%llu bytes=%llu",
+                  (unsigned long long)dropped_records, (unsigned long long)dropped_bytes);
+-        used = format_record(pending, PW_DIAGNOSTICS_PENDING, text);
++        used = format_record(pending, PW_DIAGNOSTICS_PENDING, text, strlen(text));
+         dropped_records = dropped_bytes = 0;
+     }
+     writing = 1;
+@@ -234,7 +320,7 @@
+     save(draining, length);
+     if (fd >= 0 && length) {
+         uint64_t now = monotonic_ns();
+-        if (now - last_sync >= PW_DIAGNOSTICS_SYNC_NS) { (void)fsync(fd); last_sync = now; }
++        if (now >= last_sync && now - last_sync >= PW_DIAGNOSTICS_SYNC_NS) { (void)fsync(fd); last_sync = now; }
+     }
+     send_records(draining, length);
+     pthread_mutex_lock(&lock);
+@@ -403,15 +489,18 @@
+     if (length < 0) message[0] = 0;
+     else if ((size_t)length >= sizeof(message))
+         memcpy(message + sizeof(message) - sizeof(marker), marker, sizeof(marker));
+-    pthread_mutex_lock(&lock);
+-    if (last_message[0] && !strcmp(message, last_message)) {
++    /* Preserve %s semantics for embedded NUL characters. Do this once,
++     * before the shared producer lock, including the truncation marker. */
++    size_t bytes_used = strlen(message);
++    pthread_mutex_lock(&lock);
++    if (last_message[0] && !memcmp(message, last_message, bytes_used + 1)) {
+         repeats++;
+         pthread_mutex_unlock(&lock);
+         return;
+     }
+     add_repeats();
+-    add_record(message);
+-    memcpy(last_message, message, strlen(message) + 1);
++    add_record(message, bytes_used);
++    memcpy(last_message, message, bytes_used + 1);
+     pthread_mutex_unlock(&lock);
+ }
+ 
