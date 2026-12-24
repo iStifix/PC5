@@ -217,7 +217,7 @@ parallel() { # function...
 src_pw() {
     local id=(-c user.name="PC5 build" -c user.email="pc5@invalid") made want
     want=$(cd "$here" && { echo "$PW_COMMIT"
-        sha256sum patches/prospero-win/*.patch title/pc5*.c title/pc5*.h title/child/*.c title/third_party/stb_image.h \
+        sha256sum patches/prospero-win/*.patch tools/pc5-lsfg/pc5_lsfg_pack.h title/pc5*.c title/pc5*.h title/child/*.c title/third_party/stb_image.h \
             title/third_party/stb_image_write.h title/third_party/dr_mp3.h $(find title/third_party/psfwd title/third_party/qrcodegen title/third_party/lzma title/third_party/zstd -type f | sort)
     } | sha256sum | cut -c1-64)
     made=$(git -C "$PW" rev-parse -q --verify HEAD 2>/dev/null || true)
@@ -229,6 +229,8 @@ src_pw() {
     git -C "$PW" clean -q -fd
     git -C "$PW" "${id[@]}" am -q --committer-date-is-author-date "$here"/patches/prospero-win/*.patch
     cp "$here"/title/pc5*.c "$here"/title/pc5*.h "$PW/native/"
+    cp "$here/tools/pc5-lsfg/pc5_lsfg_pack.h" "$PW/wine/ps5/"
+    git -C "$PW" add wine/ps5/pc5_lsfg_pack.h
     mkdir -p "$PW/native/child"
     cp "$here"/title/child/*.c "$PW/native/child/"   # pc5child.elf's, not the eboot's
     mkdir -p "$PW/native/third_party"
@@ -870,6 +872,16 @@ EOF_SOURCES
     # The music the home screen plays while PC5's tile is chosen (ATRAC9), when there is one.
     if [[ -f $here/art/snd0.at9 ]]; then cp "$here/art/snd0.at9" "$app/sce_sys/"; fi
     mkdir -p "$app/pc5"
+    bash "$here/tools/pc5-lsfg/local.sh" "$B/pc5-lsfg" "$app"
+    stage "building the x64 FidelityFX provider"
+    src_vkd3d
+    python3 -B "$here/tools/pc5-fsr4/build.py" --out "$B/pc5-fsr4/generated"
+    bash "$here/tools/pc5-ffx/build.sh" "$B"
+    install -m 755 "$B/pc5-ffx/pc5_fsr4.dll" "$app/pc5/"
+    install -m 644 "$here/tools/pc5-fsr4/AMD-LICENSE.md" "$app/LICENSES/AMD-FSR4.md"
+    install -m 644 "$here/tools/pc5-lsfg/NOTICE.md" "$app/LICENSES/PC5-scaling.md"
+    sed -i '/^ps5-framegen (frame generation in libvulkan.prx)/d' "$app/SOURCES.txt"
+    cat "$here/tools/pc5-lsfg/NOTICE.md" >> "$app/SOURCES.txt"
     # The home screen tiles' program, which PC5 copies into each tile (pc5_home.c), and its licence.
     mkdir -p "$app/pc5/forwarder/sce_module" "$app/LICENSES/ps5-forwarder-format"
     cp "$B/ps5-forwarder-format/template/eboot.bin" "$app/pc5/forwarder/"

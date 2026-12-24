@@ -21,10 +21,20 @@ check_imports() {
     done
 }
 check_imports "$ntdll" Pread Pwrite MapFlexibleMemory ReleaseFlexibleMemory ClockGettime \
-    AioPollRequests AioDeleteRequests AioWaitRequests Open Unlink Close Stat Fstat AioSubmitWriteCommandsMultiple
-check_imports "$radv" Usleep Mmap ClockGettime
+    AioPollRequests AioDeleteRequests AioWaitRequests Open Unlink Close Stat Fstat AioSubmitWriteCommandsMultiple \
+    Fsync Mmap Usleep
+check_imports "$radv" Usleep Mmap ClockGettime Open Read Fstat Close
 check_imports "$title" GetTscFrequency ReadTsc GetProcessTimeCounter GetProcessTimeCounterFrequency Usleep \
-    ClockGettime Nanosleep Pread Read Write Fsync
+    ClockGettime Nanosleep Pread Read Write Fsync Open Close Stat Fstat Unlink Pwrite Mmap Munmap
+driver_symbols=$(nm --defined-only "$radv")
+grep -Eq ' [tT] pw_lsfg_resolve$' <<< "$driver_symbols"
+if grep -Eq ' [tT] pw_(mihawkgen|framegen)_resolve$|pw_mihawkgen_network' <<< "$driver_symbols"; then
+    echo "Unexpected legacy generator linked" >&2
+    exit 1
+fi
+grep -aq 'aio_health limit=' "$ntdll"
+grep -aq 'pc5FfxBind' "$pw/.deps/wine-ps5/pe/x86_64-windows/ntdll.dll"
+grep -aq '__wine_pc5_fsr4_features' "$pw/.deps/wine-ps5/pe/x86_64-windows/winevulkan.dll"
 if nm --defined-only "$title" | grep -E ' [tT] pc5_fd_(read|pread|write|sync)$' >/dev/null; then
     echo "Unexpected transfer call frame on the title path" >&2
     exit 1
@@ -50,8 +60,8 @@ check_calls "$ntdll" __wine_ps5_fault_read Pread
 check_calls "$ntdll" pc5_multi_probe AioSubmitWriteCommandsMultiple
 check_calls "$ntdll" pc5_queue_make_room AioSubmitWriteCommandsMultiple
 check_calls "$radv" radv_ps5_flex_tail Mmap Mprotect Munmap
-check_calls "$title" pc5_read_file Read
-check_calls "$title" pc5_write_file Write Fsync
+check_calls "$title" pc5_read_file Open Fstat Read Close
+check_calls "$title" pc5_write_file Open Write Fsync Close
 check_calls "$title" read_end Pread
 check_calls "$title" read_ends Pread
 snapshot=$(objdump -d -M intel --disassemble=__wine_ps5_memory_snapshot "$ntdll")

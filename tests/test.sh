@@ -302,6 +302,13 @@ cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -DPC5_TEST_LINK_WRAP -Wl,--wrap=pread
 "$out/test-native-link"
 bash tests/test-native-calibration.sh "$PW"
 bash tests/test-native-title-time.sh "$PW"
+cc -std=c11 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Ititle -Itools/pc5-lsfg tests/test_pc5_lsfg_pack.c -o "$out/test_pc5_lsfg_pack"
+if [[ -f $B/pc5-lsfg/lsfg4.ngp ]]; then
+    "$out/test_pc5_lsfg_pack" "$B/pc5-lsfg/lsfg4.ngp"
+else
+    "$out/test_pc5_lsfg_pack"
+fi
 bash tests/test-native-diagnostics.sh "$PW"
 cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -Ititle tests/test-native-title-io.c -o "$out/test-native-title-io"

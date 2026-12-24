@@ -155,6 +155,18 @@ def main() -> int:
     app = args.app
 
     problems = []
+    private = ("pc5/Lossless.dll", "pc5/lsfg4.ngp")
+    local = any((app / name).exists() for name in private)
+    if local:
+        for name, digest in zip(private, (
+                "91bf76c28891de37b93ebf34c21b4f195da518a0a6f69e9f5dd642e04bb0d540",
+                "0d8341ea6857976b2abaf688f0465b159ee604e9548046d01bcb9af3754e0d65")):
+            path = app / name
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                problems.append(f"Missing or incompatible LSFG input {name}")
+        import os
+        if os.getenv("GITHUB_ACTIONS") or os.getenv("CI"):
+            problems.append("Refusing to distribute private Lossless Scaling files")
     param = json.loads((app / "sce_sys" / "param.json").read_text())
     if param.get("titleId") != TITLE:
         problems.append(f"sce_sys/param.json is {param.get('titleId')}, not {TITLE}")
@@ -226,14 +238,14 @@ A launcher for your own PC games on a PS5 that runs homebrew. Put each game's in
 folder (the one with its .exe) at the top of an exFAT USB drive, then in PC5 press Options
 for Settings and choose Install games from USB: one game, or several ticked with Square.
 PC5 copies each once to /data/prospero-win, checks the copy, finds its cover online and
-adds it to the library. A game's menu (Triangle) sets its controller and Frame generation,
+adds it to the library. A game's menu (Triangle) sets its controller and Lossless Scaling,
 changes its program or uninstalls it with its saves and settings. In a game, the touchpad and Options held for two seconds bring
 you back to PC5. When a newer PC5 is out on GitHub, PC5 offers to download and install it
 (Settings › System). No game is part of this app.
 
 The app as a whole is under the GNU GPL 3.0 or later, as PC5's own code is (since 2.5.6);
 prospero-win and PC5's patches to it are under the GNU LGPL 2.1 or later.
-The source of everything in it is PPSA11018-sources.tar.xz, released with it.
+{"This personal build contains the owner's private Lossless Scaling files. Do not distribute it." if local else "The public build contains no Lossless Scaling DLL or shader pack."}
 
 Built from <https://github.com/iStifix/PC5> at commit {repo_commit}.
 This fork incorporates upstream PC5 from <https://github.com/bornaradusin/PC5>.
@@ -241,7 +253,7 @@ This fork incorporates upstream PC5 from <https://github.com/bornaradusin/PC5>.
 - prospero-win <https://github.com/mpereiraesaa/prospero-win> v0.2.0 (644e32e) with that
   repository's `patches/prospero-win` and `title/` (PC5's own code), as commit
   {git(args.pw, 'rev-parse', 'HEAD')}. SOURCES.txt names the rest: Wine, RADV, Mesa Zink,
-  the boilerplate, FreeType, FFmpeg, ps5-framegen (Frame generation, in libvulkan.prx) and
+  the boilerplate, FreeType, FFmpeg, the LSFG 4 Vulkan backend and
   the Lapy helper, built for {TITLE}.
 - `pc5/prefix`: an empty Wine prefix made by prospero-win's `pw_install.py`, with DXVK
   2.6.2-prospero3 (<https://github.com/mpereiraesaa/dxvk>, zlib licence; its texture packs
@@ -312,7 +324,8 @@ PC5 is not made by or connected to Sony, Valve, GOG, SteamGridDB, GitHub or the 
 """)
 
     stamp = calendar.timegm(STAMP)
-    steadied = sum(steady_pe(path, stamp) for path in sorted(app.rglob("*")) if path.is_file() and not path.is_symlink())
+    steadied = sum(steady_pe(path, stamp) for path in sorted(app.rglob("*"))
+                   if path.is_file() and not path.is_symlink() and path.relative_to(app).as_posix() not in private)
     print(f"-- {steadied} PE modules dated {STAMP[0]}-{STAMP[1]:02}-{STAMP[2]:02}", flush=True)
     write_manifest(app)
     files = sorted(p for p in app.rglob("*") if p.is_file())
