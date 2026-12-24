@@ -28,6 +28,12 @@ typedef struct {
 } Pc5Upscale;
 typedef struct {
     Pc5Header header;
+    uint64_t key, value;
+    void *ptr;
+} Pc5UpscaleKey;
+_Static_assert(sizeof(Pc5UpscaleKey) == 40 && offsetof(Pc5UpscaleKey, key) == 16, "FFX configure ABI");
+typedef struct {
+    Pc5Header header;
     VkDevice device;
     VkPhysicalDevice physical;
     PFN_vkGetDeviceProcAddr get_device;
@@ -59,7 +65,7 @@ _Static_assert(sizeof(Pc5Dispatch) == 432 && offsetof(Pc5Dispatch, output) == 31
                offsetof(Pc5Dispatch, reset) == 408 && offsetof(Pc5Dispatch, flags) == 428, "FFX dispatch ABI");
 
 enum {
-    PC5_FFX_CREATE = 0x10000, PC5_FFX_DISPATCH = 0x10001, PC5_FFX_VERSION = 0x1000b,
+    PC5_FFX_CREATE = 0x10000, PC5_FFX_DISPATCH = 0x10001, PC5_FFX_KEY = 0x10007, PC5_FFX_VERSION = 0x1000b,
     PC5_FFX_VK = 0x1000003, PC5_FFX_VK_OLD = 3, PC5_FFX_DX12 = 2,
     PC5_FFX_NO_PROVIDER = 4, PC5_FFX_RUNTIME_ERROR = 3
 };

@@ -7,6 +7,7 @@
 #endif
 #include "provider.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,7 +19,7 @@ struct Context {
     Pc5Fsr4Create create;
     Pc5Fsr4 *engine;
     uint32_t flags, max_width, max_height;
-    unsigned busy, original_only, first, used, recorded;
+    unsigned busy, original_only, first, used, recorded, attempted;
     uint64_t accounted;
     struct FrameEnd frames[MAX_FRAMES];
     PFN_vkCreateEvent create_event;
@@ -34,6 +35,11 @@ static Pc5FfxApi original;
 static void *binding;
 static struct Context *contexts;
 static Pc5FfxStats totals;
+/* Single process-wide report per outcome. No file handles or pointers
+ * are emitted. Unrelated FFX effects do not consume the sample. */
+enum { NOTICE_CONFIG, NOTICE_CONFIG_OTHER, NOTICE_REJECT, NOTICE_UNUSED, NOTICE_FALLBACK,
+       NOTICE_FIRST, NOTICE_NO_CONTEXT, NOTICE_OWNER, NOTICE_IMAGE, NOTICE_COUNT };
+static unsigned notices[NOTICE_COUNT];
 
 #ifdef _WIN32
 static SRWLOCK mutex = SRWLOCK_INIT;
@@ -47,7 +53,6 @@ static void note(const char *s)
 }
 #else
 #include <pthread.h>
-#include <stdio.h>
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static void lock_table(void) { pthread_mutex_lock(&mutex); }
 static void unlock_table(void) { pthread_mutex_unlock(&mutex); }
@@ -55,6 +60,16 @@ static void note(const char *s) { fputs(s,stderr); }
 /* Test harness supplies its own live VkInstance, enabled device and mask. */
 extern unsigned pc5_test_features(VkDevice, VkPhysicalDevice, VkInstance *);
 #endif
+
+static void report_once(unsigned event, const char *reason, uint64_t detail, uint64_t value)
+{
+    if (__atomic_load_n(&notices[event],__ATOMIC_RELAXED) ||
+        __atomic_exchange_n(&notices[event],1,__ATOMIC_RELAXED)) return;
+    char buf[160];
+    snprintf(buf,sizeof(buf),"PC5 FFX FSR4 event=%s detail=%llu value=%llu\n",reason,
+             (unsigned long long)detail,(unsigned long long)value);
+    note(buf);
+}
 
 /* Bind once, after Wine has resolved the complete set of original PE
  * exports. Wine keeps both modules loaded. No calls while holding the
@@ -203,6 +218,8 @@ uint32_t ffxCreateContext(void **ctx, Pc5Header *desc, const Pc5Alloc *allocator
     if (!c) return rc;
     if (!backend(c,(const Pc5Upscale *)desc)) {
         add(&totals.device_rejections,1);
+        report_once(NOTICE_REJECT,"device_rejected",((const Pc5Upscale *)desc)->flags,
+                    desc->next ? desc->next->type : 0);
         release(c);
         return rc;
     }
@@ -245,7 +262,10 @@ uint32_t ffxDestroyContext(void **ctx, const Pc5Alloc *allocator)
         *slot = c->next;
     } else c->busy = 0;
     unlock_table();
-    if (!rc) release(c);
+    if (!rc) {
+        if (!c->attempted) report_once(NOTICE_UNUSED,"unused",c->flags,c->original_only);
+        release(c);
+    }
     return rc;
 }
 
@@ -254,10 +274,20 @@ uint32_t ffxConfigure(void **ctx, const Pc5Header *desc)
     if (!original.configure) return PC5_FFX_NO_PROVIDER;
     uint32_t rc = original.configure(ctx,desc);
     if (!rc && ctx && *ctx) {
+        /* FFX 4 v07 accepts these five legacy upscaler tuning keys
+         * without modifying its graph. Apply them to the original
+         * context as usual. Unknown extensions require the owner. */
+        const uint64_t key = desc && desc->type == PC5_FFX_KEY && !desc->next ?
+                             ((const Pc5UpscaleKey *)desc)->key : UINT64_MAX;
+        const int compatible = key <= 4;
         lock_table();
         struct Context *c = lookup(*ctx);
-        if (c) c->original_only = 1;
+        int known = c != NULL;
+        if (known && !compatible) c->original_only = 1;
         unlock_table();
+        if (known) report_once(compatible ? NOTICE_CONFIG : NOTICE_CONFIG_OTHER,
+                               compatible ? "config_known" : "config_owner",
+                               desc ? desc->type : 0,key);
     }
     return rc;
 }
@@ -410,11 +440,17 @@ static int make_frame(struct Context *c, const Pc5Dispatch *d, Pc5Fsr4Frame *f)
     f->jittered_motion = !!(c->flags & 4);
     f->auto_exposure = !!(c->flags & 32);
     f->sharpness = d->sharpen ? d->sharpness : 0;
-    return physical_image(c,&d->color,&f->color,false) &&
-           physical_image(c,&d->depth,&f->depth,false) &&
-           physical_image(c,&d->motion,&f->motion,false) &&
-           physical_image(c,&d->output,&f->output,true) &&
-           (f->auto_exposure || !d->exposure.handle || physical_image(c,&d->exposure,&f->exposure,false));
+    const Pc5Resource *inputs[] = {&d->color,&d->depth,&d->motion,&d->output,&d->exposure};
+    Pc5Fsr4Image *images[] = {&f->color,&f->depth,&f->motion,&f->output,&f->exposure};
+    unsigned count = !f->auto_exposure && d->exposure.handle ? 5 : 4;
+    for (unsigned i=0; i<count; ++i) {
+        if (physical_image(c,inputs[i],images[i],i==3)) continue;
+        /* A numeric role, format and state are enough to reproduce an
+         * unsupported view. Do not put game addresses into the log. */
+        report_once(NOTICE_IMAGE,"image_rejected",i,((uint64_t)images[i]->format << 32) | inputs[i]->state);
+        return 0;
+    }
+    return 1;
 }
 
 /* No queue submission, fence wait, or inferred frame count. The event
@@ -448,11 +484,15 @@ static int try_record(struct Context *c, const Pc5Dispatch *d)
     Pc5Fsr4Frame frame = {0};
     if (!make_frame(c,d,&frame)) {
         add(&totals.resource_rejections,1);
+        report_once(NOTICE_FALLBACK,"frame_rejected",d->header.next ? d->header.next->type : d->flags,
+                    ((uint64_t)d->output.format<<32) | d->output.state);
         return UNSUPPORTED;
     }
     if (!c->engine) {
-        if (pc5_fsr4_create(&c->create,&c->engine) != VK_SUCCESS) {
+        VkResult status = pc5_fsr4_create(&c->create,&c->engine);
+        if (status != VK_SUCCESS) {
             add(&totals.device_rejections,1);
+            report_once(NOTICE_FALLBACK,"setup_failed",(uint32_t)status,frame.output.format);
             return UNSUPPORTED;
         }
         add(&totals.initializations,1);
@@ -460,6 +500,7 @@ static int try_record(struct Context *c, const Pc5Dispatch *d)
     struct FrameEnd *tail = next_frame(c);
     if (!tail) {
         add(&totals.backpressure,1);
+        report_once(NOTICE_FALLBACK,"no_slot",c->used,MAX_FRAMES);
         return UNSUPPORTED;
     }
 #ifdef _WIN32
@@ -467,8 +508,10 @@ static int try_record(struct Context *c, const Pc5Dispatch *d)
         ID3D12CommandList *cmd = d->cmd;
         D3D12_COMMAND_LIST_TYPE type = ID3D12CommandList_GetType(cmd);
         if ((type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
-            FAILED(ID3D12DXVKInteropDevice1_BeginVkCommandBufferInterop(c->interop,cmd,&frame.cmd)))
+            FAILED(ID3D12DXVKInteropDevice1_BeginVkCommandBufferInterop(c->interop,cmd,&frame.cmd))) {
+            report_once(NOTICE_FALLBACK,"interop_failed",type,0);
             return UNSUPPORTED;
+        }
     } else
 #endif
         frame.cmd = (VkCommandBuffer)d->cmd;
@@ -487,6 +530,7 @@ static int try_record(struct Context *c, const Pc5Dispatch *d)
      * Never issue an original dispatch on top of an emitted graph. */
     if (rc != VK_SUCCESS) {
         add(&totals.resource_rejections,1);
+        report_once(NOTICE_FALLBACK,"record_failed",(uint32_t)rc,frame.output.format);
         return UNSUPPORTED;
     }
     uint64_t bytes = pc5_fsr4_allocated_bytes(c->engine);
@@ -515,8 +559,12 @@ uint32_t ffxDispatch(void **ctx, const Pc5Header *desc)
     lock_table();
     struct Context *c = lookup(*ctx);
     if (!c || (c->original_only && !c->recorded)) {
+        unsigned owner = c != NULL;
+        if (c) c->attempted = 1;
         ++totals.delegated;
         unlock_table();
+        report_once(owner ? NOTICE_OWNER : NOTICE_NO_CONTEXT,
+                    owner ? "owner_dispatch" : "no_context",desc->type,0);
         return original.dispatch(ctx,desc);
     }
     if (c->busy) {
@@ -525,7 +573,10 @@ uint32_t ffxDispatch(void **ctx, const Pc5Header *desc)
     }
     c->busy = 1;
     unsigned original_only = c->original_only;
+    unsigned first = !c->attempted;
+    c->attempted = 1;
     unlock_table();
+    if (first) report_once(NOTICE_FIRST,"dispatch",c->flags,original_only);
     int result = original_only ? UNSUPPORTED : try_record(c,(const Pc5Dispatch *)desc);
     lock_table();
     if (result != UNSUPPORTED) {

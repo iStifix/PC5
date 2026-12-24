@@ -133,6 +133,12 @@ int main(void)
     assert(ffxCreateContext(&ctx,&create.header,&host_alloc)==78 && !ctx);
     reject_create = 0;
     assert(!ffxCreateContext(&ctx,&create.header,&host_alloc) && ctx == &origin);
+    Pc5UpscaleKey key = {.header={PC5_FFX_KEY,NULL}};
+    expected=&key.header;
+    for (unsigned i=0;i<5;++i) {
+        key.key=i;
+        assert(!ffxConfigure(&ctx,&key.header) && configured == i+1);
+    }
     Pc5Header query={4,NULL};
     expected=&query;
     assert(ffxQuery(NULL,&query)==80 && ffxQuery(&ctx,&query)==80);
@@ -192,7 +198,10 @@ int main(void)
     submit();
     verify_output();
     assert(dispatches==296);
-    assert(!ffxConfigure(&ctx,&call.header) && configured==1);
+    key.key=5;
+    expected=&key.header;
+    assert(!ffxConfigure(&ctx,&key.header) && configured==6);
+    expected=&call.header;
     expect_reset=1;
     assert(ffxDispatch(&ctx,&call.header)==82);
     expect_reset=0;
