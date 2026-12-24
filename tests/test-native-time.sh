@@ -9,9 +9,11 @@ sed -n '/^static .*NTSTATUS ps5_delay_.*( /,/^}/p; /^NTSTATUS WINAPI NtDelayExec
     "$sync_c" > "$work/delay.inc"
 grep -q '^static NTSTATUS ps5_delay_relative( ' "$work/delay.inc"
 read -ra flags <<< "${CFLAGS:--O2}"
-"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror "${flags[@]}" -UNDEBUG -I"$work" \
-    "$(dirname "$0")/test-native-time.c" -o "$work/test"
-timeout 10 "$work/test"
+for telemetry in 0 1; do
+    "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror "${flags[@]}" -UNDEBUG -I"$work" \
+        -DPC5_TELEMETRY="$telemetry" "$(dirname "$0")/test-native-time.c" -o "$work/test"
+    timeout 10 "$work/test"
+done
 
 sed -n '/^BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( /,/^}/{
     s/.*__asm__ volatile( "lfence; rdtsc".*/            mock_tsc( \&lo, \&hi );/

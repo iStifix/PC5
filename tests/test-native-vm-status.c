@@ -103,6 +103,11 @@ int main(void)
     assert(protection(STATUS_NO_MEMORY, 8192, &out, &len, &old) == STATUS_NO_MEMORY);
     virtual_mutex = 1;
     assert(protection(STATUS_COMMITMENT_LIMIT, 4096, &out, &len, &old) == STATUS_COMMITMENT_LIMIT);
+    if (!PC5_TELEMETRY) {
+        assert(!emitted && !virtual_mutex && !out && !len && errno == EINTR);
+        puts("Wine Release VM: exact NTSTATUS, unlock and errno without diagnostics passed");
+        return 0;
+    }
     assert(emitted == 5);
     assert(!strcmp(lines[0], "wine-ps5: vm_status op=protect status=0xc0000022 bytes=4096 enomem=1\n"));
     assert(!strcmp(lines[1], "wine-ps5: vm_status op=allocate status=0xc0000017 bytes=8589934592 enomem=0\n"));

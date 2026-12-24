@@ -29,8 +29,14 @@ C
 sed -n '/^NTSTATUS WINAPI NtProtectVirtualMemory( /,/^}/p' "$virt" |
     sed -n '/^    no_backing = (NTSTATUS)status == STATUS_ACCESS_DENIED /,$p' >> "$work/status.inc"
 grep -Fq 'if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && pc5_vm_exception( rec )) return;' "$pe"
-grep -Fq 'report_first_chance( rec );' "$pe"
+case $(head -1 "$pe") in
+    '#define PC5_TELEMETRY 0') grep -Fxq '    if (PC5_TELEMETRY) report_first_chance( rec );' "$pe" ;;
+    '#define PC5_TELEMETRY 1') grep -Fxq '    report_first_chance( rec );' "$pe" ;;
+    *) exit 1 ;;
+esac
 read -ra flags <<< "${CFLAGS:--O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all}"
-"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror "${flags[@]}" -UNDEBUG -pthread -I"$work" \
-    "$(dirname "$0")/test-native-vm-status.c" -o "$work/test"
-timeout 10 "$work/test"
+for telemetry in 0 1; do
+    "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror "${flags[@]}" -UNDEBUG -pthread -I"$work" \
+        -DPC5_TELEMETRY="$telemetry" "$(dirname "$0")/test-native-vm-status.c" -o "$work/test"
+    timeout 10 "$work/test"
+done
