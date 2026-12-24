@@ -69,7 +69,8 @@ Quality without resetting history. Explicit presets and DRS stay fixed.
 ## Lifetime and compatibility
 
 Use Vulkan 1.1 or later with shaderFloat16 and VK_KHR_push_descriptor
-enabled. The device must allow ten push descriptors. Supply sampled
+enabled. A Vulkan 1.4 device that explicitly enabled pushDescriptor can
+also use the core entry point. Both routes require ten push descriptors. Supply sampled
 float-compatible 2D color, depth and motion views, optionally exposure,
 and a storage output. The frame uses mip 0 and layer 0 of single-sample
 optimal images. Supported output formats are RGBA16F, RGBA32F and RGBA8

@@ -15,6 +15,19 @@ static const Pc5Header *expected;
 static const Pc5Alloc host_alloc = {0};
 static unsigned reject_destroy, reject_create;
 static unsigned expect_reset, accept_original;
+static unsigned core_lookups;
+
+/* Exercise the name-selection contract on Vulkan 1.2 test hosts too.
+ * The mock exposes the existing KHR command under its core alias. */
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL core_only(VkDevice dev, const char *name)
+{
+    assert(strcmp(name,"vkCmdPushDescriptorSetKHR"));
+    if (!strcmp(name,"vkCmdPushDescriptorSet")) {
+        ++core_lookups;
+        return (PFN_vkVoidFunction)desc;
+    }
+    return device_proc(dev,name);
+}
 
 unsigned pc5_test_features(VkDevice d, VkPhysicalDevice p, VkInstance *instance)
 {
@@ -233,12 +246,35 @@ int main(void)
     assert(ffxDispatch(&ctx,&call.header)==82 && passed==8 && dispatches==296);
     assert(!pc5FfxStats(&stats,sizeof(stats)) && !stats.gpu_bytes && stats.initializations==3);
     assert(!ffxDestroyContext(&ctx,&host_alloc) && !ctx && created==destroyed);
+    vk.get_device=core_only;
+    capabilities=16|8; /* Push alone cannot run the model. */
+    expected=&create.header;
+    assert(!ffxCreateContext(&ctx,&create.header,&host_alloc));
+    assert(!core_lookups && !ffxDestroyContext(&ctx,&host_alloc));
+    capabilities=16|8|2;
+    assert(!ffxCreateContext(&ctx,&create.header,&host_alloc));
+    assert(core_lookups==1);
+    call.output.format=4;
+    expected=&call.header;
+    begin();
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(physical,&props);
+    if (props.apiVersion >= VK_MAKE_API_VERSION(0,1,4,0)) {
+        assert(!ffxDispatch(&ctx,&call.header) && core_lookups==2 && dispatches==312);
+        copy_to_cpu(out.ext.image);
+        submit();
+        verify_output();
+    } else {
+        assert(ffxDispatch(&ctx,&call.header)==82 && core_lookups==1 && dispatches==296);
+        submit();
+    }
+    assert(!ffxDestroyContext(&ctx,&host_alloc) && !ctx && created==destroyed);
     destroy_target(ev); destroy_target(out); destroy_target(mv); destroy_target(depth); destroy_target(color);
     vkDestroyBuffer(device,readback,NULL);
     vkFreeMemory(device,dst,NULL);
     vkDestroyCommandPool(device,pool,NULL);
     vkDestroyDevice(device,NULL);
     vkDestroyInstance(root,NULL);
-    puts("PC5 FFX: 21 real frames, 296 dispatches, storage readback, bounded reuse and owner delegation passed");
+    printf("PC5 FFX: %u dispatches, storage readback, push alias, bounded reuse and owner delegation passed\n",dispatches);
     return 0;
 }

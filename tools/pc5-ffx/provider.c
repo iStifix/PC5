@@ -39,7 +39,8 @@ static Pc5FfxStats totals;
 /* Single process-wide report per outcome. No file handles or pointers
  * are emitted. Unrelated FFX effects do not consume the sample. */
 enum { NOTICE_CONFIG, NOTICE_CONFIG_OTHER, NOTICE_REJECT, NOTICE_UNUSED, NOTICE_FALLBACK,
-       NOTICE_FIRST, NOTICE_NO_CONTEXT, NOTICE_OWNER, NOTICE_IMAGE, NOTICE_COUNT };
+       NOTICE_FIRST, NOTICE_NO_CONTEXT, NOTICE_OWNER, NOTICE_IMAGE, NOTICE_FEATURES,
+       NOTICE_MISSING, NOTICE_CHAIN, NOTICE_COUNT };
 static unsigned notices[NOTICE_COUNT];
 
 #ifdef _WIN32
@@ -131,11 +132,17 @@ static int backend(struct Context *c, const Pc5Upscale *desc)
         if (p->type == PC5_FFX_VERSION && !version) {
             struct Version { Pc5Header header; uint32_t version; };
             uint32_t major = ((const struct Version *)p)->version >> 22;
-            if (major != 3 && major != 4) return 0;
+            if (major != 3 && major != 4) {
+                report_once(NOTICE_CHAIN,"version_rejected",p->type,major);
+                return 0;
+            }
             version = 1;
         } else if (!backend && (p->type == PC5_FFX_VK || p->type == PC5_FFX_VK_OLD ||
                                 p->type == PC5_FFX_DX12)) backend = p;
-        else return 0;
+        else {
+            report_once(NOTICE_CHAIN,"extension_rejected",p->type,desc->flags);
+            return 0;
+        }
     }
     if (!backend) return 0;
     c->flags = desc->flags;
@@ -179,7 +186,18 @@ static int backend(struct Context *c, const Pc5Upscale *desc)
     enabled = pc5_test_features(cfg->device, cfg->physical, &cfg->instance);
     cfg->gipa = vkGetInstanceProcAddr;
 #endif
-    if ((enabled & 3) != 3 || !cfg->gdpa || !cfg->gdpa(cfg->device,"vkCmdPushDescriptorSetKHR")) return 0;
+    report_once(NOTICE_FEATURES,"features",enabled,backend->type);
+    /* Wine records KHR, FP16, extended storage, core push and the
+     * device-pair match. Keep existing KHR providers compatible. */
+    if (!(enabled & 2) || !(enabled & (1|8)) || !cfg->gdpa) {
+        report_once(NOTICE_MISSING,"features_missing",enabled,backend->type);
+        return 0;
+    }
+    cfg->core_push = !(enabled & 1);
+    if (!cfg->gdpa(cfg->device,cfg->core_push ? "vkCmdPushDescriptorSet" : "vkCmdPushDescriptorSetKHR")) {
+        report_once(NOTICE_MISSING,"push_missing",enabled,backend->type);
+        return 0;
+    }
     cfg->extended_formats = !!(enabled & 4);
 #define LOOKUP(field, name) c->field = (PFN_vk##name)cfg->gdpa(cfg->device, "vk" #name); if (!c->field) return 0
     LOOKUP(create_event, CreateEvent);

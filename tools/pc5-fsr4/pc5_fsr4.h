@@ -24,6 +24,7 @@ typedef struct Pc5Fsr4Create {
     uint32_t width, height;  /* Fixed output. Render size may change every frame. */
     uint32_t preset;         /* PC5_FSR4_* */
     VkBool32 extended_formats; /* shaderStorageImageExtendedFormats enabled on this device */
+    VkBool32 core_push; /* Vulkan 1.4 pushDescriptor explicitly enabled by this device */
 } Pc5Fsr4Create;
 
 typedef struct Pc5Fsr4Image {

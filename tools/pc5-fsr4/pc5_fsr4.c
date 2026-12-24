@@ -17,7 +17,7 @@
     X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateComputePipelines) X(DestroyPipeline) \
     X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreatePipelineLayout) X(DestroyPipelineLayout) \
-    X(CmdBindPipeline) X(CmdPushConstants) X(CmdDispatch) X(CmdPushDescriptorSetKHR) \
+    X(CmdBindPipeline) X(CmdPushConstants) X(CmdDispatch) \
     X(CmdPipelineBarrier) X(CmdUpdateBuffer)
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -73,6 +73,7 @@ typedef struct Network {
 } Network;
 
 struct Pc5Fsr4 {
+    PFN_vkCmdPushDescriptorSetKHR CmdPushDescriptorSetKHR;
     Pc5Fsr4Create cfg;
     VkDevice dev;
 #define DECL(f) PFN_vk##f f;
@@ -257,6 +258,13 @@ static VkResult initialize(Pc5Fsr4 *c)
     VkPhysicalDeviceFeatures2 feat = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext=&fp};
     properties(p->physical, &props);
     features(p->physical, &feat);
+    /* The core entry is ABI-identical. Resolve only the route explicitly
+     * enabled by the owner. Older host SDKs need no Vulkan 1.4 typedefs. */
+    if (p->core_push && props.properties.apiVersion < VK_MAKE_API_VERSION(0,1,4,0))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    c->CmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)p->gdpa(p->device,
+            p->core_push ? "vkCmdPushDescriptorSet" : "vkCmdPushDescriptorSetKHR");
+    if (!c->CmdPushDescriptorSetKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
     const VkPhysicalDeviceLimits *limits = &props.properties.limits;
     if (!fp.shaderFloat16 || push.maxPushDescriptors < 10 || props.properties.apiVersion < VK_API_VERSION_1_1 ||
         limits->maxPushConstantsSize < sizeof(OptiFsr4i8Push) || limits->maxStorageBufferRange < c->arena.scratch_bytes ||
