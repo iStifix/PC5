@@ -381,6 +381,12 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread -ffunction-sections -fdata-s
     tests/test_wine_spill_commit.c "$PW/wine/ps5/pw_wine_dmem.c" -o "$out/test_wine_spill_commit"
 "$out/test_wine_spill_commit"
 "$out/test_wine_spill_commit" --deny-probe
+cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -msse4.2 -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -I"$PW/wine/ps5" tests/test_pc5_fast_codec.c -o "$out/test_pc5_fast_codec"
+"$out/test_pc5_fast_codec"
+cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -msse4.2 -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -I"$PW/wine/ps5" tests/test_pc5_ram_banks.c -o "$out/test_pc5_ram_banks"
+"$out/test_pc5_ram_banks"
 for check in page_codec page_store private_store swap_aio wide_aio neighbor_mask fault_reuse record_banks parallel_restore deferred_write; do
     cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined \
         -fno-sanitize-recover=all -I"$PW/wine/ps5" "tests/test_wine_$check.c" -o "$out/test_wine_$check"
@@ -410,9 +416,10 @@ if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 -B tests/test_pc5_pad_latency.py "$PW"
     python3 -B tests/test_wine_private_runs.py "$PW"
     bash tests/test_pc5_agc_native.sh "$PW"
+    python3 -B tests/test_pc5_pager_heartbeat.py "$PW"
     python3 -B tests/test_wine_command_oom.py "$PW/.deps/wine-ps5/source"
     python3 -B tests/test_wine_command_retry.py "$PW/.deps/wine-ps5/source"
-    for check in direct_fd fd_cache demand_zero refault pressure_burst recommit vulkan_import server_io direct_submit pthread_report wait_targets select_client; do
+    for check in direct_fd fd_cache demand_zero refault ram_pulse pressure_burst recommit vulkan_import server_io direct_submit pthread_report wait_targets select_client; do
         python3 "tests/test_wine_$check.py" "$PW/.deps/wine-ps5/source"
     done
     bash tests/test_wine_dialog_view.sh "$PW/.deps/wine-ps5/source"

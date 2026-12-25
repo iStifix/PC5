@@ -71,8 +71,13 @@ COUNTERS = {
                        "cancelled", "failed", "blocked", "breaks"),
     "cache": ("reads", "refaults", "evictions", "errors"),
     "private": ("saved", "restored", "disk_out", "disk_in", "errors"),
+    "resident_ram": ("samples", "accepted", "declined", "changed", "hits", "errors", "zero_total",
+                     "encoded_kib", "windows", "stalled", "restored", "batch"),
 }
 GAUGES = {
+    "resident_ram": COUNTERS["resident_ram"] + (
+        "pages", "raw", "gross_kib", "charged_kib", "net_kib", "used_kib", "mode",
+        "le256", "le1024", "le4096", "larger"),
     "upload_reserve": ("pages", "used", "hits"),
     "vm_routes": ("new_kib", "fresh_kib", "tiny_kib", "small_kib", "private_denied_kib",
                   "invalid_kib", "file_copy_kib", "image_copy_kib", "file_paged_kib", "pins",
@@ -136,7 +141,7 @@ GAUGES = {
     "aio_queue": ("queued", "high", "worst_us", "wait_rc") + COUNTERS["aio_queue"],
 }
 MESSAGE = re.compile(rb"(?:radv/ps5: (upload_reserve|bo_usage|hwq|hwcpu|agc_sample|allocation|window32=1|timeline|page_tail|batch_tail|batch_probe|direct_unmap|direct unmap uncertain|split refused|bo_failure|upload growth=|budget |host_heap|heap_relief|cs_failure)"
-                     rb"|wine-ps5: (vm_routes|residency|first_touch|fault_bank|fault_read|file_frames|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|aio_health\b|aio_pairs|aio_queue|aio_multi|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
+                     rb"|wine-ps5: (vm_routes|resident_ram|residency|first_touch|fault_bank|fault_read|file_frames|pager_io|refault_guard|pressure_burst|deferred_write|batch_map|exchange|swap_io|swap_aio|aio_health\b|aio_pairs|aio_queue|aio_multi|pool|flexible_gap|iocp exhausted|private small_kib=|private|UMA pace|UMA pulse|UMA probe|UMA recover|UMA retry|UMA skip|UMA demand|UMA placement|vk_memory_failure|pthread_failure|pthread)"
                      rb"|PW_WINE64 (alive|memory)|PC5 (vk_live|vk_sizes|pso_cache|file cache|scratch|descriptor|memory kind=|memory_failure|api_failure|vk_failure))")
 NUMBER = re.compile(rb"\b([a-z][a-z0-9_]{0,31})=(-?\d{1,20}|0x[\da-fA-F]{1,16})K?(?=\s|$)")
 PARK = re.compile(rb"wine-ps5: parked tid4=([.smarSMAR]{1,256})(?=\s|$)")
@@ -834,6 +839,10 @@ def summarize(slot, identity, records, after=0, baseline=None, since=None, until
             if tag in ("swap_aio", "aio_health", "aio_pairs", "aio_queue", "aio_multi"):
                 if not aio_fields(tag, row, data, line):
                     continue
+            if tag == "resident_ram":
+                sizes = re.search(rb"\bbins=(\d{1,20})/(\d{1,20})/(\d{1,20})/(\d{1,20})(?=\s|$)", line)
+                if sizes:
+                    row.update(zip(("le256", "le1024", "le4096", "larger"), map(int, sizes.groups())))
             if tag == "swap_aio":
                 report["aio_sample"] = dict(seq=n, t=round(tick / NS, 6))
             if tag == "UMA skip" and row.get("bytes", 0) > 0 and row.get("reason", 0) > 0:

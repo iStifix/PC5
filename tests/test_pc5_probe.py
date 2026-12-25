@@ -628,6 +628,18 @@ class Probe(unittest.TestCase):
                     (live.replace("balanced=1", "balanced=0"), a, b), (live, a, b.replace("big=0", "big=1"))):
             self.assertNotIn("vk_backing", summarize(*bad))
 
+    def test_resident_ram(self):
+        entry = ("wine-ps5: resident_ram pages=32 raw=1 gross_kib=512 charged_kib=621 net_kib=-109 "
+                 "used_kib=100 samples={} accepted=52 declined=7 changed=1 hits=20 errors=0 zero_total=1 "
+                 "encoded_kib=151 bins=14/4/20/14 windows=21 stalled=2 mode=1 restored=20 batch=5")
+        report = summarize(entry.format(60), entry.format(62), "wine-ps5: residency net_kib=18880")
+        row = report["last"]["resident_ram"]
+        self.assertEqual((row["net_kib"], row["gross_kib"], row["charged_kib"]), (-109, 512, 621))
+        self.assertEqual((row["le256"], row["le1024"], row["le4096"], row["larger"]), (14, 4, 20, 14))
+        self.assertEqual((row["restored"], row["batch"], row["windows"]), (20, 5, 21))
+        self.assertIn("resident_ram", report["deltas"])
+        self.assertEqual(report["last"]["residency"]["net_kib"], 18880)
+
     def test_residency(self):
         r = summarize(
             "wine-ps5: residency direct_kib=1024 heap_kib=256 owned_kib=1280 saved_pages=256 "
