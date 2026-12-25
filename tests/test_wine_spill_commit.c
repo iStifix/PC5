@@ -8,6 +8,7 @@
 #define __real_close close
 #define __real_unlink unlink
 #define PC5_TEST_FLEX 1
+#define PC5_TEST_SPANS 1
 #include "pw_wine_dmem_ps5.c"
 
 enum { BANK_PAGES = 64, PAGES = BANK_PAGES + 8, RAW_BYTES = (PAGES + 1) * PAGE };
@@ -35,7 +36,8 @@ int sceKernelReserveVirtualRange(void **p, size_t bytes, int flags, size_t align
         assert((alias && bytes == alias_bytes) || (discard && bytes == PAGE));
         ++revoke_calls;
         if (fault == RESERVE_FAIL) return -1;
-        if (late_store)
+        if (late_store == 2) memcpy(*p, snapshot, PAGE);
+        else if (late_store)
             for (size_t i = PAGE; i <= bytes; i += PAGE) ((unsigned char *)*p)[i - 1] = 0xa7;
     }
     return mmap(*p, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != *p;
@@ -43,7 +45,7 @@ int sceKernelReserveVirtualRange(void **p, size_t bytes, int flags, size_t align
 
 int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, int64_t *offset)
 {
-    assert(dmem.lock && alignment == PAGE && type == MEMORY_TYPE && !alias);
+    assert((dmem.lock || bytes == PC5_RAM_BYTES) && alignment == PAGE && type == MEMORY_TYPE && !alias);
     ++allocation_calls;
     if (allocation_error) return allocation_error;
     unsigned n = bytes / PAGE;
@@ -60,6 +62,14 @@ int sceKernelAllocateMainDirectMemory(size_t bytes, size_t alignment, int type, 
 
 int sceKernelMapDirectMemory(void **p, size_t bytes, int prot, int flags, int64_t offset, size_t alignment)
 {
+    if (!dmem.lock && bytes == PC5_RAM_BYTES) {
+        assert(!flags && occupied[offset / PAGE] && !alias);
+        if (fault == ALIAS_FAIL) return -1;
+        void *at = NULL;
+        assert(!posix_memalign(&at, PAGE, bytes));
+        *p = at;
+        return 0;
+    }
     assert(dmem.lock && alignment == PAGE && occupied[offset / PAGE]);
     assert(!alias || (flags == KERNEL_FIXED && alias == *p && !prot));
     assert(prot == CPU_READ_WRITE || (flags == KERNEL_FIXED && !prot));
@@ -82,6 +92,10 @@ int sceKernelMapDirectMemory(void **p, size_t bytes, int prot, int flags, int64_
 int sceKernelMprotect(const void *p, size_t bytes, int prot) { return mprotect((void *)p, bytes, prot); }
 int sceKernelMunmap(void *p, size_t bytes)
 {
+    if (!dmem.lock && bytes == PC5_RAM_BYTES) {
+        free(p);
+        return 0;
+    }
     assert(dmem.lock);
     if (p == alias) {
         assert(bytes == alias_bytes);
@@ -93,7 +107,7 @@ int sceKernelMunmap(void *p, size_t bytes)
 }
 int sceKernelReleaseDirectMemory(int64_t offset, size_t bytes)
 {
-    assert(dmem.lock && !alias);
+    assert((dmem.lock || bytes == PC5_RAM_BYTES) && !alias);
     if (fault == RELEASE_FAIL) return -1;
     ++return_calls;
     for (size_t i = 0; i < bytes; i += PAGE) {
@@ -532,6 +546,92 @@ static void test_spill_spans(void)
     puts("Wine span spill: 2..16 pages, four native operations, late stores, split and deferred cleanup passed");
 }
 
+
+static void test_resident_compression(void)
+{
+    const unsigned n = 40;
+    const unsigned bank = PC5_RAM_BYTES / PAGE;
+    const unsigned before = pc5_store.disk.high;
+    assert(!pages && !pc5_store_active() && pc5_swap_fd < 0);
+    for (unsigned k = 0; k < n; ++k) assert(!__wine_ps5_zero_commit(base + k * PAGE, PAGE));
+    for (unsigned i = 0; i < n; ++i) memset(base + i * PAGE, 1 + i, PAGE);
+    assert(__wine_ps5_ram_compress(base) < 0);
+    fault = ALIAS_FAIL;
+    assert(!__wine_ps5_ram_window(1, 2) && pages == (int)n && !pc5_ram.count);
+    fault = OK;
+    assert(__wine_ps5_ram_window(300000000, 2) && pc5_ram.count == 1);
+    for (unsigned i = 0; i < n; ++i) {
+        late_store = i & 1;
+        assert(__wine_ps5_ram_compress(base + i * PAGE) == 1);
+        assert(!alias && !pc5_store.pending && !pc5_store.disk.used && pc5_swap_fd < 0);
+        assert(pc5_ram.pages == i + 1 && pc5_ram.cells == i + 1);
+    }
+    assert(pc5_ram.changed == n / 2 && pc5_ram.count == 1 && pages == (int)bank);
+    assert(pc5_store.disk.high == before && !private_writes && !private_reads);
+    assert(!dmem.stats.backed_bytes && !dmem.run_count);
+    late_store = 0;
+    fault = TARGET_FAIL;
+    assert(__wine_ps5_load_rw(base) && pc5_ram.pages == n && pc5_store.active == n);
+    fault = OK;
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned char *p = base + PAGE * i;
+        assert(!__wine_ps5_load_rw(p));
+        assert(p[PAGE - 1] == (i & 1 ? 0xa7 : i + 1));
+        for (unsigned j = 0; j < PAGE - 1; ++j) assert(p[j] == i + 1);
+    }
+    assert(!pc5_ram.pages && !pc5_ram.cells && !pc5_store_active());
+    unsigned old = revoke_calls;
+    uint32_t x = 2026;
+    for (unsigned j = 0; j < PAGE; ++j) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        snapshot[j] = (unsigned char)x;
+    }
+    memcpy(base, snapshot, PAGE);
+    assert(!__wine_ps5_ram_compress(base) && old == revoke_calls && !memcmp(base, snapshot, PAGE));
+    assert(!pc5_store_active() && !pc5_store.pending && pc5_store.disk.high == before);
+    /* In a fragmented pool, filling a bank must not need another PA. */
+    unsigned allocations_before = allocation_calls;
+    assert(__wine_ps5_ram_window(330000000, 1));
+    assert(allocation_calls == allocations_before);
+    memset(base, 0x7a, PAGE);
+    late_store = 2;
+    assert(__wine_ps5_ram_compress(base) == 1 && pc5_ram.raw == 1 && pc5_ram.cells == 64);
+    assert(!pc5_store.disk.used && private_writes == 0 && pc5_swap_fd < 0);
+    late_store = 0;
+    allocation_error = (int)0x8002000c;
+    assert(__wine_ps5_load_rw(base) == -ENOMEM && pc5_ram.raw == 1);
+    allocation_error = 0;
+    assert(!__wine_ps5_load_rw(base) && !pc5_ram.raw && !memcmp(base, snapshot, PAGE));
+    memset(base, 0, PAGE);
+    fault = RESERVE_FAIL;
+    assert(!__wine_ps5_ram_compress(base) && !pc5_store_active() && !alias);
+    fault = OK;
+    assert(__wine_ps5_ram_compress(base) == 1 && pc5_live_zeros == 1 && !pc5_ram.pages);
+    assert(!__wine_ps5_load_rw(base) && !pc5_live_zeros && !pc5_ram.pages);
+    assert(!private_writes && !private_reads && pc5_swap_fd == -1 && !pc5_store.disk.used);
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, n * PAGE, 0));
+    fault = RELEASE_FAIL;
+    assert(!__wine_ps5_ram_window(600000000, 0) && pc5_ram_retired.pending && !pc5_ram.count);
+    fault = OK;
+    assert(!__wine_ps5_ram_window(900000000, 0) && !pc5_ram_retired.pending && !pages);
+    assert(!__wine_ps5_ram_window(910000000, 1) && !pc5_ram.count);
+    assert(__wine_ps5_ram_window(2000000000, 2));
+    assert(!__wine_ps5_zero_commit(base, 8 * PAGE));
+    for (unsigned j = 0; j < 8; ++j) memset(base + PAGE * j, 0xa0 + j, PAGE);
+    __wine_ps5_batch_begin();
+    assert(!__wine_ps5_save_span(base, 8));
+    assert(!pc5_batch.mask && pc5_ram.direct == 8 && !pc5_store.disk.used);
+    assert(!__wine_ps5_batch_end());
+    for (unsigned j = 0; j < 8; ++j) {
+        assert(!__wine_ps5_load_rw(base + PAGE * j));
+        for (unsigned k = 0; k < PAGE; ++k) assert(base[PAGE * j + k] == 0xa0 + j);
+    }
+    assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, 8 * PAGE, 0));
+    assert(!__wine_ps5_ram_window(3000000000ULL, 0) && !pages && !pc5_ram.count);
+    assert(!private_writes && !private_reads && !pc5_store_active() && pc5_swap_fd < 0);
+    puts("Wine resident RAM: 40 direct pages to 16, 20 racing writes, no disk, retry and retirement passed");
+}
+
 int main(int argc, char **argv)
 {
     unsigned char *raw = mmap(NULL, RAW_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -543,6 +643,7 @@ int main(int argc, char **argv)
     assert(!pw_wine_dmem_add_region(&dmem, (uintptr_t)base, PAGES * PAGE, 1));
     state = 1;
     test_spill_spans();
+    test_resident_compression();
     assert(!__wine_ps5_zero_commit(base, 5 * PAGE));
     for (unsigned i = 0; i < 5; ++i) memset(base + i * PAGE, i + 1, PAGE);
     assert(__wine_ps5_spill_commit(base, base + 1) == -1);

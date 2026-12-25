@@ -8,7 +8,7 @@
 
 static int vm_owned;
 static unsigned reports;
-static char line[1024];
+static char line[1024], resident[1024];
 static int report(FILE *file, const char *format, ...)
 {
     assert(!vm_owned && file == stderr);
@@ -17,6 +17,8 @@ static int report(FILE *file, const char *format, ...)
     int len = vsnprintf(line, sizeof(line), format, args);
     va_end(args);
     assert(len > 0 && len < (int)sizeof(line) && line[len - 1] == '\n');
+    if (strstr(line, "wine-ps5: resident_ram ") == line)
+        memcpy(resident, line, (unsigned)len + 1);
     ++reports;
     errno = EIO;
     return len;
@@ -39,8 +41,10 @@ static void sample(unsigned disk, unsigned packed, unsigned zero, unsigned stage
     assert(pc5_usage.saved == disk + packed + zero + staged + held);
     assert(pc5_usage.disk == disk && pc5_usage.packed == packed && pc5_usage.zero == zero);
     assert(pc5_usage.staged == staged && pc5_usage.held == held);
-    assert(pc5_usage.cells == pc5_store.ram.used * 256u);
-    assert(pc5_usage.store == sizeof(pc5_store) + sizeof(pc5_batch) + sizeof(pc5_read_pages) +
+    assert(pc5_usage.cells == (pc5_store.ram.used + pc5_ram.cells) * (uint64_t)PC5_STORE_CELL);
+    assert(pc5_usage.ram_banks == pc5_ram.count + pc5_ram_retired.pending);
+    assert(pc5_usage.store == sizeof(pc5_ram) + (uint64_t)pc5_usage.ram_banks * PC5_RAM_BYTES +
+           sizeof(pc5_store) + sizeof(pc5_batch) + sizeof(pc5_read_pages) +
            pc5_store.bank_count * (uint64_t)PC5_STORE_BANK * sizeof(struct pc5_page_record));
     /* A queued sample cannot be overwritten even after five seconds. */
     pc5_usage_sample_at(tick + interval);
@@ -49,7 +53,7 @@ static void sample(unsigned disk, unsigned packed, unsigned zero, unsigned stage
     errno = EDOM;
     __wine_ps5_usage_report();
     __wine_ps5_usage_report();
-    assert(errno == EDOM && !pc5_usage_ready && reports == n + 1);
+    assert(errno == EDOM && !pc5_usage_ready && reports == n + 1 + !!(pc5_ram.windows || pc5_usage.ram_banks));
     assert(strstr(line, "wine-ps5: residency ") == line);
     pc5_usage_sample_at(tick + interval - 1);
     assert(!pc5_usage_ready);
@@ -151,6 +155,24 @@ int main(void)
     assert(strstr(line, " relief_kib=33554432 net_kib=334"));
     pc5_store.active = pc5_store.disk.used = pc5_store.bank_count = 0;
     assert(!pw_wine_dmem_replace(&dmem, (uintptr_t)base, 7 * PAGE, 0));
+    assert(__wine_ps5_ram_window(tick, 2));
+    for (unsigned j = 0; j < 40; ++j) {
+        unsigned char *p = base + j * PAGE;
+        assert(!__wine_ps5_zero_commit(p, PAGE));
+        memset(p, j + 1, PAGE);
+        assert(__wine_ps5_ram_compress(p) == 1);
+        if (!j) {
+            sample(0, 1, 0, 0, 0);
+            assert(strstr(resident, "gross_kib=16 ") && strstr(resident, "net_kib=-"));
+        }
+    }
+    sample(0, 40, 0, 0, 0);
+    assert(pc5_usage.ram_pages == 40 && pc5_usage.ram_banks == 1 && pc5_usage.ram_cells == 40);
+    assert(strstr(resident, "gross_kib=640 ") && !strstr(resident, "net_kib=-"));
+    assert(strstr(resident, "used_kib=10 ") && strstr(resident, "bins=40/0/0/0 "));
+    assert(!__wine_ps5_closed_range(base, 40 * PAGE, 2) && !pc5_ram.pages);
+    assert(!__wine_ps5_ram_window(tick, 0) && !pc5_ram.count && !pages);
+    sample(0, 0, 0, 0, 0);
     assert(!munmap(raw, RAW_BYTES) && !close(physical));
     puts("Wine residency: aliases, live disk, zero, packed, staged, held, 32 GiB and nonblocking reports passed");
 }

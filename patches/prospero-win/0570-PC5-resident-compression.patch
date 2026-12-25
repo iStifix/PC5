@@ -1,0 +1,688 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:47:00 +0700
+Subject: [PATCH] Wine: compact live private CPU pages into a bounded resident bank
+
+---
+diff --git a/wine/ps5/pw_resident_bank.h b/wine/ps5/pw_resident_bank.h
+new file mode 100644
+--- /dev/null
++++ b/wine/ps5/pw_resident_bank.h
+@@ -0,0 +1,198 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Protected by the guest VM lock. Banks contain CPU data only. The
++ * current bank must be able to accept a whole uncompressed page before
++ * revocation, even when a writer races the compression estimate. */
++#ifndef PW_RESIDENT_BANK_H
++#define PW_RESIDENT_BANK_H
++#define PC5_RAM_TAG UINT32_C(0x80000000)
++#define PC5_RAM_RAW UINT32_C(0x40000000)
++enum {
++    PC5_RAM_BYTES = 256 * 1024, PC5_RAM_CELLS = 984, PC5_RAM_BANKS = 3072,
++    PC5_RAM_PAGE = PC5_CODEC_BYTES / PC5_STORE_CELL,
++    PC5_RAM_LIMIT = 6 * 1024, PC5_RAM_UNPACKED = PC5_CODEC_BYTES - 1
++};
++
++struct pc5_ram_block {
++    const struct pc5_page_record *owner[PC5_RAM_CELLS];
++    uint16_t next[PC5_RAM_CELLS];
++    unsigned char pad[400];
++    unsigned char data[PC5_RAM_CELLS][PC5_STORE_CELL];
++};
++_Static_assert(sizeof(struct pc5_ram_block) == PC5_RAM_BYTES, "whole bank");
++_Static_assert(PC5_RAM_BANKS <= 4096 && PC5_RAM_CELLS < 1024, "RAM index");
++struct pc5_ram_slot {
++    struct pc5_ram_block *block;
++    int64_t phys;
++    uint16_t head, used, high;
++};
++static struct {
++    struct pc5_ram_slot slots[PC5_RAM_BANKS];
++    uint64_t ready[PC5_RAM_BANKS / 64], groups;
++    uint64_t empty[PC5_RAM_BANKS / 64], idle;
++    uint64_t unused[PC5_RAM_BANKS / 64], holes;
++    uint32_t scratch[PC5_FAST_SCRATCH_WORDS];
++    unsigned high, count, selected, pages, raw, cells, preview, frozen;
++    uint64_t admitted, refused, changed, faults, failures, zeros, sampled, encoded;
++    uint64_t sizes[4], restored, last_in, last_out, check, until, windows, stalled;
++    unsigned mode, inline_credit;
++    uint64_t direct;
++} pc5_ram;
++
++static void pc5_ram_mark(uint64_t *map, uint64_t *root, unsigned index, int on)
++{
++    uint64_t *word = &map[index / 64], mask = UINT64_C(1) << (index % 64);
++    uint64_t top = UINT64_C(1) << (index / 64);
++    if (on) {
++        *word |= mask;
++        *root |= top;
++    } else {
++        *word &= ~mask;
++        if (!*word) *root &= ~top;
++    }
++}
++
++static unsigned pc5_ram_first(const uint64_t *map, uint64_t root)
++{
++    unsigned group = __builtin_ctzll(root);
++    return group * 64 + __builtin_ctzll(map[group]);
++}
++
++static unsigned pc5_ram_vacant(void)
++{
++    return pc5_ram.holes ? pc5_ram_first(pc5_ram.unused, pc5_ram.holes) : pc5_ram.high;
++}
++
++static void pc5_ram_attach(unsigned i, struct pc5_ram_block *p, int64_t phys)
++{
++    struct pc5_ram_slot *s = &pc5_ram.slots[i];
++    if (i == pc5_ram.high) ++pc5_ram.high;
++    else pc5_ram_mark(pc5_ram.unused, &pc5_ram.holes, i, 0);
++    s->block = p;
++    s->phys = phys;
++    s->head = s->used = s->high = 0;
++    ++pc5_ram.count;
++    pc5_ram_mark(pc5_ram.ready, &pc5_ram.groups, i, 1);
++    pc5_ram_mark(pc5_ram.empty, &pc5_ram.idle, i, 1);
++}
++
++/* Only the background owner retires completely empty banks. */
++static void pc5_ram_detach(unsigned i)
++{
++    pc5_ram_mark(pc5_ram.empty, &pc5_ram.idle, i, 0);
++    pc5_ram_mark(pc5_ram.ready, &pc5_ram.groups, i, 0);
++    pc5_ram_mark(pc5_ram.unused, &pc5_ram.holes, i, 1);
++    pc5_ram.slots[i].block = NULL;
++    --pc5_ram.count;
++}
++
++/* Never encode from a changing stream. This first snapshot may be
++ * discarded, and never becomes authoritative without byte comparison
++ * against the frozen alias. No checksum is used for that comparison. */
++static int pc5_ram_try(const unsigned char *alias)
++{
++    pc5_store_copy(pc5_store.capture, alias, PC5_CODEC_BYTES);
++    pc5_ram.preview = pc5_pack_fast(pc5_store.capture, pc5_store.encoded,
++                                    PC5_RAM_LIMIT, pc5_ram.scratch);
++    if (PC5_TELEMETRY) ++pc5_ram.sampled;
++    if (!pc5_ram.preview) {
++        if (PC5_TELEMETRY) ++pc5_ram.refused;
++        return 0;
++    }
++    return 1;
++}
++
++static void pc5_ram_freeze(const unsigned char *alias)
++{
++    for (size_t pos = 0; pos < PC5_CODEC_BYTES; pos += 8) {
++        if (pc5_codec_load(alias + pos) != pc5_codec_load(pc5_store.capture + pos)) {
++            pc5_store_copy(pc5_store.capture, alias, PC5_CODEC_BYTES);
++            pc5_ram.preview = pc5_pack_fast(pc5_store.capture, pc5_store.encoded,
++                                            PC5_RAM_LIMIT, pc5_ram.scratch);
++            if (PC5_TELEMETRY) ++pc5_ram.changed;
++            break;
++        }
++    }
++    pc5_ram.frozen = 1;
++}
++
++/* Before the guest mapping is revoked the VM has reserved a record,
++ * a bank and 64 cells. Nothing below can allocate, wait or issue I/O. */
++static void pc5_ram_publish(struct pc5_page_record *r, unsigned i,
++                            const unsigned char *src, size_t len)
++{
++    struct pc5_ram_slot *s = &pc5_ram.slots[i];
++    struct pc5_ram_block *b = s->block;
++    unsigned raw = !len;
++    if (raw) len = PC5_CODEC_BYTES;
++    uint16_t first = 0, *tail = &first;
++    if (!s->used) pc5_ram_mark(pc5_ram.empty, &pc5_ram.idle, i, 0);
++    for (size_t pos = 0; pos < len; pos += PC5_STORE_CELL) {
++        unsigned k;
++        if (s->head) {
++            k = s->head - 1;
++            s->head = b->next[k];
++        } else k = s->high++;
++        *tail = k + 1;
++        b->owner[k] = r;
++        tail = &b->next[k];
++        size_t n = len - pos < PC5_STORE_CELL ? len - pos : PC5_STORE_CELL;
++        pc5_store_copy(b->data[k], src + pos, n);
++    }
++    *tail = 0;
++    unsigned cells = (len + PC5_STORE_CELL - 1) / PC5_STORE_CELL;
++    s->used += cells;
++    if (s->used > PC5_RAM_CELLS - PC5_RAM_PAGE)
++        pc5_ram_mark(pc5_ram.ready, &pc5_ram.groups, i, 0);
++    r->first = PC5_RAM_TAG | (raw ? PC5_RAM_RAW : 0) | (i << 10) | first;
++    r->crc = raw ? pc5_page_checksum(src) : pc5_store_tag(src);
++    r->length = raw ? PC5_RAM_UNPACKED : len;
++    pc5_ram.cells += cells;
++    ++pc5_ram.pages;
++    pc5_ram.raw += raw;
++    if (PC5_TELEMETRY) {
++        ++pc5_ram.admitted;
++        pc5_ram.encoded += len;
++        ++pc5_ram.sizes[len <= 256 ? 0 : len <= 1024 ? 1 : len <= 4096 ? 2 : 3];
++    }
++}
++
++/* Validate the complete chain before freeing any cell. A corrupt
++ * reference must not splice a different record onto the free list. */
++static int pc5_ram_walk(const struct pc5_page_record *r, int drop)
++{
++    unsigned raw = !!(r->first & PC5_RAM_RAW);
++    unsigned i = (r->first & ~(PC5_RAM_TAG | PC5_RAM_RAW)) >> 10;
++    unsigned id = r->first & 1023, head = id, last = 0;
++    if (!(r->first & PC5_RAM_TAG) || i >= pc5_ram.high ||
++        (raw ? r->length != PC5_RAM_UNPACKED : (r->length < 6 || r->length > PC5_RAM_LIMIT))) return -1;
++    struct pc5_ram_slot *s = &pc5_ram.slots[i];
++    struct pc5_ram_block *b = s->block;
++    size_t len = raw ? PC5_CODEC_BYTES : r->length;
++    unsigned cells = (len + PC5_STORE_CELL - 1) / PC5_STORE_CELL;
++    if (!b || s->high > PC5_RAM_CELLS || s->used > s->high || s->used < cells) return -1;
++    unsigned char *out = raw ? pc5_store.decoded : pc5_store.encoded;
++    for (size_t pos = 0; pos < len; pos += PC5_STORE_CELL) {
++        if (!id || id > s->high || b->owner[id - 1] != r) return -1;
++        size_t n = len - pos < PC5_STORE_CELL ? len - pos : PC5_STORE_CELL;
++        if (!drop) pc5_store_copy(out + pos, b->data[id - 1], n);
++        last = id;
++        id = b->next[id - 1];
++    }
++    if (id) return -1;
++    if (!drop) {
++        if (raw) return pc5_page_checksum(out) != r->crc;
++        return pc5_store_tag(out) != r->crc || pc5_unpack_page(out, len, pc5_store.decoded);
++    }
++    for (id = head; id; id = b->next[id - 1]) b->owner[id - 1] = 0;
++    b->next[last - 1] = s->head;
++    s->head = head;
++    s->used -= cells;
++    if (s->used <= PC5_RAM_CELLS - PC5_RAM_PAGE)
++        pc5_ram_mark(pc5_ram.ready, &pc5_ram.groups, i, 1);
++    if (!s->used) pc5_ram_mark(pc5_ram.empty, &pc5_ram.idle, i, 1);
++    --pc5_ram.pages;
++    pc5_ram.raw -= raw;
++    pc5_ram.cells -= cells;
++    return 0;
++}
++#endif
+diff --git a/wine/ps5/pw_page_store.h b/wine/ps5/pw_page_store.h
+--- a/wine/ps5/pw_page_store.h
++++ b/wine/ps5/pw_page_store.h
+@@ -607,14 +607,14 @@
+     return NULL;
+ }
+
+-static unsigned char *pc5_store_begin(uintptr_t addr, unsigned kind)
++static unsigned char *pc5_store_reserve(uintptr_t addr, unsigned kind, int resident)
+ {
+     if (kind > PC5_KIND_RW || !addr || (addr & (PC5_CODEC_BYTES - 1)) || addr > UINTPTR_MAX - PC5_CODEC_BYTES ||
+         pc5_store.pending || pc5_store.active >= pc5_capacity()) return NULL;
+     uint32_t *link = pc5_store_find(addr);
+     if (!link || *link) return NULL;
+     /* Reserve enough room even if the page is incompressible. */
+-    uint32_t slot = pc5_disk_take(&pc5_store.disk);
++    uint32_t slot = resident ? UINT32_MAX : pc5_disk_take(&pc5_store.disk);
+     if (!slot) return NULL;
+     uint32_t id = pc5_store.records_free;
+     if (id) pc5_store.records_free = pc5_record(id)->next;
+@@ -631,6 +631,11 @@
+     return pc5_store.capture;
+ }
+
++static unsigned char *pc5_store_begin(uintptr_t addr, unsigned kind)
++{
++    return pc5_store_reserve(addr, kind, 0);
++}
++
+ /* An address scopes the mandatory fault. Only a failed publication
+  * with ENOMEM can grant a single-use ticket for decoded[]. A victim
+  * capture uses separate capture[] and encoded[] buffers. */
+@@ -663,7 +668,7 @@
+     if (!link || !*link || *link != pc5_store.pending) return;
+     struct pc5_page_record *r = pc5_record(*link);
+     if (r->length != PC5_STORE_BUSY) return;
+-    pc5_disk_put(&pc5_store.disk, r->first);
++    if (r->first != UINT32_MAX) pc5_disk_put(&pc5_store.disk, r->first);
+     pc5_store_unlink(link);
+ }
+
+@@ -685,6 +690,10 @@
+     return (uint32_t)encoded[0] | ((uint32_t)encoded[1] << 8) |
+            ((uint32_t)encoded[2] << 16) | ((uint32_t)encoded[3] << 24);
+ }
++
++#ifdef PC5_RESIDENT_BANKS
++#include "pw_resident_bank.h"
++#endif
+
+ /* Check only stable, captured bytes. Reject ordinary pages on the
+  * first word. Use the codec's scalar accesses even in the fault path. */
+@@ -733,6 +742,26 @@
+         r->length = 0;
+         return 1;
+     }
++#ifdef PC5_RESIDENT_BATCH
++    /* This is still an intact CPU page, before any disk write. Borrow
++     * already paid cells. Never map another bank inside a batch, a
++     * mandatory fault or the GPU preflight. Group slot reclamation
++     * stays with the original span compactor. */
++    if (pc5_ram.inline_credit && pc5_ram.groups && r->kind == PC5_KIND_RW &&
++        pc5_batch.active && !fault_recycling && !pc5_ram.selected) {
++        --pc5_ram.inline_credit;
++        if (PC5_TELEMETRY) ++pc5_ram.sampled;
++        size_t size = pc5_pack_fast(captured, pc5_store.encoded, PC5_RAM_LIMIT, pc5_ram.scratch);
++        if (size) {
++            if (!group) pc5_disk_unclaim(r->first);
++            pc5_ram_publish(r, pc5_ram_first(pc5_ram.ready, pc5_ram.groups),
++                            pc5_store.encoded, size);
++            if (PC5_TELEMETRY) ++pc5_ram.direct;
++            return 1;
++        }
++        if (PC5_TELEMETRY) ++pc5_ram.refused;
++    }
++#endif
+     size_t cap = (PC5_STORE_CELLS - pc5_store.ram.used) * PC5_STORE_CELL;
+     if (cap > PC5_CODEC_BYTES - PC5_STORE_CELL) cap = PC5_CODEC_BYTES - PC5_STORE_CELL;
+     size_t len = cap ? pc5_pack_page(captured, pc5_store.encoded, cap) : 0;
+@@ -815,6 +844,16 @@
+         if (!id || id > PC5_STORE_DISK || pc5_disk_read(id - 1, pc5_store.decoded)) return NULL;
+         return pc5_page_checksum(pc5_store.decoded) == r->crc ? pc5_store.decoded : NULL;
+     }
++#ifdef PC5_RESIDENT_BANKS
++    if (id & PC5_RAM_TAG) {
++        if (pc5_ram_walk(r, 0)) {
++            if (PC5_TELEMETRY) ++pc5_ram.failures;
++            return NULL;
++        }
++        if (PC5_TELEMETRY) ++pc5_ram.faults;
++        return pc5_store.decoded;
++    }
++#endif
+     if (r->length < 6 || r->length > PC5_CODEC_BYTES - PC5_STORE_CELL) return NULL;
+     for (size_t pos = 0; pos < r->length; pos += PC5_STORE_CELL) {
+         if (!id || id > PC5_STORE_CELLS) return NULL;
+@@ -840,6 +879,14 @@
+         pc5_store_unlink(link);
+         return;
+     }
++#ifdef PC5_RESIDENT_BANKS
++    if (id & PC5_RAM_TAG) {
++        if (pc5_ram_walk(r, 1)) {
++            if (PC5_TELEMETRY) ++pc5_ram.failures;
++            return;
++        }
++    } else
++#endif
+     if (r->length == PC5_STORE_HELD || r->length == PC5_CODEC_BYTES) {
+         pc5_disk_put(&pc5_store.disk, id);
+     } else {
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -1919,6 +1919,9 @@
+         PRIVATE_TICK(private_errors);
+         return -1;
+     }
++#ifdef PC5_RESIDENT_BANKS
++    if (r->first & PC5_RAM_TAG) ++pc5_ram.restored;
++#endif
+     PRIVATE_TICK(private_restores);
+     pc5_drop_private(r);
+     return 0;
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -871,6 +871,8 @@
+
+ /* VM owner only. Mandatory fault recycling skips batch timing. */
+ static int fault_recycling;
++#define PC5_RESIDENT_BANKS
++#define PC5_RESIDENT_BATCH
+ #include "pw_wine_private_store.h"
+
+ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
+@@ -1357,6 +1359,142 @@
+     int protection;
+ } zero_pending;
+
++/* The native pool belongs to the VM, not the disk queue. The pager
++ * never maps a bank on a mandatory allocation, fault or render thread.
++ * Keep one retirement ticket across a failed unmap/release. */
++static struct {
++    struct pc5_ram_block *alias;
++    int64_t offset;
++    unsigned pending;
++    uint64_t retry;
++} pc5_ram_retired;
++
++static int pc5_ram_retire(void)
++{
++    if (!pc5_ram_retired.pending) return 1;
++    if (pc5_ram_retired.alias) {
++        if (sceKernelMunmap(pc5_ram_retired.alias, PC5_RAM_BYTES)) return 0;
++        pc5_ram_retired.alias = NULL;
++    }
++    if (sceKernelReleaseDirectMemory(pc5_ram_retired.offset, PC5_RAM_BYTES)) return 0;
++    pc5_ram_retired.pending = 0;
++    return 1;
++}
++
++static void pc5_ram_service(uint64_t now, int allow)
++{
++    if (state <= 0 || !now || now < pc5_ram_retired.retry || pc5_ram.selected ||
++        pc5_store.pending || pc5_batch.active || fault_recycling) return;
++    pc5_ram_retired.retry = now + UINT64_C(250000000);
++    if (!pc5_ram_retire()) return;
++    /* Keep a single hot spare only while the controller is active. */
++    if (pc5_ram.idle) {
++        unsigned i = pc5_ram_first(pc5_ram.empty, pc5_ram.idle);
++        if (!allow || (pc5_ram.idle & (pc5_ram.idle - 1)) ||
++            __builtin_popcountll(pc5_ram.empty[i / 64]) > 1) {
++            pc5_ram_retired.alias = pc5_ram.slots[i].block;
++            pc5_ram_retired.offset = pc5_ram.slots[i].phys;
++            pc5_ram_retired.pending = 1;
++            pc5_ram_detach(i);
++            if (pc5_ram_retire()) pc5_ram_retired.retry = 0;
++            return;
++        }
++    }
++    pc5_ram_retired.retry = 0;
++    if (allow < 2 || pc5_ram.groups || pc5_ram.count == PC5_RAM_BANKS) return;
++    /* Stop expanding if stranded space or poor ratios have made this
++     * process unproductive. The first 16 MiB are a learning window. */
++    if (pc5_ram.count >= 64 && (uint64_t)(pc5_ram.pages - pc5_ram.raw) * PAGE <
++        (uint64_t)pc5_ram.count * PC5_RAM_BYTES * 2) return;
++    int64_t offset;
++    void *at = NULL;
++    size_t span;
++    pc5_ram_retired.retry = now + UINT64_C(250000000);
++    if (sceKernelAllocateMainDirectMemory(PC5_RAM_BYTES, PAGE, MEMORY_TYPE, &offset)) return;
++    pc5_ram_retired.pending = 1;
++    pc5_ram_retired.offset = offset;
++    if (sceKernelMapDirectMemory(&at, PC5_RAM_BYTES, map_protection, 0, offset, PAGE)) {
++        (void)pc5_ram_retire();
++        return;
++    }
++    if (!at || at == MAP_FAILED || ((uintptr_t)at & (PAGE - 1)) ||
++        (uintptr_t)at > UINTPTR_MAX - PC5_RAM_BYTES ||
++        pw_wine_dmem_split(&dmem, (uintptr_t)at, PC5_RAM_BYTES, &span) || span != PC5_RAM_BYTES) {
++        /* Successful map with unknown ownership. Quarantine until exit. */
++        pc5_ram_retired.retry = UINT64_MAX;
++        return;
++    }
++    pc5_ram_attach(pc5_ram_vacant(), at, offset);
++    pc5_ram_retired.pending = 0;
++    pc5_ram_retired.retry = 0;
++}
++
++int __wine_ps5_ram_window(uint64_t now, int allow);
++int __wine_ps5_ram_window(uint64_t now, int allow)
++{
++    int saved = errno;
++    if (now >= pc5_ram.check) {
++        uint64_t in = pc5_ram.restored - pc5_ram.last_in;
++        uint64_t out = pc5_ram.pages + in > pc5_ram.last_out ? pc5_ram.pages + in - pc5_ram.last_out : 0;
++        if (in >= 32 && (pc5_ram.pages < pc5_ram.last_out || in * 4 >= out))
++            pc5_ram.until = now + UINT64_C(1000000000);
++        pc5_ram.last_in = pc5_ram.restored;
++        pc5_ram.last_out = pc5_ram.pages;
++        pc5_ram.check = now + UINT64_C(250000000);
++    }
++    if (allow && now < pc5_ram.until) allow = 1;
++    if (PC5_TELEMETRY) {
++        ++pc5_ram.windows;
++        pc5_ram.mode = allow;
++    }
++#if defined(__PROSPERO__) || defined(PC5_TEST_RECORD_BANKS)
++    if (allow > 1 && !pc5_batch.active && !pc5_store.pending && !fault_recycling &&
++        pc5_store.active + PC5_STORE_BANK / 2 >= pc5_capacity() && pc5_store.bank_count < PC5_STORE_BANKS)
++        pc5_provision_records();
++#endif
++    pc5_ram_service(now, allow);
++    /* Only batched captures can spend this quota. Keep a strict bound
++     * between ticks even during a multi-gigabyte allocation storm. */
++    pc5_ram.inline_credit = allow > 1 && now >= pc5_ram.until ? 32 : 0;
++    errno = saved;
++    if (allow && pc5_ram.groups && !pc5_batch.active && !pc5_store.pending && !fault_recycling &&
++        pc5_store.active + 1024 < pc5_capacity()) return now < pc5_ram.until ? 2 : 24;
++    if (PC5_TELEMETRY && allow) ++pc5_ram.stalled;
++    return 0;
++}
++
++/* RAM-only transaction. No disk slot or staging buffer is acquired.
++ * Return 1 when saved, 0 on a rejected sample, -1 for a full store. */
++int __wine_ps5_ram_compress(void *addr);
++int __wine_ps5_ram_compress(void *addr)
++{
++    if (!pc5_ram.groups || pc5_ram.selected || pc5_store.pending || pc5_batch.active ||
++        fault_recycling || pc5_store.active + 1024 >= pc5_capacity()) return -1;
++    unsigned i = pc5_ram_first(pc5_ram.ready, pc5_ram.groups);
++    unsigned char *dst = pc5_store_reserve((uintptr_t)addr, PC5_KIND_RW, 1);
++    if (!dst) return 0;
++    pc5_ram.selected = i + 1;
++    pc5_ram.frozen = 0;
++    int rc = __wine_ps5_spill_commit(addr, dst);
++    pc5_ram.selected = 0;
++    if (rc) {
++        pc5_store_cancel((uintptr_t)addr);
++        return 0;
++    }
++    struct pc5_page_record *r = pc5_record(pc5_store.pending);
++    if (pc5_store_is_zero(dst)) {
++        r->crc = UINT32_C(0x94640b85);
++        r->first = r->length = 0;
++        ++pc5_live_zeros;
++        if (PC5_TELEMETRY) ++pc5_ram.zeros;
++    } else {
++        size_t len = pc5_ram.frozen ? pc5_ram.preview : 0;
++        pc5_ram_publish(r, i, len ? pc5_store.encoded : dst, len);
++    }
++    pc5_store.pending = 0;
++    return 1;
++}
++
+ /* Page ownership at a single VM sampling point. Caller-backed aliases
+  * and flexible allocations are not included in the direct total. The
+  * heap's direct count comes from its independent owner. Heap spill is
+@@ -1364,6 +1502,9 @@
+ struct pc5_residency {
+     uint64_t direct, file, inflight, heap, index, spill, reserve, pending;
+     uint64_t cells, store;
++    unsigned ram_pages, ram_banks, ram_raw, ram_cells, ram_mode;
++    uint64_t ram_windows, ram_stalled, ram_restored, ram_direct;
++    uint64_t accepted, declined, changed, reads, bad, zeros, samples, packed_bytes, bins[4];
+     unsigned saved, disk, packed, zero, staged, held;
+     unsigned runs, peak, limit;
+     uint64_t full;
+@@ -1458,6 +1599,27 @@
+     u->store += sizeof(pc5_lane) + sizeof(pc5_read_buffer) + sizeof(pc5_reads);
+ #endif
+ #endif
++    u->ram_direct = pc5_ram.direct;
++    u->ram_windows = pc5_ram.windows;
++    u->ram_stalled = pc5_ram.stalled;
++    u->ram_mode = pc5_ram.mode;
++    u->ram_restored = pc5_ram.restored;
++    u->ram_pages = pc5_ram.pages;
++    if (u->packed >= pc5_ram.raw) u->packed -= pc5_ram.raw;
++    u->ram_banks = pc5_ram.count + pc5_ram_retired.pending;
++    u->ram_raw = pc5_ram.raw;
++    u->ram_cells = pc5_ram.cells;
++    u->accepted = pc5_ram.admitted;
++    u->declined = pc5_ram.refused;
++    u->changed = pc5_ram.changed;
++    u->reads = pc5_ram.faults;
++    u->bad = pc5_ram.failures;
++    u->zeros = pc5_ram.zeros;
++    u->samples = pc5_ram.sampled;
++    u->packed_bytes = pc5_ram.encoded;
++    for (unsigned i = 0; i < 4; ++i) u->bins[i] = pc5_ram.sizes[i];
++    u->store += sizeof(pc5_ram) + (uint64_t)u->ram_banks * PC5_RAM_BYTES;
++    u->cells += (uint64_t)u->ram_cells * PC5_STORE_CELL;
+     last = now;
+     __atomic_store_n(&pc5_usage_ready, 1, __ATOMIC_RELEASE);
+ }
+@@ -1499,6 +1661,25 @@
+                 (unsigned long long)u.frame_parallel, (unsigned long long)u.frame_joined,
+                 (unsigned long long)u.frame_bypassed, (unsigned long long)u.frame_probes);
+ #define PC5_KIB(x) ((unsigned long long)((x) >> 10))
++    uint64_t gross = (uint64_t)u.ram_pages * PAGE;
++    uint64_t charge = (uint64_t)u.ram_banks * PC5_RAM_BYTES + sizeof(pc5_ram) +
++                      sizeof(pc5_ram_retired) + (uint64_t)u.ram_pages * sizeof(struct pc5_page_record);
++    owned += (uint64_t)u.ram_banks * PC5_RAM_BYTES;
++    if (u.ram_windows || u.ram_banks)
++        fprintf(stderr, "wine-ps5: resident_ram pages=%u raw=%u gross_kib=%llu charged_kib=%llu"
++                " net_kib=%lld used_kib=%llu samples=%llu accepted=%llu declined=%llu"
++                " changed=%llu hits=%llu errors=%llu zero_total=%llu encoded_kib=%llu bins=%llu/%llu/%llu/%llu"
++                " windows=%llu stalled=%llu mode=%u restored=%llu batch=%llu\n",
++                u.ram_pages, u.ram_raw, PC5_KIB(gross), PC5_KIB(charge),
++                ((long long)gross - (long long)charge) / 1024, PC5_KIB((uint64_t)u.ram_cells * PC5_STORE_CELL),
++                (unsigned long long)u.samples, (unsigned long long)u.accepted,
++                (unsigned long long)u.declined, (unsigned long long)u.changed,
++                (unsigned long long)u.reads, (unsigned long long)u.bad,
++                (unsigned long long)u.zeros, PC5_KIB(u.packed_bytes),
++                (unsigned long long)u.bins[0], (unsigned long long)u.bins[1],
++                (unsigned long long)u.bins[2], (unsigned long long)u.bins[3],
++                (unsigned long long)u.ram_windows, (unsigned long long)u.ram_stalled, u.ram_mode,
++                (unsigned long long)u.ram_restored, (unsigned long long)u.ram_direct);
+     fprintf(stderr, "wine-ps5: residency direct_kib=%llu file_kib=%llu inflight_kib=%llu heap_kib=%llu"
+             " heap_index_kib=%llu heap_spill_kib=%llu reserve_kib=%llu pending_kib=%llu owned_kib=%llu"
+             " saved_pages=%u disk_pages=%u packed_pages=%u zero_pages=%u staged_pages=%u held_pages=%u"
+@@ -1693,7 +1874,9 @@
+     if (zero_pending.bytes && zero_cleanup(stats)) return -1;
+     if (sceKernelMapDirectMemory(&alias, bytes, protection, 0, offset, PAGE) ||
+         !alias || alias == MAP_FAILED) return -1;
+-    if (sceKernelReserveVirtualRange(&target, bytes, KERNEL_FIXED, PAGE) ||
++    int resident = pc5_ram.selected && contents == pc5_store.capture && bytes == PAGE;
++    if ((resident && !pc5_ram_try(alias)) ||
++        sceKernelReserveVirtualRange(&target, bytes, KERNEL_FIXED, PAGE) ||
+         (uintptr_t)target != address) {
+         if (sceKernelMunmap(alias, bytes)) {
+             spill_pending.alias = alias;
+@@ -1702,7 +1885,8 @@
+         }
+         return -1;
+     }
+-    memcpy(contents, alias, bytes);
++    if (resident) pc5_ram_freeze(alias);
++    else memcpy(contents, alias, bytes);
+     if (bytes == PAGE && fault_recycling && !CACHE_GET(fault_bank.closing)) {
+         unsigned n = CACHE_GET(fault_bank.count);
+         if (n < FAULT_SLOTS && !sceKernelMunmap(alias, PAGE)) {
+diff --git a/wine/patches/1304-pc5-resident-compression.patch b/wine/patches/1304-pc5-resident-compression.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1304-pc5-resident-compression.patch
+@@ -0,0 +1,110 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 14:41:00 +0700
++Subject: [PATCH] ntdll: compact cold READY pages independently from SSD pressure
++
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -5031,6 +5031,90 @@
++     }
++ }
++
+++#ifdef __PROSPERO__
+++/* Run even without a pending disk write or a GPU allocation request.
+++ * First-touch hints express age, never ownership. Do not consume the
+++ * recent/refault queue or the newest 256 MiB of the ordinary queue. */
+++static void ps5_ram_pulse( ULONG64 start )
+++{
+++    extern int __wine_ps5_ram_window( ULONG64, int );
+++    extern int __wine_ps5_ram_compress( void * );
+++    static ULONG64 next_sample, cooldown;
+++    static int tight;
+++    static unsigned int attempts, successes;
+++    unsigned int tried = 0, taken = 0, scanned = 0;
+++    ULONG64 now;
+++    int allow, limit;
+++    BOOL busy;
+++    if (host_page_size != 16384 || page_size != 4096 || ps5_walking || ps5_foreground ||
+++        ps5_pulse_io || ps5_wait_count || ps5_exclude_end || force_exec_prot || use_kernel_writewatch ||
+++        __atomic_load_n( &ps5_retry_owner, __ATOMIC_ACQUIRE ) ||
+++        __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return;
+++    now = ps5_uma_now();
+++    if (now < start || now < cooldown) return;
+++    busy = now - start > 800000;
+++    if (busy && now < next_sample) return;
+++    if (now >= next_sample)
+++    {
+++        SIZE_T pool = 0, largest = 0;
+++        /* A one-page threshold completes on the first valid extent.
+++         * Fragmentation is itself a reason to start processing. */
+++        if (ps5_depth > 16384) largest = __wine_ps5_pool_available( host_page_size, &pool, NULL );
+++        tight = !pool || largest >= pool / 5 ? 0 : largest >= (2u << 20) ? 2 : 1;
+++        next_sample = now + 128000000;
+++    }
+++    allow = ps5_depth > 16384 ? tight : 0;
+++    if (!(limit = __wine_ps5_ram_window( now, allow ))) return;
+++    /* An SSD refault storm is a reason to shorten a probe, not to
+++     * prevent an independent resident pool from getting started. */
+++    if (busy || now < ps5_cold.backoff || ps5_churn_active( now )) limit = 2;
+++    ps5_walking = 1;
+++    while (ps5_depth > 16384 && scanned < 96 && tried < (unsigned int)limit)
+++    {
+++        struct file_view *view;
+++        unsigned char *entry;
+++        UINT_PTR id;
+++        char *page;
+++        int rc;
+++        ULONG64 tick = ps5_uma_now();
+++        if (tick < now || tick - now >= (limit > 2 ? 450000 : 150000) ||
+++            __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) break;
+++        id = ps5_history[ps5_head];
+++        ps5_head = (ps5_head + 1) & (PS5_HISTORY - 1);
+++        --ps5_depth;
+++        ++scanned;
+++        entry = host_prot_entry( id, 0 );
+++        if (!entry || *entry != PS5_ZERO_READY) continue;
+++        page = (char *)(id << 14);
+++        if (!ps5_first_touch_rw( page ) || !(view = find_view( page, host_page_size )) ||
+++            !is_view_valloc( view ) || (view->protect & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED))) continue;
+++        rc = __wine_ps5_ram_compress( page );
+++        if (rc <= 0)
+++        {
+++            ps5_queue_page( page );
+++            if (rc < 0) break;
+++        }
+++        else
+++        {
+++            *entry = PS5_ZERO_SAVED;
+++            ps5_saved_pages = TRUE;
+++            ++taken;
+++        }
+++        ++tried;
+++    }
+++    ps5_walking = 0;
+++    ps5_out += taken;
+++    attempts += tried;
+++    successes += taken;
+++    if (attempts >= 256)
+++    {
+++        if (successes * 16 < attempts) cooldown = now + 250000000;
+++        successes = attempts = 0;
+++    }
+++    if (PC5_TELEMETRY) ps5_scanned += scanned;
+++}
+++#endif
+++
++ DECLSPEC_EXPORT void __wine_ps5_private_pulse(void)
++ {
++     static ULONG64 thread_report_at;
++@@ -5121,6 +5205,9 @@
++     }
++     ps5_cold_sample( start );
++     rebuild = ps5_burst_sample( start );
+++#ifdef __PROSPERO__
+++    ps5_ram_pulse( start );
+++#endif
++     if (ps5_small_pressure( start ) || (ps5_cold.extra && ps5_cold.sample == start)) ps5_check_ns = 0;
++     /* Even when private pages just refaulted we can still return clean
++      * file blocks. Never perform a speculative write during backoff. */
