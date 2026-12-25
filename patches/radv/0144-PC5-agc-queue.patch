@@ -1,0 +1,233 @@
+Subject: [PATCH] radv/ps5: publish completed command lines during multi-chunk assembly
+PC5-Cache-Compatible: yes
+
+Start cache-line writeback next to the stores for large single-part
+commands. Leave partial lines, release/wait links, stamps and the final
+completion packet under the same visibility and ownership rules as before.
+Keep the descriptor range and submit/suspend sequence unchanged.
+Use an empty resident ring for large claims under direct-memory pressure.
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_agc.h
+@@ -31,6 +31,8 @@
+
+ #if defined(__PROSPERO__) && !defined(RADV_PS5_CACHE_EXTERN) && defined(HAVE___BUILTIN_IA32_CLFLUSHOPT)
+ #include "util/u_cpu_detect.h"
++
++#define PC5_AGC_LINE_COPY 1
+
+ /* A command range is contiguous and is complete before publication.
+  * Keep the aligned first and partial last line. The 64-byte Zen path
+@@ -77,10 +79,14 @@
+
+ /* A constant NULL sample removes all clock reads on ordinary submissions. */
+ static inline __attribute__((always_inline)) int
+-radv_ps5_submit_dcb(uint32_t *words, uint32_t count, struct radv_ps5_agc_sample *sample)
++radv_ps5_submit_dcb_range(uint32_t *words, uint32_t count, uint32_t *dirty, struct radv_ps5_agc_sample *sample)
+ {
+    const uint64_t start = sample ? radv_ps5_agc_clock() : 0;
+-   radv_ps5_agc_publish(words, (size_t)count * sizeof(uint32_t));
++   /* The head may already be written back by the queue assembler.
++    * Account its cost in assembly and the remaining publication here.
++    * The suffix always contains the completion marker. AGC consumes
++    * the original address and full word count. */
++   radv_ps5_agc_publish(dirty, (size_t)(words + count - dirty) * sizeof(uint32_t));
+    struct ps5_agc_submit_description description = {
+       .words = words,
+       .word_count = count,
+@@ -107,4 +113,10 @@
+    return status;
+ }
+
++static inline __attribute__((always_inline)) int
++radv_ps5_submit_dcb(uint32_t *words, uint32_t count, struct radv_ps5_agc_sample *sample)
++{
++   return radv_ps5_submit_dcb_range(words, count, words, sample);
++}
++
+ #endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1836,7 +1836,16 @@
+    }
+    const unsigned index = (queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT;
+    struct radv_ps5_in_flight *const claim = &queue->in_flight[index];
+-   if (count > RADV_PS5_RING_WORDS / 2) {
++   bool separate = count > RADV_PS5_RING_WORDS / 2;
++#ifdef __PROSPERO__
++   /* The half-ring preference protects concurrent submissions. When
++    * the queue is drained and direct memory is tight, an aligned full
++    * ring is already available without a new mapping or GPU wait. */
++   if (separate && count <= RADV_PS5_RING_WORDS && !queue->in_flight_count &&
++       __atomic_load_n(&radv_ps5_cs_pressure, __ATOMIC_RELAXED))
++      separate = false;
++#endif
++   if (separate) {
+       struct radv_ps5_memory *const dedicated = &queue->dedicated[index];
+       const uint64_t bytes = (uint64_t)count * 4;
+       bool owned = radv_ps5_memory_alloc(bytes, RADV_PS5_LARGE_BYTES, true, dedicated);
+@@ -2378,6 +2387,117 @@
+ }
+ /* PC5_AGC_FLAT_END */
+
++#ifdef PC5_AGC_LINE_COPY
++/* PC5_AGC_LINES_BEGIN
++ * A queue claim is exclusively owned until its completion marker.
++ * Write back each finished 64-byte line next to its last store, while
++ * it is hot. CLFLUSHOPT is ordered after earlier stores to that line.
++ * Never write back a partial line until all its chunks and fixups have
++ * arrived. The trailing stamp and marker still use normal publication.
++ * All earlier lines are fenced before control returns to the submitter. */
++static inline void
++pc5_agc_writeback(uint32_t *line)
++{
++   __asm__ volatile("clflushopt (%0)" : : "r"(line) : "memory");
++}
++
++static inline uint32_t *
++pc5_agc_span(uint32_t *at, const uint32_t *src, uint32_t n, uint32_t **dirty)
++{
++   if (n < 128) {
++      if (n)
++         memcpy(at, src, (size_t)n * sizeof(*at));
++      return at + n;
++   }
++   const uint32_t head = ((-(uintptr_t)at) & 63u) >> 2;
++   if (head) {
++      memcpy(at, src, (size_t)head * sizeof(*at));
++      at += head;
++      src += head;
++      n -= head;
++   }
++   /* Previous stamps, short chunks, and bound barriers are now complete. */
++   for (uint32_t *line = *dirty; line < at; line += 16)
++      pc5_agc_writeback(line);
++   for (; n >= 16; n -= 16, at += 16, src += 16) {
++      __builtin_memcpy(at, src, 64);
++      pc5_agc_writeback(at);
++   }
++   *dirty = at;
++   if (n)
++      memcpy(at, src, (size_t)n * sizeof(*at));
++   return at + n;
++}
++
++static inline uint32_t *
++pc5_agc_piece(uint32_t *at, const struct radv_ps5_cs_chunk *piece, uint32_t *value, uint32_t **dirty)
++{
++   /* For short pieces and close barrier pairs, one contiguous copy
++    * followed by link binding beats a series of tiny spans. The next
++    * large span or final publish also flushes this pending suffix. */
++   const uint32_t first = piece->barriers.first;
++   if (piece->cdw < 256 || (first && first != piece->barriers.last &&
++       piece->words[first - 1 + RADV_PS5_BARRIER_LINK] < 256))
++      return radv_ps5_copy_chunk(at, piece, value);
++
++   uint32_t from = 0;
++   for (uint32_t link = piece->barriers.first; link;) {
++      const uint32_t i = link - 1;
++      assert(i >= from && i <= piece->cdw - RADV_PS5_BARRIER_DW);
++      const uint32_t *pair = piece->words + i;
++      const uint32_t delta = link == piece->barriers.last ? 0 : pair[RADV_PS5_BARRIER_LINK];
++      assert(!delta || (delta >= RADV_PS5_BARRIER_DW && delta <= piece->cdw - link));
++      at = pc5_agc_span(at, piece->words + from, i - from, dirty);
++      __builtin_memcpy(at, pair, RADV_PS5_BARRIER_DW * sizeof(*at));
++      *value = radv_ps5_barrier_next(*value);
++      radv_ps5_barrier_bind(at, *value);
++      at += RADV_PS5_BARRIER_DW;
++      from = i + RADV_PS5_BARRIER_DW;
++      link = delta ? link + delta : 0;
++   }
++   return pc5_agc_span(at, piece->words + from, piece->cdw - from, dirty);
++}
++
++static uint32_t *
++pc5_agc_streams(uint32_t *at, struct ac_cmdbuf *const *streams, unsigned n, uint32_t *value, uint32_t **dirty)
++{
++   for (unsigned i = 0; i < n; ++i) {
++      const struct radv_ps5_cs *cs = radv_ps5_cs(streams[i]);
++      const unsigned chunks = radv_ps5_chunk_count(cs);
++      for (unsigned j = 0; j < chunks; ++j) {
++         const struct radv_ps5_cs_chunk *piece = util_dynarray_element(&cs->chunks, struct radv_ps5_cs_chunk, j);
++         at = pc5_agc_piece(at, piece, value, dirty);
++      }
++      const struct radv_ps5_cs_chunk tail = radv_ps5_chunk(cs, chunks);
++      at = pc5_agc_piece(at, &tail, value, dirty);
++   }
++   return at;
++}
++
++static inline __attribute__((always_inline)) bool
++pc5_agc_line_copy(const struct radv_ps5_layout *layout, const uint32_t *words)
++{
++   if (layout->parts != 1 || layout->peak < 16384 || ((uintptr_t)words & 63))
++      return false;
++   const struct util_cpu_caps_t *cpu = util_get_cpu_caps();
++   return cpu->cacheline == 64 && cpu->has_clflushopt;
++}
++
++static uint32_t *
++pc5_agc_assemble(const struct radv_winsys_submit_info *submit, uint32_t *at, uint32_t *value, uint32_t **dirty)
++{
++   __builtin_ia32_mfence();
++   if (submit->initial_preamble_count)
++      at = pc5_agc_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count, value, dirty);
++   at = pc5_agc_streams(at, submit->cs_array, submit->cs_count, value, dirty);
++   if (submit->postamble_count)
++      at = pc5_agc_streams(at, submit->postamble_cs, submit->postamble_count, value, dirty);
++   __builtin_ia32_mfence();
++   return at;
++}
++/* PC5_AGC_LINES_END */
++#endif
++
+ #if defined(__PROSPERO__) && PC5_TRACE && PC5_TELEMETRY
+ /* PC5_AGC_VERIFY_BEGIN */
+ /* The PRX linker turns weak Mesa imports into null pointers. Instead
+@@ -2619,6 +2739,9 @@
+       at += RADV_PS5_STAMP_START_WORDS;
+    }
+    uint32_t value = queue->barrier_value;
++#ifdef PC5_AGC_LINE_COPY
++   uint32_t *dirty = words;
++#endif
+    if (points) {
+       points->record.previous_barrier = value;
+       struct radv_ps5_writer writer = {
+@@ -2627,7 +2750,8 @@
+          .token = radv_ps5_trace_token(seq),
+       };
+       /* Report offsets only, relative to this process's command ring. */
+-      points->record.ring_dw = layout.claim <= RADV_PS5_RING_WORDS / 2 ?
++      const unsigned pos = (queue->in_flight_first + queue->in_flight_count - 1) % RADV_PS5_MAX_IN_FLIGHT;
++      points->record.ring_dw = queue->in_flight[pos].end ?
+                                   (uint32_t)(words - (uint32_t *)queue->ring.cpu) : UINT32_MAX;
+       const size_t bytes = points->record.count * sizeof(*writer.values);
+       memset(writer.values, 0, bytes);
+@@ -2644,6 +2768,10 @@
+       struct radv_ps5_writer writer = {.record = &ps5_sample.plan, .ticks = ps5_sample.ticks};
+       at = radv_ps5_assemble(submit, &layout, words, at, &writer, &value);
+       ps5_sample.seq = seq;
++#endif
++#ifdef PC5_AGC_LINE_COPY
++   } else if (pc5_agc_line_copy(&layout, words)) {
++      at = pc5_agc_assemble(submit, at, &value, &dirty);
+ #endif
+    } else if (simple) {
+       at = radv_ps5_agc_flat_write(at, &flat, &value);
+@@ -2767,7 +2895,13 @@
+     * Inline the ordinary one-part path. It has no offset table, marker
+     * argument, indirect platform call or sample-dependent clock reads. */
+    if (__builtin_expect(parts == 1 && !measure_agc, 1)) {
++#ifdef PC5_AGC_LINE_COPY
++      submitted = radv_ps5_submit_dcb_range(words, count, dirty, NULL);
++   } else if (parts == 1) {
++      submitted = radv_ps5_submit_dcb_range(words, count, dirty, &agc);
++#else
+       submitted = radv_ps5_submit_dcb(words, count, NULL);
++#endif
+    } else {
+       submitted = radv_ps5_submit_parts(words, count, parts, measure_agc ? &agc : NULL);
+    }

@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 26 Dec 2026 00:10:00 +0700
+Subject: [PATCH] radv/ps5: pack direct draw and dispatch records with one cursor update
+
+PC5-Cache-Compatible: yes
+
+Use the existing Radeon encodings for consecutive PM4 records. Publish
+the command cursor once after instance, SGPR and direct draw packets.
+Keep multiview, indirect, generated draws and geometry emulation on the
+existing paths. Pack aligned direct dispatch grid, start and end packets
+where there is no intervening MEC predication or threadgroup workaround.
+Preserve reservations, command ordering, tracing and all state tracking.
+---
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -11887,17 +11887,20 @@
+    radeon_end();
+ }
+
++ALWAYS_INLINE static bool
++radv_vertex_userdata_changed(const struct radv_cmd_state *state, const struct radv_draw_info *info,
++                             uint32_t vertex_offset)
++{
++   return !state->last_vertex_offset_valid || vertex_offset != state->last_vertex_offset ||
++          (state->uses_drawid && state->last_drawid != 0) ||
++          (state->uses_baseinstance && info->first_instance != state->last_first_instance);
++}
++
+ ALWAYS_INLINE static void
+ radv_emit_userdata_vertex(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info,
+                           const uint32_t vertex_offset)
+ {
+-   const struct radv_cmd_state *state = &cmd_buffer->state;
+-   const bool uses_baseinstance = state->uses_baseinstance;
+-   const bool uses_drawid = state->uses_drawid;
+-
+-   if (!state->last_vertex_offset_valid || vertex_offset != state->last_vertex_offset ||
+-       (uses_drawid && 0 != state->last_drawid) ||
+-       (uses_baseinstance && info->first_instance != state->last_first_instance))
++   if (radv_vertex_userdata_changed(&cmd_buffer->state, info, vertex_offset))
+       radv_emit_userdata_vertex_internal(cmd_buffer, info, vertex_offset);
+ }
+
+@@ -12184,6 +12187,72 @@
+    if (device->sqtt.bo)
+       radv_emit_thread_trace_marker(device, cmd_buffer->cs, cmd_buffer->state.cond_render.enabled);
+ }
++
++#ifdef RADV_PS5
++/* A single direct draw needs at most 2 + 5 + 6 words in the space
++ * reserved by radv_before_draw. No intervening call may grow or submit
++ * this stream. Only the draw packet is predicated, as on the long path. */
++ALWAYS_INLINE static void
++radv_ps5_emit_single_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info,
++                          uint32_t first, uint32_t vertex_offset, bool indexed)
++{
++   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++   struct radv_cmd_state *state = &cmd_buffer->state;
++   struct radv_cmd_stream *cs = cmd_buffer->cs;
++   assert(indexed == info->indexed);
++   const bool predicating = state->cond_render.enabled;
++   uint32_t remaining = 0;
++   uint64_t va = 0;
++
++   assert(!state->render.view_mask && !info->indirect_va && !info->strmout_va);
++   if (indexed) {
++      const uint32_t size = radv_get_vgt_index_size(state->index_buffer.index_type);
++      remaining = MAX2(state->index_buffer.max_index_count, first) - first;
++      va = state->index_buffer.va + first * size;
++      if (!remaining && pdev->info.has_zero_index_buffer_bug)
++         radv_handle_zero_index_buffer_bug(cmd_buffer, &va, &remaining);
++   }
++
++   radeon_begin(cs);
++   if (state->last_num_instances != info->instance_count) {
++      radeon_emit(PKT3(PKT3_NUM_INSTANCES, 0, false));
++      radeon_emit(info->instance_count);
++      state->last_num_instances = info->instance_count;
++   }
++   if (radv_vertex_userdata_changed(state, info, vertex_offset)) {
++      radeon_set_sh_reg_seq(state->vtx_base_sgpr, state->vtx_emit_num);
++      radeon_emit(vertex_offset);
++      state->last_vertex_offset_valid = true;
++      state->last_vertex_offset = vertex_offset;
++      if (state->uses_drawid) {
++         radeon_emit(0);
++         state->last_drawid = 0;
++      }
++      if (state->uses_baseinstance) {
++         radeon_emit(info->first_instance);
++         state->last_first_instance = info->first_instance;
++      }
++   }
++   if (indexed) {
++      radeon_emit(PKT3(PKT3_DRAW_INDEX_2, 4, predicating));
++      radeon_emit(remaining);
++      radeon_emit(va);
++      radeon_emit(va >> 32);
++      radeon_emit(info->count);
++      radeon_emit(V_0287F0_DI_SRC_SEL_DMA | S_0287F0_NOT_EOP(false));
++   } else {
++      radeon_emit(PKT3(PKT3_DRAW_INDEX_AUTO, 1, predicating));
++      radeon_emit(info->count);
++      radeon_emit(V_0287F0_DI_SRC_SEL_AUTO_INDEX);
++   }
++   radeon_end();
++
++   radv_gfx12_emit_wa(device, state, cs);
++   if (device->sqtt.bo)
++      radv_emit_thread_trace_marker(device, cs, predicating);
++}
++#endif
+
+ static void
+ radv_cs_emit_mesh_dispatch_packet(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint32_t z)
+@@ -14398,7 +14467,8 @@
+
+ /* MUST inline this function to avoid massive perf loss in drawoverhead */
+ ALWAYS_INLINE static bool
+-radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info, uint32_t drawCount, bool dgc)
++radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info, uint32_t drawCount, bool dgc,
++                 bool single_direct)
+ {
+    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+@@ -14470,6 +14540,16 @@
+    if (likely(!info->indirect_va)) {
+       struct radv_cmd_state *state = &cmd_buffer->state;
+       assert(state->vtx_base_sgpr);
++#ifdef RADV_PS5
++      /* The single-view emitter writes NUM_INSTANCES immediately before
++       * vertex userdata. Never defer it for a multi-view draw. */
++      if (single_direct && !state->render.view_mask) {
++         assert(drawCount == 1 && !dgc && !info->strmout_va && cs->b->cdw <= cdw_max);
++         return true;
++      }
++#else
++      (void)single_direct;
++#endif
+       if (state->last_num_instances != info->instance_count) {
+          radeon_begin(cs);
+          radeon_emit(PKT3(PKT3_NUM_INSTANCES, 0, false));
+@@ -15034,7 +15114,7 @@
+       .indirect_va = direct ? 0 : indirect_va,
+       .stride = sizeof(struct poly_indirect_draw),
+    };
+-   if (radv_before_draw(cmd_buffer, &rast, 1, false)) {
++   if (radv_before_draw(cmd_buffer, &rast, 1, false, false)) {
+       radv_emit_userdata_address(device, cmd_buffer->cs, state->shaders[MESA_SHADER_VERTEX], AC_UD_VS_GS_COMPUTE_DRAW,
+                                  draw_va);
+       if (!direct) {
+@@ -15507,10 +15587,17 @@
+    if (radv_gs_compute_draw(cmd_buffer, &info, firstVertex, 0, 0))
+       return;
+
+-   if (!radv_before_draw(cmd_buffer, &info, 1, false))
++   if (!radv_before_draw(cmd_buffer, &info, 1, false, true))
+       return;
+-   const VkMultiDrawInfoEXT minfo = {firstVertex, vertexCount};
+-   radv_emit_direct_draw_packets(cmd_buffer, &info, 1, &minfo, 0, 0);
++#ifdef RADV_PS5
++   if (likely(!cmd_buffer->state.render.view_mask))
++      radv_ps5_emit_single_draw(cmd_buffer, &info, firstVertex, firstVertex, false);
++   else
++#endif
++   {
++      const VkMultiDrawInfoEXT minfo = {firstVertex, vertexCount};
++      radv_emit_direct_draw_packets(cmd_buffer, &info, 1, &minfo, 0, 0);
++   }
+    radv_after_draw(cmd_buffer);
+ }
+
+@@ -15540,7 +15627,7 @@
+       return;
+    }
+
+-   if (!radv_before_draw(cmd_buffer, &info, drawCount, false))
++   if (!radv_before_draw(cmd_buffer, &info, drawCount, false, false))
+       return;
+    radv_emit_direct_draw_packets(cmd_buffer, &info, drawCount, pVertexInfo, 0, stride);
+    radv_after_draw(cmd_buffer);
+@@ -15563,10 +15650,17 @@
+    if (radv_gs_compute_draw(cmd_buffer, &info, firstIndex, vertexOffset, 0))
+       return;
+
+-   if (!radv_before_draw(cmd_buffer, &info, 1, false))
++   if (!radv_before_draw(cmd_buffer, &info, 1, false, true))
+       return;
+-   const VkMultiDrawIndexedInfoEXT minfo = {firstIndex, indexCount, vertexOffset};
+-   radv_emit_draw_packets_indexed(cmd_buffer, &info, 1, &minfo, 0, NULL);
++#ifdef RADV_PS5
++   if (likely(!cmd_buffer->state.render.view_mask))
++      radv_ps5_emit_single_draw(cmd_buffer, &info, firstIndex, vertexOffset, true);
++   else
++#endif
++   {
++      const VkMultiDrawIndexedInfoEXT minfo = {firstIndex, indexCount, vertexOffset};
++      radv_emit_draw_packets_indexed(cmd_buffer, &info, 1, &minfo, 0, NULL);
++   }
+    radv_after_draw(cmd_buffer);
+ }
+
+@@ -15599,7 +15693,7 @@
+       return;
+    }
+
+-   if (!radv_before_draw(cmd_buffer, &info, drawCount, false))
++   if (!radv_before_draw(cmd_buffer, &info, drawCount, false, false))
+       return;
+    radv_emit_draw_packets_indexed(cmd_buffer, &info, drawCount, pIndexInfo, stride, pVertexOffset);
+    radv_after_draw(cmd_buffer);
+@@ -15643,7 +15737,7 @@
+    if (radv_gs_compute_draw_indirect(cmd_buffer, &info))
+       return;
+
+-   if (!radv_before_draw(cmd_buffer, &info, 1, false))
++   if (!radv_before_draw(cmd_buffer, &info, 1, false, false))
+       return;
+    radv_emit_indirect_draw_packets(cmd_buffer, &info);
+    radv_after_draw(cmd_buffer);
+@@ -15687,7 +15781,7 @@
+    if (radv_gs_compute_draw_indirect(cmd_buffer, &info))
+       return;
+
+-   if (!radv_before_draw(cmd_buffer, &info, 1, false))
++   if (!radv_before_draw(cmd_buffer, &info, 1, false, false))
+       return;
+    radv_emit_indirect_draw_packets(cmd_buffer, &info);
+    radv_after_draw(cmd_buffer);
+@@ -15735,7 +15829,7 @@
+    if (radv_gs_compute_draw_indirect(cmd_buffer, &info))
+       return;
+
+-   if (!radv_before_draw(cmd_buffer, &info, 1, false))
++   if (!radv_before_draw(cmd_buffer, &info, 1, false, false))
+       return;
+    radv_emit_indirect_draw_packets(cmd_buffer, &info);
+    radv_after_draw(cmd_buffer);
+@@ -15784,7 +15878,7 @@
+    if (radv_gs_compute_draw_indirect(cmd_buffer, &info))
+       return;
+
+-   if (!radv_before_draw(cmd_buffer, &info, 1, false))
++   if (!radv_before_draw(cmd_buffer, &info, 1, false, false))
+       return;
+    radv_emit_indirect_draw_packets(cmd_buffer, &info);
+    radv_after_draw(cmd_buffer);
+@@ -16370,7 +16464,7 @@
+          if (!radv_before_taskmesh_draw(cmd_buffer, &info, 1, true))
+             return;
+       } else {
+-         if (!radv_before_draw(cmd_buffer, &info, 1, true))
++         if (!radv_before_draw(cmd_buffer, &info, 1, true, false))
+             return;
+       }
+    }
+@@ -16432,6 +16526,48 @@
+    }
+ }
+
++#ifdef RADV_PS5
++/* A register grid and start offsets can be written together with the
++ * dispatch. Preserve the count in the SGPRs and the end in the packet.
++ * A memory grid, partial threadgroups, conditional MEC dispatches and
++ * GPU-specific thread dimension workarounds need the full encoder. */
++ALWAYS_INLINE static bool
++radv_ps5_emit_direct_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_cmd_stream *cs,
++                              const struct radv_dispatch_info *info, uint32_t grid, uint32_t initiator,
++                              bool predicating)
++{
++   const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
++   if (info->indirect_va || info->unaligned || (grid && !pdev->load_grid_size_from_user_sgpr) ||
++       (cmd_buffer->qf == RADV_QUEUE_COMPUTE && (predicating || pdev->info.has_async_compute_threadgroup_bug)))
++      return false;
++
++   const uint32_t x = info->blocks[0], y = info->blocks[1], z = info->blocks[2];
++   const uint32_t bx = info->offsets[0], by = info->offsets[1], bz = info->offsets[2];
++   radeon_begin(cs);
++   if (grid) {
++      radeon_set_sh_reg_seq(grid, 3);
++      radeon_emit(x);
++      radeon_emit(y);
++      radeon_emit(z);
++   }
++   if (bx | by | bz) {
++      radeon_set_sh_reg_seq(R_00B810_COMPUTE_START_X, 3);
++      radeon_emit(bx);
++      radeon_emit(by);
++      radeon_emit(bz);
++   } else {
++      initiator |= S_00B800_FORCE_START_AT_000(1);
++   }
++   radeon_emit(PKT3(PKT3_DISPATCH_DIRECT, 3, predicating) | PKT3_SHADER_TYPE_S(1));
++   radeon_emit(x + bx);
++   radeon_emit(y + by);
++   radeon_emit(z + bz);
++   radeon_emit(initiator);
++   radeon_end();
++   return true;
++}
++#endif
++
+ static void
+ radv_emit_dispatch_packets(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *compute_shader,
+                            const struct radv_dispatch_info *info)
+@@ -16456,6 +16592,10 @@
+    if (info->ordered)
+       dispatch_initiator &= ~S_00B800_ORDER_MODE(1);
+
++#ifdef RADV_PS5
++   if (radv_ps5_emit_direct_dispatch(cmd_buffer, cs, info, grid_size_offset, dispatch_initiator, predicating))
++      goto dispatch_done;
++#endif
+    if (info->indirect_va) {
+       if (radv_device_fault_detection_enabled(device))
+          radv_save_dispatch_size(cmd_buffer, info->indirect_va);
+@@ -16652,6 +16792,9 @@
+       radeon_end();
+    }
+
++#ifdef RADV_PS5
++dispatch_done:
++#endif
+    if (device->sqtt.bo)
+       radv_emit_thread_trace_marker(device, cmd_buffer->cs, cmd_buffer->state.cond_render.enabled);
+
+@@ -18626,7 +18769,7 @@
+       return;
+    }
+
+-   if (!radv_before_draw(cmd_buffer, &info, 1, false))
++   if (!radv_before_draw(cmd_buffer, &info, 1, false, false))
+       return;
+    struct VkMultiDrawInfoEXT minfo = {0, 0};
+    radv_emit_strmout_buffer(cmd_buffer, &info, counterOffset);
