@@ -215,6 +215,19 @@ static int backend(struct Context *c, const Pc5Upscale *desc)
     return 1;
 }
 
+static void release_engine(struct Context *c)
+{
+    if (!c->engine) return;
+    pc5_fsr4_destroy(c->engine);
+    c->engine = NULL;
+    if (PC5_TELEMETRY) {
+        lock_table();
+        totals.gpu_bytes -= c->accounted;
+        c->accounted = 0;
+        unlock_table();
+    }
+}
+
 static void release(struct Context *c)
 {
     if (!c) return;
@@ -222,14 +235,7 @@ static void release(struct Context *c)
      * finished using the commands and all resources that refer to it. */
     for (unsigned i = 0; i < MAX_FRAMES; ++i)
         if (c->frames[i].event) c->destroy_event(c->create.device,c->frames[i].event,NULL);
-    if (c->engine) {
-        if (PC5_TELEMETRY) {
-            lock_table();
-            totals.gpu_bytes -= c->accounted;
-            unlock_table();
-        }
-        pc5_fsr4_destroy(c->engine);
-    }
+    release_engine(c);
 #ifdef _WIN32
     if (c->interop) ID3D12DXVKInteropDevice1_Release(c->interop);
 #endif
@@ -506,6 +512,24 @@ static struct FrameEnd *next_frame(struct Context *c)
     return tail;
 }
 
+/* After handback no more PC5 commands are recorded for this context.
+ * Each one-shot list ends its private work with a BOTTOM_OF_PIPE event.
+ * Observe every outstanding list, even if they completed out of order.
+ * A reset, unsubmitted list or failed status query leaves the graph live.
+ * Keep the events themselves and the owner's interop reference until the
+ * owner tears down the context. Do not allocate or reset events here. */
+static void drain_handed_back(struct Context *c)
+{
+    if (!c->engine) return;
+    while (c->used) {
+        const struct FrameEnd *head = c->frames + c->first;
+        if (c->event_status(c->create.device,head->event) != VK_EVENT_SET) return;
+        c->first = (c->first + 1) % MAX_FRAMES;
+        --c->used;
+    }
+    release_engine(c);
+}
+
 static int try_record(struct Context *c, const Pc5Dispatch *d)
 {
     Pc5Fsr4Frame frame = {0};
@@ -610,13 +634,10 @@ uint32_t ffxDispatch(void **ctx, const Pc5Header *desc)
         return original.dispatch(ctx,desc);
     lock_table();
     struct Context *c = lookup(*ctx);
-    if (!c || (c->original_only && !c->recorded)) {
-        unsigned owner = c != NULL;
-        if (c) c->attempted = 1;
+    if (!c) {
         if (PC5_TELEMETRY) ++totals.delegated;
         unlock_table();
-        report_once(owner ? NOTICE_OWNER : NOTICE_NO_CONTEXT,
-                    owner ? "owner_dispatch" : "no_context",desc->type,0);
+        report_once(NOTICE_NO_CONTEXT,"no_context",desc->type,0);
         return original.dispatch(ctx,desc);
     }
     if (c->busy) {
@@ -628,6 +649,18 @@ uint32_t ffxDispatch(void **ctx, const Pc5Header *desc)
     unsigned first = !c->attempted;
     c->attempted = 1;
     unlock_table();
+    if (original_only && !c->recorded) {
+        /* The busy claim covers polling, release and the owner's callback.
+         * No driver or provider call holds the table lock. */
+        report_once(NOTICE_OWNER,"owner_dispatch",desc->type,0);
+        drain_handed_back(c);
+        uint32_t rc = original.dispatch(ctx,desc);
+        lock_table();
+        if (PC5_TELEMETRY) ++totals.delegated;
+        c->busy = 0;
+        unlock_table();
+        return rc;
+    }
     if (first) report_once(NOTICE_FIRST,"dispatch",c->flags,original_only);
     int result = original_only ? UNSUPPORTED : try_record(c,(const Pc5Dispatch *)desc);
     lock_table();
@@ -641,26 +674,21 @@ uint32_t ffxDispatch(void **ctx, const Pc5Header *desc)
      * extension chain and actual context completely intact. */
     c->original_only = 1;
     unsigned reset = c->recorded;
-    /* If preparation failed before the first successful graph, no GPU
-     * command can reference the engine or its events. Release that
-     * private memory before the original provider allocates anything. */
-    if (!reset) {
-        struct Context **slot = &contexts;
-        while (*slot != c) slot = &(*slot)->next;
-        *slot = c->next;
-    }
     if (PC5_TELEMETRY) ++totals.delegated;
     unlock_table();
     if (!original_only) note("PC5 FFX FSR4 delegating remaining frames to original provider\n");
-    if (!reset) {
-        release(c);
-        return original.dispatch(ctx,desc);
-    }
+    /* A preparation failure needs no reset. A failed interop end can
+     * still have emitted commands and recorded an event, so always
+     * check ownership even before the first successful dispatch. */
+    if (!reset) drain_handed_back(c);
     Pc5Dispatch local;
-    memcpy(&local,desc,sizeof(local));
-    local.reset = true;
-    desc = &local.header;
+    if (reset) {
+        memcpy(&local,desc,sizeof(local));
+        local.reset = true;
+        desc = &local.header;
+    }
     uint32_t rc = original.dispatch(ctx,desc);
+    if (!rc && reset) drain_handed_back(c);
     lock_table();
     if (!rc) c->recorded = 0;
     c->busy = 0;

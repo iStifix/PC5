@@ -7,6 +7,9 @@
 #pragma GCC diagnostic pop
 #undef main
 #include "provider.h"
+#ifndef PC5_TELEMETRY
+#define PC5_TELEMETRY 1
+#endif
 
 static VkInstance root;
 static unsigned capabilities = 3, passed, created, destroyed, configured, queried;
@@ -16,6 +19,58 @@ static const Pc5Alloc host_alloc = {0};
 static unsigned reject_destroy, reject_create;
 static unsigned expect_reset, accept_original;
 static unsigned core_lookups;
+static unsigned event_reads, event_creates, event_resets, event_destroys, frees, fail_status;
+static void **check_busy;
+
+static void must_be_busy(void)
+{
+    if (!check_busy) return;
+    /* A driver or original-provider callback can re-enter the bridge.
+     * A table lock held across the callback would deadlock this test. */
+    void **owner = check_busy;
+    check_busy = NULL;
+    assert(ffxDestroyContext(owner,&host_alloc)==PC5_FFX_RUNTIME_ERROR && *owner==&origin);
+    assert(ffxDispatch(owner,expected)==PC5_FFX_RUNTIME_ERROR && *owner==&origin);
+    check_busy = owner;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL status_probe(VkDevice d,VkEvent event)
+{
+    ++event_reads;
+    must_be_busy();
+    return fail_status ? VK_ERROR_DEVICE_LOST : vkGetEventStatus(d,event);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL event_probe(VkDevice d,const VkEventCreateInfo *info,
+                                                 const VkAllocationCallbacks *alloc,VkEvent *out)
+{
+    ++event_creates;
+    return vkCreateEvent(d,info,alloc,out);
+}
+static VKAPI_ATTR void VKAPI_CALL destroy_probe(VkDevice d,VkEvent event,const VkAllocationCallbacks *alloc)
+{
+    ++event_destroys;
+    vkDestroyEvent(d,event,alloc);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL reset_probe(VkDevice d,VkEvent event)
+{
+    ++event_resets;
+    return vkResetEvent(d,event);
+}
+static VKAPI_ATTR void VKAPI_CALL free_probe(VkDevice d,VkDeviceMemory memory,const VkAllocationCallbacks *alloc)
+{
+    ++frees;
+    must_be_busy();
+    vkFreeMemory(d,memory,alloc);
+}
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL watched_proc(VkDevice d,const char *name)
+{
+    assert(strcmp(name,"vkQueueWaitIdle") && strcmp(name,"vkDeviceWaitIdle") && strcmp(name,"vkWaitForFences"));
+    if (!strcmp(name,"vkGetEventStatus")) return (PFN_vkVoidFunction)status_probe;
+    if (!strcmp(name,"vkCreateEvent")) return (PFN_vkVoidFunction)event_probe;
+    if (!strcmp(name,"vkResetEvent")) return (PFN_vkVoidFunction)reset_probe;
+    if (!strcmp(name,"vkDestroyEvent")) return (PFN_vkVoidFunction)destroy_probe;
+    if (!strcmp(name,"vkFreeMemory")) return (PFN_vkVoidFunction)free_probe;
+    return device_proc(d,name);
+}
 
 /* Exercise the name-selection contract on Vulkan 1.2 test hosts too.
  * The mock exposes the existing KHR command under its core alias. */
@@ -57,6 +112,7 @@ static uint32_t original_destroy(void **ctx,const Pc5Alloc *a)
 static uint32_t original_dispatch(void **ctx,const Pc5Header *h)
 {
     assert(*ctx == &origin);
+    must_be_busy();
     if (expect_reset) {
         Pc5Dispatch copy;
         memcpy(&copy,expected,sizeof(copy));
@@ -190,10 +246,14 @@ int main(void)
     expected = &call.header;
     call.flags=1;
     expect_reset=1;
+    Pc5FfxStats retained;
+    assert(!pc5FfxStats(&retained,sizeof(retained)) && !!retained.gpu_bytes==PC5_TELEMETRY);
     assert(ffxDispatch(&ctx,&call.header)==82 && passed==2 && dispatches==280 && !call.reset);
+    assert(!pc5FfxStats(&retained,sizeof(retained)) && !!retained.gpu_bytes==PC5_TELEMETRY);
     call.flags=0;
     accept_original=1;
     assert(!ffxDispatch(&ctx,&call.header) && passed==3 && !call.reset);
+    assert(!pc5FfxStats(&retained,sizeof(retained)) && !retained.gpu_bytes);
     expect_reset=accept_original=0;
     assert(ffxDispatch(&ctx,&call.header)==82 && passed==4);
     assert(!ffxDestroyContext(&ctx,&host_alloc) && !ctx);
@@ -233,7 +293,8 @@ int main(void)
     assert(created==destroyed && queried==2);
     Pc5FfxStats stats;
     assert(!pc5FfxStats(&stats,sizeof(stats)));
-    assert(stats.accelerated==21 && stats.initializations==2 && stats.device_rejections==1);
+    assert(stats.accelerated==21*PC5_TELEMETRY && stats.initializations==2*PC5_TELEMETRY &&
+           stats.device_rejections==PC5_TELEMETRY);
     assert(!stats.gpu_bytes);
     /* A valid image with the wrong output format rejects the graph
      * before recording. The owner gets the exact original descriptor
@@ -244,7 +305,7 @@ int main(void)
     call.output.format=28;
     expected=&call.header;
     assert(ffxDispatch(&ctx,&call.header)==82 && passed==8 && dispatches==296);
-    assert(!pc5FfxStats(&stats,sizeof(stats)) && !stats.gpu_bytes && stats.initializations==3);
+    assert(!pc5FfxStats(&stats,sizeof(stats)) && !stats.gpu_bytes && stats.initializations==3*PC5_TELEMETRY);
     assert(!ffxDestroyContext(&ctx,&host_alloc) && !ctx && created==destroyed);
     vk.get_device=core_only;
     capabilities=16|8; /* Push alone cannot run the model. */
@@ -269,6 +330,49 @@ int main(void)
         submit();
     }
     assert(!ffxDestroyContext(&ctx,&host_alloc) && !ctx && created==destroyed);
+    /* Hand back while two real dispatches are recorded but unsubmitted.
+     * Keep their storage through a status failure, drain it exactly once
+     * after the real fence signals, and leave event destruction to teardown. */
+    capabilities=3;
+    vk.get_device=watched_proc;
+    expected=&create.header;
+    assert(!ffxCreateContext(&ctx,&create.header,&host_alloc));
+    expected=&call.header;
+    call.output.format=4;
+    call.flags=0;
+    begin();
+    assert(!ffxDispatch(&ctx,&call.header));
+    assert(!ffxDispatch(&ctx,&call.header));
+    assert(event_creates==2 && !event_destroys && !event_resets && event_reads==1);
+    assert(!pc5FfxStats(&stats,sizeof(stats)) && !!stats.gpu_bytes==PC5_TELEMETRY);
+    const uint64_t live=stats.gpu_bytes;
+    const unsigned before_frees=frees;
+    call.flags=1;
+    check_busy=&ctx;
+    accept_original=expect_reset=1;
+    assert(!ffxDispatch(&ctx,&call.header) && event_reads==2 && !call.reset);
+    expect_reset=0;
+    assert(!ffxDispatch(&ctx,&call.header) && event_reads==3 && frees==before_frees);
+    assert(!pc5FfxStats(&stats,sizeof(stats)) && stats.gpu_bytes==live);
+    copy_to_cpu(out.ext.image);
+    submit();
+    verify_output();
+    fail_status=1;
+    assert(!ffxDispatch(&ctx,&call.header) && event_reads==4 && frees==before_frees);
+    assert(!pc5FfxStats(&stats,sizeof(stats)) && stats.gpu_bytes==live);
+    fail_status=0;
+    assert(!ffxDispatch(&ctx,&call.header) && event_reads==6 && frees>before_frees);
+    assert(!pc5FfxStats(&stats,sizeof(stats)) && !stats.gpu_bytes);
+    const unsigned drained=frees;
+    assert(!ffxDispatch(&ctx,&call.header) && event_reads==6 && frees==drained);
+    assert(event_creates==2 && !event_destroys && !event_resets);
+    check_busy=NULL;
+    reject_destroy=1;
+    assert(ffxDestroyContext(&ctx,&host_alloc)==79 && ctx==&origin && !event_destroys);
+    reject_destroy=0;
+    assert(!ffxDestroyContext(&ctx,&host_alloc) && !ctx && created==destroyed);
+    assert(frees==drained && event_destroys==2 && !event_resets);
+    puts("FFX handback: unsubmitted lists, faulted poll, one-time drain, re-entry and destroy retry passed");
     destroy_target(ev); destroy_target(out); destroy_target(mv); destroy_target(depth); destroy_target(color);
     vkDestroyBuffer(device,readback,NULL);
     vkFreeMemory(device,dst,NULL);
