@@ -49,7 +49,8 @@ static BOOL is_view_valloc(struct file_view *v) { return v->private; }
 static int mmap_is_in_reserved_area(void *p, SIZE_T n) { assert(p && n); return reserved; }
 static void __wine_ps5_file_commit_pressure(SIZE_T n) { assert(n); }
 static void ps5_private_commit_pressure(SIZE_T n) { assert(n); }
-int __wine_ps5_private_pressure(SIZE_T n) { assert(n); return 2; }
+static int pressure = 2;
+int __wine_ps5_private_pressure(SIZE_T n) { assert(n); return pressure; }
 static PwWineDmem dmem;
 static unsigned queries;
 extern int pw_wine_dmem_can_defer_total(PwWineDmem *, uintptr_t, size_t, size_t);
@@ -239,7 +240,7 @@ static char *edge_layout(unsigned left, unsigned pages, unsigned right, SIZE_T *
     char *last = first + pages * P;
     char *end = last + right * SUB;
     unsigned count = 0;
-    assert(pages && pages <= 1121 && left < 4 && right < 4 && (left || right));
+    assert(pages && pages <= 1954 && left < 4 && right < 4 && (left || right));
     assert(end <= base + N * P);
     edges = remaps = restores = fail_edge = fail_remap = 0;
     rescues = deny_rescue = reject_after_rescue = fail_again = 0;
@@ -535,6 +536,176 @@ static void restored_interior(void)
     puts("Restored interior: 1121 fresh pages, 8 KiB final slice, rollback and shutdown passed");
 }
 
+static void fresh_vectors(void)
+{
+    const unsigned pages = 1954;
+    const SIZE_T request = 32026624;
+    const unsigned splits[] = {1, 3, 4, 5, 127, 4095, 7816, 7817, 7818};
+    /* The reported 30.54 MiB RW commit contains 7819 guest pages.
+     * Previous uncommitted protections may change inside either a full
+     * host page or the last requested 12 KiB. Never touch its neighbour. */
+    for (unsigned mode = 0; mode < 3; ++mode)
+        for (unsigned k = 0; k < ARRAY_SIZE(splits); ++k) {
+            SIZE_T bytes;
+            char *p = edge_layout(0, pages, 3, &bytes);
+            char *end = p + bytes, *last = end - 3*SUB;
+            unsigned off = (p - base) / SUB;
+            int ordinary = fallback;
+            ULONG64 issued = zero_deferred;
+            assert(bytes == request);
+            set_page_vprot(p, splits[k] * SUB, k & 1 ? VPROT_READ : 0);
+            if (mode == 1) {
+                set_page_vprot(end, SUB, PS5_ZERO_RW);
+                host_prot_record(last, P, HOST_PROT_KNOWN | PROT_READ | PROT_WRITE);
+                edge_at[0] = NULL;
+            }
+            if (mode == 2) {
+                view.size = end - base;
+                set_page_vprot(end, SUB, VPROT_GUARD | PS5_ZERO_RW);
+            }
+            BYTE neighbour = guest[(end - base) / SUB];
+            queries = 0;
+            assert(commit_pages(&view, p, bytes, PAGE_READWRITE) == STATUS_SUCCESS);
+            assert(fallback == ordinary && edges == (mode != 1) && !rescues && !allocations);
+            assert(zero_deferred == issued + pages * P && !remaps && queries == 1);
+            for (unsigned i = 0; i < pages; ++i) assert(*entry(off/4 + i) == PS5_ZERO_PENDING);
+            for (unsigned i = 0; i < bytes/SUB; ++i) assert(guest[off + i] == PS5_ZERO_RW);
+            assert(guest[off + bytes/SUB] == neighbour && *entry(off/4 + pages) != PS5_ZERO_PENDING);
+            view.size = N * P;
+        }
+
+    /* Cross the dynamic run-array threshold and make every requested
+     * guest slice on both edges carry a distinct old protection. */
+    for (unsigned trial = 0; trial < 4; ++trial) {
+        SIZE_T bytes;
+        char *p = edge_layout(1, pages, 3, &bytes);
+        unsigned off = (p - base) / SUB;
+        BYTE old[4 * 1956];
+        ULONG64 issued = zero_deferred;
+        int ordinary = fallback;
+        for (unsigned i = 0; i < bytes/SUB; ++i) guest[off+i] = i%3 == 2 ? 3 : i%3;
+        memcpy(old, guest + off - 1, bytes/SUB + 2);
+        if (trial == 0 || trial == 1) {
+            fail_edge = trial + 1;
+            edge_errno = EACCES;
+            assert(commit_pages(&view,p,bytes,PAGE_READWRITE) == STATUS_ACCESS_DENIED);
+            assert(edges == trial + 1 && remaps == edges && fallback == ordinary && !allocations);
+            assert(!memcmp(old,guest + off - 1,bytes/SUB + 2));
+            assert(issued == zero_deferred);
+        } else if (trial == 2) {
+            fail_edge = 2;
+            rescue_base = p;
+            rescue_bytes = bytes;
+            rescue_fresh = 2 * P;
+            assert(commit_pages(&view,p,bytes,PAGE_READWRITE) == STATUS_SUCCESS);
+            assert(edges == 4 && remaps == 2 && rescues == 1 && fallback == ordinary);
+            assert(zero_deferred == issued + pages * P && !allocations);
+        } else {
+            closed = p + 879 * P;
+            rejected(p,bytes,PAGE_READWRITE);
+            closed = NULL;
+            guest[off+21] = VPROT_WRITECOPY;
+            rejected(p,bytes,PAGE_READWRITE);
+        }
+    }
+
+    /* Unknown host state is only established by a successful real
+     * compensation. Repeat the refusal at the edge and verify the
+     * entire old guest vector, including its final split. */
+    for (unsigned fail = 0; fail < 2; ++fail) {
+        SIZE_T bytes;
+        char *p = edge_layout(0,pages,3,&bytes);
+        char *end = p + bytes;
+        int ordinary = fallback;
+        ULONG64 issued = zero_deferred;
+        set_page_vprot(p,bytes - SUB,VPROT_READ);
+        host_prot_record(p + 27*P,P,0);
+        restored_case = 1;
+        inject_failures = 1;
+        inject_phase = inject_calls = inject_refusal = 0;
+        rescue_base = p;
+        rescue_bytes = bytes;
+        rescue_fresh = P;
+        fail_edge = fail;
+        assert(commit_pages(&view,p,bytes,PAGE_READWRITE) == (fail ? STATUS_COMMITMENT_LIMIT : STATUS_SUCCESS));
+        assert(fallback == ordinary + 1 && inject_calls == 1 && edges == 1 && rescues == 1 && !allocations);
+        assert(zero_deferred == issued + (fail ? 0 : pages*P));
+        for (char *q=p; q<end; q+=SUB)
+            assert(guest[(q-base)/SUB] == (fail ? q==end-SUB ? 3 : VPROT_READ : PS5_ZERO_RW));
+    }
+    restored_case = inject_failures = fail_edge = rescues = 0;
+    edge_at[0] = rescue_base = NULL;
+    puts("Fresh RW vectors: 32026624 bytes, 1954 deferred pages, split guest flags, both rollbacks and shared edges passed");
+}
+
+static void tiny_commits(void)
+{
+    unsigned first = N/2 - 1;
+    char *from = base + first*P;
+    edge_at[0] = NULL;
+    assert(!ps5_tiny_admit(SUB) && !ps5_tiny_admit(3*SUB) &&
+           !ps5_tiny_admit(3*P+SUB) && !ps5_tiny_admit(4*P));
+    for (unsigned pages = 1; pages <= 3; ++pages) {
+        SIZE_T bytes = pages*P;
+        for (unsigned multi = 0; multi < 2; ++multi) {
+            memset(guest + 4*first, 3, bytes/SUB);
+            if (multi) set_page_vprot(from,SUB,VPROT_READ);
+            host_prot_record(from,bytes,HOST_PROT_KNOWN);
+            *entry(first-1) = PS5_ZERO_HOT;
+            *entry(first+pages) = PS5_ZERO_SAVED;
+            for (pressure=0; pressure<2; ++pressure) {
+                assert(!ps5_tiny_admit(bytes));
+                rejected(from,bytes,PAGE_READWRITE);
+            }
+            assert(ps5_tiny_admit(bytes));
+            ps5_zero_level = 1;
+            unsigned long long issued = zero_deferred;
+            int before = fallback;
+            queries = 0;
+            assert(commit_pages(&view,from,bytes,PAGE_READWRITE) == STATUS_SUCCESS);
+            assert(fallback == before && !allocations && queries == 1);
+            assert(ps5_zero_level == 2 && zero_deferred == issued+bytes);
+            assert(*entry(first-1)==PS5_ZERO_HOT && *entry(first+pages)==PS5_ZERO_SAVED);
+            for (unsigned i=0; i<pages; ++i) assert(*entry(first+i)==PS5_ZERO_PENDING);
+            for (unsigned i=0; i<bytes/SUB; ++i) assert(guest[4*first+i]==PS5_ZERO_RW);
+        }
+    }
+    set_page_vprot(from,3*P,3);
+    host_prot_record(from,3*P,HOST_PROT_KNOWN);
+    rejected(from,3*P-SUB,PAGE_READWRITE);
+    rejected(from+SUB,2*P,PAGE_READWRITE);
+    rejected(from+SUB,SUB,PAGE_READWRITE);
+    rejected(from,3*P,PAGE_NOACCESS);
+    rejected(from,3*P,PAGE_WRITECOPY);
+    deny=from; rejected(from,3*P,PAGE_READWRITE); deny=NULL;
+    closed=from+P; rejected(from,3*P,PAGE_READWRITE); closed=NULL;
+    reserved=0; rejected(from,3*P,PAGE_READWRITE); reserved=1;
+    ps5_closing=1; rejected(from,3*P,PAGE_READWRITE); ps5_closing=0;
+    loader=0; rejected(from,3*P,PAGE_READWRITE); loader=1;
+    wow64=1; rejected(from,3*P,PAGE_READWRITE); wow64=0;
+    ps5_demand_mode=0; rejected(from,3*P,PAGE_READWRITE); ps5_demand_mode=-1;
+    force_exec_prot=1; rejected(from,3*P,PAGE_READWRITE); force_exec_prot=0;
+    use_kernel_writewatch=1; rejected(from,3*P,PAGE_READWRITE); use_kernel_writewatch=0;
+    *entry(first+2)=PS5_ZERO_PINNED;
+    rejected(from,3*P,PAGE_READWRITE);
+    *entry(first+2)=HOST_PROT_KNOWN;
+    set_page_vprot(from+SUB,SUB,VPROT_GUARD);
+    rejected(from,3*P,PAGE_READWRITE);
+    set_page_vprot(from+SUB,SUB,PS5_ZERO_RW);
+    rejected(from,3*P,PAGE_READWRITE);
+    set_page_vprot(from+SUB,SUB,3);
+    PwWineDmemRun foreign = {(uintptr_t)from+P, P, PW_WINE_DMEM_CALLER};
+    dmem.runs=&foreign;
+    dmem.run_count=1;
+    rejected(from,3*P,PAGE_READWRITE);
+    dmem.runs=NULL;
+    dmem.run_count=0;
+    dmem.run_capacity=34;
+    rejected(from,3*P,PAGE_READWRITE);
+    dmem.run_capacity=1048576;
+    puts("Tiny RW commits passed 16/32/48 KiB, pressure, mixed flags, pins, shared edges, DMEM and shutdown");
+}
+
 static void commit_shortage(void)
 {
     const SIZE_T bytes = 257 * P;
@@ -627,6 +798,8 @@ int main(void)
     shared_edges();
     retry_edges();
     restored_interior();
+    fresh_vectors();
+    tiny_commits();
     commit_shortage();
     test_budget();
     assert(!allocations && !zero_filled);

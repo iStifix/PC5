@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 26 Dec 2026 02:51:00 +0700
+Subject: [PATCH] Wine: defer complete fresh pages across protection runs
+
+Handle an uncommitted protection vector as one private hole. Keep
+existing guest flags available for byte-exact edge rollback. Revalidate
+the full interior on the post-compensation path as for a single run.
+---
+diff --git a/wine/patches/1302-pc5-fresh-commit.patch b/wine/patches/1302-pc5-fresh-commit.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1302-pc5-fresh-commit.patch
+@@ -0,0 +1,155 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sat, 26 Dec 2026 02:51:00 +0700
++Subject: [PATCH] ntdll: defer fresh interiors across guest protection runs
++
++Handle an uncommitted protection vector as one private hole. Keep
++existing guest flags available for byte-exact edge rollback. Revalidate
++the full interior on the post-compensation path as for a single run.
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -6542,13 +6542,45 @@
++     errno = saved;
++ }
++
+++/* Previous guest protections need not have matched across a newly
+++ * committed host page. Only an uncommitted vector of ordinary private
+++ * pages can be treated as a single hole. The caller built the exact
+++ * contiguous vector under virtual_mutex. Never modify that vector. */
+++static BOOL ps5_fresh_vector( const struct ps5_commit_run *runs, SIZE_T count )
+++{
+++    SIZE_T i;
+++    for (i = 0; i < count; ++i)
+++        if (runs[i].vprot & ~(VPROT_READ | VPROT_WRITE)) return FALSE;
+++    return TRUE;
+++}
+++
+++/* A failed edge can straddle several different 4 KiB protections.
+++ * Restore only the requested slices, never the outside neighbour. */
+++static void __attribute__((cold, noinline)) ps5_restore_slice( const struct ps5_commit_run *runs,
+++        SIZE_T count, char *from, SIZE_T bytes )
+++{
+++    char *end = from + bytes;
+++    SIZE_T i;
+++    for (i = 0; i < count && from < end; ++i)
+++    {
+++        char *stop = runs[i].base + runs[i].size;
+++        if (stop <= from) continue;
+++        if (stop > end) stop = end;
+++        set_page_vprot( from, stop - from, runs[i].vprot );
+++        from = stop;
+++    }
+++}
+++
++ /* A fresh 4 KiB slice can share a 16 KiB host page with live bytes.
++  * Accept an existing mapping only if every committed neighbour is RW
++  * and the exact current host permission is known RW. No remapping or
++  * protection change is necessary on such a page. Leave its guest flags
++  * untouched until all fallible work has succeeded. */
++-static BOOL ps5_commit_edges( struct file_view *view, const struct ps5_commit_run *r, NTSTATUS *status )
++-{
+++static BOOL ps5_commit_edges( struct file_view *view, const struct ps5_commit_run *runs, SIZE_T count,
+++                              SIZE_T size, NTSTATUS *status )
+++{
+++    const struct ps5_commit_run whole = {runs[0].base, size, runs[0].vprot};
+++    const struct ps5_commit_run *r = &whole;
++     char *base = r->base, *end = base + r->size;
++     char *low, *high, *first, *last, *gap_low, *gap_high, *edge[2];
++     unsigned int n = 0, i, shared = 0, fresh = 0, retry = 0;
++@@ -6568,8 +6600,9 @@
++     first = (char *)ROUND_SIZE( 0, (UINT_PTR)base, host_page_mask );
++     last = ROUND_ADDR( end, host_page_mask );
++     reason = PS5_EDGE_BOUNDS;
++-    if (first >= last || low < (char *)view->base || high > (char *)view->base + view->size ||
+++    if (first >= last || base < (char *)view->base || end > (char *)view->base + view->size ||
++         (UINT_PTR)low < 0x100000000ULL) goto refused;
+++    if (count == 1 && (low < (char *)view->base || high > (char *)view->base + view->size)) goto refused;
++     reason = PS5_EDGE_MODE;
++     if (!ps5_defer_commit( r->size )) goto refused;
++     if (base != low) edge[n++] = low;
++@@ -6585,6 +6618,17 @@
++         BOOL live = FALSE;
++         BYTE prior;
++
+++        /* A guest view may stop in the middle of a host page. Do not
+++         * inspect any guest byte outside it. Require a known, wholly
+++         * unbacked reservation (including the DMEM check below), and
+++         * use Wine protection operations only on our guest slice. */
+++        if (edge[i] < (char *)view->base || edge[i] + host_page_size > (char *)view->base + view->size)
+++        {
+++            reason = PS5_EDGE_HOST;
+++            if (!host_prot_matches( host_prot_pages( edge[i], host_page_size ), PROT_NONE )) goto refused;
+++            ++fresh;
+++            continue;
+++        }
++         reason = PS5_EDGE_GUEST;
++         for (at = edge[i]; at < edge[i] + host_page_size; at += page_size)
++         {
++@@ -6637,8 +6681,12 @@
++             {
++                 from = edge[i] == low ? base : last;
++                 bytes = edge[i] == low ? first - base : end - last;
++-                set_page_vprot( from, bytes, r->vprot );
++-                if (anon_mmap_fixed( edge[i], host_page_size, PROT_NONE, 0 ) != edge[i])
+++                ps5_restore_slice( runs, count, from, bytes );
+++                if (edge[i] < (char *)view->base || edge[i] + host_page_size > (char *)view->base + view->size)
+++                {
+++                    if (mprotect_range( from, bytes, 0, 0 )) clean = FALSE;
+++                }
+++                else if (anon_mmap_fixed( edge[i], host_page_size, PROT_NONE, 0 ) != edge[i])
++                 {
++                     clean = FALSE;
++                     if (mprotect_range( edge[i], host_page_size, 0, 0 ))
++@@ -6753,8 +6801,10 @@
++  * or physical ownership from the interior. Use the ordinary Wine path
++  * on exactly the requested slices, even on the last page of a view. */
++ static BOOL __attribute__((cold, noinline)) ps5_commit_restored( struct file_view *view,
++-        const struct ps5_commit_run *r, NTSTATUS *status )
++-{
+++        const struct ps5_commit_run *runs, SIZE_T count, SIZE_T size, NTSTATUS *status )
+++{
+++    const struct ps5_commit_run whole = {runs[0].base, size, runs[0].vprot};
+++    const struct ps5_commit_run *r = &whole;
++     extern int __wine_ps5_can_defer_total( void *, size_t, size_t );
++     char *base = r->base, *end = base + r->size;
++     char *first, *last, *part[2];
++@@ -6798,7 +6848,7 @@
++         while (i)
++         {
++             --i;
++-            set_page_vprot( part[i], bytes[i], r->vprot );
+++            ps5_restore_slice( runs, count, part[i], bytes[i] );
++             if (mprotect_range( part[i], bytes[i], 0, 0 ))
++                 ERR( "cannot restore shared commit slice %p\n", part[i] );
++         }
++@@ -6873,8 +6923,14 @@
++     if (count == 1 && !(runs[0].vprot & VPROT_COMMITTED) && protect == PAGE_READWRITE &&
++         !(((UINT_PTR)base | size) & host_page_mask) && ps5_defer_commit( size ) &&
++         ps5_zero_mark( view, base, size )) return STATUS_SUCCESS;
++-    if (count == 1 && protect == PAGE_READWRITE && (((UINT_PTR)base | size) & host_page_mask) &&
++-        ps5_commit_edges( view, &runs[0], &status )) return status;
+++    if (protect == PAGE_READWRITE &&
+++        (count == 1 ? (((UINT_PTR)base | size) & host_page_mask) != 0 :
+++         fresh == size && size >= PS5_PRIVATE_MIN && ps5_fresh_vector( runs, count )) &&
+++        ps5_commit_edges( view, runs, count, size, &status ))
+++    {
+++        if (runs != stack_runs) free( runs );
+++        return status;
+++    }
++     if (protect == PAGE_READWRITE && (count > 1 || (count && runs[0].vprot == PS5_ZERO_RW)) &&
++         ps5_recommit( view, runs, count, size ))
++     {
++@@ -6918,8 +6974,9 @@
++             ERR( "cannot restore the protection of %p-%p\n", base, (char *)base + size - 1 );
++         }
++ #ifdef __PROSPERO__
++-        if (!retry && restored && count == 1 && fresh == size && protect == PAGE_READWRITE &&
++-            ps5_commit_restored( view, runs, &status ))
+++        if (!retry && restored && fresh == size && protect == PAGE_READWRITE &&
+++            (count == 1 || ps5_fresh_vector( runs, count )) &&
+++            ps5_commit_restored( view, runs, count, size, &status ))
++         {
++             retry = 1;
++             goto report_commit;

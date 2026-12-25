@@ -215,11 +215,50 @@ static void test_limits(void)
     assert(!reclaim(start, REQUEST, REQUEST, 0) && !samples && !batches);
 }
 
+/* A nested attempt may validate an already available tiny commitment.
+ * It must neither enter a writer nor borrow from either FIFO. */
+static void test_active_owner(void)
+{
+    for (unsigned busy=1; busy<=3; ++busy)
+        for (unsigned pages=1; pages<=3; ++pages)
+            for (unsigned scenario=0; scenario<5; ++scenario) {
+                setup(N);
+                ps5_foreground = busy & 1;
+                ps5_pulse_io = !!(busy & 2);
+                SIZE_T bytes = pages*P;
+                char *from = start;
+                if (scenario == 4) {
+                    from += page_size;
+                    bytes -= page_size;
+                }
+                recount_base = (pages-(scenario==1))*P;
+                invalid_at = scenario == 2;
+                closing_at = scenario == 3;
+                assert(reclaim(from,bytes,bytes,0) == (scenario==0 || scenario==4));
+                assert(samples==1 && sampled_goal==pages*P && !budget && !batches);
+                assert(ps5_depth == N && !ps5_out && !reclaim_spent && !ps5_fault_errors);
+                check_target(pages);
+            }
+    setup(N);
+    ps5_foreground = 1;
+    recount_base = 10*P;
+    assert(!reclaim(start,3*P,2*P,0));
+    assert(!reclaim(start,3*P,3*P,1));
+    assert(!reclaim(start,3*P,3*P,2));
+    assert(!reclaim(start + page_size,3*P,3*P,0));
+    assert(!reclaim(start,4*P,4*P,0));
+    ps5_walking = 1;
+    assert(!reclaim(start,P,P,0));
+    assert(!samples && !budget && !batches && !ps5_out && ps5_depth==N);
+    puts("Tiny commit recovery passed active I/O and GPU owners with one bounded sample and no nested capture");
+}
+
 int main(void)
 {
     test_physical_shortage();
     test_clean_and_failed_samples();
     test_limits();
+    test_active_owner();
     puts("Wine commit rescue passed 257 pages, shared edges, cold hints, physical recount and bounded errors");
     return 0;
 }

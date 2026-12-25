@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:41:00 +0700
+Subject: [PATCH] Wine: admit fully private host pages under physical pressure
+
+---
+diff --git a/wine/patches/1303-pc5-tiny-demand.patch b/wine/patches/1303-pc5-tiny-demand.patch
+new file mode 100644
+--- /dev/null
++++ b/wine/patches/1303-pc5-tiny-demand.patch
+@@ -0,0 +1,98 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Thu, 24 Dec 2026 14:41:00 +0700
++Subject: [PATCH] ntdll: defer aligned tiny commits under pressure
++
++---
++diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
++--- a/dlls/ntdll/unix/virtual.c
+++++ b/dlls/ntdll/unix/virtual.c
++@@ -3802,6 +3802,19 @@
++     return ps5_zero_level && ps5_private_size( bytes );
++ }
++
+++/* Ordinary tiny commits remain eager while the pool is healthy. At
+++ * high pressure, use the same page ownership contract as a full Windows
+++ * granule. No rounded guest interval and no deferred partial host page. */
+++static inline BOOL ps5_tiny_admit( SIZE_T size )
+++{
+++    if (host_page_size != 16384 || page_size != 4096 || size < host_page_size ||
+++        size >= PS5_PRIVATE_MIN || (size & host_page_mask) || !server_private_ready()) return FALSE;
+++#ifdef __PROSPERO__
+++    if (!ps5_demand_mode || (ps5_demand_mode < 0 && is_wow64())) return FALSE;
+++#endif
+++    return __wine_ps5_private_pressure( size ) >= 2;
+++}
+++
++ /* A mixed commit may contain smaller, complete holes. Check the
++  * admission threshold once for the request, then each hole separately. */
++ static BOOL ps5_zero_validate( struct file_view *view, void *base, SIZE_T size )
++@@ -3870,6 +3883,16 @@
++         if (PC5_TELEMETRY) ps5_denied += size;
++         return FALSE;
++     }
+++    ps5_zero_publish( base, size );
+++    return TRUE;
+++}
+++
+++static BOOL __attribute__((unused)) ps5_tiny_mark( struct file_view *view, void *base, SIZE_T size )
+++{
+++    if (!ps5_tiny_admit( size ) || !ps5_zero_validate( view, base, size ) ||
+++        (ps5_saved_pages && __wine_ps5_closed_range( base, size, 3 )) ||
+++        !__wine_ps5_can_defer( base, size )) return FALSE;
+++    ps5_zero_level = 2;
++     ps5_zero_publish( base, size );
++     return TRUE;
++ }
++@@ -6461,8 +6484,17 @@
++     SIZE_T pool = 0, available, clean = 0, moved = 0;
++     SIZE_T goal = ROUND_SIZE( base, size, host_page_mask );
++     ULONG64 now, start, errors = ps5_fault_errors;
++-    if (!size || !goal || page != 16384 || ps5_walking || ps5_foreground || ps5_pulse_io ||
+++    if (!size || !goal || page != 16384 || ps5_walking ||
++         !server_private_ready() || __atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE )) return FALSE;
+++    /* The caller has already restored the page protections. A concurrent
+++     * I/O owner must not be entered recursively. A physically available
+++     * host page still permits the caller's one protection retry. */
+++    if (ps5_foreground || ps5_pulse_io)
+++    {
+++        if (phase || fresh != size || goal > 3 * page) return FALSE;
+++        available = __wine_ps5_pool_available( goal, &pool, NULL );
+++        return pool && available >= goal && !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE );
+++    }
++     /* Don't charge already committed data as new demand. A failed
++      * prepare may still have to materialise all pending pages. */
++     if (!phase && fresh && fresh < size)
++@@ -6920,6 +6952,13 @@
++             __wine_ps5_file_commit_pressure( fresh );
++             ps5_private_commit_pressure( fresh );
++         }
+++    }
+++    if (fresh == size && size < PS5_PRIVATE_MIN && protect == PAGE_READWRITE &&
+++        !(((UINT_PTR)base | size) & host_page_mask) && ps5_fresh_vector( runs, count ) &&
+++        !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ) && ps5_tiny_mark( view, base, size ))
+++    {
+++        if (runs != stack_runs) free( runs );
+++        return STATUS_SUCCESS;
++     }
++     if (count == 1 && !(runs[0].vprot & VPROT_COMMITTED) && protect == PAGE_READWRITE &&
++         !(((UINT_PTR)base | size) & host_page_mask) && ps5_defer_commit( size ) &&
++@@ -10795,13 +10834,15 @@
++ #ifdef __PROSPERO__
++             else if ((type & ~(MEM_TOP_DOWN | MEM_RESERVE)) == MEM_COMMIT && protect == PAGE_READWRITE &&
++                      !attributes && !force_exec_prot && !(size & host_page_mask) &&
++-                     ps5_defer_commit( size ))
+++                     (ps5_defer_commit( size ) || ps5_tiny_admit( size )) &&
+++                     !__atomic_load_n( &ps5_closing, __ATOMIC_ACQUIRE ))
++             {
++                 status = map_view( &view, base, size, type, vprot & ~VPROT_COMMITTED, limit_low, limit_high,
++                                    align ? align - 1 : granularity_mask );
++                 if (!status) view->protect = vprot;
++-                if (!status && !ps5_zero_mark( view, view->base, size ) &&
++-                    (status = set_protection( view, view->base, size, protect )))
+++                if (!status && !(size < PS5_PRIVATE_MIN ? ps5_tiny_mark( view, view->base, size ) :
+++                                 ps5_zero_mark( view, view->base, size )) &&
+++                    (status = commit_pages( view, view->base, size, protect )))
++                 {
++                     delete_view( view );
++                     status = STATUS_NO_MEMORY;
