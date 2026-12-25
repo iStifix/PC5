@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:55:00 +0700
+Subject: [PATCH] Wine: group cold first-touch direct memory into bounded physical runs
+
+Use the existing pressure sample to amortize direct-memory allocation.
+Retain a single unissued suffix under the run lock. Never publish a
+mapping before initialization or mix cold pages with hot fault credits.
+Probe partial release before issuing subranges. Stop on GPU recovery.
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -1029,6 +1029,114 @@
+ }
+
+ extern int pw_wine_dmem_try_service(PwWineDmem *, void (*)(PwWineDmemStats *));
++#if defined(__PROSPERO__) || defined(PC5_TEST_FRESH_RUN)
++#define PC5_FRESH_RUN 1
++/* First touches share the same cold FIFO. Give consecutive borrowers
++ * consecutive physical offsets, even if an unrelated BO, restored page
++ * or file allocation intervenes. A later FIFO eviction can leave a
++ * large hole instead of a stripe of isolated 16 KiB pages.
++ *
++ * Only the unissued suffix belongs to this object. No guest VA, alias,
++ * restoration credit or page-store slot refers to it. Hand over the
++ * prefix before any fallible mapping step. The ordinary zero_pending
++ * and run-table owners keep all rollback and protection semantics.
++ * The DMEM lock serializes every transfer, including shutdown. */
++static struct {
++    int64_t next;
++    unsigned left, width, warm, backoff;
++    int split;
++#if PC5_TELEMETRY
++    unsigned fills, issued, misses, returned;
++#endif
++} pc5_fresh;
++
++#if PC5_TELEMETRY
++#define PC5_FRESH_ADD(field, n) __atomic_store_n(&pc5_fresh.field, CACHE_GET(pc5_fresh.field) + (n), __ATOMIC_RELAXED)
++#else
++#define PC5_FRESH_ADD(field, n) ((void)0)
++#endif
++
++static void pc5_fresh_drain_locked(PwWineDmemStats *stats)
++{
++    pc5_fresh.warm = 0;
++    unsigned left = CACHE_GET(pc5_fresh.left);
++    if (!left) return;
++    if (sceKernelReleaseDirectMemory(pc5_fresh.next, left * PAGE)) {
++        /* An unsuccessful cleanup retains exclusive ownership. */
++        ++stats->failures;
++        return;
++    }
++    ++stats->releases;
++    PC5_FRESH_ADD(returned, left);
++    __atomic_store_n(&pc5_fresh.left, 0, __ATOMIC_RELAXED);
++}
++
++/* Reuse the pressure sample already taken at commit. A refusal or
++ * shutdown puts the suffix back before the next physical recount,
++ * subject to the same nonblocking service lock as the fault bank. */
++static void pc5_fresh_pressure(size_t largest)
++{
++    unsigned width = largest >= (32u << 20) ? 16 : largest >= (4u << 20) ? 8 : 0;
++    __atomic_store_n(&pc5_fresh.width, width, __ATOMIC_RELEASE);
++    if (state > 0 && CACHE_GET(pc5_fresh.left) > width)
++        pw_wine_dmem_try_service(&dmem, pc5_fresh_drain_locked);
++}
++
++static inline int pc5_fresh_take(size_t bytes, int64_t *offset, PwWineDmemStats *stats)
++{
++    unsigned width = __atomic_load_n(&pc5_fresh.width, __ATOMIC_ACQUIRE);
++    unsigned left = CACHE_GET(pc5_fresh.left);
++    const unsigned n = bytes / PAGE;
++    if (!width || left > width || pc5_fresh.split < 0 || CACHE_GET(fault_bank.closing)) {
++        if (left && pc5_fresh.split >= 0) pc5_fresh_drain_locked(stats);
++        pc5_fresh.warm = 0;
++        return 0;
++    }
++    if (n > left) {
++        /* Never hold two suffixes or inflate an already-wide touch.
++         * A later small fault may use the old remainder. */
++        if (left || n > width / 2) return 0;
++        if (pc5_fresh.backoff) {
++            --pc5_fresh.backoff;
++            return 0;
++        }
++        if (pc5_fresh.warm < 2) {
++            ++pc5_fresh.warm;
++            return 0;
++        }
++        if (sceKernelAllocateMainDirectMemory(width * PAGE, PAGE, MEMORY_TYPE, &pc5_fresh.next)) {
++            PC5_FRESH_ADD(misses, 1);
++            pc5_fresh.backoff = 64;
++            return 0;
++        }
++        ++stats->allocations;
++        left = width;
++        if (!pc5_fresh.split) {
++            /* Test a partial release before a guest receives any part
++             * of a shared allocation. A rejected probe can only return
++             * this whole, still-unmapped allocation. */
++            if (sceKernelReleaseDirectMemory(pc5_fresh.next + (width - 1) * PAGE, PAGE)) {
++                PC5_FRESH_ADD(misses, 1);
++                pc5_fresh.split = -1;
++                __atomic_store_n(&pc5_fresh.left, width, __ATOMIC_RELAXED);
++                pc5_fresh_drain_locked(stats);
++                return 0;
++            }
++            ++stats->releases;
++            --left;
++            pc5_fresh.split = 1;
++        }
++        PC5_FRESH_ADD(fills, 1);
++    }
++    *offset = pc5_fresh.next;
++    pc5_fresh.next += bytes;
++    PC5_FRESH_ADD(issued, n);
++    __atomic_store_n(&pc5_fresh.left, left - n, __ATOMIC_RELAXED);
++    return 1;
++}
++#undef PC5_FRESH_ADD
++#endif
++
+ /* Called outside the fault handler and outside both locks. Never query
+  * the kernel or walk mappings just to report the reserve. */
+ void __wine_ps5_fault_report(void);
+@@ -1037,6 +1145,12 @@
+     if (!PC5_TELEMETRY) return;
+     pc5_swap_report();
+     zero_report();
++#if defined(PC5_FRESH_RUN) && PC5_TELEMETRY
++    if (CACHE_GET(pc5_fresh.fills) || CACHE_GET(pc5_fresh.misses))
++        fprintf(stderr, "wine-ps5: first_touch runs=%u pages=%u misses=%u returned=%u held=%u width=%u\n",
++                CACHE_GET(pc5_fresh.fills), CACHE_GET(pc5_fresh.issued), CACHE_GET(pc5_fresh.misses),
++                CACHE_GET(pc5_fresh.returned), CACHE_GET(pc5_fresh.left), CACHE_GET(pc5_fresh.width));
++#endif
+     fprintf(stderr, "wine-ps5: fault_bank reserve_kib=%u drawn_zero=%u drawn_load=%u empty=%u flex_zero=%u\n",
+             CACHE_GET(fault_bank.count) * (PAGE >> 10), CACHE_GET(fault_bank.used_zero),
+             CACHE_GET(fault_bank.used_load), CACHE_GET(fault_bank.missed), CACHE_GET(fault_bank.flexible));
+@@ -1061,6 +1175,9 @@
+
+ static void fault_drain_locked(PwWineDmemStats *stats)
+ {
++#ifdef PC5_FRESH_RUN
++    pc5_fresh_drain_locked(stats);
++#endif
+     unsigned n = CACHE_GET(fault_bank.count);
+     __atomic_store_n(&fault_bank.credit, 0, __ATOMIC_RELAXED);
+     while (n) {
+@@ -1265,6 +1382,9 @@
+     pc5_usage.limit = dmem.run_capacity;
+     pc5_usage.full = stats->table_full;
+     pc5_usage.reserve = (uint64_t)CACHE_GET(fault_bank.count) * PAGE;
++#ifdef PC5_FRESH_RUN
++    pc5_usage.reserve += (uint64_t)CACHE_GET(pc5_fresh.left) * PAGE;
++#endif
+     pc5_usage.pending = zero_pending.bytes + (uint64_t)__builtin_popcount(spill_pending.dropped) * PAGE;
+ }
+
+@@ -1424,7 +1544,17 @@
+      * its error path until that many single-page requests are served. */
+     if (!closed && bytes == PAGE && CACHE_GET(fault_bank.credit) && fault_draw(offset, contents != NULL))
+         goto acquired;
++#ifdef PC5_FRESH_RUN
++    if (!closed && !contents && pc5_fresh_take(bytes, offset, stats)) goto acquired;
++#endif
+     rc = sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset);
++#ifdef PC5_FRESH_RUN
++    if (rc && CACHE_GET(pc5_fresh.left) && ((unsigned)rc == 0x80020023u || (unsigned)rc == 0x8002000cu)) {
++        pc5_fresh_drain_locked(stats);
++        pc5_fresh.backoff = 64;
++        if (!CACHE_GET(pc5_fresh.left)) rc = sceKernelAllocateMainDirectMemory(bytes, PAGE, MEMORY_TYPE, offset);
++    }
++#endif
+     if (rc) {
+         zero_note(ZERO_ALLOC, address, bytes, protection, rc);
+         if (closed || bytes != PAGE || ((unsigned)rc != 0x80020023u && (unsigned)rc != 0x8002000cu))
+@@ -1727,6 +1857,10 @@
+         else if (largest <= high || (level && largest < high + hysteresis)) level = 1;
+         else level = 0;
+     }
++#ifdef PC5_FRESH_RUN
++    else largest = 0;
++    pc5_fresh_pressure(largest);
++#endif
+     __atomic_store_n(&sample, (WINDOW << 2) | level, __ATOMIC_RELAXED);
+     errno = saved;
+     return (int)level;
+@@ -1868,6 +2002,9 @@
+ {
+     struct pc5_pool_walk walk = {0};
+     int saved = errno;
++#ifdef PC5_FRESH_RUN
++    pc5_fresh_pressure(0);
++#endif
+     if (threshold >= (512u << 20)) walk.budget = UINT64_C(128000000);
+     else if (threshold > (64u << 20)) walk.budget = UINT64_C(32000000);
+     size_t available = pc5_pool_sample(threshold, capacity, extent, 1, &walk);

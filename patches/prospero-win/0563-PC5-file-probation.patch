@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:37:00 +0700
+Subject: [PATCH] Wine: isolate repeated file scans at emergency capacity
+
+---
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -72,6 +72,7 @@
+  * a cyclic scan degenerates into FIFO. Keep a moving probation interval
+  * at the tail and rotate the ordinary CLOCK on every eighth admission. */
+ static unsigned file_scan, file_calm, file_admit;
++static unsigned file_pressure_park;
+ enum { FILE_URGENT_SLOTS = FILE_MIN_SLOTS - FILE_WINDOW };
+ static unsigned file_urgent, file_relief;
+ static unsigned file_inflight, file_reserve_slots;
+@@ -436,13 +437,19 @@
+         else file_release_parked();
+         return 1;
+     }
+-    /* file_claim appends just before the hand. Preserve the last 31
+-     * arrivals for parallel readers. Bound the walk to one window and
+-     * use the full CLOCK on an ineligible or unrevokable candidate. */
+-    if (file_scan == 2 && bytes && file_limit <= FILE_MIN_SLOTS && file_used > FILE_WINDOW &&
++    /* After emergency reclaim the entire CLOCK can be as small as
++     * one sampling window. A fixed 32-entry probation list then
++     * degenerates into FIFO on repeated scans. Keep at least one
++     * reader wave and at most one quarter of the ordinary cache at
++     * the admission end. Only evict a published, unpinned slot.
++     * Periodic ordinary CLOCK advancement keeps every entry evictable. */
++    if (file_scan == 2 && bytes && file_limit <= FILE_MIN_SLOTS && file_used > FILE_READERS + 1 &&
+         (file_admit++ & 7)) {
++        unsigned probation = file_used / 4;
++        if (probation < FILE_READERS + 1) probation = FILE_READERS + 1;
++        if (probation > FILE_WINDOW) probation = FILE_WINDOW;
+         uint16_t id = file_hand;
+-        for (unsigned n = 0; n < FILE_WINDOW; ++n) id = file_slots[id - 1].prev;
++        for (unsigned n = 0; n < probation; ++n) id = file_slots[id - 1].prev;
+         struct file_cache_slot *s = &file_slots[id - 1];
+         if (!s->view->pins && !file_drop(s, 1, bytes, reused)) return 1;
+     }
+@@ -588,7 +595,22 @@
+     if (lend) threshold = headroom + FILE_WINDOW * FILE_BLOCK;
+     else if (file_limit > FILE_NORMAL_SLOTS) threshold = 1536u << 20;
+     else if (file_limit < FILE_NORMAL_SLOTS) threshold = (1024u << 20) + 1u;
++    /* The capacity walk can issue 512 queries under virtual_mutex.
++     * While pinned to the emergency floor, a low sample can only
++     * withhold new admissions. Cache that conservative decision for
++     * three scan windows, never free space. Keep updating the ghost
++     * history and require two fresh observations for pressure relief.
++     * Commit, direct GPU reclaim and allocation failures are independent. */
++    const int floor_scan = file_urgent && file_scan == 2 && file_limit <= FILE_URGENT_SLOTS &&
++                           !parked_count && !file_park_limit && !file_relief &&
++                           file_used + file_inflight + file_reserve_slots >= file_limit;
++    if (floor_scan && file_pressure_park && repeats >= 3 * FILE_WINDOW / 4) {
++        --file_pressure_park;
++        file_sample_floor(0, repeats);
++        return;
++    }
+     size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), threshold);
++    file_pressure_park = floor_scan && avail < (96u << 20) ? 3 : 0;
+     /* Park only with headroom. Below the low watermark every refill
+      * drains cold runs before touching live data. */
+     if (avail < (768u << 20)) file_park_limit = 0;
+@@ -1328,7 +1350,7 @@
+     file_close(v);
+     if (!--file_views) {
+         file_hot = file_near = file_quiet = 0;
+-        file_scan = file_calm = file_admit = 0;
++        file_scan = file_calm = file_admit = file_pressure_park = 0;
+         if (file_urgent && file_limit >= FILE_WINDOW && file_limit < FILE_MIN_SLOTS)
+             file_limit = FILE_MIN_SLOTS;
+         file_urgent = file_relief = 0;
