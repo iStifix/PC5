@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:54:00 +0700
+Subject: [PATCH] LSFG: recycle a completed graph when replacing a swapchain
+
+A swapchain replacement can otherwise allocate two full-size compute
+graphs at once. Test both slot fences without blocking. Retain native
+present ownership and the old binary semaphores through destruction.
+Only reuse matching graph textures from the verified fixed pack.
+
+diff --git a/wine/ps5/pw_lsfg.cpp b/wine/ps5/pw_lsfg.cpp
+--- a/wine/ps5/pw_lsfg.cpp
++++ b/wine/ps5/pw_lsfg.cpp
+@@ -99,7 +99,7 @@
+     VkImageView scanout[MaxImages];
+     bool direct;
+     unsigned image_count, factor, state;
+-    bool previous, unusable, submitted;
++    bool previous, unusable, submitted, graph_released;
+     VkFence fence[2];
+     VkSemaphore acquired[2][2], shown[MaxImages];
+     VkCommandPool pool;
+@@ -109,7 +109,7 @@
+     unsigned objects, history[2], output[2], index[MaxResources];
+     VkDeviceMemory heaps[MaxObjects];
+     unsigned heap_count;
+-    uint64_t allocated;
++    uint64_t allocated, texture_bytes;
+     VkBuffer constants;
+     VkDeviceMemory uniforms;
+     VkSampler sampler[4];
+@@ -219,13 +219,13 @@
+     return true;
+ }
+
+-void destroy(Context *c)
+-{
+-    if (!c) return;
++/* A graph's working set belongs only to its compute submits. Native
++ * scanout images, presentation semaphores and fences stay with the old
++ * chain until the ordinary WSI teardown, even when no graph remains. */
++void release_graph(Context *c, Context *reuse)
++{
++    if (c->graph_released) return;
+     VkDevice d = c->device;
+-    /* Only teardown may wait for the final presentation to consume
+-     * its binary semaphore. Never idle the device on a frame boundary. */
+-    if (c->submitted) vkDeviceWaitIdle(d);
+     if (c->pool) vkDestroyCommandPool(d, c->pool, nullptr);
+     if (c->descriptors) vkDestroyDescriptorPool(d, c->descriptors, nullptr);
+     for (Stage &s : c->stages) {
+@@ -235,14 +235,41 @@
+     }
+     for (auto sampler : c->sampler) if (sampler) vkDestroySampler(d, sampler, nullptr);
+     for (auto v : c->scanout) if (v) vkDestroyImageView(d, v, nullptr);
+-    for (auto &t : c->tex) {
+-        if (t.scratch) vkDestroyImageView(d, t.scratch, nullptr);
+-        if (t.view) vkDestroyImageView(d, t.view, nullptr);
+-        if (t.image) vkDestroyImage(d, t.image, nullptr);
+-    }
+-    for (auto heap : c->heaps) if (heap) vkFreeMemory(d, heap, nullptr);
++    if (reuse) {
++        /* Both contexts are from the same verified immutable pack, on
++         * this device and with identical format, dimensions and factor.
++         * The new state is otherwise pristine. copy_in starts from
++         * UNDEFINED and initializes every image before the first use. */
++        memcpy(reuse->tex, c->tex, sizeof(c->tex));
++        memcpy(reuse->heaps, c->heaps, sizeof(c->heaps));
++        memcpy(reuse->history, c->history, sizeof(c->history));
++        memcpy(reuse->output, c->output, sizeof(c->output));
++        memcpy(reuse->index, c->index, sizeof(c->index));
++        reuse->objects = c->objects;
++        reuse->heap_count = c->heap_count;
++        reuse->allocated = reuse->texture_bytes = c->texture_bytes;
++    } else {
++        for (auto &t : c->tex) {
++            if (t.scratch) vkDestroyImageView(d, t.scratch, nullptr);
++            if (t.view) vkDestroyImageView(d, t.view, nullptr);
++            if (t.image) vkDestroyImage(d, t.image, nullptr);
++        }
++        for (auto heap : c->heaps) if (heap) vkFreeMemory(d, heap, nullptr);
++    }
+     if (c->constants) vkDestroyBuffer(d, c->constants, nullptr);
+     if (c->uniforms) vkFreeMemory(d, c->uniforms, nullptr);
++    c->allocated = c->texture_bytes = 0;
++    c->objects = c->heap_count = 0;
++    c->graph_released = true;
++}
++
++void destroy(Context *c)
++{
++    if (!c) return;
++    VkDevice d = c->device;
++    /* A compute fence is not proof of presentation semaphore consumption. */
++    if (c->submitted) vkDeviceWaitIdle(d);
++    release_graph(c, nullptr);
+     for (auto f : c->fence) if (f) vkDestroyFence(d, f, nullptr);
+     for (auto &slot : c->acquired)
+         for (auto s : slot) if (s) vkDestroySemaphore(d, s, nullptr);
+@@ -640,11 +667,15 @@
+ bool prepare(Context *c, const pc5_ls_graph &g)
+ {
+     vkGetPhysicalDeviceMemoryProperties(c->physical, &c->memory);
+-    auto *items = (Placement *)calloc(MaxObjects, sizeof(Placement));
+-    if (!items) return false;
+-    const bool ok = textures(c, g, items);
+-    free(items);
+-    if (!ok || !parameters(c, g)) return false;
++    if (!c->objects) {
++        auto *items = (Placement *)calloc(MaxObjects, sizeof(Placement));
++        if (!items) return false;
++        const bool ok = textures(c, g, items);
++        free(items);
++        if (!ok) return false;
++        c->texture_bytes = c->allocated;
++    }
++    if (!parameters(c, g)) return false;
+     VkDescriptorPoolSize sizes[3]{{types[0],0}, {types[1],0}, {types[2],0}};
+     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+     for (unsigned s = 0; s < 2; ++s)
+@@ -1036,6 +1067,38 @@
+            format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB;
+ }
+
++void disengage(Context *c);
++
++/* VkSwapchainCreateInfoKHR::oldSwapchain is externally synchronized.
++ * Once this replacement begins no other host call can use or destroy
++ * the old chain. Never hold the registry lock across a driver call.
++ * Previously acquired real images can still follow the normal present
++ * path. No submitted graph is touched while either state is pending. */
++void recycle_graph(VkDevice device, VkSwapchainKHR old_swap, Context *next)
++{
++    if (!old_swap) return;
++    Context *old = nullptr;
++    pthread_mutex_lock(&mutex);
++    for (Context *c : chains) {
++        if (c && c->device == device && c->swap == old_swap && !c->graph_released) {
++            old = c;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&mutex);
++    if (!old || (old->submitted && vkWaitForFences(device, 2, old->fence, VK_TRUE, 0) != VK_SUCCESS))
++        return;
++    const bool match = next && next->device == device && !next->objects &&
++                       old->extent.width == next->extent.width && old->extent.height == next->extent.height &&
++                       old->factor == next->factor && old->format == next->format;
++    old->unusable = true;
++    disengage(old);
++    if (PC5_TELEMETRY)
++        fprintf(stderr, "pc5_lsfg: replacement reuse=%u texture_kib=%llu\n",
++                (unsigned)match, (unsigned long long)(old->texture_bytes >> 10));
++    release_graph(old, match ? next : nullptr);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL ls_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
+                                                      const VkAllocationCallbacks *allocator, VkSwapchainKHR *swap)
+ {
+@@ -1046,8 +1109,10 @@
+     const bool sdr = supported_format(info->imageFormat) &&
+                      info->imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+     if (!scale || info->minImageCount > 5 || !(pq || sdr) || info->imageArrayLayers != 1 ||
+-        info->minImageCount > MaxImages - (scale - 1) || (info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR))
++        info->minImageCount > MaxImages - (scale - 1) || (info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)) {
++        recycle_graph(device, info->oldSwapchain, nullptr);
+         return orig_CreateSwapchainKHR(device, info, allocator, swap);
++    }
+     VkPhysicalDevice physical = VK_NULL_HANDLE;
+     pthread_mutex_lock(&mutex);
+     for (auto &d : devices) if (d.device == device && load_dispatch(device)) physical = d.physical;
+@@ -1083,6 +1148,7 @@
+         if (!(usage & VK_IMAGE_USAGE_STORAGE_BIT)) storage = false;
+     }
+ #endif
++    recycle_graph(device, info->oldSwapchain, c);
+     const bool ready = c && prepare(c, g);
+     const bool direct = ready && storage && direct_graph(g);
+     free(blob);

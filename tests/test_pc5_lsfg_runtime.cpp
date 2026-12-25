@@ -39,8 +39,80 @@ extern "C" uint32_t wsi_videoout_lsfg_register(VkSwapchainKHR h, uint32_t reques
 static PFN_vkCmdPipelineBarrier real_barrier;
 static PFN_vkResetCommandBuffer real_reset;
 static PFN_vkQueueSubmit real_submit;
+static PFN_vkCmdCopyImage real_copy;
+static PFN_vkDeviceWaitIdle real_idle;
+static PFN_vkCreateImageView real_view;
+static PFN_vkDestroyImageView real_destroy_view;
 static unsigned in_recordings, out_recordings;
 static unsigned publications;
+static unsigned direct_records, direct_submits, output_copies;
+static uint32_t targets_this_frame[2];
+static bool reverse_targets, reject_view;
+static unsigned idles, views;
+static VkImageView tracked[5];
+static VkSwapchainKHR retired_handle;
+static PFN_vkAllocateMemory real_allocate;
+static PFN_vkWaitForFences real_wait_fences;
+static unsigned graph_allocations, probes;
+static bool fence_pending;
+
+static VkResult allocate_model(VkDevice d, const VkMemoryAllocateInfo *info,
+                               const VkAllocationCallbacks *a, VkDeviceMemory *mem)
+{
+    if (info->allocationSize > 4096) ++graph_allocations;
+    return real_allocate(d, info, a, mem);
+}
+
+static VkResult wait_fences_model(VkDevice d, uint32_t count, const VkFence *f, VkBool32 all, uint64_t ns)
+{
+    if (count == 2) {
+        assert(ns == 0 && all);
+        ++probes;
+        if (fence_pending) return VK_TIMEOUT;
+    }
+    return real_wait_fences(d, count, f, all, ns);
+}
+
+static VkResult wait_idle_model(VkDevice d)
+{
+    ++idles;
+    return real_idle(d);
+}
+
+static VkResult view_model(VkDevice d, const VkImageViewCreateInfo *info,
+                           const VkAllocationCallbacks *alloc, VkImageView *view)
+{
+    for (unsigned i = 0; i < 5; ++i) {
+        if (info->image != images[i]) continue;
+        assert(!tracked[i] && info->format == PQ10);
+        if (reject_view && i == 3) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        auto rc = real_view(d, info, alloc, view);
+        if (rc == VK_SUCCESS) {
+            tracked[i] = *view;
+            ++views;
+        }
+        return rc;
+    }
+    return real_view(d, info, alloc, view);
+}
+
+static void destroy_view_model(VkDevice d, VkImageView view, const VkAllocationCallbacks *alloc)
+{
+    for (auto &v : tracked) {
+        if (!v || v != view) continue;
+        v = VK_NULL_HANDLE;
+        assert(views);
+        --views;
+    }
+    real_destroy_view(d, view, alloc);
+}
+
+static void copy_model(VkCommandBuffer cmd, VkImage src, VkImageLayout from,
+                       VkImage dst, VkImageLayout to, uint32_t count, const VkImageCopy *regions)
+{
+    for (const auto image : images) if (dst == image) ++output_copies;
+    real_copy(cmd, src, from, dst, to, count, regions);
+}
 
 static VkResult reset_model(VkCommandBuffer cmd, VkCommandBufferResetFlags flags)
 {
@@ -57,14 +129,21 @@ static VkResult submit_model(VkQueue q, uint32_t n, const VkSubmitInfo *submit, 
         Context *c = chains[0];
         unsigned s = c->state;
         assert(fence == c->fence[s] && submit->signalSemaphoreCount == acquire_count + 1);
-        assert(submit->commandBufferCount == 2 + acquire_count + !!acquire_count);
+        const bool transferred = acquire_count && !c->direct;
+        assert(submit->commandBufferCount == 2 + acquire_count + transferred);
         assert(submit->pCommandBuffers[0] == c->before[s]);
         assert(submit->pCommandBuffers[1] == c->real[s].cmd);
         for (unsigned k = 0; k < acquire_count; ++k) {
             unsigned idx = c->factor == 3 && acquire_count == 1 ? HalfPhase - 1 : k;
             assert(submit->pCommandBuffers[2+k] == c->added[s][idx].cmd);
+            if (c->direct) {
+                assert(c->added[s][idx].target == images[targets_this_frame[k]]);
+                assert(submit->pWaitDstStageMask[submit->waitSemaphoreCount-acquire_count+k] ==
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                ++direct_submits;
+            }
         }
-        if (acquire_count) assert(submit->pCommandBuffers[2+acquire_count] == c->after[s]);
+        if (transferred) assert(submit->pCommandBuffers[2+acquire_count] == c->after[s]);
     }
     return real_submit(q, n, submit, fence);
 }
@@ -248,6 +327,8 @@ static void barrier_model(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipel
     } else if (ni) {
         assert(ni == 1);
         value = *img;
+        if (value.oldLayout == VK_IMAGE_LAYOUT_GENERAL && value.newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR &&
+            value.srcAccessMask == ShaderRW) ++direct_records;
         if (value.oldLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) value.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         if (value.newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) value.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         img = &value;
@@ -260,13 +341,26 @@ static VkResult create_swap(VkDevice d, const VkSwapchainCreateInfoKHR *info,
 {
     assert(d == device && info->minImageCount <= 5 && info->presentMode == VK_PRESENT_MODE_FIFO_KHR);
     assert((info->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (info->imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+    assert(!!(info->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) ==
+           (info->imageFormat == PQ10 && !(info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)));
+    if (info->oldSwapchain) {
+        assert(!retired_handle && info->oldSwapchain == handle);
+        retired_handle = handle;
+        handle = (VkSwapchainKHR)((uintptr_t)handle + 1);
+        public_images = 0;
+    }
     *result = handle;
     return VK_SUCCESS;
 }
 
 static void destroy_swap(VkDevice d, VkSwapchainKHR h, const VkAllocationCallbacks *)
 {
-    assert(d == device && h == handle && public_images == 4);
+    if (h == retired_handle) {
+        assert(h && h != handle);
+        retired_handle = VK_NULL_HANDLE;
+        return;
+    }
+    assert(d == device && h == handle && public_images == 4 && !views);
     public_images = 0;
 }
 
@@ -286,7 +380,8 @@ static VkResult acquire_image(VkDevice d, VkSwapchainKHR h, uint64_t timeout, Vk
                                   signal == own[1][0] || signal == own[1][1]));
     if (miss_image || (partial && acquire_count)) return VK_NOT_READY;
     assert(acquire_count < 2);
-    *index = ++acquire_count;
+    *index = targets_this_frame[acquire_count] = reverse_targets ? 4-acquire_count : 1+acquire_count;
+    ++acquire_count;
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &signal;
@@ -314,7 +409,9 @@ static VkResult game_present(VkQueue q, const VkPresentInfoKHR *info)
 
 static VkResult added_present(VkQueue q, const VkPresentInfoKHR *info)
 {
-    assert(info->pImageIndices[0] && info->pImageIndices[0] <= acquire_count && !info->pResults);
+    assert(info->pImageIndices[0] && !info->pResults);
+    assert(info->pImageIndices[0]==targets_this_frame[0] ||
+           (acquire_count==2 && info->pImageIndices[0]==targets_this_frame[1]));
     assert(consume(q, info) == VK_SUCCESS);
     if (reject_present) return VK_ERROR_OUT_OF_DATE_KHR;
     ++added_count;
@@ -322,7 +419,7 @@ static VkResult added_present(VkQueue q, const VkPresentInfoKHR *info)
 }
 
 static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height, unsigned scale,
-                     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM)
+                     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM, bool mutable_view = false)
 {
     assert(!setenv("PW_PC5_LSFG", scale == 2 ? "2" : "3", 1));
     Context *scratch = (Context *)calloc(1, sizeof(Context));
@@ -339,6 +436,7 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     image.mipLevels = image.arrayLayers = 1;
     image.samples = VK_SAMPLE_COUNT_1_BIT;
     image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (hdr && !mutable_view) image.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     for (unsigned i = 0; i < 5; ++i) {
         assert(vkCreateImage(device, &image, nullptr, &images[i]) == VK_SUCCESS);
         VkMemoryRequirements req;
@@ -352,12 +450,15 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     create.imageColorSpace = hdr ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     create.imageArrayLayers = 1;
     create.imageExtent = {width, height};
+    if (mutable_view) create.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
     VkSwapchainKHR swap;
     assert(ls_CreateSwapchainKHR(device, &create, nullptr, &swap) == VK_SUCCESS && chains[0]);
     assert(chains[0]->factor == scale);
     assert(chains[0]->image_count == 5 && public_images == 4);
+    assert(chains[0]->direct == (hdr && !mutable_view));
     verify_schedule(chains[0]);
     publications = in_recordings = out_recordings = 0;
+    direct_records = direct_submits = output_copies = 0;
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     assert(vkCreateCommandPool(device, &pool, nullptr, &scratch->pool) == VK_SUCCESS);
@@ -411,6 +512,7 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
         miss_image = it == 3;
         partial = it == 5;
         reject_present = it == 6;
+        reverse_targets = chains[0]->direct && it == 4;
         acquire_count = 0;
         assert(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS && vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
         transition(cmd, images[0], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -445,7 +547,10 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
         submit.pSignalSemaphores = &scratch->shown[0];
         assert(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
         const VkResult rc = ls_QueuePresentKHR(queue, &present);
-        assert(publications == chains[0]->barriers);
+        if (chains[0]->direct) {
+            assert(publications == chains[0]->barriers - 2*(phases(scale)-1) + direct_records);
+            assert(!out_recordings && !output_copies);
+        } else assert(publications == chains[0]->barriers);
         assert(rc == status && rc == (reject_present ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS));
         assert(vkDeviceWaitIdle(device) == VK_SUCCESS);
         uint64_t frames, generated;
@@ -459,15 +564,16 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.imageOffset = {(int)width / 2, (int)height / 2, 0};
             region.imageExtent = {1,1,1};
-            memory_barrier(cmd, Transfer, Transfer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            DEV(CmdCopyImageToBuffer)(cmd, images[k + 1], VK_IMAGE_LAYOUT_GENERAL, scratch->constants, 1, &region);
+            memory_barrier(cmd, Compute | Transfer, Transfer, ShaderRW | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_ACCESS_TRANSFER_READ_BIT);
+            DEV(CmdCopyImageToBuffer)(cmd, images[targets_this_frame[k]], VK_IMAGE_LAYOUT_GENERAL, scratch->constants, 1, &region);
         }
         const Context *c = chains[0];
         if (hdr && acquire_count) {
             region.imageOffset = {};
             region.imageExtent = {codes,1,1};
             region.bufferOffset = 16384;
-            DEV(CmdCopyImageToBuffer)(cmd, images[1], VK_IMAGE_LAYOUT_GENERAL, scratch->constants, 1, &region);
+            DEV(CmdCopyImageToBuffer)(cmd, images[targets_this_frame[0]], VK_IMAGE_LAYOUT_GENERAL, scratch->constants, 1, &region);
         }
         region.bufferOffset = 12288;
         region.imageOffset = {};
@@ -511,7 +617,14 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
         }
     }
     assert(game_count == initial_game + 7 && added_count == initial_added + 3 * (scale - 1) + 1);
-    assert(in_recordings == 3 && out_recordings == (scale == 3 ? 3u : 2u));
+    assert(in_recordings == 3);
+    if (chains[0]->direct) {
+        assert(direct_submits == 4 * (scale - 1) + 1 && direct_records <= direct_submits);
+        assert(!out_recordings && !output_copies);
+    } else {
+        assert(out_recordings == (scale == 3 ? 3u : 2u) && output_copies);
+        assert(!direct_submits && !direct_records);
+    }
     /* Exercise the presentation transfer in isolation with all code
      * values, including dark gradients. Change target indices to force
      * replacement of both cached destinations. */
@@ -561,10 +674,75 @@ static void exercise(VkPhysicalDevice physical, unsigned width, unsigned height,
     vkUnmapMemory(device, scratch->uniforms);
     ls_DestroySwapchainKHR(device, swap, nullptr);
     assert(!chains[0]);
+    if (hdr && scale == 3 && width == 1920) {
+        /* Recreate with a failed third-party view allocation, then present
+         * a burst without any host wait between calls and drain at teardown.
+         * Both overlaid phases must rebind after their own slot fence. */
+        reject_view = true;
+        assert(ls_CreateSwapchainKHR(device, &create, nullptr, &swap) == VK_SUCCESS && chains[0]);
+        assert(!chains[0]->direct && !views);
+        ls_DestroySwapchainKHR(device, swap, nullptr);
+        reject_view = false;
+        assert(ls_CreateSwapchainKHR(device, &create, nullptr, &swap) == VK_SUCCESS && chains[0]);
+        assert(chains[0]->direct && views == 5);
+        const unsigned before_idle = idles, before_copies = output_copies, before_submit = direct_submits;
+        submit.commandBufferCount = 0;
+        submit.pCommandBuffers = nullptr;
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &scratch->shown[0];
+        reject_present = partial = miss_image = false;
+        for (unsigned i = 0; i < 6; ++i) {
+            reverse_targets = !!(i & 2u);
+            acquire_count = 0;
+            assert(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(ls_QueuePresentKHR(queue, &present) == VK_SUCCESS);
+            assert(acquire_count == (i ? 2u : 0u) && idles == before_idle);
+        }
+        assert(output_copies == before_copies && direct_submits == before_submit + 10);
+        puts("PQ10 storage: 6 real, 10 generated, 0 output copies, 0 mid-stream device idle calls");
+        Context *old = chains[0];
+        const uint64_t texture_bytes = old->texture_bytes;
+        const VkDeviceMemory heap = old->heaps[0];
+        assert(texture_bytes && heap && old->submitted && old->previous);
+        const unsigned checks = probes;
+        fence_pending = true;
+        recycle_graph(device, swap, nullptr);
+        assert(!old->graph_released && old->objects && old->previous && views == 5);
+        fence_pending = false;
+        assert(real_wait_fences(device, 2, old->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        create.oldSwapchain = swap;
+        const unsigned before_allocations = graph_allocations;
+        assert(ls_CreateSwapchainKHR(device, &create, nullptr, &swap)==VK_SUCCESS);
+        Context *fresh = chains[1];
+        assert(probes == checks + 2 && old->graph_released && old->unusable && !old->previous);
+        assert(!old->objects && !old->texture_bytes && old->shown[0] && old->fence[0]);
+        assert(fresh && fresh->heaps[0] == heap && fresh->texture_bytes == texture_bytes);
+        assert(!fresh->previous && !fresh->submitted && !fresh->recorded[0].source && views == 5);
+        assert(graph_allocations == before_allocations && idles == before_idle);
+        ls_DestroySwapchainKHR(device, create.oldSwapchain, nullptr);
+        assert(!retired_handle && !chains[0] && views == 5 && idles == before_idle + 1);
+        acquire_count = 0;
+        assert(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+        assert(ls_QueuePresentKHR(queue, &present) == VK_SUCCESS && !acquire_count);
+        assert(fresh->previous && fresh->submitted);
+        assert(real_wait_fences(device, 2, fresh->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        Context incompatible{};
+        incompatible.device = device;
+        incompatible.extent = fresh->extent;
+        incompatible.factor = fresh->factor;
+        incompatible.format = VK_FORMAT_B8G8R8A8_UNORM;
+        recycle_graph(device, swap, &incompatible);
+        assert(fresh->graph_released && !incompatible.objects && !views);
+        ls_DestroySwapchainKHR(device, swap, nullptr);
+        assert(!views && !chains[1] && idles == before_idle + 2);
+        printf("PQ10 replacement reused %llu bytes, zero new texture allocations, stale history rejected\n",
+               (unsigned long long)texture_bytes);
+    }
     destroy(scratch);
     for (unsigned i = 0; i < 5; ++i) {
         vkDestroyImage(device, images[i], nullptr);
         vkFreeMemory(device, backing[i], nullptr);
+        images[i] = VK_NULL_HANDLE;
     }
     printf("LSFG %ux%u x%u format=%d passed compute, all %u codes, transfer reuse, partial and failed presents\n",
            width, height, scale, (int)format, codes);
@@ -621,7 +799,20 @@ int main(int argc, char **argv)
     vkAcquireNextImageKHR = acquire_image;
     real_barrier = vkCmdPipelineBarrier;
     vkCmdPipelineBarrier = barrier_model;
+    real_copy = raw_CopyImage;
+    raw_CopyImage = copy_model;
+    real_view = vkCreateImageView;
+    vkCreateImageView = view_model;
+    real_destroy_view = vkDestroyImageView;
+    vkDestroyImageView = destroy_view_model;
+    real_idle = vkDeviceWaitIdle;
+    vkDeviceWaitIdle = wait_idle_model;
+    real_wait_fences = vkWaitForFences;
+    vkWaitForFences = wait_fences_model;
+    real_allocate = vkAllocateMemory;
+    vkAllocateMemory = allocate_model;
     exercise(physical, 1920, 1080, 3, PQ10);
+    exercise(physical, 1920, 1080, 2, PQ10, true);
     exercise(physical, 2560, 1440, 2, PQ10);
     exercise(physical, 3840, 2160, 2, PQ10);
     exercise(physical, 1920, 1080, 3);

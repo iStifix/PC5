@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Thu, 24 Dec 2026 14:52:00 +0700
+Subject: [PATCH] LSFG: resolve interpolated PQ10 in the acquired VideoOut image
+
+Avoid staging the generated HDR frame through a second full-image copy.
+Target only PQ10 surfaces with storage usage. Bind each output after its
+history-slot fence, never alias a live descriptor or input, and preserve
+the FIFO present wait and each acquired image's binary semaphore.
+
+diff --git a/wine/ps5/pw_lsfg.cpp b/wine/ps5/pw_lsfg.cpp
+--- a/wine/ps5/pw_lsfg.cpp
++++ b/wine/ps5/pw_lsfg.cpp
+@@ -75,6 +75,7 @@
+     VkCommandBuffer cmd;
+     VkDescriptorSet resolve;
+     unsigned phase;
++    VkImage target; /* recorded direct destination for this slot and phase */
+ };
+ /* Besides the two thirds, x3 can generate the midpoint when only one
+  * intermediate surface is free. The choice never changes a live UBO. */
+@@ -95,6 +96,8 @@
+     VkFormat format;
+     VkQueue queue;
+     VkImage images[MaxImages];
++    VkImageView scanout[MaxImages];
++    bool direct;
+     unsigned image_count, factor, state;
+     bool previous, unusable, submitted;
+     VkFence fence[2];
+@@ -231,6 +234,7 @@
+         if (s.set) vkDestroyDescriptorSetLayout(d, s.set, nullptr);
+     }
+     for (auto sampler : c->sampler) if (sampler) vkDestroySampler(d, sampler, nullptr);
++    for (auto v : c->scanout) if (v) vkDestroyImageView(d, v, nullptr);
+     for (auto &t : c->tex) {
+         if (t.scratch) vkDestroyImageView(d, t.scratch, nullptr);
+         if (t.view) vkDestroyImageView(d, t.view, nullptr);
+@@ -743,11 +747,14 @@
+         memory_barrier(cmd, Compute, Compute, ShaderRW, ShaderRW);
+ }
+
+-bool record(Context *c, Batch &b, VkCommandBuffer cmd)
++bool record(Context *c, Batch &b, VkCommandBuffer cmd, VkImage target = VK_NULL_HANDLE)
+ {
+     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+     if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) return false;
+     b.cmd = cmd;
++    if (target)
++        transition(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++                   0, VK_ACCESS_SHADER_WRITE_BIT);
+     memory_barrier(cmd, Compute | Transfer, Compute, ShaderRW | VK_ACCESS_TRANSFER_WRITE_BIT |
+                    VK_ACCESS_TRANSFER_READ_BIT, ShaderRW);
+     uint32_t last = UINT32_MAX;
+@@ -767,7 +774,18 @@
+     if (b.resolve) {
+         // Same queue, same command buffer. No extra submission, host
+         // wait, allocation or descriptor mutation on a frame boundary.
+-        publish(c, cmd, b.ops, b.ops + b.count);
++        if (target) {
++            VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++            image.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++            image.dstAccessMask = ShaderRW;
++            image.srcQueueFamilyIndex = image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            image.oldLayout = image.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++            image.image = target;
++            image.subresourceRange = Color;
++            vkCmdPipelineBarrier(cmd, Compute, Compute, 0, 0, nullptr, 0, nullptr, 1, &image);
++        } else {
++            publish(c, cmd, b.ops, b.ops + b.count);
++        }
+         const Stage &filter = c->stages[Resolve];
+         const ResolveParams push{
+             b.phase == HalfPhase ? 0.5f : (float)b.phase / c->factor,
+@@ -777,7 +795,80 @@
+         vkCmdPushConstants(cmd, filter.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+         vkCmdDispatch(cmd, (c->extent.width + 7) / 8, (c->extent.height + 7) / 8, 1);
+     }
++    if (target)
++        transition(cmd, target, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, ShaderRW, 0);
+     return vkEndCommandBuffer(cmd) == VK_SUCCESS;
++}
++
++/* There is exactly one interpolation store in this graph. Never redirect
++ * scratch, history, or a readable image just because its format matches. */
++bool direct_graph(const pc5_ls_graph &g)
++{
++    for (unsigned s = 0; s < 2; ++s) {
++        if (g.added[s].count != 1) return false;
++        const pc5_ls_pass &p = g.added[s].passes[0];
++        if (p.shader != 31) return false;
++        unsigned outputs = 0;
++        for (unsigned i = 0; i < p.count; ++i) {
++            const pc5_ls_bind &b = p.binds[i];
++            if (b.kind == 2) {
++                if (b.binding != 16 || g.images[b.image].role != 2) return false;
++                ++outputs;
++            } else if (b.kind && g.images[b.image].role == 2) return false;
++        }
++        if (outputs != 1) return false;
++    }
++    return true;
++}
++
++/* The WSI HDR contract includes STORAGE_IMAGE on optimal PQ10 images.
++ * Preserve an application's mutable view list and usage override. */
++bool direct_views(Context *c)
++{
++    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    view.format = PQ10;
++    view.subresourceRange = Color;
++    for (unsigned i = 0; i < c->image_count; ++i) {
++        view.image = c->images[i];
++        VkImageView v = VK_NULL_HANDLE;
++        if (vkCreateImageView(c->device, &view, nullptr, &v) != VK_SUCCESS) {
++            for (unsigned j = 0; j < i; ++j) {
++                vkDestroyImageView(c->device, c->scanout[j], nullptr);
++                c->scanout[j] = VK_NULL_HANDLE;
++            }
++            return false;
++        }
++        c->scanout[i] = v;
++    }
++    return true;
++}
++
++/* The caller has waited on the fence for this state and acquired target.
++ * The two history slots and all three possible phases have independent
++ * sets and commands. Reset BEFORE updating bindings for a different image. */
++bool direct_frame(Context *c, Batch &b, uint32_t index)
++{
++    const VkImage target = c->images[index];
++    if (b.target == target) return true;
++    if (b.target && vkResetCommandBuffer(b.cmd, 0) != VK_SUCCESS) return false;
++    b.target = VK_NULL_HANDLE;
++    VkDescriptorImageInfo image{};
++    image.imageView = c->scanout[index];
++    image.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++    VkWriteDescriptorSet writes[2]{};
++    for (unsigned i = 0; i < 2; ++i) {
++        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++        writes[i].dstSet = i ? b.resolve : b.ops[0].set;
++        writes[i].dstBinding = i ? 3 : 16;
++        writes[i].descriptorCount = 1;
++        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++        writes[i].pImageInfo = &image;
++    }
++    vkUpdateDescriptorSets(c->device, 2, writes, 0, nullptr);
++    if (!record(c, b, b.cmd, target)) return false;
++    b.target = target;
++    return true;
+ }
+
+ bool commands(Context *c, VkQueue queue, uint32_t family)
+@@ -797,8 +888,11 @@
+         c->before[s] = list[next++];
+         c->after[s] = list[next++];
+         if (!record(c, c->real[s], list[next++])) return false;
+-        for (unsigned k = 0; k + 1 < phases(c->factor); ++k)
+-            if (!record(c, c->added[s][k], list[next++])) return false;
++        for (unsigned k = 0; k + 1 < phases(c->factor); ++k) {
++            Batch &b = c->added[s][k];
++            b.cmd = list[next++];
++            if (!c->direct && !record(c, b, b.cmd)) return false;
++        }
+     }
+     c->queue = queue;
+     return true;
+@@ -970,7 +1064,27 @@
+         c->physical = physical;
+         c->factor = scale;
+     }
++    bool storage = pq;
++#ifdef VK_EXT_swapchain_maintenance1
++    if (info->flags & VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT) storage = false;
++#endif
++    if ((info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) &&
++        !(info->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)) storage = false;
++#ifdef VK_KHR_extended_flags
++    for (auto *p = (const VkBaseInStructure *)info->pNext; p; p = p->pNext) {
++        if (p->sType != VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR) continue;
++        const auto usage = ((const VkImageUsageFlags2CreateInfoKHR *)p)->usage;
++        const auto copy = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        if ((usage & copy) != copy) {
++            free(blob);
++            destroy(c);
++            return orig_CreateSwapchainKHR(device, info, allocator, swap);
++        }
++        if (!(usage & VK_IMAGE_USAGE_STORAGE_BIT)) storage = false;
++    }
++#endif
+     const bool ready = c && prepare(c, g);
++    const bool direct = ready && storage && direct_graph(g);
+     free(blob);
+     if (!ready) {
+         fprintf(stderr, "pc5_lsfg: %ux%u %s, real frames only\n", info->imageExtent.width,
+@@ -984,6 +1098,7 @@
+     const uint32_t desired = info->minImageCount + scale - 1;
+     local.minImageCount = desired > 5 ? 5 : desired;
+     local.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    if (direct) local.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+     local.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+     VkResult rc = orig_CreateSwapchainKHR(device, &local, allocator, swap);
+     if (rc != VK_SUCCESS) {
+@@ -996,6 +1111,9 @@
+     c->image_count = MaxImages;
+     bool complete = vkGetSwapchainImagesKHR(device, *swap, &c->image_count, c->images) == VK_SUCCESS &&
+                     c->image_count >= local.minImageCount && c->image_count <= MaxImages;
++    c->direct = complete && direct && direct_views(c);
++    if (PC5_TELEMETRY && pq)
++        fprintf(stderr, "pc5_lsfg: PQ10 direct storage=%u\n", (unsigned)c->direct);
+     /* A present semaphore is reusable on reacquiring its image. A
+      * submission fence alone says nothing about presentation ownership. */
+     VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+@@ -1145,16 +1263,18 @@
+             return failed(c, info, VK_ERROR_OUT_OF_DATE_KHR);
+         ++n;
+     }
+-    if (n && !copy_out(c, n, targets)) return failed(c, info, VK_ERROR_OUT_OF_HOST_MEMORY);
++    if (n && !c->direct && !copy_out(c, n, targets)) return failed(c, info, VK_ERROR_OUT_OF_HOST_MEMORY);
+     VkCommandBuffer buffers[5]{};
+     unsigned used = 0;
+     buffers[used++] = c->before[s];
+     buffers[used++] = c->real[s].cmd;
+-    if (n == 1 && c->factor == 3)
+-        buffers[used++] = c->added[s][HalfPhase - 1].cmd;
+-    else
+-        for (unsigned k = 0; k < n; ++k) buffers[used++] = c->added[s][k].cmd;
+-    if (n) buffers[used++] = c->after[s];
++    for (unsigned k = 0; k < n; ++k) {
++        Batch &batch = c->added[s][n == 1 && c->factor == 3 ? HalfPhase - 1 : k];
++        if (c->direct && !direct_frame(c, batch, targets[k]))
++            return failed(c, info, VK_ERROR_OUT_OF_HOST_MEMORY);
++        buffers[used++] = batch.cmd;
++    }
++    if (n && !c->direct) buffers[used++] = c->after[s];
+
+     VkSemaphore waits[34]{}, signals[3]{};
+     VkPipelineStageFlags stages[34]{};
+@@ -1165,7 +1285,8 @@
+     }
+     for (unsigned k = 0; k < n; ++k) {
+         waits[count] = c->acquired[s][k];
+-        stages[count++] = Transfer;
++        // The acquired direct image transitions before the compute writer.
++        stages[count++] = c->direct ? (VkPipelineStageFlags)VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : Transfer;
+         signals[k] = c->shown[targets[k]];
+     }
+     signals[n] = c->shown[image];

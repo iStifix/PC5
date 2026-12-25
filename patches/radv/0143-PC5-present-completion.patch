@@ -1,0 +1,123 @@
+Subject: [PATCH] wsi/videoout: consume the AGC present completion once per image
+PC5-Cache-Compatible: yes
+
+The flip worker waits on the exact throttle fence before it can submit
+a scanout. Pass that completion through the acquire mutex when recycling
+this image. Keep reset, present semaphore waits, FIFO pacing and every
+unconfirmed, hidden or non-VideoOut fence on the normal path.
+
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -231,6 +231,11 @@
+    VkDevice device;
+    VkAllocationCallbacks alloc;
+    VkFence* fences;
++#ifdef RADV_PS5
++   /* NULL for hidden and non-VideoOut chains. Indexed by the full WSI
++    * image number, including private interpolation targets. */
++   VkFence *videoout_completed;
++#endif
+    VkPresentModeKHR present_mode;
+    /**
+     * Timeline for presents completing according to VK_KHR_present_wait.  The
+
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2466,6 +2466,26 @@
+    info->fences[info->fence_count++] = fence;
+ }
+
++/* A VideoOut worker waits for GPU completion before releasing pending
++ * under the same mutex an acquire must take to get this image back.
++ * The application subsequently orders present after acquire. Nothing
++ * here grants permission to draw or bypasses a presentation semaphore.
++ * Consume the proof before reset because the next submit reuses the handle. */
++static inline VkResult
++wsi_wait_throttle_fence(const struct wsi_device *wsi, VkDevice device,
++                        struct wsi_swapchain *chain, uint32_t index)
++{
++#ifdef RADV_PS5
++   if (chain->videoout_completed) {
++      const VkFence done = chain->videoout_completed[index];
++      chain->videoout_completed[index] = VK_NULL_HANDLE;
++      if (done && done == chain->fences[index])
++         return VK_SUCCESS;
++   }
++#endif
++   return wsi->WaitForFences(device, 1, &chain->fences[index], VK_TRUE, UINT64_MAX);
++}
++
+ VkResult
+ wsi_common_queue_present(const struct wsi_device *wsi,
+                          struct vk_queue *queue,
+@@ -2496,9 +2516,7 @@
+             continue;
+       } else {
+          MESA_TRACE_SCOPE("throttle");
+-         results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+-                                         1, &swapchain->fences[image_index],
+-                                         true, ~0ull);
++         results[i] = wsi_wait_throttle_fence(wsi, vk_device_to_handle(dev), swapchain, image_index);
+          if (results[i] != VK_SUCCESS)
+             continue;
+
+
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -262,6 +262,9 @@
+    struct wsi_videoout_swapchain *chain;
+    uint32_t buffer;
+    VkFence fence;
++#ifdef RADV_PS5
++   VkFence *completion;
++#endif
+ #ifndef PC5_NO_TELEMETRY
+    uint64_t enqueued;
+ #endif
+@@ -370,6 +373,9 @@
+     * image and blit arrays. Public enumeration and acquire agree. */
+    uint32_t public_count;
+    VkSemaphore generation[2][2];
++#ifdef RADV_PS5
++   VkFence completed[VIDEOOUT_BUFFERS];
++#endif
+ #if defined(RADV_PS5) && !defined(PC5_NO_TELEMETRY)
+    struct pc5_acquire_window {
+       uint64_t wait_ns, peak_ns;
+@@ -932,6 +938,12 @@
+                  (unsigned)result);
+ #endif
+       }
++#ifdef RADV_PS5
++      /* Only after WaitForFences succeeded. The chain stays referenced
++       * until in_flight drops. A failed flip is not a scanout confirmation. */
++      if (!result && present.completion)
++         *present.completion = present.fence;
++#endif
+       out->buffer[present.buffer].pending = false;
+       out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
+       out->queue_count--;
+@@ -2175,6 +2187,9 @@
+       .chain = chain,
+       .buffer = buffer,
+       .fence = chain->base.fences[image_index],
++#ifdef RADV_PS5
++      .completion = &chain->completed[image_index],
++#endif
+ #ifndef PC5_NO_TELEMETRY
+       .enqueued = os_time_get_nano(),
+ #endif
+@@ -2379,6 +2394,10 @@
+    chain->base.wait_for_present = videoout_swapchain_wait_for_present;
+    chain->base.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    chain->base.image_count = num_images;
++#ifdef RADV_PS5
++   if (!hidden)
++      chain->base.videoout_completed = chain->completed;
++#endif
+    chain->set = set;
+    chain->first = set * VIDEOOUT_BUFFERS;
+    chain->surface_age = age;
