@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 26 Dec 2026 05:05:00 +0700
+Subject: [PATCH] native: drive the pager from the running title loop
+
+Resolve the ntdll export once. Keep the heartbeat available while the
+title owns the display, in the absence of WSI, and when GDI cannot
+allocate either its frame box or tiled image. The existing VideoOut poll
+can still retry a missed VM lock. ntdll owns the shared service deadline.
+---
+
+diff --git a/native/wine64_main.c b/native/wine64_main.c
+--- a/native/wine64_main.c
++++ b/native/wine64_main.c
+@@ -2814,8 +2814,21 @@
+         .xinput_at = set_pad_at, .dualsense_at = set_dualsense_at,
+     };
+ #endif
++    /* The service is an ntdll export, valid for the title lifetime.
++     * No WSI lookup, GDI storage or diagnostic tick is required. */
++    void (*const pager_pulse)(void) = status == PW_OK ?
++        (void (*)(void))(uintptr_t)pw_prx_lookup(start.descriptor, "__wine_ps5_private_pulse") : NULL;
++    uint64_t pager_last = 0;
+     for (uint64_t tick = 1; status == PW_OK; tick++) {
+         uint64_t now = now_ns();
++        /* Reuse the loop clock. VideoOut can retry a failed trylock in
++         * the same interval. ntdll's gate and shared deadline serialize
++         * successful work from both callers. Unsigned elapsed time also
++         * restarts the local cadence after a clock discontinuity. */
++        if (pager_pulse && now && (!pager_last || now - pager_last >= UINT64_C(16000000))) {
++            pager_last = now;
++            pager_pulse();
++        }
+         if (PC5_TELEMETRY) pw_diagnostics_tick(now);
+         PwPresentView view;
+         PwWineInput events[2 * PW_GAME_BUTTON_COUNT + 2 * PW_GAME_TOUCH_COUNT + 2];
