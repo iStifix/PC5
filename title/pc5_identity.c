@@ -2,6 +2,7 @@
 /* PC5: which game a folder is (pc5_identity.h). */
 #include "pc5_identity.h"
 #include "pc5_json.h"
+#include "pc5_store_page.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -272,20 +273,30 @@ int pc5_identity_write(const char *root, const char *prefix, const Pc5Identity *
 
 int pc5_identity_set_steam(const char *root, const char *prefix, uint32_t appid)
 {
-    static const char *const fetched[] = { "details.txt", "logo.png", "background.bin", "background.txt",
+    static const char *const fetched[] = { "background.bin", "background.txt",
                                            "background-none.txt", "background-tries.txt", "cover.bin", NULL };
-    char path[PC5_PATH];
+    char path[PC5_PATH], notes[PC5_PATH];
+    struct stat st;
     Pc5Identity id;
-    if (identity_path(root, prefix, "identity.txt", path, sizeof(path))) return -1;
+    if (identity_path(root, prefix, "identity.txt", path, sizeof(path)) ||
+        !strcmp(prefix, ".") || !strcmp(prefix, "..") || strpbrk(prefix, "/\\:\r\n") ||
+        pc5_format(notes, sizeof(notes), "%s/prefixes/%s", root, prefix) ||
+        (!lstat(notes, &st) && !S_ISDIR(st.st_mode)) ||
+        pc5_format(notes, sizeof(notes), "%s/prefixes/%s/pc5", root, prefix) ||
+        (!lstat(notes, &st) && !S_ISDIR(st.st_mode))) return -1;
     if (appid) {
         if (pc5_identity_read(root, prefix, &id)) memset(&id, 0, sizeof(id));
+        uint32_t previous = id.steam_appid;
         id.steam_appid = appid;
         pc5_copy(id.source, sizeof(id.source), "you");
         if (pc5_identity_write(root, prefix, &id)) return -1;
+        if (previous == appid) return 0;
     } else if (unlink(path) && pc5_exists(path)) {
         return -1;   /* none: the folder is read again */
     }
+    pc5_store_cache_delete(notes);
     for (int i = 0; fetched[i]; i++)
-        if (!identity_path(root, prefix, fetched[i], path, sizeof(path))) unlink(path);
+        if (!identity_path(root, prefix, fetched[i], path, sizeof(path)) &&
+            !lstat(path, &st) && S_ISREG(st.st_mode)) unlink(path);
     return 0;
 }

@@ -300,7 +300,8 @@ static int details_get(void *context, const char *url, Pc5Buf *out, size_t max, 
 {
     Pc5Backgrounds *b = context;
     if (wait_turn(b)) return -1;
-    return b->http.get(b->http.context, url, out, max, status);
+    int rc = b->http.get(b->http.context, url, out, max, status);
+    return atomic_load(&b->stop) ? -1 : rc;
 }
 
 static void details(Pc5Backgrounds *b, const Pc5BackgroundGame *game)
@@ -320,9 +321,10 @@ static void details(Pc5Backgrounds *b, const Pc5BackgroundGame *game)
     uint32_t appid = kept.steam_appid ? kept.steam_appid : game->hint.steam_appid;
     if (!appid && game->folder[0]) appid = pc5_steam_installed_app(game->folder);
     if (!appid) appid = pc5_store_artwork_appid(b->root, game->prefix);
-    if (!appid) appid = pc5_store_find_app(kept.name[0] ? kept.name : game->title, game->id, locale, &http);
-    if (!appid || pc5_store_page_fetch(appid, locale, &http, &page) ||
+    if (pc5_store_page_cached(b->root, game->prefix, appid, kept.name[0] ? kept.name : game->title,
+                              game->id, locale, &http, &page) ||
         (!page.genres[0] && !page.description[0]) || wait_turn(b)) return;
+    appid = page.appid;
     uint16_t units[1536];
     pc5_utf16_from_utf8(units, sizeof(units) / sizeof(units[0]), page.description);
     pc5_utf8_from_utf16(d.description, sizeof(d.description), units);

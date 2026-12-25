@@ -6,6 +6,7 @@
 #include "pc5_image.h"
 #include "pc5_play.h"
 #include "pc5_steam_store.h"
+#include "pc5_store_page.h"
 
 #include "pw_wine_library.h"
 
@@ -2191,7 +2192,12 @@ static int keep_finish(const char *root, const char *id, const char *profile_fil
     /* Its pictures go with the game: the saves don't need them, and an install puts back new ones. */
     {
         char pictures[PC5_PATH];
-        if (!pc5_format(pictures, sizeof(pictures), "%s/pc5", keeping)) pc5_cover_delete_all(pictures);
+        struct stat st;
+        if (!pc5_format(pictures, sizeof(pictures), "%s/pc5", keeping) &&
+            !lstat(pictures, &st) && S_ISDIR(st.st_mode)) {
+            pc5_store_cache_delete(pictures);
+            pc5_cover_delete_all(pictures);
+        }
     }
     {
         /* When they were kept: the newest of a game's kept saves is the one put back. */

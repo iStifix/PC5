@@ -571,14 +571,15 @@ typedef struct StoreJob {
 static int store_get(void *context, const char *url, Pc5Buf *out, size_t max, int *status)
 {
     StoreJob *job = context;
-    if (atomic_load(&job->stop)) return -1;
-    return job->http.get(job->http.context, url, out, max, status);
+    if (atomic_load(&job->stop) || !job->http.get) return -1;
+    int rc = job->http.get(job->http.context, url, out, max, status);
+    return atomic_load(&job->stop) ? -1 : rc;
 }
 
 static void *store_worker(void *arg)
 {
     StoreJob *job = arg;
-    const Pc5Http http = {.context = job, .get = store_get};
+    const Pc5Http http = {.context = job, .get = job->http.get ? store_get : NULL};
     Pc5Identity identity = {0};
     uint32_t appid = 0;
     char folder[PC5_PATH];
@@ -588,21 +589,17 @@ static void *store_worker(void *arg)
         appid = pc5_steam_installed_app(folder);
     if (!appid) appid = pc5_store_artwork_appid(job->root, job->prefix);
     if (!appid) appid = job->cached_appid;
-    if (!appid) appid = pc5_store_find_app(identity.name[0] ? identity.name : job->title, job->id, job->locale, &http);
-    if (pc5_store_page_fetch(appid, job->locale, &http, &job->page) || atomic_load(&job->stop)) goto done;
+    int result = pc5_store_page_cached(job->root, job->prefix, appid, identity.name[0] ? identity.name : job->title,
+                                       job->id, job->locale, &http, &job->page);
+    if (result < 0 || atomic_load(&job->stop)) goto done;
     atomic_store(&job->text, 1);
-    int saved = 0;
+    int saved = 0, offline = result > 0 || !http.get;
     for (int i = 0; i < job->page.shot_count && !atomic_load(&job->stop); ++i) {
-        Pc5Buf bytes = {0};
-        int status = 0;
-        int failed = job->http.get(job->http.context, job->page.shots[i], &bytes, 512u << 10, &status);
-        if (!failed && !atomic_load(&job->stop) && status == 200 &&
-            !pc5_image_decode_preview(bytes.data, bytes.len, &job->images[saved])) {
+        if (!pc5_store_shot_cached(job->root, job->prefix, &job->page, i, &http, &offline,
+                                   pc5_image_decode_preview, &job->images[saved]) && !atomic_load(&job->stop)) {
             ++saved;
             atomic_store(&job->count, saved);
         }
-        pc5_buf_free(&bytes);
-        if (failed && !status) break;
     }
 done:
     atomic_store(&job->done, 1);
@@ -4069,7 +4066,8 @@ static void store_follow(Pc5Ui *ui)
                           ui->selected >= 0 && ui->selected < ui->library.count
                             ? ui->library.games + ui->selected : NULL;
     const char *locale = pc5_i18n_code();
-    if (job && (!game || strcmp(job->id, game->id) || strcmp(job->locale, locale) ||
+    if (job && (!game || (ui->settings.pictures_off & PC5_PICTURES_STEAM) ||
+                strcmp(job->id, game->id) || strcmp(job->locale, locale) ||
                 atomic_load(&job->stop))) {
         atomic_store(&job->stop, 1);
         if (!atomic_load(&job->done)) return;
@@ -4077,7 +4075,7 @@ static void store_follow(Pc5Ui *ui)
         ui->store = job = NULL;
         ui->dirty = 1;
     }
-    if (!game || !ui->platform.http.get || (ui->settings.pictures_off & PC5_PICTURES_STEAM)) return;
+    if (!game || (ui->settings.pictures_off & PC5_PICTURES_STEAM)) return;
     if (!job) {
         if (ui->hero_for != ui->selected || ui->now - ui->bg_selected_at < BG_SETTLE_MS) return;
         if (!(job = pc5_alloc(sizeof(*job)))) return;
@@ -6788,12 +6786,18 @@ int pc5_ui_update(Pc5Ui *ui, const Pc5Input *input, uint64_t now_ms)
                 go(ui, ui->uninstall_back);
             } else {
                 const Pc5Game *game = &ui->library.games[ui->menu];
+                /* Stop both writers before the uninstall can rename the
+                 * prefix, including the keep-saves branch. */
+                atomic_store(&ui->backgrounds.stop, 1);
+                store_dispose(ui->store);
+                ui->store = NULL;
+                pc5_backgrounds_end(&ui->backgrounds, 1);
+                ui->backgrounds_for = -1;
                 pc5_copy(ui->removing_title, sizeof(ui->removing_title), game->title);
                 char id[PC5_ID], folder[PC5_PATH];
                 ui->removing_kind = keep && ui->button == 1;
                 pc5_copy(id, sizeof(id), game->id);
                 say(ui, "PC5 uninstall id=%s prefix=%s keep_saves=%d", game->id, game->prefix, ui->removing_kind);
-                atomic_store(&ui->backgrounds.stop, 1);   /* not to save into the game as it goes */
                 int begun = ui->removing_kind ? pc5_remove_keep_saves(&ui->remove, ui->root, game, &ui->library)
                                               : pc5_remove_begin(&ui->remove, ui->root, game, &ui->library);
                 /* It couldn't begin and the game's folder is where it was: nothing changed. */

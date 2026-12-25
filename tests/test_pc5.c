@@ -46,6 +46,7 @@ void pc5_web_host_init(void);   /* the same */
 #include "pc5_update.h"
 #include "pc5_upgrade.h"
 #include "pc5_identity.h"
+#include "pc5_store_page.h"
 #include "pc5_inno.h"
 #include "pc5_zip.h"
 #include "pc5_gamezip.h"
@@ -1994,6 +1995,23 @@ static void test_install(void)
     pc5_free(pw);
 }
 
+/* Include truncated and interrupted publications. Offline removal never
+ * depends on decoding a cache record or contacting the store. */
+static void seed_store_cache(const char *notes)
+{
+    static const char *const names[] = {
+        "store/card-english.bin", "store/card-russian.bin", "store/last.bin",
+        "store/shot-0.bin", "store/shot-4.bin", "store/shot-russian-2.bin",
+        "store/shot-english-3.bin.part", "store/card-french.bin.part", "store/last.bin.part",
+        "details.txt", "details.txt.part", "logo.png", "logo.png.part",
+    };
+    char file[PC5_PATH];
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        path(file, sizeof(file), "%s/%s", notes, names[i]);
+        write_text(file, "cached");
+    }
+}
+
 static void test_uninstall(void)
 {
     char file[PC5_PATH], prefixes[PC5_PATH], usb_file[PC5_PATH];
@@ -2002,6 +2020,10 @@ static void test_uninstall(void)
 
     path(prefixes, sizeof(prefixes), "%s/prefixes", root);
     /* A save, made after installing; logs of this game and another. */
+    path(file, sizeof(file), "%s/neondrift/pc5", prefixes);
+    seed_store_cache(file);
+    path(file, sizeof(file), "%s/neondrift-2/pc5/store/card-english.bin", prefixes);
+    write_text(file, "another install");
     path(file, sizeof(file), "%s/neondrift/drive_c/users/prospero/Saved Games/NeonDrift/slot1.sav", prefixes);
     write_text(file, "save");
     path(file, sizeof(file), "%s/logs/session-1.log", root);
@@ -2024,10 +2046,15 @@ static void test_uninstall(void)
     CHECK(!pc5_exists(file), "profile gone at once");
     path(file, sizeof(file), "%s/neondrift", prefixes);
     CHECK(!pc5_exists(file) && count_entries(prefixes, ".removing-neondrift") == 1, "moved aside");
+    path(file, sizeof(file), "%s/.removing-neondrift/pc5/store/shot-russian-2.bin", prefixes);
+    CHECK(file_is(file, "cached"), "the staged private prefix owns the store cache");
     while (pc5_remove_step(&remove, 1)) {}
     CHECK(remove.done && !remove.failed, "removed (%s)", remove.error);
     pc5_remove_end(&remove);
     CHECK(count_entries(prefixes, ".removing-") == 0, "nothing left");
+    CHECK(!pc5_exists(file), "store cache removed with the private prefix");
+    path(file, sizeof(file), "%s/neondrift-2/pc5/store/card-english.bin", prefixes);
+    CHECK(file_is(file, "another install"), "the other installation keeps its store card");
     path(file, sizeof(file), "%s/logs/session-1.log", root);
     CHECK(!pc5_exists(file), "its log deleted");
     path(file, sizeof(file), "%s/logs/session-2.log", root);
@@ -2693,6 +2720,8 @@ static void test_keep_saves(void)
     path(file, sizeof(file), "%s/%s/pc5/controls.txt", prefixes, id);
     write_text(file, "mode = keyboard\n");
     /* Its pictures (the install saved its cover and background.txt), and the player's own cover elsewhere. */
+    path(file, sizeof(file), "%s/%s/pc5", prefixes, id);
+    seed_store_cache(file);
     path(file, sizeof(file), "%s/%s/pc5/background.bin", prefixes, id);
     write_text(file, "background");
     path(file, sizeof(file), "%s/%s/pc5/background-tries.txt", prefixes, id);
@@ -2738,9 +2767,10 @@ static void test_keep_saves(void)
     path(file, sizeof(file), "%s/saves/%s/pc5-game/NeonDrift.exe", root, id);
     CHECK(!pc5_exists(file), "the game's own files not");
     {
-        static const char *const pictures[] = { "cover.bin", "background.bin", "background.txt", "background-tries.txt" };
+        static const char *const pictures[] = { "cover.bin", "background.bin", "background.txt", "background-tries.txt",
+                                                 "store", "details.txt", "details.txt.part", "logo.png", "logo.png.part" };
         int left = 0;
-        for (int p = 0; p < 4; p++) {
+        for (size_t p = 0; p < sizeof(pictures) / sizeof(pictures[0]); p++) {
             path(file, sizeof(file), "%s/saves/%s/pc5/%s", root, id, pictures[p]);
             left += pc5_exists(file);
         }
@@ -11385,6 +11415,7 @@ static void test_identity(void)
     }
     path(file, sizeof(file), "%s/controls.txt", pc5dir);
     write_text(file, "mode = xbox\n");
+    seed_store_cache(pc5dir);
     CHECK(!pc5_identity_set_steam(idroot, "somegame", 47810) && !pc5_identity_read(idroot, "somegame", &back) &&
               back.steam_appid == 47810 && !strcmp(back.source, "you") && back.gog_id == 1207658924ull,
           "given by hand: %u %s", (unsigned)back.steam_appid, back.source);
@@ -11395,8 +11426,19 @@ static void test_identity(void)
     }
     path(file, sizeof(file), "%s/controls.txt", pc5dir);
     CHECK(gone == 6 && pc5_exists(file), "what was fetched for it goes, its settings stay: %d", gone);
+    path(file, sizeof(file), "%s/store", pc5dir);
+    CHECK(!pc5_exists(file), "changing the app removes all cached languages and images");
+    seed_store_cache(pc5dir);
+    path(file, sizeof(file), "%s/store/card-russian.bin", pc5dir);
+    CHECK(!pc5_identity_set_steam(idroot, "somegame", 47810) && file_is(file, "cached"),
+          "saving the same app again preserves its cache");
     CHECK(!pc5_identity_set_steam(idroot, "somegame", 0) && pc5_identity_read(idroot, "somegame", &back) == -1,
           "cleared: the folder is read again");
+    path(file, sizeof(file), "%s/store", pc5dir);
+    CHECK(!pc5_exists(file), "clearing an app ID removes the store cache");
+    Pc5StorePage page;
+    CHECK(pc5_store_page_cached(idroot, "somegame", 0, NULL, NULL, "ru", NULL, &page) == -1 && !page.appid,
+          "offline lookup cannot resurrect the cleared card");
     CHECK(pc5_identity_set_steam(idroot, "default", 1) == -1, "not for the default prefix");
 }
 

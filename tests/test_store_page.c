@@ -224,6 +224,177 @@ static void artwork(void)
     assert(!rmdir(root));
 }
 
+static const unsigned char preview[] = {0xff,0xd8,0x40,0x42,0x44,0x46,0xff,0xd9};
+
+typedef struct CacheFixture {
+    unsigned details, images, bad_image, offline;
+} CacheFixture;
+
+static int decode_preview(const void *data, size_t len, Pc5Image *out)
+{
+    if (len != sizeof(preview) || memcmp(data, preview, len)) return -1;
+    out->w = 600;
+    out->h = 338;
+    return 0;
+}
+
+static int cache_get(void *context, const char *url, Pc5Buf *out, size_t max, int *status)
+{
+    CacheFixture *f = context;
+    *status = f->offline ? 0 : 200;
+    if (!strncmp(url, DIR, strlen(DIR))) {
+        assert(max == PC5_STORE_SHOT_BYTES);
+        ++f->images;
+        if (f->offline) return -1;
+        if (f->bad_image == 1) return pc5_buf_puts(out, "truncated");
+        if (f->bad_image == 2) {
+            assert(!pc5_buf_put(out, preview, sizeof(preview)));
+            out->data[3] ^= 1; /* Header and trailer intact but the decoder rejects it. */
+            return 0;
+        }
+        return pc5_buf_put(out, preview, sizeof(preview));
+    }
+    assert(strstr(url, "/appdetails?appids=620&l=") && max <= 256u * 1024u);
+    ++f->details;
+    if (f->offline) return -1;
+    return pc5_buf_printf(out, OPEN "\"short_description\":\"%s\",\"genres\":[{\"description\":\"RPG\"}],"
+                          "\"release_date\":{\"date\":\"2026\"},\"supported_languages\":\"English\","
+                          "\"screenshots\":[" SHOT(DIR FILE1 "?t=123") "," SHOT(DIR FILE2) ","
+                          SHOT(DIR HASH "/" FILE1) "]" CLOSE,
+                          strstr(url, "&l=russian") ? "Описание" : "Description");
+}
+
+static void load_shots(const char *root, Pc5StorePage *page, const Pc5Http *http, int expected)
+{
+    int offline = 0;
+    int loaded = 0;
+    for (int i = 0; i < page->shot_count; ++i) {
+        Pc5Image image = {0};
+        if (!pc5_store_shot_cached(root, "item", page, i, http, &offline, decode_preview, &image)) {
+            assert(image.w == 600 && image.h == 338);
+            ++loaded;
+        }
+    }
+    assert(loaded == expected);
+}
+
+static void corrupt(const char *path)
+{
+    Pc5Buf bytes = {0};
+    assert(!pc5_read_file(path, &bytes, PC5_STORE_SHOT_BYTES) && bytes.len > 3);
+    bytes.data[bytes.len - 3] ^= 1;
+    assert(!pc5_write_file(path, bytes.data, bytes.len));
+    pc5_buf_free(&bytes);
+}
+
+#undef DIR
+static void cache(void)
+{
+    char root[] = "/tmp/pc5-cache-XXXXXX", prefix[PC5_PATH], reg[PC5_PATH], dir[PC5_PATH], file[PC5_PATH];
+    CacheFixture f = {0};
+    Pc5Http http = {.context = &f, .get = cache_get};
+    Pc5StorePage card;
+    assert(mkdtemp(root));
+    assert(!pc5_format(prefix, sizeof(prefix), "%s/prefixes/item", root) && !pc5_mkdirs(prefix));
+    assert(!pc5_join(reg, sizeof(reg), prefix, "system.reg") && !pc5_write_file(reg, "test", 4));
+    assert(!pc5_join(dir, sizeof(dir), prefix, "pc5/store"));
+    assert(!pc5_store_page_cached(root, "item", 620, NULL, NULL, "ru", &http, &card));
+    assert(card.shot_count == 3 && !strcmp(card.description, "Описание"));
+    load_shots(root, &card, &http, 3);
+    assert(f.details == 1 && f.images == 3);
+    /* No ID, no search, no transport calls. A trusted app change must miss. */
+    f = (CacheFixture){0};
+    assert(!pc5_store_page_cached(root, "item", 0, "sample of war", "sample", "ru", &http, &card));
+    load_shots(root, &card, &http, 3);
+    assert(!f.details && !f.images);
+    assert(pc5_store_page_cached(root, "item", 621, NULL, NULL, "ru", NULL, &card) < 0 && !card.appid);
+    assert(pc5_store_page_cached(root, "../item", 0, NULL, NULL, "ru", NULL, &card) < 0);
+    assert(!pc5_store_page_cached(root, "item", 0, NULL, NULL, "ru", NULL, &card));
+    load_shots(root, &card, NULL, 3);
+    assert(pc5_store_page_cached(root, "item", 0, NULL, NULL, "en", NULL, &card) == 1);
+    assert(!strcmp(card.language, "russian"));
+    assert(!pc5_store_page_cached(root, "item", 0, NULL, NULL, "en", &http, &card));
+    assert(!strcmp(card.description, "Description"));
+    load_shots(root, &card, &http, 3);
+    assert(f.details == 1 && !f.images);
+    /* Same Steam content, new timestamp. Different language artwork keeps
+     * the original intact in the shared slot. */
+    pc5_copy(card.shots[0], sizeof(card.shots[0]), BASE ID "/" FILE1 "?t=456");
+    load_shots(root, &card, &http, 3);
+    assert(!f.images);
+    pc5_copy(card.shots[0], sizeof(card.shots[0]), BASE ID "/" FILE2);
+    load_shots(root, &card, &http, 3);
+    assert(f.images == 1);
+    load_shots(root, &card, NULL, 3);
+    assert(!pc5_store_page_cached(root, "item", 0, NULL, NULL, "ru", &http, &card));
+    load_shots(root, &card, &http, 3);
+    assert(f.details == 1 && f.images == 1);
+
+    /* An interrupted image publication cannot hide the other two slots.
+     * Only the missing slot is retried, and a bad download is never kept. */
+    assert(!pc5_join(file, sizeof(file), dir, "shot-0.bin") && !unlink(file));
+    f = (CacheFixture){.offline = 1};
+    load_shots(root, &card, &http, 2);
+    assert(f.images == 1);
+    f = (CacheFixture){.bad_image = 1};
+    load_shots(root, &card, &http, 2);
+    f.bad_image = 2;
+    load_shots(root, &card, &http, 2);
+    assert(f.images == 2 && !pc5_exists(file));
+    f.bad_image = 0;
+    load_shots(root, &card, &http, 3);
+    assert(f.images == 3);
+    corrupt(file);
+    load_shots(root, &card, NULL, 2);
+    load_shots(root, &card, &http, 3);
+    assert(f.images == 4);
+    assert(!pc5_join(file, sizeof(file), dir, "card-russian.bin.part") && !pc5_write_file(file, "broken", 6));
+    assert(!pc5_store_page_cached(root, "item", 620, NULL, NULL, "ru", &http, &card) && !f.details);
+    assert(!pc5_join(file, sizeof(file), dir, "card-russian.bin"));
+    corrupt(file);
+    assert(pc5_store_page_cached(root, "item", 620, NULL, NULL, "ru", NULL, &card) == 1);
+    assert(!strcmp(card.language, "english"));
+    assert(!pc5_store_page_cached(root, "item", 620, NULL, NULL, "ru", &http, &card) && f.details == 1);
+    assert(!pc5_write_file(file, "short", 5));
+    assert(!pc5_store_page_cached(root, "item", 620, NULL, NULL, "ru", &http, &card) && f.details == 2);
+    assert(!pc5_join(file, sizeof(file), dir, "last.bin"));
+    corrupt(file);
+    assert(pc5_store_page_cached(root, "item", 0, NULL, NULL, "de", NULL, &card) == 1);
+    assert(!pc5_join(file, sizeof(file), dir, "shot-2.bin") && !unlink(file));
+    assert(!symlink(reg, file));
+    load_shots(root, &card, NULL, 2);
+    char notes[PC5_PATH], other[PC5_PATH];
+    assert(!pc5_join(notes, sizeof(notes), prefix, "pc5"));
+    const char *keep[] = {"shot-5.bin", "shot-english-1.bin.part.part", "card-other.bin", "notes.txt"};
+    for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); ++i) {
+        assert(!pc5_join(other, sizeof(other), dir, keep[i]) && !pc5_write_file(other, "mine", 4));
+    }
+    assert(!pc5_join(other, sizeof(other), dir, "card-french.bin") && !pc5_mkdirs(other));
+    pc5_store_cache_delete(notes);
+    /* A symlink occupying a managed filename, a directory and unrelated
+     * files survive. The regular cached cards and JPEGs still disappear. */
+    assert(pc5_exists(file) && pc5_is_file(reg) && !unlink(file));
+    assert(pc5_is_dir(other) && !rmdir(other));
+    for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); ++i) {
+        assert(!pc5_join(other, sizeof(other), dir, keep[i]) && pc5_is_file(other) && !unlink(other));
+    }
+    assert(!rmdir(dir));
+    assert(pc5_store_page_cached(root, "item", 0, NULL, NULL, "ru", NULL, &card) < 0);
+    assert(!symlink(root, dir));
+    assert(!pc5_store_page_cached(root, "item", 620, NULL, NULL, "ru", &http, &card));
+    assert(!pc5_join(file, sizeof(file), root, "card-russian.bin") && !pc5_exists(file));
+    assert(!pc5_write_file(file, "unrelated", 9));
+    pc5_store_cache_delete(notes);
+    assert(pc5_exists(dir) && pc5_is_file(file) && !unlink(file));
+    assert(!unlink(dir) && !unlink(reg));
+    *strrchr(dir, '/') = 0;
+    assert(!rmdir(dir) && !rmdir(prefix));
+    assert(!pc5_store_page_cached(root, "item", 620, NULL, NULL, "ru", &http, &card));
+    assert(!pc5_exists(prefix));
+    *strrchr(prefix, '/') = 0;
+    assert(!rmdir(prefix) && !rmdir(root));
+}
+
 int main(void)
 {
     card_data();
@@ -232,6 +403,7 @@ int main(void)
     catalogues();
     lookup();
     artwork();
+    cache();
     puts("Steam store page metadata, languages, CDN thumbnails, limits and offline handling passed");
     return 0;
 }
