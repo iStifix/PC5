@@ -71,7 +71,7 @@ web_flags=("${common[@]}" -I"$mbedtls/include" "$config" -O1 -g -fsanitize=addre
 web_sources=(tests/pc5_ftp_host.c \
     title/pc5_web.c title/pc5_ftp.c title/pc5_base.c title/pc5_controls.c title/pc5_cover.c title/pc5_draw.c title/pc5_game.c \
     title/pc5_image.c title/pc5_json.c title/pc5_library.c title/pc5_logs.c title/pc5_matrix.c title/pc5_pe.c title/pc5_settings.c \
-    title/pc5_source.c title/pc5_stb.c title/pc5_update.c title/pc5_home.c title/pc5_psfwd.c title/pc5_zip.c title/pc5_qr.c \
+    title/pc5_source.c title/pc5_store_page.c title/pc5_stb.c title/pc5_update.c title/pc5_home.c title/pc5_psfwd.c title/pc5_zip.c title/pc5_qr.c \
     title/pc5_report.c title/pc5_play.c title/pc5_upgrade.c title/pc5_sound.c title/pc5_video.c title/pc5_appearance.c title/pc5_compat.c title/pc5_look.c title/pc5_backgrounds.c title/pc5_tile.c title/pc5_dds.c \
     title/pc5_files.c title/pc5_textdoc.c title/pc5_cab.c title/pc5_msi.c title/pc5_vc_package.c title/pc5_vcredist.c title/pc5_steam.c title/pc5_gog.c title/pc5_gog_plan.c title/pc5_gog_fetch.c title/pc5_gog_job.c title/pc5_gog_play.c title/pc5_epic.c title/pc5_epic_manifest.c title/pc5_epic_job.c title/pc5_lzma.c title/pc5_inno.c title/pc5_gamezip.c title/pc5_zstd.c title/pc5_steam_wire.c title/pc5_steam_crypto.c title/pc5_steam_cm.c title/pc5_steam_online.c title/pc5_steam_auth.c title/pc5_steam_app.c title/pc5_steam_depot.c title/pc5_steam_job.c title/pc5_net.c title/pc5_identity.c title/pc5_i18n.c "${upstream[@]}" title/pc5_bidi.c)
 
@@ -408,6 +408,7 @@ check_pc5_wine() {
 if [[ -f $PW/.deps/wine-ps5/source/dlls/ntdll/unix/virtual.c ]]; then
     python3 tests/test_wine_flip_probes.py "$PW"
     python3 -B tests/test_pc5_pad_latency.py "$PW"
+    python3 -B tests/test_wine_private_runs.py "$PW"
     bash tests/test_pc5_agc_native.sh "$PW"
     python3 -B tests/test_wine_command_oom.py "$PW/.deps/wine-ps5/source"
     python3 -B tests/test_wine_command_retry.py "$PW/.deps/wine-ps5/source"
@@ -480,6 +481,15 @@ if [[ -f $amd_work/radv-src/src/amd/vulkan/winsys/ps5/radv_ps5_trace.h &&
     python3 -B tests/test_radv_ps5_rt_query.py "$amd_work/radv-src"
     python3 -B tests/test_radv_ps5_multidraw.py "$amd_work/radv-src"
     python3 -B tests/test_radv_ps5_clean_draw.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_ps5_present_agc.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_ps5_agc_queue.py "$amd_work/radv-src"
+    python3 -B tests/test_radv_ps5_agc_draw.py "$amd_work/radv-src"
+    bash tests/test_radv_ps5_packets.sh "$B/PS5_Vulkan"
+    for config in "-fsanitize=address,undefined -fno-sanitize-recover=all" "-DPC5_NO_TELEMETRY"; do
+        cc -std=c11 -O2 -Wall -Wextra -Werror $config \
+            -I"$amd_work/radv-src/src/amd/vulkan/winsys/ps5" tests/test_radv_ps5_scatter.c -o "$out/ps5_scatter"
+        "$out/ps5_scatter"
+    done
     python3 -B tests/test_radv_descriptor_offsets.py "$amd_work/radv-src"
     python3 -B tests/test_radv_videoout_public.py "$amd_work/radv-src"
     python3 -B tests/test_radv_videoout_hdr.py "$amd_work/radv-src"

@@ -644,6 +644,11 @@ radv_cache_revision() {
                 73b86d750aba355e70ac24cb12d96a3a6e9fe9130d9fe8b40df6cadd8628127a) ;; # 0140, bounded RT query recording
                 700cb938034f82b667c0d752fd65948b7e97bb10b6c1658960043d2d0a54dca9) ;; # 0141, skip clean graphics validation
                 b748226e02a9c58281fc7fe8fca4949e8fa63e3c93be84c9453012b4b529a940) ;; # 0142, bound multi-draw command growth
+                f7f23944bc100cb5d60a4f2d0db53cc7a194db9c09a58bf0437ccf7f6d189a6b) ;; # 0143, consume completed VideoOut waits
+                757aaa7d2f5f169f4f0725bc5fa35459e321a18278c205832b1fa77a3f0db0e0) ;; # 0144, AGC multi-chunk publication
+                e33a10e1944f7aa001537eacc4f31950f852b383c4fe2e28d52965274d7a58fd) ;; # 0145, draw and dispatch packet stores
+                507a13cd5172a9599365d3f46004302ba7cee5bbd4345129cabbbde51e45fb6a) ;; # 0146, disjoint physical placement
+                33c9d785e1560c38f754ddf1895f927ec6ab75848e73d41a7e612390f0bf3aa9) ;; # 0147, validated AGC encoder templates
                 *) continue ;;
             esac
         fi
