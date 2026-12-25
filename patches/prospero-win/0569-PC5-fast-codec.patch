@@ -1,0 +1,391 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 26 Dec 2026 04:42:00 +0700
+Subject: [PATCH] Wine: bounded scalar compression for structured private pages
+
+Keep all existing records readable. A reserved first tag identifies
+base-relative blocks, word matches and fixed-stride records. The CRC
+always covers the original 16384 bytes. Scratch belongs to the caller.
+---
+diff --git a/wine/ps5/pw_page_codec.h b/wine/ps5/pw_page_codec.h
+--- a/wine/ps5/pw_page_codec.h
++++ b/wine/ps5/pw_page_codec.h
+@@ -90,11 +90,378 @@
+     return pos;
+ }
+
++/* PC5_FAST_CODEC_BEGIN
++ * A page-local representation. The CRC and old run tags do not change.
++ * A tag with kind 3 at offset four selects one of the formats below.
++ * No table, address or previous page is needed to restore a record.
++ *
++ * Short probes recognize the repeated and partially equal values seen
++ * in virtual-memory pages (WKdm). Base + bit-packed differences handle
++ * nearby pointers (BDI), and a single-candidate dictionary extends exact
++ * word matches (LZ4). This is a private format, not an LZ4 bitstream.
++ * Scratch belongs to the serializing caller, never to the fault stack. */
++#define PC5_FAST_SCRATCH_WORDS 1024u
++enum {
++    PC5_FAST_MATCH = 0xc000, PC5_FAST_BASE32, PC5_FAST_BASE64,
++    PC5_FAST_STEP32, PC5_FAST_STEP64
++};
++
++struct __attribute__((packed, may_alias)) pc5_fast_u32 { uint32_t v; };
++struct __attribute__((packed, may_alias)) pc5_fast_u16 { uint16_t v; };
++
++static inline uint32_t pc5_fast_l32(const unsigned char *p)
++{
++    return ((const volatile struct pc5_fast_u32 *)p)->v;
++}
++static inline void pc5_fast_s32(unsigned char *p, uint32_t v)
++{
++    ((volatile struct pc5_fast_u32 *)p)->v = v;
++}
++static inline unsigned pc5_fast_l16(const unsigned char *p)
++{
++    return ((const volatile struct pc5_fast_u16 *)p)->v;
++}
++static inline void pc5_fast_s16(unsigned char *p, unsigned v)
++{
++    ((volatile struct pc5_fast_u16 *)p)->v = (uint16_t)v;
++}
++static inline uint64_t pc5_fast_word(const unsigned char *p, unsigned stride)
++{
++    return stride == 8 ? pc5_codec_load(p) : pc5_fast_l32(p);
++}
++static inline void pc5_fast_put(unsigned char *p, uint64_t v, unsigned stride)
++{
++    if (stride == 8) pc5_codec_store(p, v);
++    else pc5_fast_s32(p, (uint32_t)v);
++}
++
++/* The number of bytes per 64 values is exact. Omit the shared low bits
++ * as well as the shared high ones. Isolated nulls can be set aside with
++ * a bitmap, retaining all 64 positions and keeping the decoder linear. */
++static inline unsigned pc5_fast_bits(uint64_t v)
++{
++    return v ? 64u - (unsigned)__builtin_clzll(v) : 0;
++}
++
++static size_t pc5_fast_base(const unsigned char *src, unsigned char *dst, size_t cap, unsigned stride)
++{
++    size_t pos = 6;
++    for (unsigned group = 0; group < PC5_CODEC_BYTES; group += 64 * stride) {
++        const unsigned char *p = src + group;
++        uint64_t low = UINT64_MAX, high = 0, zeros = 0, diff = 0;
++        for (unsigned j = 0; j < 64; ++j) {
++            const uint64_t x = pc5_fast_word(p + j * stride, stride);
++            if (!x) {
++                zeros |= UINT64_C(1) << j;
++                continue;
++            }
++            if (high) diff |= x ^ low;
++            if (x < low) low = x;
++            if (x > high) high = x;
++        }
++        /* The smallest differing bit also bounds every base-relative
++         * subtraction, including when the minimum changed mid-group. */
++        if (!high) { low = 0; zeros = 0; }
++        unsigned shift = diff ? (unsigned)__builtin_ctzll(diff) : 0;
++        unsigned bits = pc5_fast_bits((high - low) >> shift);
++        if (zeros) {
++            unsigned zshift = (unsigned)__builtin_ctzll(diff | low);
++            unsigned zbits = pc5_fast_bits(high >> zshift);
++            if (zbits <= bits + 1) {
++                shift = zshift;
++                bits = zbits;
++                low = 0;
++                zeros = 0;
++            }
++        }
++        if (bits > 63 || pos + 2 + stride + (zeros ? 8u : 0u) + bits * 8 > cap) return 0;
++        pc5_fast_s16(dst + pos, bits | (shift << 6) | (zeros ? 0x1000u : 0));
++        pos += 2;
++        pc5_fast_put(dst + pos, low, stride);
++        pos += stride;
++        if (zeros) {
++            pc5_codec_store(dst + pos, zeros);
++            pos += 8;
++        }
++        if (!bits) continue;
++        uint64_t acc = 0;
++        unsigned fill = 0;
++        for (unsigned j = 0; j < 64; ++j) {
++            uint64_t v = pc5_fast_word(p + j * stride, stride);
++            v = v ? (v - low) >> shift : 0;
++            acc |= v << fill;
++            fill += bits;
++            if (fill >= 64) {
++                pc5_codec_store(dst + pos, acc);
++                pos += 8;
++                fill -= 64;
++                acc = fill ? v >> (bits - fill) : 0;
++            }
++        }
++    }
++    return pos;
++}
++
++static int pc5_fast_unbase(const unsigned char *src, size_t len, unsigned char *dst, unsigned stride)
++{
++    size_t pos = 6;
++    for (unsigned group = 0; group < PC5_CODEC_BYTES; group += 64 * stride) {
++        if (len - pos < 2 + stride) return -1;
++        const unsigned field = pc5_fast_l16(src + pos);
++        const unsigned bits = field & 63, shift = (field >> 6) & 63;
++        const unsigned masked = field & 0x1000;
++        if ((field & 0xe000) || bits + shift > stride * 8 || (!bits && shift)) return -1;
++        pos += 2;
++        const uint64_t base = pc5_fast_word(src + pos, stride);
++        pos += stride;
++        if (len - pos < (masked ? 8u : 0u) + bits * 8) return -1;
++        uint64_t zeros = 0;
++        if (masked) {
++            zeros = pc5_codec_load(src + pos);
++            if (!zeros || !base) return -1;
++            pos += 8;
++        }
++        const uint64_t mask = (UINT64_C(1) << bits) - 1;
++        uint64_t acc = 0;
++        unsigned left = 0;
++        for (unsigned j = 0; j < 64; ++j) {
++            uint64_t value = acc;
++            if (left < bits) {
++                acc = pc5_codec_load(src + pos);
++                pos += 8;
++                value |= acc << left;
++                acc >>= bits - left;
++                left += 64;
++            } else acc >>= bits;
++            left -= bits;
++            value = base + ((value & mask) << shift);
++            pc5_fast_put(dst + group + j * stride, zeros & 1 ? 0 : value, stride);
++            zeros >>= 1;
++        }
++    }
++    return pos == len ? 0 : -1;
++}
++
++/* Hash eight bytes, including both halves of an address. A lookup only
++ * nominates a candidate. Every match is checked against the input.
++ * Counts and distances use 32-bit words. Bits 12..14 encode 2..8 words
++ * directly. 7 means one extra 16-bit count of at least nine words. */
++static inline unsigned pc5_fast_hash(uint64_t word)
++{
++    return (unsigned)((word * UINT64_C(0x9e3779b185ebca87)) >> 54);
++}
++
++static inline void pc5_fast_copy(unsigned char *out, const unsigned char *in, unsigned bytes)
++{
++    while (bytes >= 8) {
++        pc5_codec_store(out, pc5_codec_load(in));
++        in += 8;
++        out += 8;
++        bytes -= 8;
++    }
++    if (bytes) pc5_fast_s32(out, pc5_fast_l32(in));
++}
++
++static size_t pc5_fast_matches(const unsigned char *src, unsigned char *dst, size_t cap,
++                               volatile uint32_t *table)
++{
++    size_t pos = 6;
++    unsigned cursor = 0, literal = 0;
++    for (unsigned k = 0; k < PC5_FAST_SCRATCH_WORDS; ++k) table[k] = 0;
++    while (cursor <= PC5_CODEC_BYTES - 8) {
++        uint64_t key = pc5_codec_load(src + cursor);
++        unsigned slot = pc5_fast_hash(key);
++        unsigned match = table[slot];
++        table[slot] = cursor + 1;
++        if (!match || pc5_codec_load(src + match - 1) != key) {
++            cursor += 4;
++            if (pos + cursor - literal > cap) return 0;
++            continue;
++        }
++        if (cursor != literal) {
++            const unsigned bytes = cursor - literal;
++            if (pos + 2 + bytes > cap) return 0;
++            pc5_fast_s16(dst + pos, bytes >> 2);
++            pc5_fast_copy(dst + pos + 2, src + literal, bytes);
++            pos += 2 + bytes;
++        }
++        const unsigned distance = cursor - (match - 1);
++        const unsigned start = cursor;
++        cursor += 8;
++        while (cursor <= PC5_CODEC_BYTES - 8 &&
++               pc5_codec_load(src + cursor) == pc5_codec_load(src + cursor - distance))
++            cursor += 8;
++        if (cursor <= PC5_CODEC_BYTES - 4 &&
++            pc5_fast_l32(src + cursor) == pc5_fast_l32(src + cursor - distance)) cursor += 4;
++        const unsigned n = (cursor - start) >> 2;
++        if (pos + (n > 8 ? 4 : 2) > cap) return 0;
++        pc5_fast_s16(dst + pos, 0x8000u | (distance >> 2) | ((n > 8 ? 7 : n - 2) << 12));
++        pos += 2;
++        if (n > 8) {
++            pc5_fast_s16(dst + pos, n);
++            pos += 2;
++        }
++        literal = cursor;
++    }
++    if (literal != PC5_CODEC_BYTES) {
++        const unsigned bytes = PC5_CODEC_BYTES - literal;
++        if (pos + 2 + bytes > cap) return 0;
++        pc5_fast_s16(dst + pos, bytes >> 2);
++        pc5_fast_copy(dst + pos + 2, src + literal, bytes);
++        pos += 2 + bytes;
++    }
++    return pos;
++}
++
++static int pc5_fast_unmatch(const unsigned char *src, size_t len, unsigned char *dst)
++{
++    size_t pos = 6;
++    unsigned out = 0;
++    while (pos < len) {
++        if (len - pos < 2) return -1;
++        unsigned token = pc5_fast_l16(src + pos);
++        pos += 2;
++        if (token & 0x8000) {
++            unsigned distance = (token & 4095) * 4u;
++            unsigned n = 2 + ((token >> 12) & 7);
++            if (!distance || distance > out) return -1;
++            if (n == 9) {
++                if (len - pos < 2 || (n = pc5_fast_l16(src + pos)) < 9) return -1;
++                pos += 2;
++            }
++            if (n > (PC5_CODEC_BYTES - out) / 4) return -1;
++            if (distance == 4) {
++                uint32_t word = pc5_fast_l32(dst + out - 4);
++                for (unsigned j = 0; j < n; ++j) pc5_fast_s32(dst + out + j * 4, word);
++            } else pc5_fast_copy(dst + out, dst + out - distance, n * 4);
++            out += n * 4;
++        } else {
++            if (!token || token > (PC5_CODEC_BYTES - out) / 4 || token > (len - pos) / 4) return -1;
++            pc5_fast_copy(dst + out, src + pos, token * 4);
++            pos += token * 4;
++            out += token * 4;
++        }
++    }
++    return out == PC5_CODEC_BYTES ? 0 : -1;
++}
++
++static inline size_t pc5_fast_step(const unsigned char *src, unsigned char *dst, unsigned stride)
++{
++    const uint64_t start = pc5_fast_word(src, stride);
++    const uint64_t step = pc5_fast_word(src + stride, stride) - start;
++    const uint64_t mask = stride == 8 ? UINT64_MAX : UINT32_MAX;
++    if (!step) return 0;
++    uint64_t x = start + step;
++    for (unsigned i = 2 * stride; i < PC5_CODEC_BYTES; i += stride) {
++        x += step;
++        if ((x & mask) != pc5_fast_word(src + i, stride)) return 0;
++    }
++    pc5_fast_put(dst + 6, start, stride);
++    pc5_fast_put(dst + 6 + stride, step, stride);
++    return 6 + 2 * stride;
++}
++
++/* Borrow only the dictionary supplied by the owner, never read stale
++ * scratch. Reject high-entropy input on 128 evenly spread samples.
++ * The screen is a compression policy only. No sample establishes a
++ * zero page, a match, or the checksum of any stored representation. */
++static __attribute__((unused, noinline)) size_t
++pc5_pack_fast(const unsigned char *src, unsigned char *dst, size_t cap, uint32_t *scratch)
++{
++    if (cap < 6) return 0;
++    if (!scratch || cap < 14) return pc5_pack_page(src, dst, cap);
++    if (cap >= PC5_CODEC_BYTES) cap = PC5_CODEC_BYTES - 1;
++    uint64_t first = pc5_codec_load(src);
++    if (first == pc5_codec_load(src + 8) && first == pc5_codec_load(src + PC5_CODEC_BYTES - 8)) {
++        unsigned pos = 16;
++        while (pos < PC5_CODEC_BYTES && first == pc5_codec_load(src + pos)) pos += 8;
++        if (pos == PC5_CODEC_BYTES) {
++            pc5_fast_s16(dst + 4, ((first ? PC5_CODEC_REPEAT : PC5_CODEC_ZERO) << 14) | PC5_CODEC_WORDS);
++            if (first) pc5_codec_store(dst + 6, first);
++            pc5_fast_s32(dst, pc5_page_checksum(src));
++            return first ? 14 : 6;
++        }
++    }
++    unsigned kind = PC5_FAST_STEP32;
++    size_t n = pc5_fast_step(src, dst, 4);
++    if (!n && cap >= 22) {
++        kind = PC5_FAST_STEP64;
++        n = pc5_fast_step(src, dst, 8);
++    }
++    if (!n) {
++        unsigned near64 = 0, near32 = 0, repeated = 0;
++        volatile uint32_t *table = scratch;
++        for (unsigned j = 0; j < 128; ++j) table[j] = 0;
++        for (unsigned j = 0; j < 128; ++j) {
++            const unsigned at = j * 128 + (j % 15) * 8;
++            const uint64_t a = pc5_codec_load(src + at), b = pc5_codec_load(src + at + 8);
++            const unsigned hash = pc5_fast_hash(a) & 127;
++            const unsigned prior = table[hash];
++            repeated += a == b || (prior && pc5_codec_load(src + prior - 1) == a);
++            near64 += !a || !b || ((a ^ b) >> 32) == 0 || a - b < (1ull << 31) || b - a < (1ull << 31);
++            near32 += (uint32_t)((a >> 32) ^ a) < (1u << 16);
++            table[hash] = at + 1;
++        }
++        /* Sampled positions can alias the phase of a power-of-two
++         * record. Check for repeated headers before rejecting it. */
++        if (repeated < 3 && near64 < 10 && near32 < 10) {
++            unsigned period = 16;
++            while (period < cap && period < PC5_CODEC_BYTES &&
++                   (pc5_codec_load(src + period) != first ||
++                    pc5_codec_load(src + period + 8) != pc5_codec_load(src + 8)))
++                period *= 2;
++            if (period >= cap || period >= PC5_CODEC_BYTES) return 0;
++            repeated = 8;
++        }
++        if (repeated >= 8) {
++            kind = PC5_FAST_MATCH;
++            n = pc5_fast_matches(src, dst, cap, table);
++        }
++        if (!n && (near64 >= 10 || near32 >= 10)) {
++            const unsigned stride = near64 >= near32 ? 8 : 4;
++            kind = stride == 8 ? PC5_FAST_BASE64 : PC5_FAST_BASE32;
++            n = pc5_fast_base(src, dst, cap, stride);
++            if (!n && near32 >= 10 && near64 >= 10) {
++                kind = stride == 4 ? PC5_FAST_BASE64 : PC5_FAST_BASE32;
++                n = pc5_fast_base(src, dst, cap, 12 - stride);
++            }
++        }
++        if (!n && repeated >= 3 && repeated < 8) {
++            kind = PC5_FAST_MATCH;
++            n = pc5_fast_matches(src, dst, cap, table);
++        }
++        if (!n) return 0;
++    }
++    pc5_fast_s16(dst + 4, kind);
++    pc5_fast_s32(dst, pc5_page_checksum(src));
++    return n;
++}
++
++static int pc5_fast_decode(const unsigned char *src, size_t len, unsigned char *dst, unsigned kind)
++{
++    if (kind == PC5_FAST_MATCH) return pc5_fast_unmatch(src, len, dst);
++    if (kind == PC5_FAST_BASE32 || kind == PC5_FAST_BASE64)
++        return pc5_fast_unbase(src, len, dst, kind == PC5_FAST_BASE64 ? 8 : 4);
++    if (kind != PC5_FAST_STEP32 && kind != PC5_FAST_STEP64) return -1;
++    const unsigned stride = kind == PC5_FAST_STEP64 ? 8 : 4;
++    if (len != 6 + 2 * stride) return -1;
++    uint64_t x = pc5_fast_word(src + 6, stride);
++    const uint64_t step = pc5_fast_word(src + 6 + stride, stride);
++    if (!step) return -1;
++    for (unsigned j = 0; j < PC5_CODEC_BYTES; j += stride, x += step)
++        pc5_fast_put(dst + j, x, stride);
++    return 0;
++}
++/* PC5_FAST_CODEC_END */
++
+ static int pc5_unpack_page(const unsigned char *src, size_t len, unsigned char *dst)
+ {
+     if (len < 6 || len >= PC5_CODEC_BYTES) return -1;
+     uint32_t expected = 0;
+     for (unsigned i = 0; i < 4; ++i) expected |= (uint32_t)src[i] << (8 * i);
++    unsigned format = pc5_fast_l16(src + 4);
++    if (format >= 0xc000)
++        return !pc5_fast_decode(src, len, dst, format) && pc5_page_checksum(dst) == expected ? 0 : -1;
+     size_t pos = 4, out = 0;
+     while (pos < len) {
+         if (len - pos < 2) return -1;
