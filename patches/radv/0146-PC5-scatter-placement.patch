@@ -1,0 +1,473 @@
+Subject: [PATCH] radv/ps5: plan disjoint physical ranges before claiming large private BOs
+PC5-Cache-Compatible: yes
+
+Keep the exact VA requirement and physical owner boundaries. Walk smaller
+ranges first, reserve CPU headroom, repair raced claims and submit mixed
+length descriptors only after a reversible in-process mapping probe.
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -215,6 +215,7 @@
+
+ static int32_t radv_ps5_agc_result = -1;
+ static void radv_ps5_batch_probe(void);
++static void pc5_scatter_probe(void);
+
+ /* The top of the window, kept for the replayable window buffers (a ray tracing
+  * pipeline's shader arenas when group handles are captured): the kernel
+@@ -269,6 +270,7 @@
+    if (radv_ps5_ready) {
+       radv_ps5_window_replay_init();
+       radv_ps5_batch_probe();
++      pc5_scatter_probe();
+    }
+ }
+
+@@ -668,6 +670,10 @@
+ }
+ #endif
+
++#if defined(__PROSPERO__) || defined(PC5_TEST_SCATTER)
++#include "radv_ps5_scatter.h"
++#endif
++
+ /* A buffer of the device-memory region that no one block of direct memory
+  * could hold. The kernel hands out each block in one piece, and when the pool
+  * is split into pieces, enough can be free while no block is that large (a
+@@ -761,8 +767,16 @@
+       if (size > left)
+          size = left;
+       if (sceKernelAvailableDirectMemorySize(0, pool, alignment, &start, &largest) == 0) {
+-         if (!done && size == bytes)
++         if (!done && size == bytes) {
+             first_extent = largest;
++#if defined(__PROSPERO__) || defined(PC5_TEST_SCATTER)
++            /* Avoid committing an isolated whole granule when the
++             * remaining hundreds of pieces need the range walk. */
++            if (!plan && private_pages && alignment == RADV_PS5_LARGE_BYTES &&
++                bytes >= (UINT64_C(128) << 20) && largest < bytes / 128)
++               break;
++#endif
++         }
+          if (largest < size)
+             size = largest;
+       }
+@@ -805,6 +819,18 @@
+          size -= planned_fit;
+ #endif
+    }
++#if defined(__PROSPERO__) || defined(PC5_TEST_SCATTER)
++   /* A regular 2 MiB prefix remains cheaper. Use physical subranges
++    * only when a local BO has no such prefix and even the largest
++    * aligned hole is less than 1/128 of a large request. */
++   if (!done && !count && plan == 0 && !map_failed && private_pages && alignment == RADV_PS5_LARGE_BYTES &&
++       bytes >= (UINT64_C(128) << 20) && first_extent < bytes / 128) {
++      const int placed = pc5_scatter_place(base, pool, bytes, recovery_ns, require_direct,
++                                            granule, granules, out);
++      if (placed >= 0)
++         return placed != 0;
++   }
++#endif
+    /* Granules already guarantee VA alignment. Keep the contiguous and
+     * whole-granule fast paths above. On private buffers, a physical
+     * 2 MiB boundary is not required to map a smaller first range. */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_scatter.h b/src/amd/vulkan/winsys/ps5/radv_ps5_scatter.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_scatter.h
+@@ -0,0 +1,394 @@
++/* SPDX-License-Identifier: MIT
++ * Private BO placement under severe physical fragmentation. The GPU sees
++ * one VA. The plan is advisory and ownership is acquired explicitly for
++ * each physical interval before any of its bytes are made GPU visible.
++ */
++#ifndef RADV_PS5_SCATTER_H
++#define RADV_PS5_SCATTER_H
++
++#define PC5_SCATTER_MAX 131072u
++#define PC5_SCATTER_RESERVE RADV_PS5_PAGE_RESERVE
++#define PC5_SCATTER_NS (3 * RADV_PS5_SPLIT_NS)
++
++struct pc5_scatter {
++   struct radv_ps5_block *runs;
++   unsigned capacity, planned, owned, visible;
++   unsigned queries, races, batches, scalars, held;
++   uint64_t started, limit, target;
++   bool timed_out, uncertain;
++};
++
++static unsigned pc5_scatter_batch;
++static inline bool
++pc5_scatter_expired(struct pc5_scatter *s)
++{
++   if (radv_ps5_budget_elapsed(s->started) < s->limit)
++      return false;
++   s->timed_out = true;
++   return true;
++}
++
++static inline uint64_t
++pc5_scatter_end(const struct pc5_scatter *s, unsigned n)
++{
++   return n ? s->runs[n - 1].end : 0;
++}
++
++static bool
++pc5_scatter_append(struct pc5_scatter *s, int64_t physical, uint64_t length)
++{
++   if (s->planned == s->capacity) {
++      if (s->capacity == PC5_SCATTER_MAX)
++         return false;
++      unsigned cap = s->capacity ? s->capacity * 2 : 512;
++      /* Keep one final entry for an optional flexible suffix. */
++      struct radv_ps5_block *next = malloc((cap + 1) * sizeof(*next));
++      if (!next)
++         return false;
++      if (s->planned)
++         memcpy(next, s->runs, s->planned * sizeof(*next));
++      free(s->runs);
++      s->runs = next;
++      s->capacity = cap;
++   }
++   const uint64_t end = pc5_scatter_end(s, s->planned) + length;
++   s->runs[s->planned++] = (struct radv_ps5_block){physical, end};
++   return true;
++}
++
++/* Query disjoint physical intervals, always visiting the shorter side
++ * first. This bounds the stack logarithmically, even on a badly skewed
++ * distribution. Do not restart a global largest-hole search per run.
++ * 'prefix' belongs to us on a repair pass and is excluded by the kernel.
++ * A full walk also proves that returning a shortage to Wine is cheaper
++ * than claiming and tearing down thousands of owners which cannot fit. */
++static bool
++pc5_scatter_plan(struct pc5_scatter *s, int64_t pool, uint64_t bytes, uint64_t flex)
++{
++   struct range { int64_t lo, hi; } stack[64], range = {0, pool};
++   const uint64_t page = RADV_PS5_PAGE_BYTES;
++   const uint64_t prefix = pc5_scatter_end(s, s->owned);
++   uint64_t available = prefix;
++   unsigned depth = 0;
++   s->planned = s->owned;
++   for (;;) {
++      if (s->queries >= 4 * PC5_SCATTER_MAX || (!(s->queries & 63) && pc5_scatter_expired(s)))
++         return false;
++      int64_t at = -1;
++      size_t length = 0;
++      ++s->queries;
++      const int rc = sceKernelAvailableDirectMemorySize(range.lo, range.hi, page, &at, &length);
++      if (!rc && length) {
++         if (at < range.lo || at >= range.hi || length > (uint64_t)(range.hi - at) ||
++             (((uint64_t)at | length) & (page - 1)))
++            return false;
++         if (available < bytes) {
++            uint64_t take = bytes - available < length ? bytes - available : length;
++            if (!pc5_scatter_append(s, at, take))
++               return false;
++         }
++         available += length;
++         if (available >= bytes + PC5_SCATTER_RESERVE)
++            break;
++         struct range other = {at + (int64_t)length, range.hi};
++         range.hi = at;
++         if (range.hi - range.lo > other.hi - other.lo) {
++            struct range tmp = other;
++            other = range;
++            range = tmp;
++         }
++         if (other.hi - other.lo >= (int64_t)page) {
++            if (depth == 64)
++               return false;
++            stack[depth++] = other;
++         }
++         if (range.hi - range.lo >= (int64_t)page)
++            continue;
++      } else if (rc && !radv_ps5_extent_shortage(rc, true)) {
++         return false;
++      }
++      if (!depth)
++         break;
++      range = stack[--depth];
++   }
++   if (available < prefix + PC5_SCATTER_RESERVE || available + flex < bytes + PC5_SCATTER_RESERVE)
++      return false;
++   s->target = available - PC5_SCATTER_RESERVE;
++   if (s->target > bytes)
++      s->target = bytes;
++   while (s->planned > s->owned && pc5_scatter_end(s, s->planned - 1) >= s->target)
++      --s->planned;
++   if (s->planned > s->owned)
++      s->runs[s->planned - 1].end = s->target;
++   return s->planned > 0 && s->target >= prefix;
++}
++
++/* The kernel must allocate within the exact free interval it reported.
++ * A racing page fault may win. Compact remaining successes in place,
++ * then plan only the shortfall. No dependence on observation order. */
++static bool
++pc5_scatter_claim(struct pc5_scatter *s)
++{
++   uint64_t before = pc5_scatter_end(s, s->owned), used = before;
++   for (unsigned i = s->owned; i < s->planned; ++i) {
++      if (!(i & 31) && pc5_scatter_expired(s))
++         return false;
++      const int64_t at = s->runs[i].physical;
++      const uint64_t size = s->runs[i].end - before;
++      before = s->runs[i].end;
++      int64_t physical = -1;
++      int rc = sceKernelAllocateDirectMemory(at, at + (int64_t)size, size, RADV_PS5_PAGE_BYTES,
++                                             RADV_PS5_DIRECT_TYPE, &physical);
++      if (rc) {
++         if (!radv_ps5_extent_shortage(rc, true) || ++s->races > 1024)
++            return false;
++         continue;
++      }
++      if (physical != at) {
++         if (physical < 0 || sceKernelReleaseDirectMemory(physical, size))
++            ++s->held;
++         return false;
++      }
++      used += size;
++      s->runs[s->owned++] = (struct radv_ps5_block){physical, used};
++   }
++   return true;
++}
++
++/* Every group owns the entire VA reservation before BatchMap. Only the
++ * original ledger is authoritative, including after a non-prefix failure.
++ * Variable lengths are tested separately from the legacy uniform probe. */
++static bool
++pc5_scatter_map_group(uint8_t *base, const struct radv_ps5_block *blocks,
++                      unsigned n, uint64_t offset, bool *changed)
++{
++   struct radv_ps5_map_item items[RADV_PS5_GROUP];
++   uint64_t at = offset;
++   for (unsigned i = 0; i < n; ++i) {
++      items[i] = (struct radv_ps5_map_item){base + at, blocks[i].physical, blocks[i].end - at,
++                                            RADV_PS5_PROTECTION, RADV_PS5_DIRECT_TYPE, 0, 0};
++      at = blocks[i].end;
++   }
++   int processed = -1;
++   int rc = sceKernelBatchMap(items, (int)n, &processed);
++   at = offset;
++   for (unsigned i = 0; i < n; ++i) {
++      const struct radv_ps5_map_item *p = &items[i];
++      if (p->address != base + at || p->physical != blocks[i].physical || p->length != blocks[i].end - at ||
++          p->protection != RADV_PS5_PROTECTION || p->type != RADV_PS5_DIRECT_TYPE || p->reserved || p->operation) {
++         *changed = true;
++         return false;
++      }
++      at = blocks[i].end;
++   }
++   return !rc && processed == (int)n;
++}
++
++static void
++pc5_scatter_probe(void)
++{
++   const int64_t pool = sceKernelGetDirectMemorySize();
++   if (pool <= 0 || (__atomic_load_n(&radv_ps5_batch_units, __ATOMIC_ACQUIRE) & 7) != 7)
++      return;
++   struct radv_ps5_block blocks[RADV_PS5_GROUP];
++   unsigned count = 0, held = 0, stage = 1;
++   size_t span = 0;
++   void *base = NULL;
++   bool changed = false;
++   for (; count < RADV_PS5_GROUP; ++count) {
++      const size_t bytes = (1 + (count * 5) % 9) * RADV_PS5_PAGE_BYTES;
++      int64_t physical = -1;
++      if (sceKernelAllocateDirectMemory(0, pool, bytes, RADV_PS5_PAGE_BYTES, RADV_PS5_DIRECT_TYPE, &physical))
++         goto release;
++      span += bytes;
++      blocks[count] = (struct radv_ps5_block){physical, span};
++   }
++   for (unsigned pass = 0; pass < 2; ++pass) {
++      stage = 2;
++      if (sceKernelReserveVirtualRange(&base, span, 0, RADV_PS5_PAGE_BYTES) || !base)
++         goto release;
++      stage = 3;
++      if (!pc5_scatter_map_group(base, blocks, count, 0, &changed) || !radv_ps5_batch_rights(base, span))
++         goto unmap;
++      stage = 4;
++      size_t start = 0;
++      for (unsigned i = 0; i < count; start = blocks[i++].end) {
++         for (size_t off = start; off < blocks[i].end; off += RADV_PS5_PAGE_BYTES) {
++            volatile uint32_t *word = (volatile uint32_t *)((uint8_t *)base + off);
++            const uint32_t tag = (uint32_t)(blocks[i].physical + off - start) ^ UINT32_C(0x17aec093);
++            if (pass && *word != tag)
++               goto unmap;
++            if (!pass)
++               *word = tag;
++         }
++      }
++      stage = 5;
++      if (sceKernelMunmap(base, span)) { held = count; goto report; }
++      base = NULL;
++      if (!pass) {
++         struct radv_ps5_block reverse[RADV_PS5_GROUP];
++         size_t end = 0;
++         for (unsigned i = 0; i < count; ++i) {
++            const unsigned j = count - 1 - i;
++            end += blocks[j].end - (j ? blocks[j - 1].end : 0);
++            reverse[i] = (struct radv_ps5_block){blocks[j].physical, end};
++         }
++         memcpy(blocks, reverse, sizeof(blocks));
++      }
++   }
++   stage = 0;
++   goto release;
++unmap:
++   if (sceKernelMunmap(base, span) || changed) { held = count; goto report; }
++release:
++   for (unsigned i = 0; i < count; ++i) {
++      if (sceKernelReleaseDirectMemory(blocks[i].physical, blocks[i].end - (i ? blocks[i - 1].end : 0)))
++         ++held;
++   }
++   if (!stage && !held)
++      __atomic_store_n(&pc5_scatter_batch, 1u, __ATOMIC_RELEASE);
++report:
++#ifndef PC5_NO_TELEMETRY
++   fprintf(stderr, "radv/ps5: scatter_probe owners=%u bytes=%zu stage=%u held=%u mixed=%u\n",
++           count, span, stage, held, (unsigned)(!stage && !held));
++#else
++   (void)held;
++#endif
++}
++
++/* The direct prefix is complete before any flexible mapping. Scalar
++ * mappings use hints only. Uncertain ownership quarantines the affected
++ * owners and the granules instead of tearing through an unknown hole. */
++static bool
++pc5_scatter_map(struct pc5_scatter *s, uint8_t *base)
++{
++   bool groups = __atomic_load_n(&pc5_scatter_batch, __ATOMIC_ACQUIRE) &&
++                 (__atomic_load_n(&radv_ps5_batch_units, __ATOMIC_ACQUIRE) & 7) == 7;
++   while (s->visible < s->owned) {
++      if (!(s->visible & 15) && pc5_scatter_expired(s))
++         return false;
++      const unsigned i = s->visible;
++      const uint64_t start = pc5_scatter_end(s, i);
++      const uint64_t length = s->runs[i].end - start;
++      uint8_t *target = base + start;
++      if (groups && s->owned - i >= RADV_PS5_GROUP) {
++         const size_t span = s->runs[i + RADV_PS5_GROUP - 1].end - start;
++         void *reserved = target;
++         int rc = sceKernelReserveVirtualRange(&reserved, span, 0, RADV_PS5_PAGE_BYTES);
++         if (!rc && reserved == target) {
++            bool changed = false;
++            if (pc5_scatter_map_group(base, s->runs + i, RADV_PS5_GROUP, start, &changed)) {
++               s->visible += RADV_PS5_GROUP;
++               ++s->batches;
++               continue;
++            }
++            if (sceKernelMunmap(target, span) || changed) {
++               __atomic_store_n(&pc5_scatter_batch, 0u, __ATOMIC_RELEASE);
++               s->held = RADV_PS5_GROUP;
++               s->uncertain = true;
++               return false;
++            }
++         } else if (!rc && (!reserved || sceKernelMunmap(reserved, span))) {
++            s->uncertain = true;
++            return false;
++         }
++         /* Do not repeat a refused grouping on every subsequent run. */
++         groups = false;
++      }
++      void *address = target;
++      int rc = sceKernelMapDirectMemory(&address, length, RADV_PS5_PROTECTION, 0,
++                                        s->runs[i].physical, RADV_PS5_PAGE_BYTES);
++      if (rc)
++         return false;
++      if (address != target) {
++         if (!address || sceKernelMunmap(address, length)) {
++            s->held = 1;
++            s->uncertain = true;
++         }
++         return false;
++      }
++      ++s->visible;
++      ++s->scalars;
++   }
++   return true;
++}
++
++/* Publish ownership only after the full range and CPU reserve are
++ * confirmed. One absolute deadline covers enumeration, repairs and
++ * publication. Mandatory cleanup is unconditional. */
++static int
++pc5_scatter_place(uint8_t *base, int64_t pool, uint64_t bytes, uint64_t started,
++                  bool require_direct, uint32_t granule, uint32_t granules, struct radv_ps5_memory *out)
++{
++   struct pc5_scatter s = {.started = started, .limit = RADV_PS5_SPLIT_NS};
++   const uint64_t flex = require_direct ? 0 : radv_ps5_flex_capacity();
++   unsigned phase = 1, repairs = 0;
++   uint64_t prefix = 0, fit = 0;
++   int result = 0;
++   if (!started || !pool || ((uint64_t)pool & (RADV_PS5_PAGE_BYTES - 1)))
++      return -1;
++   for (;;) {
++      phase = 1;
++      if (!pc5_scatter_plan(&s, pool, bytes, flex))
++         goto finish;
++      /* A complete plan replaces the prefix-rate guess. Successful
++       * claims and maps still have to meet the same absolute cap. */
++      s.limit = PC5_SCATTER_NS;
++      phase = 2;
++      if (!pc5_scatter_claim(&s)) {
++         if (!s.owned && !s.held && !s.timed_out && !s.races)
++            result = -1;
++         goto finish;
++      }
++      prefix = pc5_scatter_end(&s, s.owned);
++      if (prefix == s.target)
++         break;
++      if (++repairs > 2 || pc5_scatter_expired(&s))
++         goto finish;
++   }
++   phase = 3;
++   if (!pc5_scatter_map(&s, base) || pc5_scatter_expired(&s))
++      goto finish;
++   phase = 4;
++   if (!radv_ps5_page_headroom(pool, started, s.limit) || pc5_scatter_expired(&s))
++      goto finish;
++   phase = 5;
++   if (prefix < bytes) {
++      if (require_direct || !radv_ps5_flex_tail(base + prefix, bytes - prefix, &fit, &s.uncertain))
++         goto finish;
++      s.runs[s.owned++] = (struct radv_ps5_block){-1, bytes};
++      ++s.visible;
++   }
++   *out = (struct radv_ps5_memory){.cpu = base, .bytes = bytes, .physical = -1,
++                                  .granule = granule, .granules = granules,
++                                  .blocks = s.runs, .block_count = s.owned};
++   phase = 0;
++   result = 1;
++finish:
++   if (result != 1) {
++      if (s.visible && !radv_ps5_blocks_give(base, s.runs, s.visible))
++         s.uncertain = true;
++      /* Only uncertain publications refer to entries in this array.
++       * A misplaced physical owner was never appended to the ledger. */
++      for (unsigned i = s.visible + (phase == 3 ? s.held : 0); i < s.owned; ++i) {
++         const uint64_t len = s.runs[i].end - pc5_scatter_end(&s, i);
++         if (sceKernelReleaseDirectMemory(s.runs[i].physical, len))
++            ++s.held;
++      }
++      if (!result && !s.uncertain)
++         radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      free(s.runs);
++   }
++#ifndef PC5_NO_TELEMETRY
++   static unsigned reports;
++   if (s.uncertain || __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 64)
++      fprintf(stderr, "radv/ps5: scatter bytes=%" PRIu64 " phase=%u target=%" PRIu64 " owners=%u visible=%u"
++                      " queries=%u batches=%u scalar=%u races=%u repair=%u held=%u uncertain=%u timeout=%u us=%" PRIu64 "\n",
++              bytes, phase, s.target, s.owned, s.visible, s.queries, s.batches, s.scalars, s.races, repairs,
++              s.held, (unsigned)s.uncertain, (unsigned)s.timed_out, radv_ps5_sample_us(started));
++#else
++   (void)phase;
++#endif
++   return result;
++}
++#endif
