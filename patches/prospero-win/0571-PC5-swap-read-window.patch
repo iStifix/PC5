@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 26 Dec 2026 04:45:00 +0700
+Subject: [PATCH] Wine: keep productive restore windows during interleaved reads
+
+Prefer verified VA and SSD runs. Bound disk-only speculation on
+repeated short runs with stable gaps. Keep two useful windows
+across competing requests instead of repeatedly replacing their tails.
+Do not change slot ownership or the validation and retry protocol.
+---
+
+diff --git a/wine/ps5/pw_wine_private_store.h b/wine/ps5/pw_wine_private_store.h
+--- a/wine/ps5/pw_wine_private_store.h
++++ b/wine/ps5/pw_wine_private_store.h
+@@ -165,6 +165,10 @@
+ static struct {
+     unsigned high, base, valid, last, streak, from_lane;
+     int direction;
++#if defined(__PROSPERO__) || defined(PC5_TEST_PARALLEL_READ)
++    unsigned group, gap, repeat;
++    int group_dir;
++#endif
+ } pc5_window;
+
+ #if defined(__PROSPERO__) || defined(PC5_TEST_PARALLEL_READ)
+@@ -193,7 +197,7 @@
+  * pc5_read_buffer so the entire allocation is charged by residency. */
+ static unsigned char (*pc5_second_pages)[PC5_CODEC_BYTES] = pc5_read_buffer + PC5_SECOND_BANK;
+ static struct {
+-    unsigned base, valid, clock;
++    unsigned base, valid, clock, last_hit;
+     struct pc5_read_stream {
+         uintptr_t addr;
+         unsigned slot, stamp;
+@@ -607,9 +611,21 @@
+ static inline int pc5_train_window(unsigned slot)
+ {
+     int step = slot == pc5_window.last + 1 ? 1 : slot + 1 == pc5_window.last ? -1 : 0;
+-    if (!pc5_window.streak || !step) pc5_window.streak = 1;
+-    else if (step != pc5_window.direction) pc5_window.streak = 2;
+-    else if (pc5_window.streak < 3) ++pc5_window.streak;
++    if (!pc5_window.streak || !step) {
++#ifdef PC5_PARALLEL_READ
++        /* A repeated short disk run can cross unrelated guest VAs. Its
++         * length, direction and gap must match twice before reading the
++         * next run at its first request. These are hints only. */
++        const unsigned n = pc5_window.streak, gap = slot - pc5_window.last;
++        pc5_window.repeat = n >= 3 && n <= PC5_READ_PAGES && n == pc5_window.group &&
++                            gap == pc5_window.gap && pc5_window.direction == pc5_window.group_dir;
++        pc5_window.group = n;
++        pc5_window.gap = gap;
++        pc5_window.group_dir = pc5_window.direction;
++#endif
++        pc5_window.streak = 1;
++    } else if (step != pc5_window.direction) pc5_window.streak = 2;
++    else if (pc5_window.streak <= PC5_READ_PAGES) ++pc5_window.streak;
+     pc5_window.direction = step;
+     pc5_window.last = slot;
+     return step;
+@@ -937,7 +953,7 @@
+ {
+ #ifdef PC5_PARALLEL_READ
+     if (!pc5_store.disk.used && pc5_swap_fd >= 0) {
+-        pc5_second.valid = pc5_second.clock = 0;
++        pc5_second.valid = pc5_second.clock = pc5_second.last_hit = 0;
+         for (unsigned i = 0; i < PC5_STREAMS; ++i) pc5_second.stream[i].stamp = 0;
+     }
+ #endif
+@@ -1397,6 +1413,44 @@
+     return pc5_read_prefix(0, slot, PC5_READ_PAGES, step < 0, 0);
+ }
+
++/* Prefer an address-confirmed run. When the only evidence is a few
++ * contiguous SSD slots, learn repeated short groups and their gaps.
++ * The disk stream can still span packed holes in the VA.
++ * A third interleaved stream must not repeatedly replace useful tails.
++ * Demand never waits on this hint and a stale pair expires in eight
++ * references. A contiguous stream always wins over old predictions. */
++static inline unsigned pc5_fault_span(uintptr_t addr, unsigned slot, int *reverse)
++{
++    int prediction = pc5_train_stream(addr, slot);
++    if (!prediction) {
++        unsigned count = pc5_read_span(slot);
++        *reverse = pc5_window.direction < 0;
++        if (pc5_lane[0].refs || slot >= pc5_window.high) return 1;
++        if (pc5_window.streak == 1 && pc5_window.repeat) {
++            *reverse = pc5_window.group_dir < 0;
++            return pc5_read_prefix(0, slot, pc5_window.group, *reverse, 0);
++        }
++        /* The previous short physical run left unused data behind.
++         * Do not run past the same edge again without another demand. */
++        if (pc5_window.streak == pc5_window.group && pc5_window.from_lane &&
++            pc5_window.valid && pc5_window.group_dir == pc5_window.direction)
++            return 1;
++        return count;
++    }
++    int step = pc5_train_window(slot);
++    *reverse = prediction < 0;
++    const int sequential = pc5_window.streak >= 3 && step == (*reverse ? -1 : 1);
++    if (!sequential && pc5_window.from_lane && pc5_window.valid && pc5_second.valid &&
++        pc5_second.clock - pc5_second.last_hit <= PC5_STREAMS)
++        return 1;
++    unsigned count = pc5_stream_span(addr, slot, prediction);
++    if (!sequential && count > 1) {
++        PRIVATE_TICK(pc5_reads.interleaved);
++        if (count == 2) PRIVATE_TICK(pc5_reads.short_span);
++    }
++    return count;
++}
++
+ /* VM lock spans this loan through restore_commit. A failed physical
+  * allocation materializes the normal retry copy before another VM user
+  * can change the window. Discard, remap and teardown revoke the ticket. */
+@@ -1439,6 +1493,7 @@
+             PRIVATE_TICK(private_errors);
+             return -EIO;
+         }
++        pc5_second.last_hit = pc5_second.clock;
+         pc5_lend_page(rec, *link, page);
+         if (second) PRIVATE_TICK(pc5_reads.second_hits);
+         PRIVATE_TICK(private_read_hits);
+@@ -1446,11 +1501,23 @@
+         return 0;
+     }
+
+-    unsigned index = lanes, spare = lanes;
+-    for (unsigned n = 0; n < lanes; ++n) {
+-        struct pc5_read_lane *p = pc5_lane + n;
+-        if (!p->refs) spare = n;
+-        else if (!p->retired && p->first == rec->first) { index = n; break; }
++    /* VM ownership serializes refs and the active count. With no
++     * outstanding read, no lane can have a matching owner. Search high
++     * lanes first to preserve lane zero for confirmed ranges. */
++    unsigned index = lanes, spare = lanes - 1;
++    if (pc5_lane_active) {
++        unsigned left = pc5_lane_active;
++        spare = lanes;
++        for (unsigned n = lanes; n--;) {
++            const struct pc5_read_lane *p = pc5_lane + n;
++            if (!p->refs) {
++                if (spare == lanes) spare = n;
++            } else {
++                if (!p->retired && p->first == rec->first) { index = n; break; }
++                --left;
++            }
++            if (!left && spare < lanes) break;
++        }
+     }
+     /* A sibling is not a second owner. Its record can disappear and
+      * its disk position can be reused while the gate is held. Preserve
+@@ -1463,14 +1530,8 @@
+     int owner = index == lanes;
+     if (owner) {
+         if (spare == lanes) { PRIVATE_TICK(pc5_reads.busy); return 0; }
+-        int prediction = pc5_train_stream((uintptr_t)addr, slot);
+-        unsigned span = pc5_read_span(slot);
+-        int reverse = pc5_window.direction < 0;
+-        if (span == 1 && prediction && (span = pc5_stream_span((uintptr_t)addr, slot, prediction)) > 1) {
+-            reverse = prediction < 0;
+-            PRIVATE_TICK(pc5_reads.interleaved);
+-            if (span == 2) PRIVATE_TICK(pc5_reads.short_span);
+-        }
++        int reverse;
++        unsigned span = pc5_fault_span((uintptr_t)addr, slot, &reverse);
+         index = span > 1 ? 0 : spare;
+         struct pc5_read_lane *p = pc5_lane + index;
+         if (pthread_mutex_trylock(&p->gate)) { PRIVATE_TICK(pc5_reads.busy); return 0; }
+@@ -1555,6 +1616,7 @@
+             /* Only a parallel fill was checked against free and busy
+              * slots. Never preserve speculative synchronous holes. */
+             if (valid && pc5_window.from_lane && pc5_window.valid) {
++                if (!pc5_second.valid) pc5_second.last_hit = pc5_second.clock;
+                 unsigned char (*old)[PC5_CODEC_BYTES] = pc5_second_pages;
+                 pc5_second_pages = pc5_front_pages;
+                 pc5_front_pages = old;

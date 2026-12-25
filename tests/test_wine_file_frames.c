@@ -153,6 +153,137 @@ static void test_replaced_readers(unsigned char *base, int fd, const char *path)
     assert(!pthread_mutex_destroy(&vm));
 }
 
+/* Keep a wave of preads inside the emergency budget throughout a scan of
+ * the same view. The 2 MiB frame bank and pending aliases both compete
+ * with the CLOCK. No synthetic pins, cache hits or data sources. */
+static void test_pressure_scan(int fd,const char *path,unsigned readers)
+{
+    enum { BLOCKS=32, WARMUP=12, PASSES=24 };
+    const size_t bytes=BLOCKS*FILE_BLOCK;
+    void *raw=mmap(NULL,bytes+PAGE,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(raw!=MAP_FAILED);
+    unsigned char *base=(void *)(((uintptr_t)raw+PAGE-1)&~(uintptr_t)(PAGE-1));
+    assert(!pthread_mutex_init(&vm,NULL));
+    available=0;
+    file_limit=FILE_WINDOW;
+    file_urgent=1;
+    file_park_limit=file_recent=file_relief=0;
+    cache_misses=(cache_misses+FILE_WINDOW-1)/FILE_WINDOW*FILE_WINDOW;
+    last_refaults=cache_refaults;
+    readable=1;
+    current=__wine_ps5_file_begin(base,bytes,0,fd,path);
+    assert(current && file_frames.count==32 && file_reserve_slots==8);
+    pthread_t workers[FILE_READERS];
+    struct fault_request requests[FILE_READERS];
+    block_reads();
+    io.limit=(off_t)(readers+1)*FILE_BLOCK;
+    for (unsigned i=0;i<readers;i++) {
+        requests[i]=(struct fault_request){base+(i+1)*FILE_BLOCK,-1};
+        assert(!pthread_create(workers+i,NULL,fault_worker,requests+i));
+        await_reads(i+1,i+1);
+    }
+    assert(!pthread_mutex_lock(&vm));
+    assert(file_inflight==readers && current->pins==readers);
+    const unsigned first=readers+1;
+    unsigned reads=0, hot=0, hot_reads=0;
+    unsigned calls=0;
+    for (unsigned pass=0;pass<WARMUP+PASSES;pass++) {
+        if (pass==WARMUP) { reads=io.calls; calls=allocation_calls; }
+        for (unsigned i=first;i<BLOCKS;i++) {
+            unsigned char *at=base+i*FILE_BLOCK;
+            assert(!__wine_ps5_file_fault(current,at+17));
+            assert(at[0]==4*i+1 && at[FILE_BLOCK-1]==4*i+4);
+            if (i>first && !(i%4)) {
+                unsigned saved=io.calls;
+                assert(!__wine_ps5_file_fault(current,base+first*FILE_BLOCK));
+                assert(base[first*FILE_BLOCK]==first*4+1);
+                if (pass>=WARMUP) { ++hot; hot_reads+=io.calls-saved; }
+            }
+            assert(file_inflight==readers && current->pins==readers && file_limit==FILE_WINDOW);
+            assert(cache_bytes+(size_t)file_inflight*FILE_BLOCK==(size_t)count*PAGE);
+            assert(count*PAGE<=8<<20);
+        }
+        check_clock();
+    }
+    const unsigned total=(BLOCKS-first)*PASSES+hot;
+    reads=io.calls-reads;
+    printf("8 MiB emergency cache, %u active readers: %u preads / %u requests, hot %u / %u\n",
+           readers,reads,total,hot_reads,hot);
+    /* R133 took 652/792, 558/672 and 372/432 preads with 28/144,
+     * 30/120 and 36/72 for the hot block alone. Allow different CLOCK
+     * phases while requiring a reduction for every reader count. */
+    assert(reads*100 < total*(readers==FILE_READERS ? 69u : 54u));
+    assert(hot_reads*100 < hot*(readers==FILE_READERS ? 44u : 17u));
+    assert(file_scan==2 && allocation_calls==calls && file_used+file_reserve_slots+file_inflight==FILE_WINDOW);
+    /* Fault and reuse logic cannot consume a pending read's physical run. */
+    for (unsigned i=0;i<readers;i++) {
+        struct file_request *r=&file_requests[i];
+        assert(r->refs && !r->published && r->view==current && !r->frame && r->load.alias);
+        assert(!file_slot_id(current,r->index));
+        uint16_t id=file_hand;
+        do {
+            const struct file_cache_slot *s=&file_slots[id-1];
+            assert(s->offset!=r->load.phys);
+            id=s->next;
+        } while (id!=file_hand);
+    }
+    /* Unmap refusal must leave the old mappings, pins and fds intact. */
+    unsigned char *miss=NULL;
+    for (unsigned i=first;i<BLOCKS;i++)
+        if (!file_slot_id(current,i)) { miss=base+i*FILE_BLOCK; break; }
+    assert(miss);
+    unsigned before=file_used;
+    unsigned attempts=unmap_attempts;
+    int64_t phys=-1;
+    ++current->pins; /* an unknown owner cannot be inferred from a pread */
+    assert(!file_victim(FILE_BLOCK,&phys) && phys==-1 && file_used==before && unmap_attempts==attempts);
+    --current->pins;
+    fail_unmap=1;
+    assert(file_fill_context(current,(unsigned)(miss-base)/FILE_BLOCK,-1,NULL)==-ENOMEM);
+    assert(file_used==before && current->pins==readers && fcntl(current->fd,F_GETFD)>=0);
+    fail_unmap=0;
+    fail_publication=1;
+    assert(file_fill_context(current,(unsigned)(miss-base)/FILE_BLOCK,-1,NULL)==-EIO);
+    assert(!file_slot_id(current,(unsigned)(miss-base)/FILE_BLOCK) && current->pins==readers);
+    fail_publication=0;
+    assert(!__wine_ps5_file_fault(current,miss));
+    assert(file_used==before && *miss==(unsigned char)(4*((miss-base)/FILE_BLOCK)+1));
+    resume_reads();
+    assert(!pthread_mutex_unlock(&vm));
+    for (unsigned i=0;i<readers;i++) {
+        assert(!pthread_join(workers[i],NULL) && !requests[i].result);
+        unsigned char *at=base+(i+1)*FILE_BLOCK;
+        assert(file_slot_id(current,i+1) && at[0]==4*(i+1)+1 && at[FILE_BLOCK-1]==4*(i+1)+4);
+    }
+    assert(!file_inflight && !current->pins && !pthread_mutex_destroy(&vm));
+    /* Isolate a joined completion and inconsistent metadata after the
+     * read threads have exited. None of these cases grants ownership. */
+    struct file_cache_slot *candidate=&file_slots[file_hand-1];
+    struct file_request *ticket=&file_requests[0];
+    assert(!ticket->refs && !file_scan_busy(candidate));
+    ticket->refs=ticket->published=1;
+    ticket->view=current;
+    ticket->index=candidate->index;
+    assert(file_scan_busy(candidate));
+    ticket->index^=1u;
+    ticket->published=0;
+    ++current->pins;
+    ticket->load=(struct file_load){.fd=current->fd,.alias=file_frames.alias,.bytes=PAGE,
+                                    .phys=candidate->offset+FILE_BLOCK-PAGE};
+    assert(file_scan_busy(candidate)); /* partial overlap */
+    ticket->load.phys=candidate->offset+FILE_BLOCK;
+    assert(!file_scan_busy(candidate));
+    ++ticket->load.fd;
+    assert(file_scan_busy(candidate));
+    ticket->view=NULL;
+    ticket->refs=0;
+    --current->pins;
+    __wine_ps5_file_end(current);
+    current=NULL;
+    assert(!count && !file_views && !file_used && !file_urgent && !cache_bytes && !file_frames.count);
+    assert(!munmap(raw,bytes+PAGE));
+}
+
 int main(void)
 {
     enum { CHUNKS = 128, BYTES = CHUNKS * FILE_FRAME_BYTES, END = BYTES + 173 };
@@ -236,6 +367,9 @@ int main(void)
     test_replaced_readers(base, fd, path);
     test_simultaneous_parts(base, fd, path);
     test_empty_clock_probes(base, fd, path);
+    test_pressure_scan(fd,path,4);
+    test_pressure_scan(fd,path,8);
+    test_pressure_scan(fd,path,FILE_READERS);
     /* Initialization uses the largest group available inside the normal
      * physical budget. Losing a release quarantines the full group. */
     available = 2u << 30;

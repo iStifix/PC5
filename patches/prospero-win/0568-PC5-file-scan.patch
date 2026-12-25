@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 26 Dec 2026 03:31:00 +0700
+Subject: [PATCH] Wine: protect hot file pages during parallel emergency scans
+
+Keep a small probation interval based on actual published capacity.
+A pin protects its active request, descriptor and physical run. Permit
+recycling a different, published block of the same read-only view only
+when every pin can be attributed to a disjoint in-flight owner.
+---
+
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -70,7 +70,7 @@
+ /* Mixing scan traffic with protected data in the existing CLOCK needs
+  * no new slots. At the pressure floor a second chance for every page in
+  * a cyclic scan degenerates into FIFO. Keep a moving probation interval
+- * at the tail and rotate the ordinary CLOCK on every eighth admission. */
++ * at the tail and advance the ordinary CLOCK periodically. */
+ static unsigned file_scan, file_calm, file_admit;
+ static unsigned file_pressure_park;
+ enum { FILE_URGENT_SLOTS = FILE_MIN_SLOTS - FILE_WINDOW };
+@@ -427,6 +427,34 @@
+     return 0;
+ }
+
++/* A view pin guards a borrowed descriptor, not every byte of the file.
++ * The VM lock serializes ownership, including joins, parts and publication.
++ * On a scan only recycle a published slot if every pin is accounted for.
++ * Keep a completed ticket's slot while a joined fault may still use it.
++ * Unknown pin types and overlapping physical runs are never candidates. */
++static inline int file_scan_busy(const struct file_cache_slot *s)
++{
++    const struct file_cache_view *v = s->view;
++    unsigned pins = 0;
++    if (!file_hand || !v || s->offset < 0 || !s->bytes || s->bytes > FILE_BLOCK ||
++        file_slot_id(v, s->index) != (unsigned)(s - file_slots + 1)) return 1;
++    for (unsigned i = 0; i < file_gates; ++i) {
++        const struct file_request *r = &file_requests[i];
++        if (!r->refs) continue;
++        if (r->view == v && r->index == s->index) return 1;
++        if (r->published) continue;
++        const struct file_load *load = &r->load;
++        if (load->phys < 0 || !load->bytes || load->bytes > FILE_BLOCK) return 1;
++        uint64_t a = (uint64_t)s->offset, b = (uint64_t)load->phys;
++        if (a < b ? b - a < s->bytes : a - b < load->bytes) return 1;
++        if (r->view == v) {
++            if (load->fd != v->fd || !load->alias) return 1;
++            ++pins;
++        }
++    }
++    return pins != v->pins;
++}
++
+ /* A bounded clock with one timestamp per evicted block. Streaming data gets no
+  * second chance until its first refault. Repeated reads of resident pages
+  * cost no software bookkeeping. */
+@@ -437,14 +465,25 @@
+         else file_release_parked();
+         return 1;
+     }
+-    /* After emergency reclaim the entire CLOCK can be as small as
+-     * one sampling window. A fixed 32-entry probation list then
+-     * degenerates into FIFO on repeated scans. Keep at least one
+-     * reader wave and at most one quarter of the ordinary cache at
+-     * the admission end. Only evict a published, unpinned slot.
+-     * Periodic ordinary CLOCK advancement keeps every entry evictable. */
+-    if (file_scan == 2 && bytes && file_limit <= FILE_MIN_SLOTS && file_used > FILE_READERS + 1 &&
+-        (file_admit++ & 7)) {
++    /* At the 8 MiB limit, the frame bank consumes eight of 32 slots and
++     * up to sixteen private reads can still be in flight. Use the number
++     * already published rather than a fixed reader wave. Preserve at
++     * least the newest entry. Advancing CLOCK once per 16 admissions
++     * allows a new working set to replace every old entry over time. */
++    const int urgent_scan = file_urgent && file_scan == 2 && bytes == FILE_BLOCK &&
++                            file_limit <= FILE_URGENT_SLOTS;
++    if (urgent_scan && file_used >= 4) {
++        if (file_admit++ & 15u) {
++            unsigned probation = file_used / 4;
++            if (probation < 2) probation = 2;
++            if (probation > 8) probation = 8;
++            uint16_t id = file_hand;
++            for (unsigned n = 0; n < probation; ++n) id = file_slots[id - 1].prev;
++            struct file_cache_slot *s = &file_slots[id - 1];
++            if (s->bytes == bytes && !file_scan_busy(s) && !file_drop(s, 1, bytes, reused)) return 1;
++        }
++    } else if (!urgent_scan && file_scan == 2 && bytes && file_limit <= FILE_MIN_SLOTS &&
++               file_used > FILE_READERS + 1 && (file_admit++ & 7)) {
+         unsigned probation = file_used / 4;
+         if (probation < FILE_READERS + 1) probation = FILE_READERS + 1;
+         if (probation > FILE_WINDOW) probation = FILE_WINDOW;
+@@ -460,6 +499,7 @@
+         for (unsigned left = file_used; left; --left) {
+             struct file_cache_slot *s = &file_slots[file_hand - 1];
+             file_hand = s->next;
++            if (urgent_scan && file_scan_busy(s)) continue;
+             if (s->credit) { s->credit--; deferred++; continue; }
+             if (!file_drop(s, 1, bytes, reused)) return 1;
+         }

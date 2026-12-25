@@ -416,6 +416,51 @@ static void shuffled_restore(void)
     assert(!pthread_mutex_unlock(&vm));
 }
 
+/* The backing file and graph are real. Only the visit order changes.
+ * Interleaving more streams than available windows must not turn every
+ * fault into another re-read of all its neighbors. */
+static void stream_pressure(unsigned streams, unsigned reverse)
+{
+    start_stream(NORMAL);
+    unsigned n=streams*8;
+    for (unsigned i=8;i<n;i++)
+        assert(!__wine_ps5_save_rw(va(i)) && slot_of(i)==i);
+    for (unsigned j=0;j<8;j++) {
+        for (unsigned i=0;i<streams;i++) {
+            unsigned at=i*8+(reverse ? 7-j : j);
+            assert(!restore(at));
+        }
+    }
+    printf("%u streams %s: %u pages in %u preads, %zu pages transferred\n",streams,
+           reverse ? "reverse" : "forward",n,io.calls,io.requested/LEN);
+    assert(io.calls<=n-10 && io.requested==n*LEN);
+    assert(commits==n && !pc5_window.valid && !pc5_second.valid);
+    assert(!pthread_mutex_unlock(&vm));
+}
+
+/* SSD runs of three slots that came from disjoint VAs. There are no
+ * adjacent virtual addresses in the order the faults arrive. */
+static void sparse_runs(unsigned reverse)
+{
+    reset_io(NORMAL,0);
+    assert(!pthread_mutex_lock(&vm));
+    memset(&pc5_store.disk,0,sizeof(pc5_store.disk));
+    for (unsigned i=0;i<PAGES;i++) {
+        unsigned p=(i*7u)%PAGES;
+        assert(!__wine_ps5_save_rw(va(p)) && slot_of(p)==i);
+    }
+    for (unsigned run=0;run<4;run++)
+        for (unsigned i=0;i<3;i++)
+            assert(!restore(((reverse ? PAGES-1-(run*8+i) : run*8+i)*7u)%PAGES));
+    printf("Unrelated VAs %s: 12 pages in %u preads, %zu pages transferred\n",
+           reverse ? "reverse" : "forward",io.calls,io.requested/LEN);
+    assert(commits==12 && io.calls<=6 && io.requested<=17*LEN);
+    for (unsigned run=0;run<4;run++)
+        for (unsigned i=3;i<8;i++)
+            assert(!__wine_ps5_drop_rw(va(((reverse ? PAGES-1-(run*8+i) : run*8+i)*7u)%PAGES)));
+    assert(!pthread_mutex_unlock(&vm));
+}
+
 enum sibling_mode { JOIN_OK, JOIN_SHORT, JOIN_REUSE, JOIN_CRC, JOIN_DROP_OWNER };
 
 static void adjacent_fault(enum sibling_mode mode)
@@ -472,6 +517,43 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+/* Optional host measurement. Use -O2 -msse4.2 for the native scalar CRC.
+ * Report the time of restore and validation only. The producer and file
+ * setup are outside the timer. No synthetic delay or throughput claims. */
+static void measure_reads(void)
+{
+    static const char *const names[]={"isolated","sequential","interleaved"};
+    for (unsigned mode=0;mode<3;mode++) {
+        uint64_t elapsed=0;
+        unsigned pages=0,calls=0,read_pages=0;
+        for (unsigned wave=0;wave<256;wave++) {
+            struct fault f[READERS];
+            if (!mode) {
+                reset_io(NORMAL,0);
+                assert(!pthread_mutex_lock(&vm));
+                prepare(f);
+            } else {
+                start_stream(NORMAL);
+                for (unsigned i=8;i<PAGES;i++)
+                    assert(!__wine_ps5_save_rw(va(i)) && slot_of(i)==i);
+            }
+            uint64_t start=now_ns();
+            if (!mode) {
+                for (unsigned i=0;i<READERS;i++) assert(!restore(f[i].page));
+            } else {
+                for (unsigned i=0;i<PAGES;i++) assert(!restore(mode==1 ? i : i/4+8*(i%4)));
+            }
+            elapsed+=now_ns()-start;
+            assert(!pthread_mutex_unlock(&vm));
+            calls+=io.calls;
+            pages+=commits;
+            read_pages+=io.requested/LEN;
+        }
+        printf("Host cached swap %s: %u restores, %u preads, %u pages read, %llu ns/page\n",
+               names[mode],pages,calls,read_pages,(unsigned long long)(elapsed/pages));
+    }
+}
+
 static void *serial_worker(void *arg)
 {
     struct fault *fault = arg;
@@ -513,6 +595,11 @@ int main(void)
     assert(!pthread_mutexattr_destroy(&attr));
     for (unsigned i = 0; i < PAGES; ++i)
         for (unsigned j = 0; j < LEN; ++j) data[i][j] = (unsigned char)(i + j * 17 + j / 101);
+    if (getenv("PC5_SWAP_READ_BENCH")) {
+        measure_reads();
+        assert(!pthread_mutex_destroy(&vm));
+        return 0;
+    }
     independent_reads();
     same_address();
     replaced_address(DISCARD);
@@ -528,6 +615,12 @@ int main(void)
     alternating(0, 1);
     alternating(1, 1);
     shuffled_restore();
+    for(unsigned i=3;i<=4;i++) {
+        stream_pressure(i,0);
+        stream_pressure(i,1);
+    }
+    sparse_runs(0);
+    sparse_runs(1);
     for (int i = JOIN_OK; i <= JOIN_DROP_OWNER; ++i) adjacent_fault(i);
     puts("Interleaved restore: 16 pages in 6 preads, 10 hits, adjacent joins, ABA, short range and CRC passed");
     uint64_t serial = benchmark(0), parallel = benchmark(1);
