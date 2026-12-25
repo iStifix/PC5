@@ -1,0 +1,288 @@
+Subject: [PATCH] radv/ps5: build the draw packet dictionary with seven native AGC encoders
+PC5-Cache-Compatible: yes
+
+Use the linked console encoder once during AGC initialization. Validate
+entire packets before retaining immutable headers. Keep instance packing,
+predication, index bounds and register data under RADV control and single
+draws on the fused immediate path. No new per-draw library boundary.
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -24,6 +24,9 @@
+
+ #if defined(__PROSPERO__)
+ #include "radv_ps5_agc.h"
++#define PC5_AGC_PACKET_IMPL
++#include "radv_ps5_packets.h"
++#undef PC5_AGC_PACKET_IMPL
+ #include <ps5platform/kernel.h>
+ #endif
+ #include <sys/mman.h>
+@@ -268,6 +271,7 @@
+                     radv_ps5_granules_init(&radv_ps5_region, RADV_PS5_REGION_BASE, RADV_PS5_REGION_BYTES,
+                                            RADV_PS5_LARGE_BYTES);
+    if (radv_ps5_ready) {
++      pc5_agc_build_packets();
+       radv_ps5_window_replay_init();
+       radv_ps5_batch_probe();
+       pc5_scatter_probe();
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_packets.h b/src/amd/vulkan/winsys/ps5/radv_ps5_packets.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_packets.h
+@@ -0,0 +1,130 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_PACKETS_H
++#define RADV_PS5_PACKETS_H
++
++/* The command stream format is the one observed on this console by the
++ * linked AGC library. Publish only opcodes and immutable register selectors.
++ * Addresses, counts, packing, predicates, NOT_EOP and shader user data
++ * always belong to the recording currently being emitted. */
++struct pc5_agc_packets {
++   uint32_t instance, index_base, index_count, index_type, type_reg;
++   uint32_t draw, automatic, sh[4];
++};
++extern struct pc5_agc_packets pc5_agc_packets __attribute__((visibility("hidden")));
++
++#ifdef PC5_AGC_PACKET_IMPL
++#include <ps5platform/agc.h>
++#include "sid.h"
++
++/* PS5_Vulkan driver/ps5vk_private.h and driver/ps5vk_draw.c. The private
++ * writer is the SDK struct used by libSceAgc. Never submit this scratch. */
++typedef struct ps5_agc_command_buffer pc5_agc_writer;
++extern uint32_t *sceAgcDcbSetNumInstances(void *, uint32_t);
++extern uint32_t *sceAgcDcbSetIndexBuffer(void *, void *);
++extern uint32_t *sceAgcDcbSetIndexCount(void *, uint32_t);
++extern uint32_t *sceAgcDcbSetIndexSize(void *, uint8_t, uint8_t);
++extern uint32_t *sceAgcDcbDrawIndex(void *, uint32_t, void *, uint64_t);
++extern uint32_t *sceAgcDcbDrawIndexAuto(void *, uint32_t, uint64_t);
++extern uint32_t *sceAgcCbSetShRegisterRangeDirect(void *, uint32_t, const uint32_t *, uint32_t);
++
++_Static_assert(sizeof(pc5_agc_writer) == 56 && offsetof(pc5_agc_writer, up) == 16 &&
++               offsetof(pc5_agc_writer, callback) == 32, "AGC command writer ABI");
++__asm__(".hidden pc5_agc_packets");
++struct pc5_agc_packets pc5_agc_packets __attribute__((aligned(64)));
++static const struct pc5_agc_packets pc5_expected_packets = {
++   .instance = PKT3(PKT3_NUM_INSTANCES, 0, 0),
++   .index_base = PKT3(PKT3_INDEX_BASE, 1, 0),
++   .index_count = PKT3(PKT3_INDEX_BUFFER_SIZE, 0, 0),
++   .index_type = PKT3(PKT3_SET_UCONFIG_REG_INDEX, 1, 0),
++   .type_reg = ((R_03090C_VGT_INDEX_TYPE - CIK_UCONFIG_REG_OFFSET) >> 2) | (2u << 28),
++   .draw = PKT3(PKT3_DRAW_INDEX_2, 4, 0),
++   .automatic = PKT3(PKT3_DRAW_INDEX_AUTO, 1, 0),
++   .sh = {0, PKT3(PKT3_SET_SH_REG, 1, 0), PKT3(PKT3_SET_SH_REG, 2, 0), PKT3(PKT3_SET_SH_REG, 3, 0)},
++};
++
++static uint8_t
++pc5_agc_decline(pc5_agc_writer *writer, uint32_t extra, void *cookie)
++{
++   (void)writer;
++   (void)extra;
++   (void)cookie;
++   return 0;
++}
++
++static inline bool
++pc5_agc_valid(const pc5_agc_writer *w, const uint32_t *start, const uint32_t *result, unsigned count)
++{
++   return result == start && w->up == start + count && w->down == w->top && !w->reserved_dwords;
++}
++
++/* One call_once owner immediately after sceAgcInit. Keep the template
++ * within one read-only-by-convention line. A library with a different
++ * packet contract must never feed unknown words to the command parser. */
++static void
++pc5_agc_build_packets(void)
++{
++   uint32_t words[128] __attribute__((aligned(64))) = {0};
++   pc5_agc_writer w = {.bottom = words, .top = words + 128, .up = words, .down = words + 128,
++                        .callback = (uintptr_t)pc5_agc_decline};
++   struct pc5_agc_packets packet = {0};
++   uint32_t *p = words;
++   const uint32_t data[3] = {0x13425, 0xfee812, 0x8120};
++   const uint64_t va = (uintptr_t)data;
++   unsigned mask = 0;
++#define PC5_ENCODE(call, n) \
++   do { \
++      p = w.up; \
++      uint32_t *encoded = (call); \
++      if (!pc5_agc_valid(&w, p, encoded, n) || w.bottom != words || w.top != words + 128) \
++         goto done; \
++   } while (0)
++
++   PC5_ENCODE(sceAgcDcbSetNumInstances(&w, 17), 2);
++   if (p[1] != 17) goto done;
++   packet.instance = p[0];
++   mask |= 1;
++   PC5_ENCODE(sceAgcDcbSetIndexBuffer(&w, (void *)data), 3);
++   if (p[1] != (uint32_t)va || p[2] != (uint32_t)(va >> 32)) goto done;
++   packet.index_base = p[0];
++   mask |= 2;
++   PC5_ENCODE(sceAgcDcbSetIndexCount(&w, 6), 2);
++   if (p[1] != 6) goto done;
++   packet.index_count = p[0];
++   mask |= 4;
++   PC5_ENCODE(sceAgcDcbSetIndexSize(&w, 0, 0), 3);
++   packet.index_type = p[0];
++   packet.type_reg = p[1];
++   /* AGC supplies default instance packing. The caller always replaces
++    * this entire payload with RADV's current query and topology state. */
++   const uint32_t initial = p[2];
++   PC5_ENCODE(sceAgcDcbSetIndexSize(&w, 1, 0), 3);
++   if (p[0] != packet.index_type || p[1] != packet.type_reg || (initial & 1) || p[2] != (initial | 1))
++      goto done;
++   mask |= 8;
++   PC5_ENCODE(sceAgcDcbDrawIndex(&w, 3, (void *)data, 0), 6);
++   if (p[1] != 3 || p[2] != (uint32_t)va || p[3] != (uint32_t)(va >> 32) || p[4] != 3 || p[5]) goto done;
++   packet.draw = p[0];
++   mask |= 16;
++   PC5_ENCODE(sceAgcDcbDrawIndexAuto(&w, 3, 2), 3);
++   if (p[1] != 3 || p[2] != V_0287F0_DI_SRC_SEL_AUTO_INDEX) goto done;
++   packet.automatic = p[0];
++   mask |= 32;
++   for (unsigned n = 1; n <= 3; ++n) {
++      PC5_ENCODE(sceAgcCbSetShRegisterRangeDirect(&w, 0x8c, data, n), 2 + n);
++      if (p[1] != 0x8c || memcmp(p + 2, data, n * sizeof(*data))) goto done;
++      packet.sh[n] = p[0];
++   }
++   mask |= 64;
++   _Static_assert(sizeof(packet) == 11 * sizeof(uint32_t), "packed DCB constants");
++   if (!memcmp(&packet, &pc5_expected_packets, sizeof(packet))) mask |= 128;
++done:
++   pc5_agc_packets = mask == 255 ? packet : pc5_expected_packets;
++#ifndef PC5_NO_TELEMETRY
++   fprintf(stderr, "radv/ps5: AGC packet encoders=%#x accepted=%u\n", mask & 127, mask >> 7);
++#else
++   (void)mask;
++#endif
++#undef PC5_ENCODE
++}
++#endif
++#endif
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -27,6 +27,9 @@
+ #include "radv_radeon_winsys.h"
+ #ifdef RADV_PS5
+ #include "winsys/ps5/radv_ps5_winsys.h"
++#ifdef __PROSPERO__
++#include "winsys/ps5/radv_ps5_packets.h"
++#endif
+ #include "util/u_atomic.h"
+ #endif
+ #include "radv_sdma.h"
+@@ -6095,11 +6098,19 @@
+    }
+
+    radeon_begin(cs);
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++   radeon_emit(pc5_agc_packets.index_base);
++#else
+    radeon_emit(PKT3(PKT3_INDEX_BASE, 1, 0));
++#endif
+    radeon_emit(index_va);
+    radeon_emit(index_va >> 32);
+
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++   radeon_emit(pc5_agc_packets.index_count);
++#else
+    radeon_emit(PKT3(PKT3_INDEX_BUFFER_SIZE, 0, 0));
++#endif
+    radeon_emit(max_index_count);
+    radeon_end();
+ }
+@@ -7710,12 +7721,20 @@
+
+       radeon_begin(cs);
+
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++      /* RDNA 2 has a fixed UCONFIG_INDEX selector. Never import the
++       * AGC default instance-packing bit into a pipeline query. */
++      radeon_emit(pc5_agc_packets.index_type);
++      radeon_emit(pc5_agc_packets.type_reg);
++      radeon_emit(index_type);
++#else
+       if (pdev->info.gfx_level >= GFX9) {
+          radeon_set_uconfig_reg_idx(&pdev->info, R_03090C_VGT_INDEX_TYPE, 2, index_type);
+       } else {
+          radeon_emit(PKT3(PKT3_INDEX_TYPE, 0, 0));
+          radeon_emit(index_type);
+       }
++#endif
+
+       radeon_end();
+
+@@ -11640,7 +11659,11 @@
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+    radeon_begin(cs);
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++   radeon_emit(pc5_agc_packets.automatic | PKT3_PREDICATE(cmd_buffer->state.cond_render.enabled));
++#else
+    radeon_emit(PKT3(PKT3_DRAW_INDEX_AUTO, 1, cmd_buffer->state.cond_render.enabled));
++#endif
+    radeon_emit(vertex_count);
+    radeon_emit(V_0287F0_DI_SRC_SEL_AUTO_INDEX | use_opaque);
+    radeon_end();
+@@ -11663,7 +11686,11 @@
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+    radeon_begin(cs);
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++   radeon_emit(pc5_agc_packets.draw | PKT3_PREDICATE(cmd_buffer->state.cond_render.enabled));
++#else
+    radeon_emit(PKT3(PKT3_DRAW_INDEX_2, 4, cmd_buffer->state.cond_render.enabled));
++#endif
+    radeon_emit(max_index_count);
+    radeon_emit(index_va);
+    radeon_emit(index_va >> 32);
+@@ -11870,9 +11897,17 @@
+    const bool uses_drawid = state->uses_drawid;
+
+    radeon_begin(cs);
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++   const unsigned n = state->vtx_emit_num;
++   assert(state->vtx_base_sgpr >= SI_SH_REG_OFFSET && state->vtx_base_sgpr < SI_SH_REG_END);
++   radeon_emit((n >= 1 && n <= 3) ? pc5_agc_packets.sh[n] : PKT3(PKT3_SET_SH_REG, n, 0));
++   radeon_emit((state->vtx_base_sgpr - SI_SH_REG_OFFSET) >> 2);
++   radeon_emit(vertex_offset);
++#else
+    radeon_set_sh_reg_seq(state->vtx_base_sgpr, state->vtx_emit_num);
+
+    radeon_emit(vertex_offset);
++#endif
+    state->last_vertex_offset_valid = true;
+    state->last_vertex_offset = vertex_offset;
+    if (uses_drawid) {
+@@ -14552,8 +14587,13 @@
+ #endif
+       if (state->last_num_instances != info->instance_count) {
+          radeon_begin(cs);
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++         radeon_emit(pc5_agc_packets.instance);
++         radeon_emit(info->instance_count);
++#else
+          radeon_emit(PKT3(PKT3_NUM_INSTANCES, 0, false));
+          radeon_emit(info->instance_count);
++#endif
+          radeon_end();
+
+          state->last_num_instances = info->instance_count;
+@@ -14662,8 +14702,13 @@
+       struct radv_cmd_state *state = &cmd_buffer->state;
+       if (unlikely(state->last_num_instances != 1)) {
+          radeon_begin(cs);
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++         radeon_emit(pc5_agc_packets.instance);
++         radeon_emit(1);
++#else
+          radeon_emit(PKT3(PKT3_NUM_INSTANCES, 0, false));
+          radeon_emit(1);
++#endif
+          radeon_end();
+
+          state->last_num_instances = 1;
