@@ -13,8 +13,17 @@ typedef struct Pc5StorePage {
     char shots[PC5_STORE_SHOTS][512];
 } Pc5StorePage;
 
-/* One synchronous public GET on the caller's worker, with the transport's
- * timeout. locale is a PC5 language code. Missing fields are empty.
+/* Parse an install's background.txt, never a number from an arbitrary
+ * profile name. A chosen store ID or a verified Steam artwork URL can
+ * identify the card even if the online client is disabled. */
+uint32_t pc5_store_artwork_appid(const char *root, const char *prefix);
+
+/* One public search. Only a unique, exact normalized title is accepted.
+ * The profile slug is a fallback for installations without a usable title. */
+uint32_t pc5_store_find_app(const char *title, const char *profile, const char *locale, const Pc5Http *http);
+
+/* A public GET on the caller's worker and at most one US catalogue lookup
+ * for missing data in a valid reply. Both use the requested PC5 language.
  * Returns 0 on usable data, -1 with a cleared card on failure. */
 int pc5_store_page_fetch(uint32_t appid, const char *locale, const Pc5Http *http, Pc5StorePage *out);
 

@@ -4,6 +4,9 @@
 #include "pc5_image.h"
 #include "pc5_json.h"
 #include "pc5_identity.h"
+#include "pc5_store_page.h"
+#include "pc5_steam_store.h"
+#include "pc5_i18n.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -193,7 +196,6 @@ static void one(Pc5Backgrounds *b, const Pc5BackgroundGame *game)
 
 /* ---- a game's details from Steam's store --------------------------------------------------- */
 
-#define STEAM_STORE "https://store.steampowered.com/api/appdetails?appids=%u&l=english&filters=basic,genres"
 #define STEAM_LOGO "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%u/logo.png"
 
 int pc5_details_logo_path(const char *root, const char *prefix, char *out, size_t size)
@@ -279,81 +281,66 @@ int pc5_details_read(const char *root, const char *prefix, Pc5Details *details)
             unsigned long app = strtoul(line + 6, &end, 10);
             if (*end == 0 && app <= UINT32_MAX) details->appid = (uint32_t)app;
         }
+        else if (!strncmp(line, "locale=", 7) && strcmp(line + 7, pc5_i18n_code())) {
+            pc5_buf_free(&text);
+            memset(details, 0, sizeof(*details));
+            return -1;
+        }
         else if (!strncmp(line, "genres=", 7)) pc5_copy(details->genres, sizeof(details->genres), line + 7);
         else if (!strncmp(line, "description=", 12)) pc5_copy(details->description, sizeof(details->description), line + 12);
     }
     pc5_buf_free(&text);
     details->has_logo = !pc5_details_logo_path(root, prefix, path, sizeof(path)) && pc5_is_file(path);
-    return 0;
+    return details->description[0] || details->genres[0] ? 0 : -1;
 }
 
-/* The game's Steam app id: what its background came with, its steam_appid.txt, or Steam's own
- * search for it; 0 when Steam doesn't know it (or is turned off). */
-static uint32_t steam_appid(Pc5Backgrounds *b, const Pc5BackgroundGame *game)
+/* Share public card identity, exact title matching and catalogue fallback
+ * with the detail screen. Respect cancellation between individual GETs. */
+static int details_get(void *context, const char *url, Pc5Buf *out, size_t max, int *status)
 {
-    char path[PC5_PATH];
-    Pc5Buf text = { 0 };
-    uint32_t appid = 0;
-    Pc5Identity kept;
-    if (!pc5_identity_read(b->root, game->prefix, &kept) && kept.steam_appid) return kept.steam_appid;
-    if (!note_path(b->root, game->prefix, "background.txt", path, sizeof(path)) && !pc5_read_file(path, &text, 4096) &&
-        !pc5_buf_terminate(&text)) {
-        const char *line = strchr((const char *)text.data, '\n');
-        if (line) appid = (uint32_t)strtoul(line + 1, NULL, 10);
-    }
-    pc5_buf_free(&text);
-    if (!appid) appid = game->hint.steam_appid;
-    if (appid || (game->hint.off & PC5_PICTURES_STEAM)) return appid;
-    Pc5CoverSearch *search = pc5_alloc(sizeof(*search));
-    if (!search) return 0;
-    Pc5CoverHint hint = game->hint;
-    hint.picture[0] = 0;
-    hint.picture_only = 0;
-    hint.steamgriddb_key[0] = 0;
-    hint.off = ((1u << PC5_PICTURE_SOURCES) - 1) & ~(uint32_t)PC5_PICTURES_STEAM;
-    pc5_cover_search_start(search, &hint);
-    while (!wait_turn(b) && pc5_cover_search_step(search, &b->http)) {
-    }
-    if (search->count && search->choices[0].steam_appid) appid = search->choices[0].steam_appid;
-    pc5_free(search);
-    return appid;
+    Pc5Backgrounds *b = context;
+    if (wait_turn(b)) return -1;
+    return b->http.get(b->http.context, url, out, max, status);
 }
 
-/* The game's details, once: its genres and a line about it from Steam's store, and its logo.
- * Kept even when Steam has none (an empty details.txt), so it is asked only once; not kept
- * when the store didn't answer (asked again at the next start). */
 static void details(Pc5Backgrounds *b, const Pc5BackgroundGame *game)
 {
-    char path[PC5_PATH], url[256], text[700];
+    char path[PC5_PATH], url[256], text[700], locale[20];
     Pc5Details d;
-    if (note_path(b->root, game->prefix, "details.txt", path, sizeof(path)) || pc5_exists(path)) return;
+    Pc5Identity kept = {0};
+    Pc5StorePage page;
+    const Pc5Http http = {.context = b, .get = details_get};
+    if (!b->http.get || (game->hint.off & PC5_PICTURES_STEAM) ||
+        note_path(b->root, game->prefix, "details.txt", path, sizeof(path)) ||
+        !pc5_details_read(b->root, game->prefix, &d)) return;
     if (pc5_format(path, sizeof(path), "%s/prefixes/%s/system.reg", b->root, game->prefix) || !pc5_is_file(path)) return;
     if (wait_turn(b)) return;
-    uint32_t appid = steam_appid(b, game);
-    memset(&d, 0, sizeof(d));
-    if (appid && !wait_turn(b)) {
-        Pc5Buf answer = { 0 };
-        int status = 0;
-        snprintf(url, sizeof(url), STEAM_STORE, (unsigned)appid);
-        if (b->http.get(b->http.context, url, &answer, 1u << 20, &status) || status != 200 ||
-            pc5_details_parse((const char *)answer.data, answer.len, appid, &d)) {
-            pc5_buf_free(&answer);
-            note(b, "PC5 details game=%s appid=%u: the store didn't answer (%d)", game->id, (unsigned)appid, status);
-            return;
-        }
-        pc5_buf_free(&answer);
-        if (!wait_turn(b)) {
-            Pc5Buf logo = { 0 };
-            Pc5Image check = { 0 };
-            snprintf(url, sizeof(url), STEAM_LOGO, (unsigned)appid);
-            if (!b->http.get(b->http.context, url, &logo, 8u << 20, &status) && status == 200 &&
-                !pc5_image_decode(logo.data, logo.len, &check) && !pc5_details_logo_path(b->root, game->prefix, path, sizeof(path)))
-                d.has_logo = !pc5_write_file(path, logo.data, logo.len);
-            pc5_image_free(&check);
-            pc5_buf_free(&logo);
-        }
-    }
-    snprintf(text, sizeof(text), "appid=%u\ngenres=%s\ndescription=%s\n", (unsigned)appid, d.genres, d.description);
+    pc5_copy(locale, sizeof(locale), pc5_i18n_code());
+    pc5_identity_read(b->root, game->prefix, &kept);
+    uint32_t appid = kept.steam_appid ? kept.steam_appid : game->hint.steam_appid;
+    if (!appid && game->folder[0]) appid = pc5_steam_installed_app(game->folder);
+    if (!appid) appid = pc5_store_artwork_appid(b->root, game->prefix);
+    if (!appid) appid = pc5_store_find_app(kept.name[0] ? kept.name : game->title, game->id, locale, &http);
+    if (!appid || pc5_store_page_fetch(appid, locale, &http, &page) ||
+        (!page.genres[0] && !page.description[0]) || wait_turn(b)) return;
+    uint16_t units[1536];
+    pc5_utf16_from_utf8(units, sizeof(units) / sizeof(units[0]), page.description);
+    pc5_utf8_from_utf16(d.description, sizeof(d.description), units);
+    pc5_utf16_from_utf8(units, sizeof(units) / sizeof(units[0]), page.genres);
+    pc5_utf8_from_utf16(d.genres, sizeof(d.genres), units);
+    Pc5Buf logo = {0};
+    Pc5Image check = {0};
+    int status = 0;
+    snprintf(url, sizeof(url), STEAM_LOGO, (unsigned)appid);
+    if (!details_get(b, url, &logo, 8u << 20, &status) && status == 200 && !atomic_load(&b->stop) &&
+        !pc5_image_decode(logo.data, logo.len, &check) && !pc5_details_logo_path(b->root, game->prefix, path, sizeof(path)))
+        d.has_logo = !pc5_write_file(path, logo.data, logo.len);
+    pc5_image_free(&check);
+    pc5_buf_free(&logo);
+    if (atomic_load(&b->stop)) return;
+    snprintf(text, sizeof(text), "appid=%u\nlocale=%s\n%s%s%s%s%s%s", (unsigned)appid, locale,
+             d.genres[0] ? "genres=" : "", d.genres, d.genres[0] ? "\n" : "",
+             d.description[0] ? "description=" : "", d.description, d.description[0] ? "\n" : "");
     if (!write_note(b, game, "details.txt", text)) {
         note(b, "PC5 details game=%s appid=%u genres=%d description=%d logo=%d", game->id, (unsigned)appid, d.genres[0] != 0,
              d.description[0] != 0, d.has_logo);

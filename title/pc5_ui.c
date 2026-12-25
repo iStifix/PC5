@@ -562,17 +562,34 @@ typedef struct StoreJob {
     Pc5Http http;
     Pc5StorePage page;
     Pc5Image images[PC5_STORE_SHOTS];
-    char locale[20], id[PC5_ID];
-    uint32_t appid;
+    char locale[20], id[PC5_ID], prefix[PC5_ID], title[PC5_NAME], root[PC5_PATH];
+    uint32_t cached_appid;
     atomic_int text, count, done, stop;
     int started;
 } StoreJob;
 
+static int store_get(void *context, const char *url, Pc5Buf *out, size_t max, int *status)
+{
+    StoreJob *job = context;
+    if (atomic_load(&job->stop)) return -1;
+    return job->http.get(job->http.context, url, out, max, status);
+}
+
 static void *store_worker(void *arg)
 {
     StoreJob *job = arg;
-    if (atomic_load(&job->stop) ||
-        pc5_store_page_fetch(job->appid, job->locale, &job->http, &job->page)) goto done;
+    const Pc5Http http = {.context = job, .get = store_get};
+    Pc5Identity identity = {0};
+    uint32_t appid = 0;
+    char folder[PC5_PATH];
+    if (atomic_load(&job->stop)) goto done;
+    if (!pc5_identity_read(job->root, job->prefix, &identity)) appid = identity.steam_appid;
+    if (!appid && !pc5_game_folder(job->root, job->id, folder, sizeof(folder)))
+        appid = pc5_steam_installed_app(folder);
+    if (!appid) appid = pc5_store_artwork_appid(job->root, job->prefix);
+    if (!appid) appid = job->cached_appid;
+    if (!appid) appid = pc5_store_find_app(identity.name[0] ? identity.name : job->title, job->id, job->locale, &http);
+    if (pc5_store_page_fetch(appid, job->locale, &http, &job->page) || atomic_load(&job->stop)) goto done;
     atomic_store(&job->text, 1);
     int saved = 0;
     for (int i = 0; i < job->page.shot_count && !atomic_load(&job->stop); ++i) {
@@ -1690,7 +1707,16 @@ static void backgrounds_refresh(Pc5Ui *ui)
         pc5_copy(b->prefix, sizeof(b->prefix), game->prefix);
         pc5_copy(b->title, sizeof(b->title), game->title);
         if (pc5_game_folder(ui->root, game->id, b->folder, sizeof(b->folder))) b->folder[0] = 0;
-        if (!pc5_background_needed(ui->root, b)) continue;
+        if (!pc5_background_needed(ui->root, b)) {
+            Pc5Details saved;
+            if ((ui->settings.pictures_off & PC5_PICTURES_STEAM) ||
+                !pc5_details_read(ui->root, game->prefix, &saved)) continue;
+            /* A ready background does not imply that the store query
+             * succeeded. The details worker needs no PE or image scan. */
+            hint_sources(ui, &b->hint);
+            n++;
+            continue;
+        }
         hint_for_game(ui, game, &b->hint);
         n++;
     }
@@ -4053,20 +4079,19 @@ static void store_follow(Pc5Ui *ui)
     }
     if (!game || !ui->platform.http.get || (ui->settings.pictures_off & PC5_PICTURES_STEAM)) return;
     if (!job) {
-        Pc5Identity identity;
         if (ui->hero_for != ui->selected || ui->now - ui->bg_selected_at < BG_SETTLE_MS) return;
-        uint32_t appid = ui->hero.appid;
-        if (!pc5_identity_read(ui->root, game->prefix, &identity) && identity.steam_appid)
-            appid = identity.steam_appid;
         if (!(job = pc5_alloc(sizeof(*job)))) return;
         ui->store = job;
         ui->shot_index = ui->store_progress = 0;
         pc5_copy(job->id, sizeof(job->id), game->id);
         pc5_copy(job->locale, sizeof(job->locale), locale);
-        job->appid = appid;
+        pc5_copy(job->root, sizeof(job->root), ui->root);
+        pc5_copy(job->prefix, sizeof(job->prefix), game->prefix);
+        pc5_copy(job->title, sizeof(job->title), game->title);
+        job->cached_appid = ui->hero.appid;
         job->http = ui->platform.http;
         if (job->http.get == pc5_net_get) job->http.get = pc5_net_get_preview;
-        if (appid && !pc5_thread_start(&job->thread, store_worker, job, 0)) job->started = 1;
+        if (!pc5_thread_start(&job->thread, store_worker, job, 0)) job->started = 1;
         else atomic_store(&job->done, 1);
         ui->dirty = 1;
     }

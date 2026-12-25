@@ -2,7 +2,9 @@
 #include "pc5_store_page.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define ID "620"
 #define HASH "0123456789abcdef0123456789abcdef01234567"
@@ -18,6 +20,8 @@ typedef struct Fixture {
     const char *body, *language;
     unsigned calls;
     int status, offline;
+    const char *second;
+    int second_status;
 } Fixture;
 
 static int get(void *context, const char *url, Pc5Buf *out, size_t max, int *status)
@@ -25,12 +29,13 @@ static int get(void *context, const char *url, Pc5Buf *out, size_t max, int *sta
     Fixture *f = context;
     char expected[200];
     assert(!pc5_format(expected, sizeof(expected), "https://store.steampowered.com/api/appdetails?appids=" ID
-                       "&l=%s&filters=basic,genres,release_date,screenshots,metacritic", f->language));
+                       "&l=%s&filters=basic,genres,release_date,screenshots,metacritic%s", f->language,
+                       f->calls ? "&cc=US" : ""));
     assert(!strcmp(url, expected) && max <= 256u * 1024 && max >= 32768);
-    assert(++f->calls == 1);
-    *status = f->status;
+    assert(++f->calls <= 2);
+    *status = f->calls == 2 && f->second ? f->second_status : f->status;
     /* Include a partial response on transport failure to exercise cleanup. */
-    assert(!pc5_buf_puts(out, f->body));
+    assert(!pc5_buf_puts(out, f->calls == 2 && f->second ? f->second : f->body));
     return f->offline ? -1 : 0;
 }
 
@@ -39,7 +44,7 @@ static int request(const char *body, const char *locale, const char *language, i
     Fixture f = { .body = body, .language = language, .status = status, .offline = status == 0 };
     Pc5Http http = { .context = &f, .get = get };
     int result = pc5_store_page_fetch(620, locale, &http, card);
-    assert(f.calls == 1);
+    assert(f.calls && f.calls <= (status == 200 ? 2u : 1u));
     if (!result) assert(card->appid == 620);
     return result;
 }
@@ -132,11 +137,101 @@ static void missing(void)
     }
 }
 
+static void catalogues(void)
+{
+    const char *full = OPEN "\"short_description\":\"second\",\"supported_languages\":\"русский\","
+        "\"genres\":[{\"description\":\"Экшен\"}],\"release_date\":{\"date\":\"2026\"},"
+        "\"screenshots\":[" SHOT(DIR FILE1) "," SHOT(DIR FILE2) "," SHOT(DIR HASH "/" FILE2) "]" CLOSE;
+    Fixture f = {.body = full, .language = "russian", .status = 200};
+    Pc5Http http = {.context = &f, .get = get};
+    Pc5StorePage card;
+    assert(!pc5_store_page_fetch(620, "ru", &http, &card) && f.calls == 1);
+    f.calls = 0;
+    f.body = "{\"620\":{\"success\":false}}";
+    f.second = full;
+    f.second_status = 200;
+    assert(!pc5_store_page_fetch(620, "ru", &http, &card) && f.calls == 2);
+    assert(card.shot_count == 3 && !strcmp(card.genres, "Экшен") && !strcmp(card.languages, "русский"));
+    f.calls = 0;
+    f.body = OPEN "\"short_description\":\"local\",\"screenshots\":[" SHOT(DIR FILE2) "]" CLOSE;
+    assert(!pc5_store_page_fetch(620, "ru", &http, &card) && f.calls == 2);
+    assert(!strcmp(card.description, "local") && !strcmp(card.languages, "русский"));
+    assert(card.shot_count == 3 && !strcmp(card.shots[0], DIR FILE2) && !strcmp(card.shots[1], DIR FILE1));
+    f.calls = 0;
+    f.second_status = 503;
+    assert(!pc5_store_page_fetch(620, "ru", &http, &card) && f.calls == 2);
+    assert(!strcmp(card.description, "local") && !card.languages[0] && card.shot_count == 1);
+    f.calls = 0;
+    f.body = "{\"620\":{\"success\":true,\"data\":{\"steam_appid\":621,\"short_description\":\"wrong\"}}}";
+    assert(pc5_store_page_fetch(620, "ru", &http, &card) && f.calls == 1 && !card.appid);
+}
+
+static int search(void *context, const char *url, Pc5Buf *out, size_t max, int *status)
+{
+    Fixture *f = context;
+    assert(++f->calls == 1 && max == (256u << 10));
+    assert(!strcmp(url, "https://store.steampowered.com/api/storesearch/?term=sample%20of%20war%20e%20day&cc=US&l=russian"));
+    *status = f->status;
+    return pc5_buf_puts(out, f->body);
+}
+
+static void lookup(void)
+{
+    const char *slug = "sample-of-war-e-day";
+    Fixture f = {.status = 200, .body = "{\"items\":["
+        "{\"type\":\"app\",\"name\":\"Sample of War: E-Day Bonus Pack\",\"id\":89},"
+        "{\"type\":\"sub\",\"name\":\"Sample of War: E-Day\",\"id\":91},"
+        "{\"type\":\"app\",\"name\":\"Sample of War®: E-Day\",\"id\":620}]}"};
+    const Pc5Http http = {.context = &f, .get = search};
+    assert(pc5_store_find_app(NULL, slug, "ru", &http) == 620);
+    f.calls = 0;
+    assert(pc5_store_find_app("Sample of War: E-Day", "", "ru", &http) == 620);
+    f.calls = 0;
+    f.body = "{\"items\":[{\"type\":\"app\",\"name\":\"Sample of War: E-Day\",\"id\":620},"
+             "{\"type\":\"app\",\"name\":\"Sample of War E Day\",\"id\":622}]}";
+    assert(!pc5_store_find_app("", slug, "ru", &http));
+    f.calls = 0;
+    f.body = "{\"items\":[{\"type\":\"app\",\"name\":\"Sample of War: E-Day DLC\",\"id\":620}]}";
+    assert(!pc5_store_find_app("", slug, "ru", &http));
+    f.calls = 0;
+    assert(!pc5_store_find_app("/path/private", "../slug", "ru", &http));
+    assert(!pc5_store_find_app("", "game", "ru", &http));
+    assert(!pc5_store_find_app("620", "", "ru", &http) && !f.calls);
+}
+
+static void artwork(void)
+{
+    char root[] = "/tmp/pc5-store-XXXXXX", file[PC5_PATH];
+    assert(mkdtemp(root));
+    assert(!pc5_format(file, sizeof(file), "%s/prefixes/item/pc5", root) && !pc5_mkdirs(file));
+    assert(!pc5_format(file, sizeof(file), "%s/prefixes/item/pc5/background.txt", root));
+    static const struct { const char *text; uint32_t expected; } cases[] = {
+        {"\n620\n", 620}, {DIR "library_hero.jpg\n0\n", 620},
+        {DIR HASH "/library_600x900_2x.jpg?t=1234\r\n620\r\n", 620},
+        {DIR "library_hero.jpg\n621\n", 0}, {DIR "../../library_hero.jpg\n", 0},
+        {"https://shared.akamai.steamstatic.com.example.com/steam/apps/620/header.jpg", 0},
+        {"\n4294967296\n", 0}, {"\n42abc\n", 0}, {"\n-42\n", 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        assert(!pc5_write_file(file, cases[i].text, strlen(cases[i].text)));
+        assert(pc5_store_artwork_appid(root, "item") == cases[i].expected);
+    }
+    assert(!unlink(file));
+    for (unsigned i = 0; i < 3; ++i) {
+        *strrchr(file, '/') = 0;
+        assert(!rmdir(file));
+    }
+    assert(!rmdir(root));
+}
+
 int main(void)
 {
     card_data();
     limits();
     missing();
+    catalogues();
+    lookup();
+    artwork();
     puts("Steam store page metadata, languages, CDN thumbnails, limits and offline handling passed");
     return 0;
 }
