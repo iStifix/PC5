@@ -146,8 +146,9 @@ static void test_recount(void)
     size_t original = pool;
     pool = 4096 * (size_t)PAGE;
     for (fragmented = 1; fragmented <= 2; ++fragmented) {
+        int complete = 1;
         polls = 0;
-        assert(free_bytes_until(pool, pool) < 2048 * PAGE && polls == 512);
+        assert(free_bytes_until(pool, pool, &complete) < 2048 * PAGE && polls == 512 && !complete);
         polls = 0;
         assert(__wine_ps5_pool_recount(pool, &capacity, &extent) == 2048 * PAGE);
         assert(capacity == pool && extent == PAGE && polls <= 4097);

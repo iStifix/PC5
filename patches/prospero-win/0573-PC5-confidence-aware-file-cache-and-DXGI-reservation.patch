@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 26 Dec 2026 06:31:00 +0700
+Subject: [PATCH] memory: honor uncertain pool samples and DXGI reservations
+
+Do not trim the file working set from an incomplete bounded walk of
+fragmented physical memory. Report the sample confidence and cache
+occupancy, and replace DXGI's reservation success stub with per-adapter
+state visible through QueryVideoMemoryInfo.
+
+---
+diff --git a/wine/ps5/pw_wine_dmem_ps5.c b/wine/ps5/pw_wine_dmem_ps5.c
+index 5f8b04bb..c946b284 100644
+--- a/wine/ps5/pw_wine_dmem_ps5.c
++++ b/wine/ps5/pw_wine_dmem_ps5.c
+@@ -199,9 +199,20 @@ size_t __wine_ps5_memory_snapshot(size_t pool)
+     return bytes;
+ }
+ 
+-static size_t free_bytes_until(size_t pool, size_t threshold)
++static size_t free_bytes_until(size_t pool, size_t threshold, int *complete)
+ {
+-    return pc5_free_bytes_bounded(pool, threshold, 512);
++    struct pc5_pool_walk walk = {0};
++    size_t bytes;
++    if (!pool || pool > INT64_MAX || (pool & (PAGE - 1))) {
++        if (complete) *complete = 0;
++        return 0;
++    }
++    bytes = pc5_sum_extents(pool, threshold, 512, 0, 0, &walk);
++    /* A threshold-reaching sample is sufficient even when the rest of the
++     * fragmented pool was not scanned. A short result is trustworthy only
++     * after every range has been visited. */
++    if (complete) *complete = bytes >= threshold || !walk.truncated;
++    return bytes;
+ }
+ 
+ /* A refused direct-memory call, for the title's log: the step, the kernel's
+@@ -1256,11 +1267,13 @@ static void pc5_pager_report(const PwWineDmemStats *d)
+             (largest >= (2u << 20) && (CACHE_GET(fault_bank.used_zero) || CACHE_GET(fault_bank.used_load)))))
+             __wine_ps5_fault_refill();
+         fprintf(stderr, "wine-ps5: pool direct_kib=%zu largest_kib=%zu flex_kib=%zu dmem_kib=%llu file_kib=%llu"
+-                " reserve_kib=%u drawn_zero=%u drawn_load=%u empty=%u flex_zero=%u\n",
++                " reserve_kib=%u drawn_zero=%u drawn_load=%u empty=%u flex_zero=%u file_slots=%u limit=%u parked=%u inflight=%u budget_ok=%llu budget_unknown=%llu\n",
+                 pool >> 10, largest >> 10, flex >> 10, (unsigned long long)(d->backed_bytes >> 10),
+                 (unsigned long long)(CACHE_GET(cache_bytes) >> 10), CACHE_GET(fault_bank.count) * (PAGE >> 10),
+                 CACHE_GET(fault_bank.used_zero), CACHE_GET(fault_bank.used_load), CACHE_GET(fault_bank.missed),
+-                CACHE_GET(fault_bank.flexible));
++                CACHE_GET(fault_bank.flexible), file_used, file_limit, parked_count, file_inflight,
++                (unsigned long long)CACHE_GET(cache_pressure_complete),
++                (unsigned long long)CACHE_GET(cache_pressure_uncertain));
+     }
+ #else
+     (void)d;
+diff --git a/wine/ps5/pw_wine_file_cache.h b/wine/ps5/pw_wine_file_cache.h
+index ea837ca6..7deb2d6a 100644
+--- a/wine/ps5/pw_wine_file_cache.h
++++ b/wine/ps5/pw_wine_file_cache.h
+@@ -131,6 +131,7 @@ _Static_assert(FILE_SLOTS <= UINT16_MAX, "file slot links are one-based");
+ #define FILE_PARTIAL UINT32_C(0x40000000)
+ static uint64_t cache_time_us, cache_worst_us, cache_slow, last_refaults;
+ static uint64_t cache_bytes, cache_misses, cache_refaults, cache_evictions, cache_errors, cache_views;
++static uint64_t cache_pressure_complete, cache_pressure_uncertain;
+ #define CACHE_GET(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+ #define CACHE_ADD(x,n) ((void)__atomic_fetch_add(&(x), (uint64_t)(n), __ATOMIC_RELAXED))
+ 
+@@ -619,13 +620,8 @@ static void file_pressure(void)
+     last_refaults = refaults;
+     /* After views close, do not keep unused loan capacity for a later
+      * unrelated stream. Leave one sampling interval for ordinary churn. */
+-    if (file_limit > FILE_REUSE_SLOTS && file_used + file_inflight + FILE_WINDOW < file_limit) {
+-        unsigned rounded = ((file_used + file_inflight) / FILE_WINDOW + 1) * FILE_WINDOW;
+-        file_limit = rounded > FILE_REUSE_SLOTS ? rounded : FILE_REUSE_SLOTS;
+-    }
+     int full = file_used + file_inflight + file_reserve_slots >= file_limit && file_limit >= FILE_NORMAL_SLOTS;
+     int thrashing = full && file_recent >= FILE_WINDOW / 4 && file_limit < FILE_SLOTS;
+-    file_recent = 0;
+     /* Borrow beyond the ordinary budget only if at least a quarter of
+      * misses could fit in the extra room. Leave 64 MiB of hysteresis
+      * above the 1.5 GiB return threshold even after the entire loan. */
+@@ -649,7 +645,22 @@ static void file_pressure(void)
+         file_sample_floor(0, repeats);
+         return;
+     }
+-    size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), threshold);
++    int sample_complete = 0;
++    size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), threshold, &sample_complete);
++    if (!sample_complete) {
++        /* A 512-range prefix is only a lower bound. On a fragmented 12 GiB
++         * pool it can be orders of magnitude below total free pages. Never
++         * contract the file working set from an incomplete prefix. Actual
++         * allocation refusal and explicit GPU pressure still reclaim it. */
++        CACHE_ADD(cache_pressure_uncertain, 1);
++        return;
++    }
++    CACHE_ADD(cache_pressure_complete, 1);
++    if (file_limit > FILE_REUSE_SLOTS && file_used + file_inflight + FILE_WINDOW < file_limit) {
++        unsigned rounded = ((file_used + file_inflight) / FILE_WINDOW + 1) * FILE_WINDOW;
++        file_limit = rounded > FILE_REUSE_SLOTS ? rounded : FILE_REUSE_SLOTS;
++    }
++    file_recent = 0;
+     file_pressure_park = floor_scan && avail < (96u << 20) ? 3 : 0;
+     /* Park only with headroom. Below the low watermark every refill
+      * drains cold runs before touching live data. */
+@@ -816,7 +827,13 @@ void __wine_ps5_file_commit_pressure(size_t bytes)
+     }
+     until_sample = WINDOW_BYTES;
+     int saved = errno;
+-    size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), 768u << 20);
++    int sample_complete = 0;
++    size_t avail = free_bytes_until(sceKernelGetDirectMemorySize(), 768u << 20, &sample_complete);
++    if (!sample_complete) {
++        CACHE_ADD(cache_pressure_uncertain, 1);
++        return;
++    }
++    CACHE_ADD(cache_pressure_complete, 1);
+     file_reclaim_idle(avail, file_floor(avail), 0, FILE_WINDOW);
+     errno = saved;
+ }
+diff --git a/wine/patches/1305-dxgi-report-video-memory-reservation.patch b/wine/patches/1305-dxgi-report-video-memory-reservation.patch
+new file mode 100644
+index 0000000..40b64db
+--- /dev/null
++++ b/wine/patches/1305-dxgi-report-video-memory-reservation.patch
+@@ -0,0 +1,224 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: PC5 <pc5@invalid>
++Date: Sat, 26 Dec 2026 06:30:00 +0700
++Subject: [PATCH] dxgi: retain video-memory reservation per adapter LUID
++
++Keep the DXGI reservation hint in a process-wide table keyed by the
++physical adapter LUID so fresh adapter wrappers see the same value.
++The hint remains advisory and does not alter Vulkan budget or pin memory.
++
++---
++diff --git a/dlls/dxgi/adapter.c b/dlls/dxgi/adapter.c
++index 975481d..624a1b7 100644
++--- a/dlls/dxgi/adapter.c
+++++ b/dlls/dxgi/adapter.c
++@@ -35,6 +35,68 @@ static inline struct dxgi_adapter *impl_from_IWineDXGIAdapter(IWineDXGIAdapter *
++     return CONTAINING_RECORD(iface, struct dxgi_adapter, IWineDXGIAdapter_iface);
++ }
++ 
+++struct dxgi_video_memory_reservation
+++{
+++    struct dxgi_video_memory_reservation *next;
+++    LUID adapter_luid;
+++    UINT64 reservation[2];
+++};
+++
+++static SRWLOCK reservation_lock = SRWLOCK_INIT;
+++static struct dxgi_video_memory_reservation *reservations;
+++
+++static struct dxgi_video_memory_reservation *dxgi_find_video_memory_reservation(const LUID *luid)
+++{
+++    struct dxgi_video_memory_reservation *state;
+++
+++    for (state = reservations; state; state = state->next)
+++        if (state->adapter_luid.HighPart == luid->HighPart
+++                && state->adapter_luid.LowPart == luid->LowPart)
+++            return state;
+++
+++    return NULL;
+++}
+++
+++static BOOL dxgi_get_video_memory_reservation(const LUID *luid,
+++        DXGI_MEMORY_SEGMENT_GROUP segment_group, UINT64 *reservation)
+++{
+++    struct dxgi_video_memory_reservation *state;
+++    BOOL found = FALSE;
+++
+++    AcquireSRWLockShared(&reservation_lock);
+++    if ((state = dxgi_find_video_memory_reservation(luid)))
+++    {
+++        *reservation = state->reservation[segment_group];
+++        found = TRUE;
+++    }
+++    ReleaseSRWLockShared(&reservation_lock);
+++
+++    return found;
+++}
+++
+++static HRESULT dxgi_set_video_memory_reservation(const LUID *luid,
+++        DXGI_MEMORY_SEGMENT_GROUP segment_group, UINT64 reservation)
+++{
+++    struct dxgi_video_memory_reservation *state;
+++
+++    AcquireSRWLockExclusive(&reservation_lock);
+++    if (!(state = dxgi_find_video_memory_reservation(luid)))
+++    {
+++        if (!(state = calloc(1, sizeof(*state))))
+++        {
+++            ReleaseSRWLockExclusive(&reservation_lock);
+++            return E_OUTOFMEMORY;
+++        }
+++        state->adapter_luid = *luid;
+++        state->next = reservations;
+++        reservations = state;
+++    }
+++    state->reservation[segment_group] = reservation;
+++    ReleaseSRWLockExclusive(&reservation_lock);
+++
+++    return S_OK;
+++}
+++
++ static HRESULT STDMETHODCALLTYPE dxgi_adapter_QueryInterface(IWineDXGIAdapter *iface, REFIID iid, void **out)
++ {
++     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++@@ -311,6 +373,14 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_QueryVideoMemoryInfo(IWineDXGIAdap
++             (enum wined3d_memory_segment_group)segment_group, &wined3d_info)))
++     {
++         dxgi_video_memory_info_from_wined3d(info, &wined3d_info);
+++        if (!node_index && segment_group <= DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+++        {
+++            UINT64 reservation;
+++
+++            if (adapter->adapter_luid_valid
+++                    && dxgi_get_video_memory_reservation(&adapter->adapter_luid, segment_group, &reservation))
+++                info->CurrentReservation = reservation;
+++        }
++ 
++         TRACE("Budget 0x%s, usage 0x%s, available for reservation 0x%s, reservation 0x%s.\n",
++                 wine_dbgstr_longlong(info->Budget), wine_dbgstr_longlong(info->CurrentUsage),
++@@ -324,10 +394,20 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_QueryVideoMemoryInfo(IWineDXGIAdap
++ static HRESULT STDMETHODCALLTYPE dxgi_adapter_SetVideoMemoryReservation(IWineDXGIAdapter *iface,
++         UINT node_index, DXGI_MEMORY_SEGMENT_GROUP segment_group, UINT64 reservation)
++ {
++-    FIXME("iface %p, node_index %u, segment_group %#x, reservation 0x%s stub!\n",
+++    struct dxgi_adapter *adapter = impl_from_IWineDXGIAdapter(iface);
+++
+++    TRACE("iface %p, node_index %u, segment_group %#x, reservation 0x%s.\n",
++             iface, node_index, segment_group, wine_dbgstr_longlong(reservation));
++ 
++-    return S_OK;
+++    if (node_index || segment_group > DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+++        return DXGI_ERROR_INVALID_CALL;
+++
+++    if (!adapter->adapter_luid_valid)
+++        return E_FAIL;
+++
+++    /* The request is shared across DXGI wrappers for this physical adapter.
+++     * It is a process-local hint and does not pin memory or change Vulkan budget. */
+++    return dxgi_set_video_memory_reservation(&adapter->adapter_luid, segment_group, reservation);
++ }
++ 
++ static HRESULT STDMETHODCALLTYPE dxgi_adapter_RegisterVideoMemoryBudgetChangeNotificationEvent(
++@@ -436,9 +516,14 @@ struct dxgi_adapter *unsafe_impl_from_IDXGIAdapter(IDXGIAdapter *iface)
++ 
++ static void dxgi_adapter_init(struct dxgi_adapter *adapter, struct dxgi_factory *factory, UINT ordinal)
++ {
+++    struct wined3d_adapter_identifier adapter_id = {0};
+++
++     adapter->IWineDXGIAdapter_iface.lpVtbl = &dxgi_adapter_vtbl;
++     adapter->refcount = 1;
++     adapter->wined3d_adapter = wined3d_get_adapter(factory->wined3d, ordinal);
+++    adapter->adapter_luid_valid = SUCCEEDED(wined3d_adapter_get_identifier(
+++            adapter->wined3d_adapter, 0, &adapter_id));
+++    adapter->adapter_luid = adapter_id.adapter_luid;
++     wined3d_private_store_init(&adapter->private_store);
++     adapter->ordinal = ordinal;
++     adapter->factory = factory;
++diff --git a/dlls/dxgi/dxgi_private.h b/dlls/dxgi/dxgi_private.h
++index ed82d36..b01b5c5 100644
++--- a/dlls/dxgi/dxgi_private.h
+++++ b/dlls/dxgi/dxgi_private.h
++@@ -164,6 +164,8 @@ struct dxgi_adapter
++     struct wined3d_private_store private_store;
++     UINT ordinal;
++     struct dxgi_factory *factory;
+++    LUID adapter_luid;
+++    BOOL adapter_luid_valid;
++ };
++ 
++ HRESULT dxgi_adapter_create(struct dxgi_factory *factory, UINT ordinal,
++diff --git a/dlls/dxgi/tests/dxgi.c b/dlls/dxgi/tests/dxgi.c
++index 59ed17f..0719342 100644
++--- a/dlls/dxgi/tests/dxgi.c
+++++ b/dlls/dxgi/tests/dxgi.c
++@@ -1229,6 +1229,70 @@ static void test_query_video_memory_info(void)
++     ok(!memory_info.CurrentReservation, "Got unexpected current reservation 0x%s.\n",
++             wine_dbgstr_longlong(memory_info.CurrentReservation));
++ 
+++    if (memory_info.AvailableForReservation >= (4u << 20))
+++    {
+++        IDXGIFactory1 *factory1;
+++        IDXGIAdapter1 *primary_adapter1, *adapter1;
+++        IDXGIAdapter3 *other_adapter3;
+++        DXGI_ADAPTER_DESC1 desc, other_desc;
+++        UINT64 reservation = min(memory_info.AvailableForReservation, 4u << 20);
+++
+++        hr = IDXGIAdapter3_SetVideoMemoryReservation(adapter3, 0,
+++                DXGI_MEMORY_SEGMENT_GROUP_LOCAL, reservation);
+++        ok(hr == S_OK, "Got unexpected reservation hr %#lx.\n", hr);
+++        hr = IDXGIAdapter3_QueryVideoMemoryInfo(adapter3, 0,
+++                DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory_info);
+++        ok(hr == S_OK, "Got unexpected query hr %#lx.\n", hr);
+++        ok(memory_info.CurrentReservation == reservation,
+++                "Got reservation 0x%s, expected 0x%s.\n",
+++                wine_dbgstr_longlong(memory_info.CurrentReservation),
+++                wine_dbgstr_longlong(reservation));
+++
+++        if (pCreateDXGIFactory1)
+++        {
+++            hr = IDXGIAdapter3_QueryInterface(adapter3, &IID_IDXGIAdapter1,
+++                    (void **)&primary_adapter1);
+++            if (SUCCEEDED(hr))
+++            {
+++                hr = pCreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory1);
+++                if (SUCCEEDED(hr))
+++                {
+++                    hr = IDXGIFactory1_EnumAdapters1(factory1, 0, &adapter1);
+++                    if (SUCCEEDED(hr))
+++                    {
+++                        IDXGIAdapter1_GetDesc1(primary_adapter1, &desc);
+++                        IDXGIAdapter1_GetDesc1(adapter1, &other_desc);
+++                        if (desc.AdapterLuid.HighPart == other_desc.AdapterLuid.HighPart
+++                                && desc.AdapterLuid.LowPart == other_desc.AdapterLuid.LowPart)
+++                        {
+++                            hr = IDXGIAdapter1_QueryInterface(adapter1, &IID_IDXGIAdapter3,
+++                                    (void **)&other_adapter3);
+++                            ok(hr == S_OK, "Got unexpected adapter query hr %#lx.\n", hr);
+++                            if (SUCCEEDED(hr))
+++                            {
+++                                hr = IDXGIAdapter3_QueryVideoMemoryInfo(other_adapter3, 0,
+++                                        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory_info);
+++                                ok(hr == S_OK, "Got unexpected second adapter query hr %#lx.\n", hr);
+++                                ok(memory_info.CurrentReservation == reservation,
+++                                        "Second wrapper reported reservation 0x%s, expected 0x%s.\n",
+++                                        wine_dbgstr_longlong(memory_info.CurrentReservation),
+++                                        wine_dbgstr_longlong(reservation));
+++                                IDXGIAdapter3_Release(other_adapter3);
+++                            }
+++                        }
+++                        IDXGIAdapter1_Release(adapter1);
+++                    }
+++                    IDXGIFactory1_Release(factory1);
+++                }
+++                IDXGIAdapter1_Release(primary_adapter1);
+++            }
+++        }
+++
+++        hr = IDXGIAdapter3_SetVideoMemoryReservation(adapter3, 0,
+++                DXGI_MEMORY_SEGMENT_GROUP_LOCAL, 0);
+++        ok(hr == S_OK, "Got unexpected reset hr %#lx.\n", hr);
+++    }
+++
++     hr = IDXGIAdapter3_QueryVideoMemoryInfo(adapter3, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &memory_info);
++     ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++     ok(memory_info.Budget >= memory_info.AvailableForReservation,

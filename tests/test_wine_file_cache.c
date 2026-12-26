@@ -23,6 +23,7 @@ static unsigned map_attempts;
 static unsigned allocation_calls, released;
 static size_t available;
 static unsigned capacity_walks;
+static int capacity_complete = 1;
 static int pw_wine_dmem_owns(int *d, uintptr_t base, size_t bytes)
 {
     return d == &dmem && base && !(bytes % PAGE);
@@ -33,13 +34,14 @@ static size_t page_span(const void *base, size_t bytes)
     return (bytes + PAGE - 1) & ~(size_t)(PAGE - 1);
 }
 static size_t sceKernelGetDirectMemorySize(void) { return (size_t)12 << 30; }
-static size_t free_bytes_until(size_t pool, size_t threshold)
+static size_t free_bytes_until(size_t pool, size_t threshold, int *complete)
 {
     ++capacity_walks;
     assert(pool >= available);
     assert(threshold == (1024u << 20) || threshold == (1024u << 20) + 1u ||
            threshold == (1536u << 20) || threshold == (2056u << 20) ||
            threshold == (1608u << 20) || threshold == (768u << 20));
+    if (complete) *complete = capacity_complete;
     return available > threshold ? threshold : available;
 }
 static int sceKernelAllocateMainDirectMemory(size_t bytes, size_t align, int type, int64_t *offset)
@@ -229,6 +231,44 @@ static void test_budget(void)
     cache_misses += FILE_WINDOW;
     file_pressure();
     assert(file_limit == FILE_REUSE_SLOTS);
+    file_limit = FILE_NORMAL_SLOTS;
+    cache_misses = cache_refaults = last_refaults = 0;
+}
+
+static void test_uncertain_budget(void)
+{
+    unsigned old_limit;
+    unsigned old_used;
+    unsigned walks;
+
+    file_limit = FILE_SLOTS;
+    file_recent = FILE_WINDOW;
+    file_park_limit = FILE_PARKED;
+    cache_misses = 1;
+    available = 0;
+    capacity_complete = 0;
+    old_limit = file_limit;
+    walks = capacity_walks;
+    file_pressure();
+    assert(capacity_walks == walks + 1);
+    assert(file_limit == old_limit && file_park_limit == FILE_PARKED);
+    assert(file_recent == FILE_WINDOW);
+    assert(cache_pressure_uncertain == 1);
+
+    /* A short, incomplete pool walk must not trigger a cold-cache purge. */
+    old_used = file_used;
+    file_used = FILE_MIN_SLOTS + 1;
+    old_limit = file_limit;
+    walks = capacity_walks;
+    __wine_ps5_file_commit_pressure(SIZE_MAX);
+    assert(capacity_walks == walks + 1);
+    assert(file_used == FILE_MIN_SLOTS + 1 && file_limit == old_limit);
+    assert(cache_pressure_uncertain == 2);
+    file_used = old_used;
+
+    capacity_complete = 1;
+    file_recent = 0;
+    file_park_limit = 0;
     file_limit = FILE_NORMAL_SLOTS;
     cache_misses = cache_refaults = last_refaults = 0;
 }
@@ -955,6 +995,7 @@ static void test_emergency_cycle(unsigned char *base, int fd, const char *file)
 int main(void)
 {
     test_budget();
+    test_uncertain_budget();
     enum { BLOCKS = 192, LENGTH = BLOCKS * FILE_BLOCK + 173 };
     char tmp[] = "/tmp/pc5-pager-XXXXXX", folder[256], file[512];
     assert(mkdtemp(tmp));
