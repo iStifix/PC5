@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PC5 <pc5@invalid>
+Date: Sat, 26 Dec 2026 06:34:00 +0700
+Subject: [PATCH] vkd3d: profile resource formats and residency calls
+
+Expose bounded Debug-only format, dimension and mip distributions, keep
+placed-resource bytes separate from unique VkDeviceMemory accounting, and
+count D3D12 residency requests that currently cannot reach a pageable
+Vulkan backend. No additional per-frame work is introduced.
+
+---
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index e6e62b9..0ab7f37 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -7511,6 +7511,13 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_MakeResident(d3d12_device_iface *i
+ 
+     TRACE("iface %p, object_count %u, objects %p\n",
+             iface, object_count, objects);
++#if PC5_TELEMETRY
++    __atomic_add_fetch(&device->memory_info.pc5.residency_calls[0], 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&device->memory_info.pc5.residency_objects[0], object_count, __ATOMIC_RELAXED);
++    if (!device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
++        __atomic_add_fetch(&device->memory_info.pc5.residency_noop[0], 1, __ATOMIC_RELAXED);
++#endif
++
+ 
+     if (device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
+     {
+@@ -7568,8 +7575,19 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_EnqueueMakeResident(d3d12_device_i
+         D3D12_RESIDENCY_FLAGS flags, UINT num_objects, ID3D12Pageable *const *objects,
+         ID3D12Fence *fence_to_signal, UINT64 fence_value_to_signal)
+ {
++    struct d3d12_device *device = impl_from_ID3D12Device(iface);
++    HRESULT hr;
++
+     TRACE("iface %p, flags %#x, num_objects %u, objects %p, fence_to_signal %p, fence_value_to_signal %"PRIu64"\n",
+             iface, flags, num_objects, objects, fence_to_signal, fence_value_to_signal);
++#if PC5_TELEMETRY
++    __atomic_add_fetch(&device->memory_info.pc5.residency_calls[1], 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&device->memory_info.pc5.residency_objects[1], num_objects, __ATOMIC_RELAXED);
++    if (flags & D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET)
++        __atomic_add_fetch(&device->memory_info.pc5.residency_deny_overbudget, 1, __ATOMIC_RELAXED);
++    if (!device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
++        __atomic_add_fetch(&device->memory_info.pc5.residency_noop[1], 1, __ATOMIC_RELAXED);
++#endif
+ 
+     /* note: we ignore flags/D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET; it involves
+        knowing if the app will be made over-budget.  We act as if it won't.  Could perhaps
+@@ -7577,7 +7595,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_EnqueueMakeResident(d3d12_device_i
+     d3d12_device_MakeResident(iface, num_objects, objects);
+ 
+     /* we don't block anyway - signal the fence immediately */
+-    return ID3D12Fence_Signal(fence_to_signal, fence_value_to_signal);
++    hr = ID3D12Fence_Signal(fence_to_signal, fence_value_to_signal);
++#if PC5_TELEMETRY
++    if (SUCCEEDED(hr))
++        __atomic_add_fetch(&device->memory_info.pc5.residency_fence_signals, 1, __ATOMIC_RELAXED);
++#endif
++    return hr;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
+@@ -7588,6 +7611,13 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_Evict(d3d12_device_iface *iface,
+ 
+     TRACE("iface %p, object_count %u, objects %p\n",
+             iface, object_count, objects);
++#if PC5_TELEMETRY
++    __atomic_add_fetch(&device->memory_info.pc5.residency_calls[2], 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&device->memory_info.pc5.residency_objects[2], object_count, __ATOMIC_RELAXED);
++    if (!device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
++        __atomic_add_fetch(&device->memory_info.pc5.residency_noop[2], 1, __ATOMIC_RELAXED);
++#endif
++
+ 
+     if (device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
+     {
+@@ -7927,6 +7957,13 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_SetResidencyPriority(d3d12_device_
+ 
+     TRACE("iface %p, object_count %u, objects %p, priorities %p\n",
+             iface, object_count, objects, priorities);
++#if PC5_TELEMETRY
++    __atomic_add_fetch(&device->memory_info.pc5.residency_calls[3], 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&device->memory_info.pc5.residency_objects[3], object_count, __ATOMIC_RELAXED);
++    if (!device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
++        __atomic_add_fetch(&device->memory_info.pc5.residency_noop[3], 1, __ATOMIC_RELAXED);
++#endif
++
+ 
+     if (device->device_info.pageable_device_memory_features.pageableDeviceLocalMemory)
+     {
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 8ccd095..1a8ef54 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -886,7 +886,8 @@ static __attribute__((noinline)) void vkd3d_pc5_memory_report(struct d3d12_devic
+     struct vkd3d_memory_allocator *allocator = &device->memory_allocator;
+     uint64_t sizes[2][9], reserved = 0, slices = 0, bytes = 0, allocated, freed;
+     uint64_t now = vkd3d_get_current_time_ns(), next;
+-    unsigned int row, bin, valid = 0;
++    uint64_t top_bytes[4] = {0}, top_mirror[4] = {0}, top_placed[4] = {0};
++    unsigned int top_format[4] = {0}, row, bin, valid = 0;
+     size_t i;
+ 
+ #define PC5_LOAD(x) __atomic_load_n(&stats->x, __ATOMIC_RELAXED)
+@@ -924,6 +925,28 @@ static __attribute__((noinline)) void vkd3d_pc5_memory_report(struct d3d12_devic
+             bytes += (sizes[row][bin] = PC5_LOAD(sizes[row][bin]));
+     allocated = PC5_LOAD(allocated);
+     freed = PC5_LOAD(freed);
++    for (bin = 1; bin < VKD3D_PC5_FORMAT_COUNT; ++bin)
++    {
++        uint64_t score = PC5_LOAD(formats[bin].bytes) + PC5_LOAD(formats[bin].mirror_bytes);
++        unsigned int at;
++        if (!score) continue;
++        for (at = 0; at < 4; ++at)
++            if (score > top_bytes[at])
++            {
++                for (unsigned int move = 3; move > at; --move)
++                {
++                    top_bytes[move] = top_bytes[move - 1];
++                    top_mirror[move] = top_mirror[move - 1];
++                    top_placed[move] = top_placed[move - 1];
++                    top_format[move] = top_format[move - 1];
++                }
++                top_bytes[at] = score;
++                top_mirror[at] = PC5_LOAD(formats[bin].mirror_bytes);
++                top_placed[at] = PC5_LOAD(formats[bin].placed_bytes);
++                top_format[at] = bin;
++                break;
++            }
++    }
+     INFO("PC5 vk_live ns=%"PRIu64" bytes=%"PRIu64" chunks=%"PRIu64" slices=%"PRIu64" pool_valid=%u"
+             " scratch=%"PRIu64" images=%"PRIu64" buffers=%"PRIu64" heaps=%"PRIu64
+             " staged=%"PRIu64" mirror=%"PRIu64" placed_mirror=%"PRIu64" imports=%"PRIu64
+@@ -936,6 +959,32 @@ static __attribute__((noinline)) void vkd3d_pc5_memory_report(struct d3d12_devic
+                 " s16=%"PRIu64" s32=%"PRIu64" s48=%"PRIu64" s64=%"PRIu64" mid=%"PRIu64" big=%"PRIu64"\n",
+                 now, row, sizes[row][0], sizes[row][1], sizes[row][2], sizes[row][3], sizes[row][4],
+                 sizes[row][5], sizes[row][6], sizes[row][7], sizes[row][8]);
++    INFO("PC5 vk_profile formats=%u:%"PRIu64"/%"PRIu64"/%"PRIu64
++            " %u:%"PRIu64"/%"PRIu64"/%"PRIu64" %u:%"PRIu64"/%"PRIu64"/%"PRIu64
++            " %u:%"PRIu64"/%"PRIu64"/%"PRIu64
++            " dim1=%"PRIu64" dim2=%"PRIu64" dim3=%"PRIu64" dim4=%"PRIu64
++            " m1=%"PRIu64" m2=%"PRIu64" m3_4=%"PRIu64" m5_8=%"PRIu64" m9p=%"PRIu64"\n",
++            top_format[0], top_bytes[0], top_mirror[0], top_placed[0],
++            top_format[1], top_bytes[1], top_mirror[1], top_placed[1],
++            top_format[2], top_bytes[2], top_mirror[2], top_placed[2],
++            top_format[3], top_bytes[3], top_mirror[3], top_placed[3],
++            PC5_LOAD(dimensions[1].bytes), PC5_LOAD(dimensions[2].bytes),
++            PC5_LOAD(dimensions[3].bytes), PC5_LOAD(dimensions[4].bytes),
++            PC5_LOAD(mip_levels[1]), PC5_LOAD(mip_levels[2]),
++            PC5_LOAD(mip_levels[3]) + PC5_LOAD(mip_levels[4]),
++            PC5_LOAD(mip_levels[5]) + PC5_LOAD(mip_levels[6]) + PC5_LOAD(mip_levels[7]) + PC5_LOAD(mip_levels[8]),
++            PC5_LOAD(mip_levels[9]) + PC5_LOAD(mip_levels[10]) + PC5_LOAD(mip_levels[11]) +
++            PC5_LOAD(mip_levels[12]) + PC5_LOAD(mip_levels[13]) + PC5_LOAD(mip_levels[14]) +
++            PC5_LOAD(mip_levels[15]) + PC5_LOAD(mip_levels[16]));
++    INFO("PC5 vk_residency make=%"PRIu64"/%"PRIu64"/%"PRIu64
++            " enqueue=%"PRIu64"/%"PRIu64" deny=%"PRIu64" signals=%"PRIu64
++            " evict=%"PRIu64"/%"PRIu64"/%"PRIu64
++            " priority=%"PRIu64"/%"PRIu64"/%"PRIu64"\n",
++            PC5_LOAD(residency_calls[0]), PC5_LOAD(residency_objects[0]), PC5_LOAD(residency_noop[0]),
++            PC5_LOAD(residency_calls[1]), PC5_LOAD(residency_objects[1]),
++            PC5_LOAD(residency_deny_overbudget), PC5_LOAD(residency_fence_signals),
++            PC5_LOAD(residency_calls[2]), PC5_LOAD(residency_objects[2]), PC5_LOAD(residency_noop[2]),
++            PC5_LOAD(residency_calls[3]), PC5_LOAD(residency_objects[3]), PC5_LOAD(residency_noop[3]));
+ #undef PC5_LOAD
+ }
+ /* PC5 memory accounting ends. */
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 6a7dc1b..29e42e4 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -2079,9 +2079,42 @@ static void vkd3d_pc5_resource_use(struct d3d12_resource *resource, bool add)
+     else
+         resource->flags |= VKD3D_RESOURCE_PC5_ACCOUNTED;
+ 
++    const bool placed = !!(resource->flags & VKD3D_RESOURCE_PLACED);
++    const uint32_t format = (uint32_t)resource->desc.Format;
++    const uint32_t dimension = (uint32_t)resource->desc.Dimension;
++    const uint32_t mips = resource->desc.MipLevels < VKD3D_PC5_MIP_BUCKETS
++            ? resource->desc.MipLevels : VKD3D_PC5_MIP_BUCKETS - 1;
++    const uint64_t count = add ? 1 : 0 - 1;
++
++    if (format < VKD3D_PC5_FORMAT_COUNT)
++    {
++        struct vkd3d_pc5_profile_stats *profile = &stats->formats[format];
++        __atomic_fetch_add(&profile->bytes, primary, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&profile->count, count, __ATOMIC_RELAXED);
++        if (placed)
++        {
++            __atomic_fetch_add(&profile->placed_bytes, primary, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&profile->placed_count, count, __ATOMIC_RELAXED);
++        }
++        __atomic_fetch_add(&profile->mirror_bytes, mirror, __ATOMIC_RELAXED);
++    }
++    if (dimension < VKD3D_PC5_DIMENSION_COUNT)
++    {
++        struct vkd3d_pc5_profile_stats *profile = &stats->dimensions[dimension];
++        __atomic_fetch_add(&profile->bytes, primary, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&profile->count, count, __ATOMIC_RELAXED);
++        if (placed)
++        {
++            __atomic_fetch_add(&profile->placed_bytes, primary, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&profile->placed_count, count, __ATOMIC_RELAXED);
++        }
++        __atomic_fetch_add(&profile->mirror_bytes, mirror, __ATOMIC_RELAXED);
++    }
++    __atomic_fetch_add(&stats->mip_levels[mips], count, __ATOMIC_RELAXED);
++
+     if (resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY)
+     {
+-        if (resource->flags & VKD3D_RESOURCE_PLACED)
++        if (placed)
+             __atomic_fetch_add(&stats->placed_mirror, mirror, __ATOMIC_RELAXED);
+         else
+         {
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index a1da828..bb0b041 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -4423,10 +4423,27 @@ struct vkd3d_memory_info_domain
+ 
+ /* Device-local accounting. Only the two size rows partition owned
+  * VkDeviceMemory. Logical uses and staging are subsets of those bytes. */
++struct vkd3d_pc5_profile_stats
++{
++    uint64_t bytes, count, placed_bytes, placed_count, mirror_bytes;
++};
++
++enum
++{
++    VKD3D_PC5_FORMAT_COUNT = 256,
++    VKD3D_PC5_DIMENSION_COUNT = 5,
++    VKD3D_PC5_MIP_BUCKETS = 17,
++};
++
+ struct vkd3d_pc5_memory_stats
+ {
+     uint64_t sizes[2][9], allocated, freed, imports;
+     uint64_t scratch, images, buffers, heaps, staged, mirror, placed_mirror;
++    struct vkd3d_pc5_profile_stats formats[VKD3D_PC5_FORMAT_COUNT];
++    struct vkd3d_pc5_profile_stats dimensions[VKD3D_PC5_DIMENSION_COUNT];
++    uint64_t mip_levels[VKD3D_PC5_MIP_BUCKETS];
++    uint64_t residency_calls[4], residency_objects[4], residency_noop[4];
++    uint64_t residency_deny_overbudget, residency_fence_signals;
+     uint64_t next;
+     uint32_t failures;
+ } __attribute__((aligned(8)));

@@ -21,13 +21,14 @@ struct d3d12_resource {
     struct d3d12_device *device;
     unsigned flags, texture;
     struct { struct { uint64_t size; } resource; } mem, private_mem;
+    struct { uint32_t Format, Dimension; uint16_t MipLevels; } desc;
 };
 #define d3d12_resource_is_texture(r) ((r)->texture)
 static uint64_t now = 1;
 static uint64_t vkd3d_get_current_time_ns(void) { return now; }
-static char line[3][512];
+static char line[5][512];
 static unsigned logs;
-#define INFO(...) do { int n = snprintf(line[logs++ % 3], 512, __VA_ARGS__); assert(n > 0 && n < 512); } while (0)
+#define INFO(...) do { int n = snprintf(line[logs++ % 5], 512, __VA_ARGS__); assert(n > 0 && n < 512); } while (0)
 #include "account.inc"
 static struct d3d12_device d = {.memory_info.sparse_heap_type_mask = 0x252,
         .memory_allocator.mutex = PTHREAD_MUTEX_INITIALIZER};
@@ -63,20 +64,45 @@ int main(void)
     assert(stats->allocated == 128*mib && stats->imports == 64*mib);
     assert(stats->sizes[0][6] == 64*mib && stats->sizes[1][6] == 64*mib);
     struct d3d12_resource r = {.device = &d, .texture = 1, .mem.resource.size = 117,
-            .private_mem.resource.size = 120, .flags = VKD3D_RESOURCE_LINEAR_STAGING_COPY};
+            .private_mem.resource.size = 120, .flags = VKD3D_RESOURCE_LINEAR_STAGING_COPY,
+            .desc = {.Format = 28, .Dimension = 3, .MipLevels = 8}};
     vkd3d_pc5_resource_use(&r, false);
     vkd3d_pc5_resource_use(&r, true);
     assert(stats->staged == 117 && stats->mirror == 120 && !stats->images);
+    assert(stats->formats[28].bytes == 117 && stats->formats[28].count == 1);
+    assert(stats->formats[28].mirror_bytes == 120 && !stats->formats[28].placed_bytes);
+    assert(stats->dimensions[3].bytes == 117 && stats->dimensions[3].count == 1);
+    assert(stats->mip_levels[8] == 1);
+    stats->residency_calls[0] = 1;
+    stats->residency_objects[0] = 2;
+    stats->residency_noop[0] = 3;
+    stats->residency_calls[1] = 4;
+    stats->residency_objects[1] = 5;
+    stats->residency_deny_overbudget = 6;
+    stats->residency_fence_signals = 7;
+    stats->residency_calls[2] = 8;
+    stats->residency_objects[2] = 9;
+    stats->residency_noop[2] = 10;
+    stats->residency_calls[3] = 11;
+    stats->residency_objects[3] = 12;
+    stats->residency_noop[3] = 13;
     vkd3d_pc5_memory_report(&d, false);
-    assert(logs == 3 && strstr(line[0], "bytes=134217728 chunks=33554432 slices=127 pool_valid=1"));
+    assert(logs == 5 && strstr(line[0], "bytes=134217728 chunks=33554432 slices=127 pool_valid=1"));
     assert(strstr(line[0], "staged=117 mirror=120 placed_mirror=0 imports=67108864"));
     assert(strstr(line[1], "sparse=0") && strstr(line[2], "sparse=1") && strstr(line[2], "s64=67108864"));
+    assert(strstr(line[3], "28:237/120/0") && strstr(line[3], "dim3=117") && strstr(line[3], "m5_8=1"));
+    assert(strstr(line[4], "make=1/2/3") && strstr(line[4], "enqueue=4/5 deny=6 signals=7") &&
+            strstr(line[4], "evict=8/9/10") && strstr(line[4], "priority=11/12/13"));
     vkd3d_pc5_memory_report(&d, false);
-    assert(logs == 3);
+    assert(logs == 5);
     vkd3d_pc5_resource_use(&r, false);
+    assert(!stats->formats[28].bytes && !stats->formats[28].count && !stats->formats[28].mirror_bytes);
+    assert(!stats->dimensions[3].bytes && !stats->dimensions[3].count && !stats->mip_levels[8]);
     r.flags |= VKD3D_RESOURCE_PLACED;
     vkd3d_pc5_resource_use(&r, true);
     assert(!stats->staged && !stats->mirror && stats->placed_mirror == 120);
+    assert(stats->formats[28].bytes == 117 && stats->formats[28].placed_bytes == 117);
+    assert(stats->formats[28].mirror_bytes == 120 && stats->formats[28].placed_count == 1);
     vkd3d_pc5_resource_use(&r, false);
     vkd3d_pc5_resource_use(&r, false);
     assert(!stats->placed_mirror);
@@ -97,7 +123,7 @@ int main(void)
     assert(!stats->imports && stats->allocated == stats->freed && stats->freed == 128*mib + UINT64_C(200000)*16384);
     assert(!pthread_mutex_lock(&d.memory_allocator.mutex));
     for (unsigned i = 0; i < 20; ++i) vkd3d_pc5_memory_report(&d, true);
-    assert(logs == 51 && strstr(line[0], "bytes=0 chunks=0 slices=0 pool_valid=0") && strstr(line[0], "balanced=1"));
+    assert(logs == 85 && strstr(line[0], "bytes=0 chunks=0 slices=0 pool_valid=0") && strstr(line[0], "balanced=1"));
     assert(!pthread_mutex_unlock(&d.memory_allocator.mutex));
     puts("VKD3D memory accounting passed sparse types, aliases, staging mirrors, contention and 200000 lifetimes");
 }
